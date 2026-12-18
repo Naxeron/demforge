@@ -1,0 +1,501 @@
+//! From-scratch Valve StudioMDL v44–49 (`.mdl` + `.vvd` + `.dx90.vtx`) loader.
+//!
+//! Follows the exact binary layouts in `source-sdk-2013/src/public/studio.h`
+//! and `source-sdk-2013/src/public/optimize.h`. Supports:
+//! - Multi-bodypart meshes (default active bodygroup model 0)
+//! - `.vvd` LOD-0 vertex fixup reconstruction
+//! - `.dx90.vtx` packed triangle lists & triangle strips
+//! - Skin families (`skin 0` = RED, `skin 1` = BLU, prop skin variants)
+//! - Material resolution across `cdtextures` + VPK/BSP pakfile `AssetStore`
+
+use crate::vpk::AssetStore;
+
+const MSTUDIO_VERTEX_SIZE: usize = 48;
+const MSTUDIO_TEXTURE_SIZE: usize = 64;
+const MSTUDIO_BODYPART_SIZE: usize = 16;
+const MSTUDIO_MODEL_SIZE: usize = 148;
+const MSTUDIO_MESH_SIZE: usize = 116;
+
+// Packed `OptimizedModel` (`.dx90.vtx`) struct sizes from `optimize.h` (`#pragma pack(1)`)
+const VTX_BODYPART_SIZE: usize = 8;
+const VTX_MODEL_SIZE: usize = 8;
+const VTX_LOD_SIZE: usize = 12;
+const VTX_MESH_SIZE: usize = 9;
+const VTX_STRIPGROUP_SIZE: usize = 25;
+const VTX_STRIP_SIZE: usize = 27;
+const VTX_VERTEX_SIZE: usize = 9;
+
+const STRIP_IS_TRISTRIP: u8 = 0x02;
+
+#[derive(Debug, Clone, Copy)]
+pub struct MdlVertex {
+    pub pos: [f32; 3],
+    pub normal: [f32; 3],
+    pub uv: [f32; 2],
+}
+
+#[derive(Debug, Clone)]
+pub struct MdlSubmesh {
+    pub material_slot: usize, // index into skinref row
+    pub indices: Vec<u32>,
+}
+
+/// Decoded StudioMDL mesh at LOD 0, ready to stamp out static prop instances
+/// or upload directly as a dynamic TF2 class/weapon model.
+#[derive(Debug, Clone)]
+pub struct ParsedMdl {
+    pub vertices: Vec<MdlVertex>,
+    pub submeshes: Vec<MdlSubmesh>,
+    pub texture_names: Vec<String>,
+    pub cd_textures: Vec<String>,
+    pub skin_table: Vec<i16>,
+    pub num_skinref: usize,
+    pub num_skinfamilies: usize,
+}
+
+impl ParsedMdl {
+    /// Resolve the best material path for `(skin, material_slot)` against `AssetStore`.
+    pub fn resolve_material(&self, assets: &AssetStore, skin: i32, material_slot: usize) -> Option<String> {
+        let tex_idx = self.texture_index_for_skin(skin, material_slot)?;
+        let raw_tex = self.texture_names.get(tex_idx)?;
+        let tex_clean = raw_tex
+            .replace('\\', "/")
+            .trim_start_matches('/')
+            .to_ascii_lowercase();
+
+        // Try exact path first if it already looks qualified
+        if tex_clean.contains('/') {
+            let vmt = format!("materials/{tex_clean}.vmt");
+            if assets.has_file(&vmt) {
+                return Some(tex_clean);
+            }
+        }
+
+        // Try each cdtexture search directory
+        for cd in &self.cd_textures {
+            let mut dir = cd.replace('\\', "/").trim_matches('/').to_ascii_lowercase();
+            if let Some(stripped) = dir.strip_prefix("materials/") {
+                dir = stripped.to_string();
+            }
+            let cand = if dir.is_empty() {
+                tex_clean.clone()
+            } else {
+                format!("{dir}/{tex_clean}")
+            };
+            if assets.has_file(&format!("materials/{cand}.vmt"))
+                || assets.has_file(&format!("materials/{cand}.vtf"))
+            {
+                return Some(cand);
+            }
+        }
+
+        // Fallback: try basename inside each cdtexture even if raw_tex had a stale prefix
+        if let Some((_, base)) = tex_clean.rsplit_once('/') {
+            for cd in &self.cd_textures {
+                let dir = cd.replace('\\', "/").trim_matches('/').to_ascii_lowercase();
+                let cand = if dir.is_empty() {
+                    base.to_string()
+                } else {
+                    format!("{dir}/{base}")
+                };
+                if assets.has_file(&format!("materials/{cand}.vmt")) {
+                    return Some(cand);
+                }
+            }
+        }
+
+        Some(tex_clean)
+    }
+
+    fn texture_index_for_skin(&self, skin: i32, material_slot: usize) -> Option<usize> {
+        if self.num_skinref > 0 && self.num_skinfamilies > 0 {
+            let fam = (skin.max(0) as usize).min(self.num_skinfamilies - 1);
+            let idx = fam * self.num_skinref + material_slot;
+            if let Some(&ti) = self.skin_table.get(idx) {
+                if ti >= 0 && (ti as usize) < self.texture_names.len() {
+                    return Some(ti as usize);
+                }
+            }
+        }
+        if material_slot < self.texture_names.len() {
+            Some(material_slot)
+        } else {
+            None
+        }
+    }
+
+    /// Remap Maya Y-up player models (`+Y = up, +Z = front, +X = right`) into
+    /// Source Z-up (`+X = forward, +Y = left, +Z = up`), preserving right-handed winding.
+    pub fn convert_maya_yup_to_source_zup(&mut self) {
+        for v in &mut self.vertices {
+            v.pos = [v.pos[2], -v.pos[0], v.pos[1]];
+            v.normal = [v.normal[2], -v.normal[0], v.normal[1]];
+        }
+    }
+}
+
+/// Load a `.mdl` + `.vvd` + `.dx90.vtx` model from `AssetStore`.
+/// `model_path` may be e.g. `"models/props_forest/shrub_03b.mdl"` or `"models/player/soldier.mdl"`.
+pub fn load_mdl(assets: &AssetStore, model_path: &str) -> Option<ParsedMdl> {
+    let norm = model_path
+        .replace('\\', "/")
+        .trim_start_matches('/')
+        .to_ascii_lowercase();
+    let stem = norm.strip_suffix(".mdl").unwrap_or(&norm);
+
+    let mdl = assets.read_file(&format!("{stem}.mdl"))?;
+    let vvd = assets.read_file(&format!("{stem}.vvd"))?;
+    let vtx = assets
+        .read_file(&format!("{stem}.dx90.vtx"))
+        .or_else(|| assets.read_file(&format!("{stem}.dx80.vtx")))
+        .or_else(|| assets.read_file(&format!("{stem}.sw.vtx")))?;
+
+    parse_mdl_buffers(&mdl, &vvd, &vtx)
+}
+
+/// Parse raw `.mdl`, `.vvd`, and `.dx90.vtx` byte buffers into LOD-0 vertices & submeshes.
+pub fn parse_mdl_buffers(mdl: &[u8], vvd: &[u8], vtx: &[u8]) -> Option<ParsedMdl> {
+    if mdl.len() < 244 || &mdl[0..4] != b"IDST" {
+        return None;
+    }
+    let version = i32_le(mdl, 4);
+    if !(44..=49).contains(&version) {
+        return None;
+    }
+
+    let num_textures = i32_le(mdl, 204).max(0) as usize;
+    let texture_index = i32_le(mdl, 208).max(0) as usize;
+    let num_cdtextures = i32_le(mdl, 212).max(0) as usize;
+    let cdtexture_index = i32_le(mdl, 216).max(0) as usize;
+    let num_skinref = i32_le(mdl, 220).max(0) as usize;
+    let num_skinfamilies = i32_le(mdl, 224).max(0) as usize;
+    let skin_index = i32_le(mdl, 228).max(0) as usize;
+    let num_bodyparts = i32_le(mdl, 232).max(0) as usize;
+    let bodypart_index = i32_le(mdl, 236).max(0) as usize;
+
+    // 1. Read material names
+    let mut texture_names = Vec::with_capacity(num_textures);
+    for i in 0..num_textures {
+        let base = texture_index + i * MSTUDIO_TEXTURE_SIZE;
+        if base + 4 > mdl.len() {
+            break;
+        }
+        let name_off = i32_le(mdl, base);
+        let name = read_cstr_rel(mdl, base, name_off).unwrap_or_default();
+        texture_names.push(name);
+    }
+
+    // 2. Read cdtexture search paths (offsets are from start of MDL)
+    let mut cd_textures = Vec::with_capacity(num_cdtextures);
+    for i in 0..num_cdtextures {
+        let p = cdtexture_index + i * 4;
+        if p + 4 > mdl.len() {
+            break;
+        }
+        let off = i32_le(mdl, p);
+        if let Some(s) = read_cstr_rel(mdl, 0, off) {
+            cd_textures.push(s);
+        }
+    }
+
+    // 3. Read skin replacement table
+    let total_skin_entries = num_skinref.saturating_mul(num_skinfamilies);
+    let mut skin_table = Vec::with_capacity(total_skin_entries.min(4096));
+    if skin_index + total_skin_entries * 2 <= mdl.len() {
+        for i in 0..total_skin_entries {
+            skin_table.push(i16_le(mdl, skin_index + i * 2));
+        }
+    }
+
+    // 4. Parse `.vvd` vertex pool (applying LOD-0 fixup table when present)
+    let vvd_verts = parse_vvd_lod0(vvd)?;
+    if vvd_verts.is_empty() {
+        return None;
+    }
+
+    // 5. Parse `.dx90.vtx` header & walk BodyParts -> Model[0] -> LOD[0] -> Meshes -> StripGroups -> Strips
+    if vtx.len() < 36 || i32_le(vtx, 0) != 7 {
+        return None;
+    }
+    let vtx_num_bp = i32_le(vtx, 28).max(0) as usize;
+    let vtx_bp_off = i32_le(vtx, 32).max(0) as usize;
+
+    let mut submeshes: Vec<MdlSubmesh> = Vec::new();
+    let bp_count = num_bodyparts.min(vtx_num_bp);
+
+    for bp_i in 0..bp_count {
+        let mdl_bp = bodypart_index + bp_i * MSTUDIO_BODYPART_SIZE;
+        let vtx_bp = vtx_bp_off + bp_i * VTX_BODYPART_SIZE;
+        if mdl_bp + MSTUDIO_BODYPART_SIZE > mdl.len() || vtx_bp + VTX_BODYPART_SIZE > vtx.len() {
+            break;
+        }
+        let mdl_num_models = i32_le(mdl, mdl_bp + 4).max(0) as usize;
+        let mdl_model_off = i32_le(mdl, mdl_bp + 12);
+        let vtx_num_models = i32_le(vtx, vtx_bp).max(0) as usize;
+        let vtx_model_off = i32_le(vtx, vtx_bp + 4);
+        if mdl_num_models == 0 || vtx_num_models == 0 {
+            continue;
+        }
+
+        // Use default active bodygroup model (index 0)
+        let Some(mdl_mod) = checked_rel(mdl_bp, mdl_model_off, mdl.len(), MSTUDIO_MODEL_SIZE) else {
+            continue;
+        };
+        let Some(vtx_mod) = checked_rel(vtx_bp, vtx_model_off, vtx.len(), VTX_MODEL_SIZE) else {
+            continue;
+        };
+
+        let mdl_num_meshes = i32_le(mdl, mdl_mod + 72).max(0) as usize;
+        let mdl_mesh_off = i32_le(mdl, mdl_mod + 76);
+        let mdl_vert_byte_off = i32_le(mdl, mdl_mod + 84).max(0) as usize;
+        let model_vert_base = mdl_vert_byte_off / MSTUDIO_VERTEX_SIZE;
+
+        let vtx_num_lods = i32_le(vtx, vtx_mod).max(0) as usize;
+        let vtx_lod_off = i32_le(vtx, vtx_mod + 4);
+        if mdl_num_meshes == 0 || vtx_num_lods == 0 {
+            continue;
+        }
+
+        // Always load LOD 0 (highest detail)
+        let Some(vtx_lod) = checked_rel(vtx_mod, vtx_lod_off, vtx.len(), VTX_LOD_SIZE) else {
+            continue;
+        };
+        let vtx_num_meshes = i32_le(vtx, vtx_lod).max(0) as usize;
+        let vtx_mesh_off = i32_le(vtx, vtx_lod + 4);
+        let mesh_count = mdl_num_meshes.min(vtx_num_meshes);
+
+        for m_i in 0..mesh_count {
+            let Some(mdl_mesh) = checked_rel(
+                mdl_mod,
+                mdl_mesh_off + (m_i * MSTUDIO_MESH_SIZE) as i32,
+                mdl.len(),
+                MSTUDIO_MESH_SIZE,
+            ) else {
+                break;
+            };
+            let Some(vtx_mesh) = checked_rel(
+                vtx_lod,
+                vtx_mesh_off + (m_i * VTX_MESH_SIZE) as i32,
+                vtx.len(),
+                VTX_MESH_SIZE,
+            ) else {
+                break;
+            };
+
+            let material_slot = i32_le(mdl, mdl_mesh).max(0) as usize;
+            let mesh_vert_off = i32_le(mdl, mdl_mesh + 12).max(0) as usize;
+            let base_v = model_vert_base + mesh_vert_off;
+
+            let num_sg = i32_le(vtx, vtx_mesh).max(0) as usize;
+            let sg_off = i32_le(vtx, vtx_mesh + 4);
+
+            let mut indices = Vec::new();
+            for sg_i in 0..num_sg {
+                let Some(sg) = checked_rel(
+                    vtx_mesh,
+                    sg_off + (sg_i * VTX_STRIPGROUP_SIZE) as i32,
+                    vtx.len(),
+                    VTX_STRIPGROUP_SIZE,
+                ) else {
+                    break;
+                };
+                let sg_num_verts = i32_le(vtx, sg).max(0) as usize;
+                let sg_vert_off = i32_le(vtx, sg + 4);
+                let sg_num_idx = i32_le(vtx, sg + 8).max(0) as usize;
+                let sg_idx_off = i32_le(vtx, sg + 12);
+                let sg_num_strips = i32_le(vtx, sg + 16).max(0) as usize;
+                let sg_strip_off = i32_le(vtx, sg + 20);
+
+                let Some(sg_verts_base) = checked_rel(
+                    sg,
+                    sg_vert_off,
+                    vtx.len(),
+                    sg_num_verts.saturating_mul(VTX_VERTEX_SIZE),
+                ) else {
+                    continue;
+                };
+                let Some(sg_idx_base) = checked_rel(
+                    sg,
+                    sg_idx_off,
+                    vtx.len(),
+                    sg_num_idx.saturating_mul(2),
+                ) else {
+                    continue;
+                };
+
+                let resolve_v = |sg_i_pos: usize| -> Option<u32> {
+                    if sg_i_pos >= sg_num_idx {
+                        return None;
+                    }
+                    let local_v = u16_le(vtx, sg_idx_base + sg_i_pos * 2) as usize;
+                    if local_v >= sg_num_verts {
+                        return None;
+                    }
+                    let orig_mesh_vid =
+                        u16_le(vtx, sg_verts_base + local_v * VTX_VERTEX_SIZE + 4) as usize;
+                    let global_v = base_v + orig_mesh_vid;
+                    if global_v < vvd_verts.len() {
+                        Some(global_v as u32)
+                    } else {
+                        None
+                    }
+                };
+
+                for st_i in 0..sg_num_strips {
+                    let Some(st) = checked_rel(
+                        sg,
+                        sg_strip_off + (st_i * VTX_STRIP_SIZE) as i32,
+                        vtx.len(),
+                        VTX_STRIP_SIZE,
+                    ) else {
+                        break;
+                    };
+                    let st_num_idx = i32_le(vtx, st).max(0) as usize;
+                    let st_idx_off = i32_le(vtx, st + 4).max(0) as usize;
+                    let st_flags = vtx[st + 18];
+
+                    if (st_flags & STRIP_IS_TRISTRIP) != 0 {
+                        if st_num_idx < 3 {
+                            continue;
+                        }
+                        for k in 0..(st_num_idx - 2) {
+                            let (Some(a), Some(b), Some(c)) = (
+                                resolve_v(st_idx_off + k),
+                                resolve_v(st_idx_off + k + 1),
+                                resolve_v(st_idx_off + k + 2),
+                            ) else {
+                                continue;
+                            };
+                            if a == b || b == c || a == c {
+                                continue;
+                            }
+                            if (k & 1) == 0 {
+                                indices.extend_from_slice(&[a, b, c]);
+                            } else {
+                                indices.extend_from_slice(&[a, c, b]);
+                            }
+                        }
+                    } else {
+                        let mut k = 0;
+                        while k + 2 < st_num_idx {
+                            if let (Some(a), Some(b), Some(c)) = (
+                                resolve_v(st_idx_off + k),
+                                resolve_v(st_idx_off + k + 1),
+                                resolve_v(st_idx_off + k + 2),
+                            ) {
+                                indices.extend_from_slice(&[a, b, c]);
+                            }
+                            k += 3;
+                        }
+                    }
+                }
+            }
+
+            if !indices.is_empty() {
+                submeshes.push(MdlSubmesh {
+                    material_slot,
+                    indices,
+                });
+            }
+        }
+    }
+
+    if submeshes.is_empty() {
+        return None;
+    }
+
+    Some(ParsedMdl {
+        vertices: vvd_verts,
+        submeshes,
+        texture_names,
+        cd_textures,
+        skin_table,
+        num_skinref,
+        num_skinfamilies,
+    })
+}
+
+fn parse_vvd_lod0(vvd: &[u8]) -> Option<Vec<MdlVertex>> {
+    if vvd.len() < 64 || &vvd[0..4] != b"IDSV" {
+        return None;
+    }
+    let lod0_verts = i32_le(vvd, 16).max(0) as usize;
+    let num_fixups = i32_le(vvd, 48).max(0) as usize;
+    let fixup_start = i32_le(vvd, 52).max(0) as usize;
+    let vert_start = i32_le(vvd, 56).max(0) as usize;
+
+    let read_vert = |src_idx: usize| -> Option<MdlVertex> {
+        let o = vert_start.checked_add(src_idx.checked_mul(MSTUDIO_VERTEX_SIZE)?)?;
+        if o + MSTUDIO_VERTEX_SIZE > vvd.len() {
+            return None;
+        }
+        Some(MdlVertex {
+            pos: [f32_le(vvd, o + 16), f32_le(vvd, o + 20), f32_le(vvd, o + 24)],
+            normal: [f32_le(vvd, o + 28), f32_le(vvd, o + 32), f32_le(vvd, o + 36)],
+            uv: [f32_le(vvd, o + 40), f32_le(vvd, o + 44)],
+        })
+    };
+
+    if num_fixups == 0 {
+        let mut out = Vec::with_capacity(lod0_verts);
+        for i in 0..lod0_verts {
+            out.push(read_vert(i)?);
+        }
+        return Some(out);
+    }
+
+    let mut out = Vec::with_capacity(lod0_verts);
+    for i in 0..num_fixups {
+        let foff = fixup_start + i * 12;
+        if foff + 12 > vvd.len() {
+            break;
+        }
+        let lod = i32_le(vvd, foff);
+        let src_id = i32_le(vvd, foff + 4).max(0) as usize;
+        let count = i32_le(vvd, foff + 8).max(0) as usize;
+        if lod >= 0 {
+            for k in 0..count {
+                if let Some(v) = read_vert(src_id + k) {
+                    out.push(v);
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+#[inline]
+fn checked_rel(base: usize, rel: i32, buf_len: usize, need: usize) -> Option<usize> {
+    let off = base.checked_add_signed(rel as isize)?;
+    if off.checked_add(need)? <= buf_len {
+        Some(off)
+    } else {
+        None
+    }
+}
+
+fn read_cstr_rel(buf: &[u8], base: usize, rel: i32) -> Option<String> {
+    let off = base.checked_add_signed(rel as isize)?;
+    if off >= buf.len() {
+        return None;
+    }
+    let end = buf[off..].iter().position(|&b| b == 0).unwrap_or(buf.len() - off);
+    Some(String::from_utf8_lossy(&buf[off..off + end]).into_owned())
+}
+
+#[inline]
+fn i32_le(b: &[u8], o: usize) -> i32 {
+    i32::from_le_bytes(b[o..o + 4].try_into().unwrap())
+}
+#[inline]
+fn i16_le(b: &[u8], o: usize) -> i16 {
+    i16::from_le_bytes(b[o..o + 2].try_into().unwrap())
+}
+#[inline]
+fn u16_le(b: &[u8], o: usize) -> u16 {
+    u16::from_le_bytes(b[o..o + 2].try_into().unwrap())
+}
+#[inline]
+fn f32_le(b: &[u8], o: usize) -> f32 {
+    f32::from_le_bytes(b[o..o + 4].try_into().unwrap())
+}

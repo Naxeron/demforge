@@ -8,9 +8,10 @@
 //! - 1 instanced draw call for all players, sightlines, and projectiles
 //! - 1 alpha-blended 2D draw call for the interactive timeline scrubber bar
 
-use crate::bsp::{BspWorld, WorldVertex};
+use crate::bsp::{BspEnvironment, BspWorld, WorldVertex};
 use crate::math::Mat4;
-use crate::vtf::GpuTexFormat;
+use crate::models::{ClassModelPack, MeshSlice, ModelVertex, MAX_CHAR_TEXTURES};
+use crate::vtf::{DecodedVtf, GpuTexFormat};
 use ash::vk;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use std::collections::HashMap;
@@ -19,12 +20,32 @@ use std::mem::size_of;
 use winit::window::Window;
 
 const FRAMES_IN_FLIGHT: usize = 2;
-const MAX_BINDLESS_TEXTURES: u32 = 1024;
+const MAX_BINDLESS_TEXTURES: u32 = 4096;
 const MAX_ENTITY_INSTANCES: usize = 2048;
 const MAX_HUD_VERTS: usize = 16384;
 const MAX_EGUI_VERTS: usize = 65536;
 const MAX_EGUI_INDICES: usize = 196608;
 const MAX_EGUI_TEXTURES: u32 = 64;
+
+/// Camera world-space basis for exact far-plane skybox ray reconstruction.
+#[derive(Debug, Clone, Copy)]
+pub struct SkyCamBasis {
+    pub fwd: [f32; 3],
+    pub right_scaled: [f32; 3], // right * (aspect * tan(fov_y / 2))
+    pub up_scaled: [f32; 3],    // up * tan(fov_y / 2)
+}
+
+/// Dynamic TF2 class/rocket model draw call submitted per frame.
+#[derive(Debug, Clone, Copy)]
+pub struct ModelDraw {
+    pub slice: MeshSlice,
+    pub pos: [f32; 3],
+    pub yaw_rad: f32,
+    pub pitch_rad: f32,
+    pub scale: [f32; 3],
+    pub tint: [f32; 3],
+    pub uber_glow: f32,
+}
 
 /// Tessellated `egui` frame passed into `VkRenderer::draw_frame` / `draw_and_capture`.
 pub struct EguiDrawData<'a> {
@@ -74,6 +95,83 @@ pub struct HudVertex {
 struct PushConstants {
     view_proj: [[f32; 4]; 4],
     cam_pos: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SkyBgPush {
+    cam_fwd: [f32; 4],
+    cam_right: [f32; 4],
+    cam_up: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ModelPush {
+    view_proj: [[f32; 4]; 4],
+    pos_yaw: [f32; 4],
+    scale_pitch: [f32; 4],
+    tint_uber: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SceneUniforms {
+    sun_dir_has_sky: [f32; 4],
+    sun_color_fog_start: [f32; 4],
+    ambient_fog_end: [f32; 4],
+    fog_color_density: [f32; 4],
+    sky_ids_0: [u32; 4],
+    sky_ids_1: [u32; 4],
+    sky_vscale_0: [f32; 4],
+    sky_vscale_1: [f32; 4],
+    cam_pos_pad: [f32; 4],
+}
+
+impl SceneUniforms {
+    fn from_env(env: &BspEnvironment, cam_pos: [f32; 3]) -> Self {
+        Self {
+            sun_dir_has_sky: [
+                env.sun_dir[0],
+                env.sun_dir[1],
+                env.sun_dir[2],
+                if env.has_skybox { 1.0 } else { 0.0 },
+            ],
+            sun_color_fog_start: [
+                env.sun_color[0],
+                env.sun_color[1],
+                env.sun_color[2],
+                env.fog_start,
+            ],
+            ambient_fog_end: [
+                env.ambient_color[0],
+                env.ambient_color[1],
+                env.ambient_color[2],
+                env.fog_end,
+            ],
+            fog_color_density: [
+                env.fog_color[0],
+                env.fog_color[1],
+                env.fog_color[2],
+                env.fog_max_density,
+            ],
+            sky_ids_0: [
+                env.sky_tex_ids[0],
+                env.sky_tex_ids[1],
+                env.sky_tex_ids[2],
+                env.sky_tex_ids[3],
+            ],
+            sky_ids_1: [env.sky_tex_ids[4], env.sky_tex_ids[5], 0, 0],
+            sky_vscale_0: [
+                env.sky_v_scale[0],
+                env.sky_v_scale[1],
+                env.sky_v_scale[2],
+                env.sky_v_scale[3],
+            ],
+            sky_vscale_1: [env.sky_v_scale[4], env.sky_v_scale[5], 1.0, 1.0],
+            cam_pos_pad: [cam_pos[0], cam_pos[1], cam_pos[2], 1.0],
+        }
+    }
 }
 
 #[repr(C)]
@@ -134,6 +232,11 @@ pub struct VkRenderer {
     world_vb: GpuBuffer,
     world_ib: GpuBuffer,
     world_index_count: u32,
+    sky_vb: GpuBuffer,
+    sky_ib: GpuBuffer,
+    sky_index_count: u32,
+    bsp_env: BspEnvironment,
+    scene_ubo: GpuBuffer,
     box_vb: GpuBuffer,
     box_ib: GpuBuffer,
     world_sampler: vk::Sampler,
@@ -147,10 +250,26 @@ pub struct VkRenderer {
 
     world_pipe_layout: vk::PipelineLayout,
     world_pipeline: vk::Pipeline,
+    sky_geom_pipe_layout: vk::PipelineLayout,
+    sky_geom_pipeline: vk::Pipeline,
+    sky_bg_pipe_layout: vk::PipelineLayout,
+    sky_bg_pipeline: vk::Pipeline,
     entity_pipe_layout: vk::PipelineLayout,
     entity_pipeline: vk::Pipeline,
     hud_pipe_layout: vk::PipelineLayout,
     hud_pipeline: vk::Pipeline,
+
+    // Dynamic TF2 class & projectile models (persist across map hot-swaps!)
+    char_vb: GpuBuffer,
+    char_ib: GpuBuffer,
+    char_textures: Vec<GpuImage>,
+    char_desc_layout: vk::DescriptorSetLayout,
+    char_desc_pool: vk::DescriptorPool,
+    char_desc_set: vk::DescriptorSet,
+    model_pipe_layout: vk::PipelineLayout,
+    model_pipeline: vk::Pipeline,
+    class_meshes: [[MeshSlice; 2]; 10],
+    rocket_mesh: MeshSlice,
 
     // Native Vulkan 1.3 egui overlay pass
     egui_desc_layout: vk::DescriptorSetLayout,
@@ -371,6 +490,30 @@ impl VkRenderer {
                 as_bytes(&bsp.indices),
                 vk::BufferUsageFlags::INDEX_BUFFER,
             )?;
+            let sky_vb = upload_static_buffer(
+                &device,
+                &mem_props,
+                cmd_pool,
+                queue,
+                as_bytes(&bsp.sky_vertices),
+                vk::BufferUsageFlags::VERTEX_BUFFER,
+            )?;
+            let sky_ib = upload_static_buffer(
+                &device,
+                &mem_props,
+                cmd_pool,
+                queue,
+                as_bytes(&bsp.sky_indices),
+                vk::BufferUsageFlags::INDEX_BUFFER,
+            )?;
+            let scene_ubo = create_buffer(
+                &device,
+                &mem_props,
+                size_of::<SceneUniforms>() as u64,
+                vk::BufferUsageFlags::UNIFORM_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                false,
+            )?;
             let box_vb = upload_static_buffer(
                 &device,
                 &mem_props,
@@ -420,7 +563,7 @@ impl VkRenderer {
                 )
                 .map_err(|e| format!("lm sampler: {e}"))?;
 
-            // Bindless Descriptor Set Layout (Set 0: sampler, lightmap, texture2D[1024])
+            // Bindless Descriptor Set Layout (Set 0: sampler, lightmap, texture2D[4096], SceneUBO, clampSampler)
             let bindings = [
                 vk::DescriptorSetLayoutBinding::default()
                     .binding(0)
@@ -437,11 +580,23 @@ impl VkRenderer {
                     .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
                     .descriptor_count(MAX_BINDLESS_TEXTURES)
                     .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(3)
+                    .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(4)
+                    .descriptor_type(vk::DescriptorType::SAMPLER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::FRAGMENT),
             ];
             let binding_flags = [
                 vk::DescriptorBindingFlags::empty(),
                 vk::DescriptorBindingFlags::empty(),
                 vk::DescriptorBindingFlags::PARTIALLY_BOUND,
+                vk::DescriptorBindingFlags::empty(),
+                vk::DescriptorBindingFlags::empty(),
             ];
             let mut ext_flags =
                 vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&binding_flags);
@@ -457,13 +612,16 @@ impl VkRenderer {
             let pool_sizes = [
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::SAMPLER)
-                    .descriptor_count(1),
+                    .descriptor_count(2),
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                     .descriptor_count(1),
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::SAMPLED_IMAGE)
                     .descriptor_count(MAX_BINDLESS_TEXTURES),
+                vk::DescriptorPoolSize::default()
+                    .ty(vk::DescriptorType::UNIFORM_BUFFER)
+                    .descriptor_count(1),
             ];
             let desc_pool = device
                 .create_descriptor_pool(
@@ -484,6 +642,7 @@ impl VkRenderer {
 
             // Write descriptors (bindless texture slots 0..world_textures.len())
             let sampler_info = [vk::DescriptorImageInfo::default().sampler(world_sampler)];
+            let clamp_sampler_info = [vk::DescriptorImageInfo::default().sampler(lm_sampler)];
             let lm_info = [vk::DescriptorImageInfo::default()
                 .sampler(lm_sampler)
                 .image_view(lightmap_img.view)
@@ -496,6 +655,10 @@ impl VkRenderer {
                         .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
                 })
                 .collect();
+            let ubo_info = [vk::DescriptorBufferInfo::default()
+                .buffer(scene_ubo.buffer)
+                .offset(0)
+                .range(size_of::<SceneUniforms>() as u64)];
 
             let writes = [
                 vk::WriteDescriptorSet::default()
@@ -513,12 +676,104 @@ impl VkRenderer {
                     .dst_binding(2)
                     .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
                     .image_info(&tex_infos),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(desc_set)
+                    .dst_binding(3)
+                    .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                    .buffer_info(&ubo_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(desc_set)
+                    .dst_binding(4)
+                    .descriptor_type(vk::DescriptorType::SAMPLER)
+                    .image_info(&clamp_sampler_info),
             ];
             device.update_descriptor_sets(&writes, &[]);
+
+            // Dynamic TF2 class/rocket model resources (Set 1: u_char_textures[256])
+            let empty_pack = ClassModelPack::empty();
+            let char_vb = upload_static_buffer(
+                &device,
+                &mem_props,
+                cmd_pool,
+                queue,
+                as_bytes(&empty_pack.vertices),
+                vk::BufferUsageFlags::VERTEX_BUFFER,
+            )?;
+            let char_ib = upload_static_buffer(
+                &device,
+                &mem_props,
+                cmd_pool,
+                queue,
+                as_bytes(&empty_pack.indices),
+                vk::BufferUsageFlags::INDEX_BUFFER,
+            )?;
+            let char_textures = upload_texture_list(
+                &device,
+                &mem_props,
+                cmd_pool,
+                queue,
+                &empty_pack.textures,
+            )?;
+            let char_binding = [vk::DescriptorSetLayoutBinding::default()
+                .binding(0)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(MAX_CHAR_TEXTURES as u32)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT)];
+            let char_bflags = [vk::DescriptorBindingFlags::PARTIALLY_BOUND];
+            let mut char_ext = vk::DescriptorSetLayoutBindingFlagsCreateInfo::default()
+                .binding_flags(&char_bflags);
+            let char_desc_layout = device
+                .create_descriptor_set_layout(
+                    &vk::DescriptorSetLayoutCreateInfo::default()
+                        .bindings(&char_binding)
+                        .push_next(&mut char_ext),
+                    None,
+                )
+                .map_err(|e| format!("char desc layout: {e}"))?;
+            let char_pool_sizes = [vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(MAX_CHAR_TEXTURES as u32)];
+            let char_desc_pool = device
+                .create_descriptor_pool(
+                    &vk::DescriptorPoolCreateInfo::default()
+                        .max_sets(1)
+                        .pool_sizes(&char_pool_sizes),
+                    None,
+                )
+                .map_err(|e| format!("char desc pool: {e}"))?;
+            let char_desc_set = device
+                .allocate_descriptor_sets(
+                    &vk::DescriptorSetAllocateInfo::default()
+                        .descriptor_pool(char_desc_pool)
+                        .set_layouts(std::slice::from_ref(&char_desc_layout)),
+                )
+                .map_err(|e| format!("alloc char desc set: {e}"))?[0];
+            let char_tex_infos: Vec<vk::DescriptorImageInfo> = char_textures
+                .iter()
+                .map(|t| {
+                    vk::DescriptorImageInfo::default()
+                        .image_view(t.view)
+                        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                })
+                .collect();
+            device.update_descriptor_sets(
+                &[vk::WriteDescriptorSet::default()
+                    .dst_set(char_desc_set)
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .image_info(&char_tex_infos)],
+                &[],
+            );
 
             // Pipelines
             let (world_pipe_layout, world_pipeline) =
                 create_world_pipeline(&device, desc_layout, swapchain_format)?;
+            let (sky_geom_pipe_layout, sky_geom_pipeline) =
+                create_sky_geom_pipeline(&device, desc_layout, swapchain_format)?;
+            let (sky_bg_pipe_layout, sky_bg_pipeline) =
+                create_sky_bg_pipeline(&device, desc_layout, swapchain_format)?;
+            let (model_pipe_layout, model_pipeline) =
+                create_model_pipeline(&device, desc_layout, char_desc_layout, swapchain_format)?;
             let (entity_pipe_layout, entity_pipeline) =
                 create_entity_pipeline(&device, swapchain_format)?;
             let (hud_pipe_layout, hud_pipeline) =
@@ -575,6 +830,11 @@ impl VkRenderer {
                 world_vb,
                 world_ib,
                 world_index_count: bsp.indices.len() as u32,
+                sky_vb,
+                sky_ib,
+                sky_index_count: bsp.sky_indices.len() as u32,
+                bsp_env: bsp.env,
+                scene_ubo,
                 box_vb,
                 box_ib,
                 world_sampler,
@@ -586,10 +846,24 @@ impl VkRenderer {
                 desc_set,
                 world_pipe_layout,
                 world_pipeline,
+                sky_geom_pipe_layout,
+                sky_geom_pipeline,
+                sky_bg_pipe_layout,
+                sky_bg_pipeline,
                 entity_pipe_layout,
                 entity_pipeline,
                 hud_pipe_layout,
                 hud_pipeline,
+                char_vb,
+                char_ib,
+                char_textures,
+                char_desc_layout,
+                char_desc_pool,
+                char_desc_set,
+                model_pipe_layout,
+                model_pipeline,
+                class_meshes: [[MeshSlice::default(); 2]; 10],
+                rocket_mesh: MeshSlice::default(),
                 egui_desc_layout,
                 egui_desc_pool,
                 egui_pipe_layout,
@@ -656,12 +930,84 @@ impl VkRenderer {
         }
     }
 
-    /// Swap out the loaded TF2 BSP world mesh, textures, and lightmap live without recreating the window.
+    /// Upload the 9 RED/BLU TF2 mercenary class models + rocket once (persists across map swaps).
+    pub fn upload_class_models(&mut self, pack: &ClassModelPack) -> Result<(), String> {
+        if !pack.has_models() {
+            return Ok(());
+        }
+        unsafe {
+            let _ = self.device.device_wait_idle();
+            destroy_buffer(&self.device, &self.char_vb);
+            destroy_buffer(&self.device, &self.char_ib);
+            for t in &self.char_textures {
+                destroy_image(&self.device, t);
+            }
+            self.char_textures.clear();
+
+            self.char_vb = upload_static_buffer(
+                &self.device,
+                &self.mem_props,
+                self.cmd_pool,
+                self.queue,
+                as_bytes(&pack.vertices),
+                vk::BufferUsageFlags::VERTEX_BUFFER,
+            )?;
+            self.char_ib = upload_static_buffer(
+                &self.device,
+                &self.mem_props,
+                self.cmd_pool,
+                self.queue,
+                as_bytes(&pack.indices),
+                vk::BufferUsageFlags::INDEX_BUFFER,
+            )?;
+            self.char_textures = upload_texture_list(
+                &self.device,
+                &self.mem_props,
+                self.cmd_pool,
+                self.queue,
+                &pack.textures,
+            )?;
+            let infos: Vec<vk::DescriptorImageInfo> = self
+                .char_textures
+                .iter()
+                .map(|t| {
+                    vk::DescriptorImageInfo::default()
+                        .image_view(t.view)
+                        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                })
+                .collect();
+            self.device.update_descriptor_sets(
+                &[vk::WriteDescriptorSet::default()
+                    .dst_set(self.char_desc_set)
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .image_info(&infos)],
+                &[],
+            );
+            self.class_meshes = pack.class_meshes;
+            self.rocket_mesh = pack.rocket_mesh;
+            Ok(())
+        }
+    }
+
+    pub fn class_mesh(&self, class_id: u8, team: u8) -> MeshSlice {
+        let cid = (class_id as usize).clamp(1, 9);
+        let tslot = if team == 3 { 1 } else { 0 };
+        self.class_meshes[cid][tslot]
+    }
+
+    pub fn rocket_mesh(&self) -> MeshSlice {
+        self.rocket_mesh
+    }
+
+    /// Swap out the loaded TF2 BSP world mesh, skybox, textures, and lightmap live without recreating the window.
     pub fn replace_world(&mut self, bsp: &BspWorld) -> Result<(), String> {
         unsafe {
             let _ = self.device.device_wait_idle();
             destroy_buffer(&self.device, &self.world_vb);
             destroy_buffer(&self.device, &self.world_ib);
+            destroy_buffer(&self.device, &self.sky_vb);
+            destroy_buffer(&self.device, &self.sky_ib);
             destroy_image(&self.device, &self.lightmap_img);
             for t in &self.world_textures {
                 destroy_image(&self.device, t);
@@ -685,6 +1031,24 @@ impl VkRenderer {
                 vk::BufferUsageFlags::INDEX_BUFFER,
             )?;
             self.world_index_count = bsp.indices.len() as u32;
+            self.sky_vb = upload_static_buffer(
+                &self.device,
+                &self.mem_props,
+                self.cmd_pool,
+                self.queue,
+                as_bytes(&bsp.sky_vertices),
+                vk::BufferUsageFlags::VERTEX_BUFFER,
+            )?;
+            self.sky_ib = upload_static_buffer(
+                &self.device,
+                &self.mem_props,
+                self.cmd_pool,
+                self.queue,
+                as_bytes(&bsp.sky_indices),
+                vk::BufferUsageFlags::INDEX_BUFFER,
+            )?;
+            self.sky_index_count = bsp.sky_indices.len() as u32;
+            self.bsp_env = bsp.env;
 
             let (lm, texs) =
                 upload_all_textures(&self.device, &self.mem_props, self.cmd_pool, self.queue, bsp)?;
@@ -890,6 +1254,8 @@ impl VkRenderer {
         &mut self,
         view_proj: Mat4,
         cam_pos: [f32; 3],
+        sky_basis: SkyCamBasis,
+        model_draws: &[ModelDraw],
         instances: &[EntityInstance],
         hud_verts: &[HudVertex],
         egui_data: Option<&EguiDrawData<'_>>,
@@ -968,6 +1334,8 @@ impl VkRenderer {
                 color_view,
                 view_proj,
                 cam_pos,
+                sky_basis,
+                model_draws,
                 inst_count,
                 hud_count,
                 &egui_calls,
@@ -1027,6 +1395,8 @@ impl VkRenderer {
         color_view: vk::ImageView,
         view_proj: Mat4,
         cam_pos: [f32; 3],
+        sky_basis: SkyCamBasis,
+        model_draws: &[ModelDraw],
         inst_count: usize,
         hud_count: usize,
         egui_calls: &[EguiDrawCall],
@@ -1037,6 +1407,24 @@ impl VkRenderer {
     ) {
         unsafe {
             let frame = &self.frames[self.frame_idx];
+
+            // Update SceneUniforms inline before starting dynamic rendering (zero host/GPU race!)
+            let scene_ubo_data = SceneUniforms::from_env(&self.bsp_env, cam_pos);
+            let ubo_bytes = std::slice::from_raw_parts(
+                &scene_ubo_data as *const SceneUniforms as *const u8,
+                size_of::<SceneUniforms>(),
+            );
+            self.device
+                .cmd_update_buffer(cmd, self.scene_ubo.buffer, 0, ubo_bytes);
+
+            let ubo_barrier = [vk::BufferMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                .dst_access_mask(vk::AccessFlags2::UNIFORM_READ)
+                .buffer(self.scene_ubo.buffer)
+                .offset(0)
+                .size(size_of::<SceneUniforms>() as u64)];
             let barrier_to_color = [vk::ImageMemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
                 .src_access_mask(vk::AccessFlags2::NONE)
@@ -1048,7 +1436,9 @@ impl VkRenderer {
                 .subresource_range(color_subresource())];
             self.device.cmd_pipeline_barrier2(
                 cmd,
-                &vk::DependencyInfo::default().image_memory_barriers(&barrier_to_color),
+                &vk::DependencyInfo::default()
+                    .buffer_memory_barriers(&ubo_barrier)
+                    .image_memory_barriers(&barrier_to_color),
             );
 
             let color_att = [vk::RenderingAttachmentInfo::default()
@@ -1099,33 +1489,6 @@ impl VkRenderer {
                 };
 
                 if vw > 0 && vh > 0 {
-                    // Paint sky (or subtle studio backdrop if no BSP loaded) strictly inside the 3D monitor rect
-                    let sky_rgb = if self.world_index_count > 0 {
-                        [0.24, 0.36, 0.50, 1.0]
-                    } else {
-                        [0.014, 0.019, 0.028, 1.0]
-                    };
-                    let clear_att = [vk::ClearAttachment {
-                        aspect_mask: vk::ImageAspectFlags::COLOR,
-                        color_attachment: 0,
-                        clear_value: vk::ClearValue {
-                            color: vk::ClearColorValue { float32: sky_rgb },
-                        },
-                    }];
-                    let clear_rect = [vk::ClearRect {
-                        rect: vk::Rect2D {
-                            offset: vk::Offset2D { x: vx, y: vy },
-                            extent: vk::Extent2D {
-                                width: vw,
-                                height: vh,
-                            },
-                        },
-                        base_array_layer: 0,
-                        layer_count: 1,
-                    }];
-                    self.device
-                        .cmd_clear_attachments(cmd, &clear_att, &clear_rect);
-
                     let viewport = [vk::Viewport {
                         x: vx as f32,
                         y: vy as f32,
@@ -1153,6 +1516,42 @@ impl VkRenderer {
                         size_of::<PushConstants>(),
                     );
 
+                    // 1. SURF_SKY depth-writing occlusion pass (paints real TF2 skybox AND
+                    //    hardware Early-Z culls stacked stages like pl_patagonia Stage 3!)
+                    if self.sky_index_count > 0 {
+                        self.device.cmd_bind_pipeline(
+                            cmd,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            self.sky_geom_pipeline,
+                        );
+                        self.device.cmd_bind_descriptor_sets(
+                            cmd,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            self.sky_geom_pipe_layout,
+                            0,
+                            std::slice::from_ref(&self.desc_set),
+                            &[],
+                        );
+                        self.device.cmd_push_constants(
+                            cmd,
+                            self.sky_geom_pipe_layout,
+                            vk::ShaderStageFlags::VERTEX,
+                            0,
+                            pc_bytes,
+                        );
+                        self.device
+                            .cmd_bind_vertex_buffers(cmd, 0, &[self.sky_vb.buffer], &[0]);
+                        self.device.cmd_bind_index_buffer(
+                            cmd,
+                            self.sky_ib.buffer,
+                            0,
+                            vk::IndexType::UINT32,
+                        );
+                        self.device
+                            .cmd_draw_indexed(cmd, self.sky_index_count, 1, 0, 0, 0);
+                    }
+
+                    // 2. Entire TF2 BSP world + brush entities + displacements + static props in 1 bindless draw!
                     if self.world_index_count > 0 {
                         self.device.cmd_bind_pipeline(
                             cmd,
@@ -1174,12 +1573,8 @@ impl VkRenderer {
                             0,
                             pc_bytes,
                         );
-                        self.device.cmd_bind_vertex_buffers(
-                            cmd,
-                            0,
-                            &[self.world_vb.buffer],
-                            &[0],
-                        );
+                        self.device
+                            .cmd_bind_vertex_buffers(cmd, 0, &[self.world_vb.buffer], &[0]);
                         self.device.cmd_bind_index_buffer(
                             cmd,
                             self.world_ib.buffer,
@@ -1190,6 +1585,63 @@ impl VkRenderer {
                             .cmd_draw_indexed(cmd, self.world_index_count, 1, 0, 0, 0);
                     }
 
+                    // 3. Real TF2 mercenary class models & rockets (Half-Lambert + Rim Lighting)
+                    if !model_draws.is_empty() {
+                        self.device.cmd_bind_pipeline(
+                            cmd,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            self.model_pipeline,
+                        );
+                        let sets = [self.desc_set, self.char_desc_set];
+                        self.device.cmd_bind_descriptor_sets(
+                            cmd,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            self.model_pipe_layout,
+                            0,
+                            &sets,
+                            &[],
+                        );
+                        self.device
+                            .cmd_bind_vertex_buffers(cmd, 0, &[self.char_vb.buffer], &[0]);
+                        self.device.cmd_bind_index_buffer(
+                            cmd,
+                            self.char_ib.buffer,
+                            0,
+                            vk::IndexType::UINT32,
+                        );
+                        for md in model_draws {
+                            if md.slice.index_count == 0 {
+                                continue;
+                            }
+                            let mp = ModelPush {
+                                view_proj: view_proj.0,
+                                pos_yaw: [md.pos[0], md.pos[1], md.pos[2], md.yaw_rad],
+                                scale_pitch: [md.scale[0], md.scale[1], md.scale[2], md.pitch_rad],
+                                tint_uber: [md.tint[0], md.tint[1], md.tint[2], md.uber_glow],
+                            };
+                            let mp_bytes = std::slice::from_raw_parts(
+                                &mp as *const ModelPush as *const u8,
+                                size_of::<ModelPush>(),
+                            );
+                            self.device.cmd_push_constants(
+                                cmd,
+                                self.model_pipe_layout,
+                                vk::ShaderStageFlags::VERTEX,
+                                0,
+                                mp_bytes,
+                            );
+                            self.device.cmd_draw_indexed(
+                                cmd,
+                                md.slice.index_count,
+                                1,
+                                md.slice.first_index,
+                                0,
+                                0,
+                            );
+                        }
+                    }
+
+                    // 4. Instanced boxes / player aim sightlines / fallback projectiles
                     if inst_count > 0 {
                         self.device.cmd_bind_pipeline(
                             cmd,
@@ -1217,6 +1669,50 @@ impl VkRenderer {
                         );
                         self.device
                             .cmd_draw_indexed(cmd, 36, inst_count as u32, 0, 0, 0);
+                    }
+
+                    // 5. Seamless far-plane TF2 skybox dome (draws ONLY where depth == 0.0)
+                    if self.world_index_count > 0 {
+                        self.device.cmd_bind_pipeline(
+                            cmd,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            self.sky_bg_pipeline,
+                        );
+                        self.device.cmd_bind_descriptor_sets(
+                            cmd,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            self.sky_bg_pipe_layout,
+                            0,
+                            std::slice::from_ref(&self.desc_set),
+                            &[],
+                        );
+                        let bg_pc = SkyBgPush {
+                            cam_fwd: [sky_basis.fwd[0], sky_basis.fwd[1], sky_basis.fwd[2], 0.0],
+                            cam_right: [
+                                sky_basis.right_scaled[0],
+                                sky_basis.right_scaled[1],
+                                sky_basis.right_scaled[2],
+                                0.0,
+                            ],
+                            cam_up: [
+                                sky_basis.up_scaled[0],
+                                sky_basis.up_scaled[1],
+                                sky_basis.up_scaled[2],
+                                0.0,
+                            ],
+                        };
+                        let bg_bytes = std::slice::from_raw_parts(
+                            &bg_pc as *const SkyBgPush as *const u8,
+                            size_of::<SkyBgPush>(),
+                        );
+                        self.device.cmd_push_constants(
+                            cmd,
+                            self.sky_bg_pipe_layout,
+                            vk::ShaderStageFlags::VERTEX,
+                            0,
+                            bg_bytes,
+                        );
+                        self.device.cmd_draw(cmd, 3, 1, 0, 0);
                     }
 
                     if hud_count > 0 {
@@ -1353,12 +1849,14 @@ impl VkRenderer {
         }
     }
 
-    /// Render a single frame (1 bindless world draw + 1 instanced entity draw + optional HUD/egui).
+    /// Render a single frame (skybox + 1 bindless world/prop draw + TF2 class models + HUD/egui).
     #[allow(clippy::too_many_arguments)]
     pub fn draw_frame(
         &mut self,
         view_proj: Mat4,
         cam_pos: [f32; 3],
+        sky_basis: SkyCamBasis,
+        model_draws: &[ModelDraw],
         instances: &[EntityInstance],
         hud_verts: &[HudVertex],
         egui_data: Option<&EguiDrawData<'_>>,
@@ -1432,6 +1930,8 @@ impl VkRenderer {
                 color_view,
                 view_proj,
                 cam_pos,
+                sky_basis,
+                model_draws,
                 inst_count,
                 hud_count,
                 &egui_calls,
@@ -1502,10 +2002,23 @@ impl Drop for VkRenderer {
             self.device.destroy_descriptor_set_layout(self.egui_desc_layout, None);
             self.device.destroy_pipeline(self.world_pipeline, None);
             self.device.destroy_pipeline_layout(self.world_pipe_layout, None);
+            self.device.destroy_pipeline(self.sky_geom_pipeline, None);
+            self.device.destroy_pipeline_layout(self.sky_geom_pipe_layout, None);
+            self.device.destroy_pipeline(self.sky_bg_pipeline, None);
+            self.device.destroy_pipeline_layout(self.sky_bg_pipe_layout, None);
+            self.device.destroy_pipeline(self.model_pipeline, None);
+            self.device.destroy_pipeline_layout(self.model_pipe_layout, None);
             self.device.destroy_pipeline(self.entity_pipeline, None);
             self.device.destroy_pipeline_layout(self.entity_pipe_layout, None);
             self.device.destroy_pipeline(self.hud_pipeline, None);
             self.device.destroy_pipeline_layout(self.hud_pipe_layout, None);
+            self.device.destroy_descriptor_pool(self.char_desc_pool, None);
+            self.device.destroy_descriptor_set_layout(self.char_desc_layout, None);
+            for t in &self.char_textures {
+                destroy_image(&self.device, t);
+            }
+            destroy_buffer(&self.device, &self.char_vb);
+            destroy_buffer(&self.device, &self.char_ib);
             self.device.destroy_descriptor_pool(self.desc_pool, None);
             self.device.destroy_descriptor_set_layout(self.desc_layout, None);
             self.device.destroy_sampler(self.world_sampler, None);
@@ -1516,6 +2029,9 @@ impl Drop for VkRenderer {
             }
             destroy_buffer(&self.device, &self.world_vb);
             destroy_buffer(&self.device, &self.world_ib);
+            destroy_buffer(&self.device, &self.sky_vb);
+            destroy_buffer(&self.device, &self.sky_ib);
+            destroy_buffer(&self.device, &self.scene_ubo);
             destroy_buffer(&self.device, &self.box_vb);
             destroy_buffer(&self.device, &self.box_ib);
             destroy_image(&self.device, &self.depth_image);
@@ -1926,6 +2442,108 @@ unsafe fn create_sampled_image(
     }
 }
 
+unsafe fn upload_texture_list(
+    device: &ash::Device,
+    mem_props: &vk::PhysicalDeviceMemoryProperties,
+    cmd_pool: vk::CommandPool,
+    queue: vk::Queue,
+    textures: &[DecodedVtf],
+) -> Result<Vec<GpuImage>, String> {
+    unsafe {
+        let align16 = |v: u64| (v + 15) & !15;
+        let mut total_staging = 0u64;
+        for t in textures {
+            total_staging += align16(t.data.len() as u64);
+        }
+        let staging = create_buffer(
+            device,
+            mem_props,
+            total_staging.max(256),
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            true,
+        )?;
+        let mut offset = 0u64;
+        let mut imgs = Vec::with_capacity(textures.len());
+        let mut copies = Vec::with_capacity(textures.len());
+        for t in textures {
+            let vk_fmt = match t.format {
+                GpuTexFormat::Rgba8Srgb => vk::Format::R8G8B8A8_SRGB,
+                GpuTexFormat::Bc1RgbaSrgb => vk::Format::BC1_RGBA_SRGB_BLOCK,
+                GpuTexFormat::Bc2Srgb => vk::Format::BC2_SRGB_BLOCK,
+                GpuTexFormat::Bc3Srgb => vk::Format::BC3_SRGB_BLOCK,
+            };
+            let img = create_sampled_image(device, mem_props, t.width, t.height, vk_fmt)?;
+            std::ptr::copy_nonoverlapping(t.data.as_ptr(), staging.mapped.add(offset as usize), t.data.len());
+            copies.push((img.image, t.width, t.height, offset));
+            offset += align16(t.data.len() as u64);
+            imgs.push(img);
+        }
+        one_shot(device, cmd_pool, queue, |cmd| {
+            let to_dst: Vec<_> = copies
+                .iter()
+                .map(|&(img, _, _, _)| {
+                    image_barrier(
+                        img,
+                        vk::ImageLayout::UNDEFINED,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        vk::PipelineStageFlags2::TOP_OF_PIPE,
+                        vk::AccessFlags2::NONE,
+                        vk::PipelineStageFlags2::COPY,
+                        vk::AccessFlags2::TRANSFER_WRITE,
+                    )
+                })
+                .collect();
+            device.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().image_memory_barriers(&to_dst),
+            );
+            for &(img, w, h, buf_off) in &copies {
+                let reg = [vk::BufferImageCopy::default()
+                    .buffer_offset(buf_off)
+                    .image_subresource(vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    })
+                    .image_extent(vk::Extent3D {
+                        width: w,
+                        height: h,
+                        depth: 1,
+                    })];
+                device.cmd_copy_buffer_to_image(
+                    cmd,
+                    staging.buffer,
+                    img,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &reg,
+                );
+            }
+            let to_read: Vec<_> = copies
+                .iter()
+                .map(|&(img, _, _, _)| {
+                    image_barrier(
+                        img,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        vk::PipelineStageFlags2::COPY,
+                        vk::AccessFlags2::TRANSFER_WRITE,
+                        vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                        vk::AccessFlags2::SHADER_SAMPLED_READ,
+                    )
+                })
+                .collect();
+            device.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().image_memory_barriers(&to_read),
+            );
+        })?;
+        destroy_buffer(device, &staging);
+        Ok(imgs)
+    }
+}
+
 unsafe fn create_world_pipeline(
     device: &ash::Device,
     desc_layout: vk::DescriptorSetLayout,
@@ -1991,8 +2609,191 @@ unsafe fn create_world_pipeline(
                 format: vk::Format::R32_UINT,
                 offset: 52,
             },
+            vk::VertexInputAttributeDescription {
+                location: 6,
+                binding: 0,
+                format: vk::Format::R32_UINT,
+                offset: 56,
+            },
+            vk::VertexInputAttributeDescription {
+                location: 7,
+                binding: 0,
+                format: vk::Format::R32_UINT,
+                offset: 60,
+            },
         ];
 
+        let pipe = build_graphics_pipeline(
+            device,
+            layout,
+            vert,
+            frag,
+            &binding,
+            &attrs,
+            color_format,
+            true,
+            BlendMode::None,
+        )?;
+        device.destroy_shader_module(vert, None);
+        device.destroy_shader_module(frag, None);
+        Ok((layout, pipe))
+    }
+}
+
+unsafe fn create_sky_geom_pipeline(
+    device: &ash::Device,
+    desc_layout: vk::DescriptorSetLayout,
+    color_format: vk::Format,
+) -> Result<(vk::PipelineLayout, vk::Pipeline), String> {
+    unsafe {
+        let vert = load_shader_module(device, include_bytes!(concat!(env!("OUT_DIR"), "/sky.vert.spv")))?;
+        let frag = load_shader_module(device, include_bytes!(concat!(env!("OUT_DIR"), "/sky.frag.spv")))?;
+        let push = [vk::PushConstantRange {
+            stage_flags: vk::ShaderStageFlags::VERTEX,
+            offset: 0,
+            size: size_of::<PushConstants>() as u32,
+        }];
+        let layout = device
+            .create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default()
+                    .set_layouts(std::slice::from_ref(&desc_layout))
+                    .push_constant_ranges(&push),
+                None,
+            )
+            .map_err(|e| format!("sky geom layout: {e}"))?;
+        let binding = [vk::VertexInputBindingDescription {
+            binding: 0,
+            stride: 12,
+            input_rate: vk::VertexInputRate::VERTEX,
+        }];
+        let attrs = [vk::VertexInputAttributeDescription {
+            location: 0,
+            binding: 0,
+            format: vk::Format::R32G32B32_SFLOAT,
+            offset: 0,
+        }];
+        // Cull backfaces of Source CW brush faces so inward SURF_SKY seals occlude stacked stages!
+        let pipe = build_graphics_pipeline_ex(
+            device,
+            layout,
+            vert,
+            frag,
+            &binding,
+            &attrs,
+            color_format,
+            true,
+            true,
+            vk::CullModeFlags::BACK,
+            vk::FrontFace::CLOCKWISE,
+            BlendMode::None,
+        )?;
+        device.destroy_shader_module(vert, None);
+        device.destroy_shader_module(frag, None);
+        Ok((layout, pipe))
+    }
+}
+
+unsafe fn create_sky_bg_pipeline(
+    device: &ash::Device,
+    desc_layout: vk::DescriptorSetLayout,
+    color_format: vk::Format,
+) -> Result<(vk::PipelineLayout, vk::Pipeline), String> {
+    unsafe {
+        let vert = load_shader_module(device, include_bytes!(concat!(env!("OUT_DIR"), "/sky_bg.vert.spv")))?;
+        let frag = load_shader_module(device, include_bytes!(concat!(env!("OUT_DIR"), "/sky.frag.spv")))?;
+        let push = [vk::PushConstantRange {
+            stage_flags: vk::ShaderStageFlags::VERTEX,
+            offset: 0,
+            size: size_of::<SkyBgPush>() as u32,
+        }];
+        let layout = device
+            .create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default()
+                    .set_layouts(std::slice::from_ref(&desc_layout))
+                    .push_constant_ranges(&push),
+                None,
+            )
+            .map_err(|e| format!("sky bg layout: {e}"))?;
+        let pipe = build_graphics_pipeline_ex(
+            device,
+            layout,
+            vert,
+            frag,
+            &[],
+            &[],
+            color_format,
+            true,
+            false,
+            vk::CullModeFlags::NONE,
+            vk::FrontFace::COUNTER_CLOCKWISE,
+            BlendMode::None,
+        )?;
+        device.destroy_shader_module(vert, None);
+        device.destroy_shader_module(frag, None);
+        Ok((layout, pipe))
+    }
+}
+
+unsafe fn create_model_pipeline(
+    device: &ash::Device,
+    world_desc_layout: vk::DescriptorSetLayout,
+    char_desc_layout: vk::DescriptorSetLayout,
+    color_format: vk::Format,
+) -> Result<(vk::PipelineLayout, vk::Pipeline), String> {
+    unsafe {
+        let vert = load_shader_module(device, include_bytes!(concat!(env!("OUT_DIR"), "/model.vert.spv")))?;
+        let frag = load_shader_module(device, include_bytes!(concat!(env!("OUT_DIR"), "/model.frag.spv")))?;
+        let set_layouts = [world_desc_layout, char_desc_layout];
+        let push = [vk::PushConstantRange {
+            stage_flags: vk::ShaderStageFlags::VERTEX,
+            offset: 0,
+            size: size_of::<ModelPush>() as u32,
+        }];
+        let layout = device
+            .create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default()
+                    .set_layouts(&set_layouts)
+                    .push_constant_ranges(&push),
+                None,
+            )
+            .map_err(|e| format!("model pipe layout: {e}"))?;
+        let binding = [vk::VertexInputBindingDescription {
+            binding: 0,
+            stride: size_of::<ModelVertex>() as u32,
+            input_rate: vk::VertexInputRate::VERTEX,
+        }];
+        let attrs = [
+            vk::VertexInputAttributeDescription {
+                location: 0,
+                binding: 0,
+                format: vk::Format::R32G32B32_SFLOAT,
+                offset: 0,
+            },
+            vk::VertexInputAttributeDescription {
+                location: 1,
+                binding: 0,
+                format: vk::Format::R32G32B32_SFLOAT,
+                offset: 12,
+            },
+            vk::VertexInputAttributeDescription {
+                location: 2,
+                binding: 0,
+                format: vk::Format::R32G32_SFLOAT,
+                offset: 24,
+            },
+            vk::VertexInputAttributeDescription {
+                location: 3,
+                binding: 0,
+                format: vk::Format::R32_UINT,
+                offset: 32,
+            },
+            vk::VertexInputAttributeDescription {
+                location: 4,
+                binding: 0,
+                format: vk::Format::R32_UINT,
+                offset: 36,
+            },
+        ];
         let pipe = build_graphics_pipeline(
             device,
             layout,
@@ -2390,6 +3191,39 @@ unsafe fn build_graphics_pipeline(
     blend_mode: BlendMode,
 ) -> Result<vk::Pipeline, String> {
     unsafe {
+        build_graphics_pipeline_ex(
+            device,
+            layout,
+            vert,
+            frag,
+            bindings,
+            attrs,
+            color_format,
+            depth_test,
+            depth_test,
+            vk::CullModeFlags::NONE,
+            vk::FrontFace::COUNTER_CLOCKWISE,
+            blend_mode,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn build_graphics_pipeline_ex(
+    device: &ash::Device,
+    layout: vk::PipelineLayout,
+    vert: vk::ShaderModule,
+    frag: vk::ShaderModule,
+    bindings: &[vk::VertexInputBindingDescription],
+    attrs: &[vk::VertexInputAttributeDescription],
+    color_format: vk::Format,
+    depth_test: bool,
+    depth_write: bool,
+    cull_mode: vk::CullModeFlags,
+    front_face: vk::FrontFace,
+    blend_mode: BlendMode,
+) -> Result<vk::Pipeline, String> {
+    unsafe {
         let stages = [
             vk::PipelineShaderStageCreateInfo::default()
                 .stage(vk::ShaderStageFlags::VERTEX)
@@ -2411,14 +3245,14 @@ unsafe fn build_graphics_pipeline(
             .scissor_count(1);
         let rast = vk::PipelineRasterizationStateCreateInfo::default()
             .polygon_mode(vk::PolygonMode::FILL)
-            .cull_mode(vk::CullModeFlags::NONE)
-            .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+            .cull_mode(cull_mode)
+            .front_face(front_face)
             .line_width(1.0);
         let ms = vk::PipelineMultisampleStateCreateInfo::default()
             .rasterization_samples(vk::SampleCountFlags::TYPE_1);
         let ds = vk::PipelineDepthStencilStateCreateInfo::default()
             .depth_test_enable(depth_test)
-            .depth_write_enable(depth_test)
+            .depth_write_enable(depth_write)
             .depth_compare_op(vk::CompareOp::GREATER_OR_EQUAL); // Reverse-Z!
 
         let blend_att = [match blend_mode {

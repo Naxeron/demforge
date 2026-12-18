@@ -17,6 +17,10 @@ pub mod gui;
 #[cfg(feature = "viewer")]
 pub mod math;
 #[cfg(feature = "viewer")]
+pub mod mdl;
+#[cfg(feature = "viewer")]
+pub mod models;
+#[cfg(feature = "viewer")]
 pub mod vk_renderer;
 #[cfg(feature = "viewer")]
 pub mod vpk;

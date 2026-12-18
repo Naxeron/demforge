@@ -73,6 +73,7 @@ pub struct LoadedMapStats {
     pub has_bsp: bool,
     pub triangles: usize,
     pub textures: usize,
+    pub static_props: usize,
     pub missing_textures: usize,
 }
 
@@ -106,6 +107,7 @@ pub struct GuiState {
     pub pov_highlights_only: bool,
     pub fov_deg: f32,
     pub fly_speed: f32,
+    pub show_class_models: bool,
     pub show_killfeed: bool,
     pub show_sightlines: bool,
 
@@ -1076,6 +1078,13 @@ fn draw_inspector_tab(
                         }
                         .as_str(),
                     );
+                    if gui.map_stats.has_bsp && gui.map_stats.static_props > 0 {
+                        kv_row(
+                            ui,
+                            "Static Props",
+                            &format!("{} baked", gui.map_stats.static_props),
+                        );
+                    }
                 } else {
                     ui.label(
                         egui::RichText::new("No active demo.")
@@ -1103,6 +1112,7 @@ fn draw_inspector_tab(
                         .step_by(50.0)
                         .text("Fly Speed"),
                 );
+                ui.checkbox(&mut gui.show_class_models, "TF2 Class Models (3D)");
                 ui.checkbox(&mut gui.show_killfeed, "Live Killfeed Overlay");
                 ui.checkbox(&mut gui.show_sightlines, "Player Aim Sightlines");
                 if timeline.is_some() && ui.button("Snap Free-Cam to POV").clicked() {
@@ -1842,9 +1852,10 @@ fn draw_nle_timeline(
             Stroke::new(1.0, Color32::from_rgba_unmultiplied(242, 160, 40, 165)),
             StrokeKind::Inside,
         );
-        if cr.width() > 54.0 {
+        if cr.width() > 48.0 {
             let lbl = c.labels.first().map(|s| s.as_str()).unwrap_or("Auto");
-            painter.text(
+            let clip_painter = ui.painter_at(cr.shrink2(Vec2::new(3.0, 0.0)));
+            clip_painter.text(
                 Pos2::new(cr.left() + 5.0, cr.center().y),
                 egui::Align2::LEFT_CENTER,
                 lbl,
@@ -1886,7 +1897,8 @@ fn draw_nle_timeline(
             StrokeKind::Inside,
         );
         if cr.width() > 42.0 {
-            painter.text(
+            let clip_painter = ui.painter_at(cr.shrink2(Vec2::new(3.0, 0.0)));
+            clip_painter.text(
                 Pos2::new(cr.left() + 5.0, cr.center().y),
                 egui::Align2::LEFT_CENTER,
                 &clip.label,

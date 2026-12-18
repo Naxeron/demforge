@@ -7,9 +7,12 @@ use demforge::export::{render_json, render_sequence_json, render_sequence_vdm, r
 use demforge::gui::{
     build_ui, configure_style, CameraMode, GuiState, LeftTab, LoadedMapStats, RightTab, SPEEDS,
 };
-use demforge::math::{source_angles_forward, source_angles_right, Mat4};
+use demforge::math::{cross3, len3, source_angles_forward, source_angles_right, Mat4};
+use demforge::models::ClassModelPack;
 use demforge::timeline::{DemoTimeline, SampledFrame};
-use demforge::vk_renderer::{EguiDrawData, EntityInstance, HudVertex, VkRenderer};
+use demforge::vk_renderer::{
+    EguiDrawData, EntityInstance, HudVertex, ModelDraw, SkyCamBasis, VkRenderer,
+};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
@@ -142,6 +145,7 @@ struct ViewerApp {
     loaded_map_name: String,
     timeline: Option<DemoTimeline>,
     initial_bsp: Option<BspWorld>,
+    initial_class_models: Option<ClassModelPack>,
 
     // IMPORTANT: `renderer` MUST be declared before `window` so Vulkan destroys
     // its swapchain & VkSurfaceKHR BEFORE winit destroys the underlying wl_surface!
@@ -159,6 +163,7 @@ struct ViewerApp {
     // Background worker channels
     load_rx: Option<Receiver<AsyncLoadResult>>,
     scan_rx: Option<Receiver<BatchScanResult>>,
+    models_rx: Option<Receiver<ClassModelPack>>,
 
     // Playback & timeline state
     cur_tick: f64,
@@ -180,6 +185,7 @@ struct ViewerApp {
     keys: HashSet<KeyCode>,
 
     // Reusable per-frame geometry buffers
+    model_draws: Vec<ModelDraw>,
     instances: Vec<EntityInstance>,
     hud_verts: Vec<HudVertex>,
 
@@ -197,6 +203,7 @@ impl ViewerApp {
         initial_timeline: Option<DemoTimeline>,
         initial_bsp: BspWorld,
         initial_has_bsp: bool,
+        initial_class_models: Option<ClassModelPack>,
         opts: &CliOpts,
     ) -> Self {
         let browser_dir = opts
@@ -242,6 +249,7 @@ impl ViewerApp {
                     has_bsp: initial_has_bsp,
                     triangles: initial_bsp.indices.len() / 3,
                     textures: initial_bsp.textures.len(),
+                    static_props: initial_bsp.static_props,
                     missing_textures: initial_bsp.missing_textures.len(),
                 };
                 let loaded_name = if initial_has_bsp {
@@ -302,8 +310,9 @@ impl ViewerApp {
             pov_highlights_only: opts.pov_highlights_only,
             fov_deg: 75.0,
             fly_speed: 650.0,
+            show_class_models: true,
             show_killfeed: true,
-            show_sightlines: true,
+            show_sightlines: false,
             mark_in: None,
             mark_out: None,
             sequence: Vec::new(),
@@ -333,6 +342,7 @@ impl ViewerApp {
             loaded_map_name,
             timeline: initial_timeline,
             initial_bsp: Some(initial_bsp),
+            initial_class_models,
             renderer: None,
             egui_ctx,
             egui_state: None,
@@ -344,6 +354,7 @@ impl ViewerApp {
             gui,
             load_rx: None,
             scan_rx: None,
+            models_rx: None,
             cur_tick: start_tick,
             playing: true,
             speed_idx: 3, // 1.0x
@@ -359,6 +370,7 @@ impl ViewerApp {
             cursor_pos_points: None,
             last_viewport_rect: None,
             keys: HashSet::new(),
+            model_draws: Vec::with_capacity(64),
             instances: Vec::with_capacity(512),
             hud_verts: Vec::new(),
             last_frame: Instant::now(),
@@ -368,6 +380,13 @@ impl ViewerApp {
             bench_count: 0,
             bench_frame_ms: Vec::with_capacity(opts.bench_frames.unwrap_or(0) as usize),
         };
+
+        // Load all 9 TF2 class models + rocket on a background thread if not preloaded synchronously
+        if app.initial_class_models.is_none() {
+            if let Some(tf) = app.gui.tf_dir.clone() {
+                app.spawn_class_model_loader(tf);
+            }
+        }
 
         // If a demo path was given interactively (not preloaded synchronously), start async load right away
         if app.timeline.is_none() {
@@ -392,6 +411,15 @@ impl ViewerApp {
                 win.set_cursor_visible(true);
             }
         }
+    }
+
+    fn spawn_class_model_loader(&mut self, tf_dir: PathBuf) {
+        let (tx, rx) = mpsc::channel();
+        self.models_rx = Some(rx);
+        std::thread::spawn(move || {
+            let pack = ClassModelPack::load_from_tf_dir(&tf_dir);
+            let _ = tx.send(pack);
+        });
     }
 
     fn navigate_browser(&mut self, dir: PathBuf) {
@@ -475,6 +503,7 @@ impl ViewerApp {
                                             has_bsp: true,
                                             triangles: new_bsp.indices.len() / 3,
                                             textures: new_bsp.textures.len(),
+                                            static_props: new_bsp.static_props,
                                             missing_textures: new_bsp.missing_textures.len(),
                                         };
                                     }
@@ -491,6 +520,7 @@ impl ViewerApp {
                                     has_bsp: false,
                                     triangles: 0,
                                     textures: 0,
+                                    static_props: 0,
                                     missing_textures: 0,
                                 };
                             }
@@ -557,7 +587,20 @@ impl ViewerApp {
             }
         }
 
-        // 2. Poll parallel folder highlight scanner
+        // 2. Poll async TF2 class model pack loader
+        let models_done = self.models_rx.as_ref().and_then(|rx| rx.try_recv().ok());
+        if let Some(pack) = models_done {
+            self.models_rx = None;
+            if pack.has_models() {
+                if let Some(r) = self.renderer.as_mut() {
+                    if let Err(e) = r.upload_class_models(&pack) {
+                        eprintln!("class model upload error: {e}");
+                    }
+                }
+            }
+        }
+
+        // 3. Poll parallel folder highlight scanner
         let scan_done = self.scan_rx.as_ref().and_then(|rx| rx.try_recv().ok());
         if let Some(res) = scan_done {
             self.scan_rx = None;
@@ -1026,6 +1069,7 @@ impl ViewerApp {
             self.gui.tf_dir_input = new_tf.to_string_lossy().into_owned();
             let dir = self.gui.browser_dir.clone();
             self.navigate_browser(dir);
+            self.spawn_class_model_loader(new_tf);
             self.gui.set_toast("Updated TF2 assets directory");
         }
         if actions.resort_demos {
@@ -1188,7 +1232,33 @@ impl ViewerApp {
         let proj = Mat4::perspective_reverse_z_vk(self.gui.fov_deg, aspect, 4.0);
         let view_proj = proj.mul(view);
 
-        // Build instanced 3D entities when a demo is open
+        // Compute exact camera basis for seamless far-plane skybox ray projection
+        let cam_fwd = source_angles_forward(cam_pitch, cam_yaw);
+        let mut cam_right = cross3(cam_fwd, [0.0, 0.0, 1.0]);
+        let rlen = len3(cam_right);
+        if rlen < 1e-5 {
+            cam_right = [0.0, -1.0, 0.0];
+        } else {
+            cam_right = [cam_right[0] / rlen, cam_right[1] / rlen, cam_right[2] / rlen];
+        }
+        let cam_up = cross3(cam_right, cam_fwd);
+        let tan_half = (self.gui.fov_deg.to_radians() * 0.5).tan();
+        let sky_basis = SkyCamBasis {
+            fwd: cam_fwd,
+            right_scaled: [
+                cam_right[0] * tan_half * aspect,
+                cam_right[1] * tan_half * aspect,
+                cam_right[2] * tan_half * aspect,
+            ],
+            up_scaled: [
+                cam_up[0] * tan_half,
+                cam_up[1] * tan_half,
+                cam_up[2] * tan_half,
+            ],
+        };
+
+        // Build real TF2 class/rocket models + optional tactical boxes/sightlines
+        self.model_draws.clear();
         self.instances.clear();
         if render_scene {
             for p in &self.sampled.players {
@@ -1207,47 +1277,69 @@ impl ViewerApp {
                         continue;
                     }
                 }
-                let base_col: [f32; 3] = match p.team {
-                    2 => [0.88, 0.24, 0.20],
-                    3 => [0.22, 0.50, 0.88],
-                    _ => [0.75, 0.75, 0.75],
-                };
-                let airborne = p.is_airborne();
-                let uber_ready = p.uber_pct >= 90;
-                let body_col = if uber_ready {
-                    [1.0, 0.85, 0.22]
-                } else if airborne {
-                    [
-                        (base_col[0] + 0.25).min(1.0),
-                        (base_col[1] + 0.22).min(1.0),
-                        (base_col[2] + 0.10).min(1.0),
-                    ]
-                } else {
-                    base_col
-                };
                 let yaw_rad = p.yaw.to_radians();
                 let pitch_rad = p.pitch.to_radians();
+                let airborne = p.is_airborne();
+                let uber_ready = p.uber_pct >= 90;
 
-                self.instances.push(EntityInstance {
-                    pos_yaw: [p.origin[0], p.origin[1], p.origin[2] + 28.0, yaw_rad],
-                    scale_pad: [26.0, 26.0, 52.0, 0.0],
-                    color: [
-                        body_col[0],
-                        body_col[1],
-                        body_col[2],
-                        if airborne || uber_ready { 0.35 } else { 0.0 },
-                    ],
-                });
-                self.instances.push(EntityInstance {
-                    pos_yaw: [p.origin[0], p.origin[1], p.origin[2] + 64.0, yaw_rad],
-                    scale_pad: [16.0, 16.0, 16.0, pitch_rad],
-                    color: [
-                        (body_col[0] * 1.15).min(1.0),
-                        (body_col[1] * 1.15).min(1.0),
-                        (body_col[2] * 1.15).min(1.0),
-                        0.15,
-                    ],
-                });
+                let class_slice = if self.gui.show_class_models {
+                    renderer.class_mesh(p.class_id, p.team)
+                } else {
+                    Default::default()
+                };
+
+                if class_slice.index_count > 0 {
+                    // Authentic TF2 mercenary class mesh (RED/BLU skin + Half-Lambert & Rim lighting!)
+                    let tilt = if airborne { -0.14 } else { 0.0 };
+                    self.model_draws.push(ModelDraw {
+                        slice: class_slice,
+                        pos: p.origin,
+                        yaw_rad,
+                        pitch_rad: tilt,
+                        scale: [1.0, 1.0, 1.0],
+                        tint: [1.0, 1.0, 1.0],
+                        uber_glow: if uber_ready { 1.0 } else { 0.0 },
+                    });
+                } else {
+                    // Tactical hitbox fallback when class models aren't available or disabled
+                    let base_col: [f32; 3] = match p.team {
+                        2 => [0.88, 0.24, 0.20],
+                        3 => [0.22, 0.50, 0.88],
+                        _ => [0.75, 0.75, 0.75],
+                    };
+                    let body_col = if uber_ready {
+                        [1.0, 0.85, 0.22]
+                    } else if airborne {
+                        [
+                            (base_col[0] + 0.25).min(1.0),
+                            (base_col[1] + 0.22).min(1.0),
+                            (base_col[2] + 0.10).min(1.0),
+                        ]
+                    } else {
+                        base_col
+                    };
+                    self.instances.push(EntityInstance {
+                        pos_yaw: [p.origin[0], p.origin[1], p.origin[2] + 28.0, yaw_rad],
+                        scale_pad: [26.0, 26.0, 52.0, 0.0],
+                        color: [
+                            body_col[0],
+                            body_col[1],
+                            body_col[2],
+                            if airborne || uber_ready { 0.35 } else { 0.0 },
+                        ],
+                    });
+                    self.instances.push(EntityInstance {
+                        pos_yaw: [p.origin[0], p.origin[1], p.origin[2] + 64.0, yaw_rad],
+                        scale_pad: [16.0, 16.0, 16.0, pitch_rad],
+                        color: [
+                            (body_col[0] * 1.15).min(1.0),
+                            (body_col[1] * 1.15).min(1.0),
+                            (body_col[2] * 1.15).min(1.0),
+                            0.15,
+                        ],
+                    });
+                }
+
                 if self.gui.show_sightlines {
                     let fwd = source_angles_forward(p.pitch, p.yaw);
                     self.instances.push(EntityInstance {
@@ -1263,21 +1355,50 @@ impl ViewerApp {
                 }
             }
 
+            let rocket_slice = if self.gui.show_class_models {
+                renderer.rocket_mesh()
+            } else {
+                Default::default()
+            };
             for pr in &self.sampled.projectiles {
-                let col = if pr.critical {
-                    [1.0, 0.92, 0.20, 1.0]
-                } else if pr.team == 2 {
-                    [1.0, 0.42, 0.18, 0.9]
-                } else if pr.team == 3 {
-                    [0.28, 0.76, 1.0, 0.9]
+                if rocket_slice.index_count > 0 {
+                    let tint = if pr.critical {
+                        [1.4, 1.25, 0.45]
+                    } else if pr.team == 2 {
+                        [1.3, 0.85, 0.75]
+                    } else if pr.team == 3 {
+                        [0.75, 1.05, 1.4]
+                    } else {
+                        [1.0, 1.0, 1.0]
+                    };
+                    let pr_yaw = pr.dir[1].atan2(pr.dir[0]);
+                    let pr_horiz = (pr.dir[0] * pr.dir[0] + pr.dir[1] * pr.dir[1]).sqrt();
+                    let pr_pitch = (-pr.dir[2]).atan2(pr_horiz);
+                    self.model_draws.push(ModelDraw {
+                        slice: rocket_slice,
+                        pos: pr.origin,
+                        yaw_rad: pr_yaw,
+                        pitch_rad: pr_pitch,
+                        scale: [1.15, 1.15, 1.15],
+                        tint,
+                        uber_glow: if pr.critical { 1.0 } else { 0.45 },
+                    });
                 } else {
-                    [1.0, 1.0, 1.0, 0.9]
-                };
-                self.instances.push(EntityInstance {
-                    pos_yaw: [pr.origin[0], pr.origin[1], pr.origin[2], 0.0],
-                    scale_pad: [11.0, 11.0, 11.0, 0.0],
-                    color: col,
-                });
+                    let col = if pr.critical {
+                        [1.0, 0.92, 0.20, 1.0]
+                    } else if pr.team == 2 {
+                        [1.0, 0.42, 0.18, 0.9]
+                    } else if pr.team == 3 {
+                        [0.28, 0.76, 1.0, 0.9]
+                    } else {
+                        [1.0, 1.0, 1.0, 0.9]
+                    };
+                    self.instances.push(EntityInstance {
+                        pos_yaw: [pr.origin[0], pr.origin[1], pr.origin[2], 0.0],
+                        scale_pad: [11.0, 11.0, 11.0, 0.0],
+                        color: col,
+                    });
+                }
             }
         }
 
@@ -1297,6 +1418,8 @@ impl ViewerApp {
                 match renderer.draw_and_capture(
                     view_proj,
                     cam_pos,
+                    sky_basis,
+                    &self.model_draws,
                     &self.instances,
                     &self.hud_verts,
                     egui_draw.as_ref(),
@@ -1320,6 +1443,8 @@ impl ViewerApp {
         if let Err(e) = renderer.draw_frame(
             view_proj,
             cam_pos,
+            sky_basis,
+            &self.model_draws,
             &self.instances,
             &self.hud_verts,
             egui_draw.as_ref(),
@@ -1360,6 +1485,8 @@ impl ViewerApp {
                         if let Ok((sw, sh, rgba)) = renderer.draw_and_capture(
                             view_proj,
                             cam_pos,
+                            sky_basis,
+                            &self.model_draws,
                             &self.instances,
                             &self.hud_verts,
                             egui_draw.as_ref(),
@@ -1430,7 +1557,13 @@ impl ApplicationHandler for ViewerApp {
             None,
         );
         let bsp = self.initial_bsp.take().unwrap_or_else(BspWorld::empty);
-        let renderer = VkRenderer::new(&window, &bsp, self.vsync).expect("init Vulkan 1.3 renderer");
+        let mut renderer =
+            VkRenderer::new(&window, &bsp, self.vsync).expect("init Vulkan 1.3 renderer");
+        if let Some(pack) = self.initial_class_models.take() {
+            if let Err(e) = renderer.upload_class_models(&pack) {
+                eprintln!("class model upload error: {e}");
+            }
+        }
         self.egui_state = Some(egui_state);
         self.window = Some(window);
         self.renderer = Some(renderer);
@@ -1714,7 +1847,7 @@ fn main() {
     let sync_preload =
         opts.demo_path.is_some() && (opts.screenshot.is_some() || opts.bench_frames.is_some());
 
-    let (initial_tl, initial_bsp, initial_has_bsp) = if sync_preload {
+    let (initial_tl, initial_bsp, initial_has_bsp, initial_class_models) = if sync_preload {
         let demo_path = opts.demo_path.as_ref().unwrap();
         let t0 = Instant::now();
         let tl = DemoTimeline::load(demo_path, opts.pov_highlights_only)
@@ -1742,13 +1875,32 @@ fn main() {
             },
             _ => (BspWorld::empty(), false),
         };
-        (Some(tl), bsp, has_bsp)
+        let class_models = opts
+            .tf_dir
+            .as_deref()
+            .map(ClassModelPack::load_from_tf_dir);
+        println!(
+            "Loaded BSP ({} brushes + {} disps + {} static props -> {} tris, {} textures, skybox={})",
+            bsp.brush_faces,
+            bsp.disp_faces,
+            bsp.static_props,
+            bsp.indices.len() / 3,
+            bsp.textures.len(),
+            bsp.env.has_skybox
+        );
+        (Some(tl), bsp, has_bsp, class_models)
     } else {
-        (None, BspWorld::empty(), false)
+        (None, BspWorld::empty(), false, None)
     };
 
     let event_loop = EventLoop::new().expect("create event loop");
     event_loop.set_control_flow(ControlFlow::Poll);
-    let mut app = ViewerApp::new(initial_tl, initial_bsp, initial_has_bsp, &opts);
+    let mut app = ViewerApp::new(
+        initial_tl,
+        initial_bsp,
+        initial_has_bsp,
+        initial_class_models,
+        &opts,
+    );
     event_loop.run_app(&mut app).expect("run event loop");
 }

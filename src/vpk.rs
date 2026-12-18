@@ -115,8 +115,13 @@ impl VpkArchive {
                     };
                     pos += preload_bytes;
 
-                    // Only index materials (VMT/VTF) to keep lookup table fast & tiny
-                    if ext.eq_ignore_ascii_case("vmt") || ext.eq_ignore_ascii_case("vtf") {
+                    // Index materials (VMT/VTF) and StudioMDL models (MDL/VVD/VTX)
+                    if ext.eq_ignore_ascii_case("vmt")
+                        || ext.eq_ignore_ascii_case("vtf")
+                        || ext.eq_ignore_ascii_case("mdl")
+                        || ext.eq_ignore_ascii_case("vvd")
+                        || ext.eq_ignore_ascii_case("vtx")
+                    {
                         let full = if dir == " " {
                             format!("{name}.{ext}").to_ascii_lowercase()
                         } else {
@@ -221,7 +226,12 @@ impl ZipPak {
                 let name = String::from_utf8_lossy(&data[name_start..name_end])
                     .replace('\\', "/")
                     .to_ascii_lowercase();
-                if name.ends_with(".vmt") || name.ends_with(".vtf") {
+                if name.ends_with(".vmt")
+                    || name.ends_with(".vtf")
+                    || name.ends_with(".mdl")
+                    || name.ends_with(".vvd")
+                    || name.ends_with(".vtx")
+                {
                     entries.insert(
                         name,
                         ZipEntry {
@@ -307,6 +317,18 @@ pub struct AssetStore {
     pub vpks: Vec<VpkArchive>,
 }
 
+/// Parsed metadata from a Valve Material (`.vmt`) file.
+#[derive(Debug, Clone, Default)]
+pub struct VmtInfo {
+    pub basetexture: Option<String>,
+    pub basetexture2: Option<String>,
+    pub alphatest: bool,
+    pub translucent: bool,
+    pub nocull: bool,
+    pub half_height_sky: bool,
+    pub color_tint: [f32; 3],
+}
+
 impl AssetStore {
     pub fn open_tf2(tf_dir: &Path, bsp_pak: Option<Vec<u8>>) -> Self {
         let mut vpks = Vec::new();
@@ -347,23 +369,59 @@ impl AssetStore {
         None
     }
 
-    /// Resolve a BSP material name (e.g. `concrete/concretewall001a` or
-    /// `maps/pl_patagonia/concrete/...`) into its `$basetexture` `.vtf` bytes.
-    pub fn load_material_vtf(&self, mat_name: &str) -> Option<Vec<u8>> {
+    /// Resolve a material name into parsed VMT properties (`$basetexture`, `$basetexture2`,
+    /// `$alphatest`, `$translucent`, `$nocull`, `$color`/`$color2`, skybox transform).
+    pub fn resolve_vmt(&self, mat_name: &str) -> VmtInfo {
         let clean = normalize_mat_path(mat_name);
-        if let Some(vtf_path) = self.resolve_vmt_basetexture(&clean, 0) {
-            if let Some(bytes) = self.read_file(&vtf_path) {
-                return Some(bytes);
+        let mut info = VmtInfo {
+            color_tint: [1.0, 1.0, 1.0],
+            ..Default::default()
+        };
+        if self.resolve_vmt_recursive(&clean, 0, &mut info) {
+            return info;
+        }
+        // Fallback: strip BSP cubemap patch prefix `maps/<map>/..._<x>_<y>_<z>`
+        if let Some(stripped) = strip_bsp_patch_prefix(&clean) {
+            if self.resolve_vmt_recursive(&stripped, 0, &mut info) {
+                return info;
             }
         }
-        // Direct fallback: try materials/<clean>.vtf
+        // Direct VTF fallback if no VMT exists
         let direct = format!("materials/{clean}.vtf");
-        self.read_file(&direct)
+        if self.has_file(&direct) {
+            info.basetexture = Some(direct);
+        }
+        info
     }
 
-    fn resolve_vmt_basetexture(&self, mat_clean: &str, depth: usize) -> Option<String> {
+    pub fn has_file(&self, path: &str) -> bool {
+        let norm = path
+            .replace('\\', "/")
+            .trim_start_matches('/')
+            .to_ascii_lowercase();
+        if let Some(pak) = &self.pak {
+            if pak.entries.contains_key(&norm) {
+                return true;
+            }
+        }
+        self.vpks.iter().any(|v| v.entries.contains_key(&norm))
+    }
+
+    /// Resolve a BSP material name into its `$basetexture` `.vtf` bytes.
+    pub fn load_material_vtf(&self, mat_name: &str) -> Option<Vec<u8>> {
+        let info = self.resolve_vmt(mat_name);
+        if let Some(p) = &info.basetexture {
+            if let Some(b) = self.read_file(p) {
+                return Some(b);
+            }
+        }
+        let clean = normalize_mat_path(mat_name);
+        self.read_file(&format!("materials/{clean}.vtf"))
+    }
+
+    fn resolve_vmt_recursive(&self, mat_clean: &str, depth: usize, out: &mut VmtInfo) -> bool {
         if depth > 4 {
-            return None;
+            return false;
         }
         let vmt_path = if mat_clean.ends_with(".vmt") {
             if mat_clean.starts_with("materials/") {
@@ -374,11 +432,13 @@ impl AssetStore {
         } else {
             format!("materials/{mat_clean}.vmt")
         };
-        let bytes = self.read_file(&vmt_path)?;
+        let Some(bytes) = self.read_file(&vmt_path) else {
+            return false;
+        };
         let text = String::from_utf8_lossy(&bytes);
 
         let mut include_target: Option<String> = None;
-        let mut basetex: Option<String> = None;
+        let mut hdr_fallback: Option<String> = None;
 
         for raw_line in text.lines() {
             let line = strip_vmt_comment(raw_line).trim();
@@ -387,27 +447,105 @@ impl AssetStore {
             }
             if let Some((k, v)) = parse_kv(line) {
                 let kl = k.to_ascii_lowercase();
-                if kl == "$basetexture" && basetex.is_none() {
-                    basetex = Some(v);
-                } else if kl == "include" && include_target.is_none() {
-                    include_target = Some(v);
+                match kl.as_str() {
+                    "$basetexture" if out.basetexture.is_none() => {
+                        out.basetexture = Some(normalize_vtf_path(&v));
+                    }
+                    "$hdrbasetexture" | "$hdrcompressedtexture" if hdr_fallback.is_none() => {
+                        hdr_fallback = Some(normalize_vtf_path(&v));
+                    }
+                    "$basetexture2" if out.basetexture2.is_none() => {
+                        out.basetexture2 = Some(normalize_vtf_path(&v));
+                    }
+                    "$alphatest" => {
+                        if parse_vmt_bool(&v) {
+                            out.alphatest = true;
+                        }
+                    }
+                    "$translucent" => {
+                        if parse_vmt_bool(&v) {
+                            out.translucent = true;
+                        }
+                    }
+                    "$nocull" => {
+                        if parse_vmt_bool(&v) {
+                            out.nocull = true;
+                        }
+                    }
+                    "$basetexturetransform" => {
+                        let vl = v.to_ascii_lowercase();
+                        if vl.contains("scale 1 2") || vl.contains("scale 1.0 2.0") {
+                            out.half_height_sky = true;
+                        }
+                    }
+                    "$color" | "$color2" => {
+                        if let Some(c) = parse_vmt_color(&v) {
+                            out.color_tint = c;
+                        }
+                    }
+                    "include" if include_target.is_none() => {
+                        include_target = Some(v);
+                    }
+                    _ => {}
                 }
             }
         }
 
-        if let Some(bt) = basetex {
-            let bt = bt
-                .replace('\\', "/")
-                .trim_start_matches('/')
-                .to_ascii_lowercase();
-            let bt = bt.strip_suffix(".vtf").unwrap_or(&bt);
-            return Some(format!("materials/{bt}.vtf"));
-        }
         if let Some(inc) = include_target {
-            return self.resolve_vmt_basetexture(&normalize_mat_path(&inc), depth + 1);
+            self.resolve_vmt_recursive(&normalize_mat_path(&inc), depth + 1, out);
         }
-        None
+        if out.basetexture.is_none() {
+            out.basetexture = hdr_fallback;
+        }
+        true
     }
+}
+
+fn normalize_vtf_path(v: &str) -> String {
+    let s = v
+        .replace('\\', "/")
+        .trim_start_matches('/')
+        .to_ascii_lowercase();
+    let s = s.strip_prefix("materials/").unwrap_or(&s);
+    let s = s.strip_suffix(".vtf").unwrap_or(s);
+    format!("materials/{s}.vtf")
+}
+
+fn parse_vmt_bool(v: &str) -> bool {
+    let t = v.trim();
+    t == "1" || t.eq_ignore_ascii_case("true")
+}
+
+fn parse_vmt_color(v: &str) -> Option<[f32; 3]> {
+    let trimmed = v.trim();
+    let is_byte = trimmed.starts_with('{');
+    let inner = trimmed.trim_matches(|c| matches!(c, '[' | ']' | '{' | '}' | ' ' | '\t'));
+    let mut vals = inner.split_whitespace().filter_map(|s| s.parse::<f32>().ok());
+    let mut r = vals.next()?;
+    let mut g = vals.next()?;
+    let mut b = vals.next()?;
+    if is_byte || r > 1.5 || g > 1.5 || b > 1.5 {
+        r /= 255.0;
+        g /= 255.0;
+        b /= 255.0;
+    }
+    Some([r.clamp(0.05, 1.5), g.clamp(0.05, 1.5), b.clamp(0.05, 1.5)])
+}
+
+/// Strip `maps/<mapname>/..._<x>_<y>_<z>` cubemap patch suffixes to fall back to the base VMT.
+fn strip_bsp_patch_prefix(clean: &str) -> Option<String> {
+    let rest = clean.strip_prefix("maps/")?;
+    let (_, after_map) = rest.split_once('/')?;
+    // Trim trailing `_<int>_<int>_<int>` cubemap coordinates if present
+    let parts: Vec<&str> = after_map.rsplitn(4, '_').collect();
+    if parts.len() == 4
+        && parts[0].parse::<i32>().is_ok()
+        && parts[1].parse::<i32>().is_ok()
+        && parts[2].parse::<i32>().is_ok()
+    {
+        return Some(parts[3].to_string());
+    }
+    Some(after_map.to_string())
 }
 
 /// Strip `maps/<mapname>/..._<x>_<y>_<z>` cubemap patch prefixes if needed.

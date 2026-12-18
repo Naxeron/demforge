@@ -49,6 +49,7 @@ pub struct ProjectileSnapshot {
     pub team: u8,
     pub critical: bool,
     pub origin: [f32; 3],
+    pub dir: [f32; 3],
 }
 
 /// Kill event indexed along the timeline for killfeed / marker rendering.
@@ -301,6 +302,7 @@ impl DemoTimeline {
                                 team: owner_team,
                                 critical: pr.critical,
                                 origin: pr.origin,
+                                dir: [1.0, 0.0, 0.0],
                             });
                         }
                         let proj_len = (projectiles_flat.len() as u32 - proj_start) as u16;
@@ -431,10 +433,19 @@ impl DemoTimeline {
         let prb = &self.projectiles_flat[b.proj_start as usize..b.proj_start as usize + b.proj_len as usize];
         for &sa in pra {
             let mut snap = sa;
-            if alpha > 0.0 {
-                if let Some(&sb) = prb.iter().find(|x| x.entity_id == sa.entity_id) {
-                    if dist3_sq(sa.origin, sb.origin) < 256.0 * 256.0 {
+            if let Some(&sb) = prb.iter().find(|x| x.entity_id == sa.entity_id) {
+                let dsq = dist3_sq(sa.origin, sb.origin);
+                if dsq < 256.0 * 256.0 {
+                    if alpha > 0.0 {
                         snap.origin = lerp3(sa.origin, sb.origin, alpha);
+                    }
+                    if dsq > 1e-4 {
+                        let inv = 1.0 / dsq.sqrt();
+                        snap.dir = [
+                            (sb.origin[0] - sa.origin[0]) * inv,
+                            (sb.origin[1] - sa.origin[1]) * inv,
+                            (sb.origin[2] - sa.origin[2]) * inv,
+                        ];
                     }
                 }
             }
