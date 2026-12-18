@@ -481,32 +481,72 @@ impl EntityWorld {
 
     /// Resolve world-space `(origin, angles_deg)` for a dynamic prop, walking `moveparent` chains
     /// (e.g., TF2 Payload Bomb Cart `CDynamicProp` parented to `CFuncTrackTrain`).
+    #[inline(always)]
     pub fn resolve_dynamic_prop_world(&self, eid: usize) -> Option<([f32; 3], [f32; 3])> {
+        self.resolve_dynamic_prop_world_ex(eid).map(|(o, a, _)| (o, a))
+    }
+
+    /// Resolve world-space `(origin, angles_deg, had_player_parent)` in a single pass with an
+    /// inlined zero-trig fast path for unparented props and zero/yaw-only parent angles!
+    #[inline(always)]
+    pub fn resolve_dynamic_prop_world_ex(&self, eid: usize) -> Option<([f32; 3], [f32; 3], bool)> {
         let dp = self.dynamic_props.get(eid)?;
         if !dp.active {
             return None;
         }
+        if dp.move_parent == 0 {
+            return Some((dp.origin, dp.angles, false));
+        }
+        Some(self.resolve_dynamic_prop_world_parented(dp))
+    }
+
+    #[inline(never)]
+    fn resolve_dynamic_prop_world_parented(
+        &self,
+        dp: &DynamicPropState,
+    ) -> ([f32; 3], [f32; 3], bool) {
         let mut origin = dp.origin;
         let mut angles = dp.angles;
         let mut parent = dp.move_parent as usize;
+        let mut had_player_parent = false;
         let mut depth = 0;
         while parent > 0 && parent < MAX_EDICTS && depth < 4 {
             depth += 1;
-            let (p_orig, p_ang, next_parent) = if parent < self.players.len() && self.players[parent].in_pvs {
-                let pl = &self.players[parent];
-                (pl.origin, [0.0, pl.eye_yaw, 0.0], 0)
+            let (p_orig, p_ang, next_parent) = if parent < self.players.len() {
+                had_player_parent = true;
+                if self.players[parent].in_pvs {
+                    let pl = &self.players[parent];
+                    (pl.origin, [0.0, pl.eye_yaw, 0.0], 0)
+                } else {
+                    break;
+                }
             } else if self.dynamic_props[parent].active {
                 let pd = &self.dynamic_props[parent];
                 (pd.origin, pd.angles, pd.move_parent as usize)
             } else {
                 break;
             };
-            let rot = entity_angle_matrix(p_ang);
-            origin = [
-                p_orig[0] + rot[0][0] * origin[0] + rot[0][1] * origin[1] + rot[0][2] * origin[2],
-                p_orig[1] + rot[1][0] * origin[0] + rot[1][1] * origin[1] + rot[1][2] * origin[2],
-                p_orig[2] + rot[2][0] * origin[0] + rot[2][1] * origin[1] + rot[2][2] * origin[2],
-            ];
+            if origin == [0.0; 3] || p_ang == [0.0; 3] {
+                origin = [
+                    p_orig[0] + origin[0],
+                    p_orig[1] + origin[1],
+                    p_orig[2] + origin[2],
+                ];
+            } else if p_ang[0] == 0.0 && p_ang[2] == 0.0 {
+                let (sy, cy) = p_ang[1].to_radians().sin_cos();
+                origin = [
+                    p_orig[0] + cy * origin[0] - sy * origin[1],
+                    p_orig[1] + sy * origin[0] + cy * origin[1],
+                    p_orig[2] + origin[2],
+                ];
+            } else {
+                let rot = entity_angle_matrix(p_ang);
+                origin = [
+                    p_orig[0] + rot[0][0] * origin[0] + rot[0][1] * origin[1] + rot[0][2] * origin[2],
+                    p_orig[1] + rot[1][0] * origin[0] + rot[1][1] * origin[1] + rot[1][2] * origin[2],
+                    p_orig[2] + rot[2][0] * origin[0] + rot[2][1] * origin[1] + rot[2][2] * origin[2],
+                ];
+            }
             angles = [
                 angles[0] + p_ang[0],
                 angles[1] + p_ang[1],
@@ -514,7 +554,7 @@ impl EntityWorld {
             ];
             parent = next_parent;
         }
-        Some((origin, angles))
+        (origin, angles, had_player_parent)
     }
 
     /// Resolve the active primary first-person viewmodel (`vm_index == 0`) and its attached
@@ -721,7 +761,11 @@ impl EntityWorld {
                             }
                         }
                         // Decode delta props on top of baseline
-                        self.decode_prop_list(eid, class, tick, r)?;
+                        if class.kind == ClassKind::Player {
+                            self.decode_player_prop_list(eid, class, tick, r)?;
+                        } else {
+                            self.decode_prop_list(eid, class, tick, r)?;
+                        }
                     } else {
                         self.skip_prop_list(class, tick, r)?;
                     }
@@ -778,17 +822,22 @@ impl EntityWorld {
                             "delta update for inactive entity {eid} at tick {tick}"
                         )));
                     }
+                    let was_active = self.is_entity_in_pvs(eid, slot.kind);
                     self.mark_in_pvs(eid, slot.kind);
+                    if !was_active {
+                        if slot.kind == ClassKind::DynamicProp {
+                            self.props_dirty = true;
+                        } else if slot.kind == ClassKind::Wearable {
+                            self.wearables_dirty = true;
+                        }
+                    }
                     let class = dt.get_class(slot.class_id).ok_or_else(|| {
                         DemoError::Protocol(format!("missing class {}", slot.class_id))
                     })?;
-                    if class.kind == ClassKind::DynamicProp {
-                        self.props_dirty = true;
-                    } else if class.kind == ClassKind::Wearable {
-                        self.wearables_dirty = true;
-                    }
                     if class.kind == ClassKind::Other {
                         self.skip_prop_list(class, tick, r)?;
+                    } else if class.kind == ClassKind::Player {
+                        self.decode_player_prop_list(eid, class, tick, r)?;
                     } else {
                         self.decode_prop_list(eid, class, tick, r)?;
                     }
@@ -1218,9 +1267,119 @@ impl EntityWorld {
         Ok(())
     }
 
+    #[cold]
+    #[inline(never)]
+    fn prop_oob_err(prop_idx: i32, class: &CompiledClass, tick: i32) -> DemoError {
+        DemoError::Protocol(format!(
+            "prop index {prop_idx} out of bounds for {} ({} props) at tick {tick}",
+            class.class_name,
+            class.fast_props.len()
+        ))
+    }
+
+    /// Ultra-tight specialized property decoder for `CTFPlayer` (~70% of all tracked entity props).
+    /// Hoists `&mut self.players[eid]` out of the loop and eliminates per-prop `ClassKind` dispatch!
+    #[inline(never)]
+    fn decode_player_prop_list(
+        &mut self,
+        eid: usize,
+        class: &CompiledClass,
+        tick: i32,
+        r: &mut BitReader<'_>,
+    ) -> Result<(), DemoError> {
+        if eid >= self.players.len() {
+            return self.skip_prop_list(class, tick, r);
+        }
+        let mut prop_idx: i32 = -1;
+        let fast = &class.fast_props;
+        let tracked = &class.tracked_props;
+        let cold = &class.props;
+        let server_tick = self.server_tick;
+        let p = &mut self.players[eid];
+        let mut count = 0u64;
+        let mut any_tracked = false;
+
+        while let Some(diff) = r.read_prop_index_delta()? {
+            prop_idx += 1 + diff as i32;
+            let idx = prop_idx as usize;
+            if idx >= fast.len() {
+                return Err(Self::prop_oob_err(prop_idx, class, tick));
+            }
+            let fp = fast[idx];
+            count += 1;
+
+            if fp.skip_or_need_decode(r, cold)? {
+                continue;
+            }
+
+            any_tracked = true;
+            let hp = tracked[fp.payload()];
+            let val = hp.decoder.decode(r, cold)?;
+            match (hp.track, val) {
+                (TrackSlot::OriginXY, DecodedValue::Vec2([x, y])) => {
+                    p.origin[0] = x;
+                    p.origin[1] = y;
+                }
+                (TrackSlot::OriginZ, DecodedValue::Float(z)) => p.origin[2] = z,
+                (TrackSlot::OriginVec3, DecodedValue::Vec3(v)) => p.origin = v,
+                (TrackSlot::VelX, DecodedValue::Float(v)) => p.velocity[0] = v,
+                (TrackSlot::VelY, DecodedValue::Float(v)) => p.velocity[1] = v,
+                (TrackSlot::VelZ, DecodedValue::Float(v)) => p.velocity[2] = v,
+                (TrackSlot::Flags, DecodedValue::Int(f)) => {
+                    let was_on_ground = !p.has_flags || (p.flags & FL_ONGROUND) != 0;
+                    let now_on_ground = (f & FL_ONGROUND) != 0;
+                    p.has_flags = true;
+                    if was_on_ground && !now_on_ground {
+                        p.launch_z = p.origin[2];
+                        p.peak_z = p.origin[2];
+                    }
+                    p.flags = f;
+                }
+                (TrackSlot::Health, DecodedValue::Int(h)) => p.health = h,
+                (TrackSlot::LifeState, DecodedValue::Int(ls)) => p.life_state = ls,
+                (TrackSlot::TeamNum, DecodedValue::Int(t)) => p.team = t,
+                (TrackSlot::PlayerClass, DecodedValue::Int(c)) => p.class_id = c,
+                (TrackSlot::EyePitch, DecodedValue::Float(a)) => p.eye_pitch = a,
+                (TrackSlot::EyeYaw, DecodedValue::Float(a)) => p.eye_yaw = a,
+                (TrackSlot::ViewOffsetZ, DecodedValue::Float(z)) => {
+                    if z > 8.0 && z < 128.0 {
+                        p.view_offset_z = z;
+                    }
+                }
+                (TrackSlot::ActiveWeapon, DecodedValue::Int(h)) => {
+                    p.active_weapon_ehandle = h as u32;
+                }
+                (TrackSlot::Body, DecodedValue::Int(b)) => {
+                    p.body = (b.max(0) as u32 & 0xFFFF) as u16;
+                }
+                (TrackSlot::PlayerCond, DecodedValue::Int(c)) => {
+                    p.player_cond = c as u32;
+                }
+                (TrackSlot::SimTime, DecodedValue::Int(addt)) => {
+                    if server_tick > 0 {
+                        p.sim_tick = decode_simulation_tick(server_tick, eid, addt);
+                        p.has_sim_tick = true;
+                    }
+                }
+                (TrackSlot::Jumping, DecodedValue::Int(j)) => {
+                    p.jumping = j != 0;
+                }
+                (TrackSlot::AirDash, DecodedValue::Int(ad)) => {
+                    p.air_dash = ad.clamp(0, 255) as u8;
+                }
+                _ => {}
+            }
+        }
+        if any_tracked {
+            p.last_update_tick = tick;
+        }
+        self.props_decoded += count;
+        Ok(())
+    }
+
     /// Decode a Source 1 entity property delta list (`ReadFieldIndex` loop)
-    /// using the compact L1-friendly `fast_props` table.
-    #[inline]
+    /// using the compact L1-friendly `fast_props` + `tracked_props` tables.
+    #[inline(never)]
     fn decode_prop_list(
         &mut self,
         eid: usize,
@@ -1230,27 +1389,28 @@ impl EntityWorld {
     ) -> Result<(), DemoError> {
         let mut prop_idx: i32 = -1;
         let fast = &class.fast_props;
+        let tracked = &class.tracked_props;
         let cold = &class.props;
+        let mut count = 0u64;
 
-        while let Some(next_idx) = read_prop_index(r, prop_idx)? {
-            prop_idx = next_idx;
-            let fp = *fast.get(prop_idx as usize).ok_or_else(|| {
-                DemoError::Protocol(format!(
-                    "prop index {prop_idx} out of bounds for {} ({} props) at tick {tick}",
-                    class.class_name,
-                    fast.len()
-                ))
-            })?;
-            self.props_decoded += 1;
+        while let Some(diff) = r.read_prop_index_delta()? {
+            prop_idx += 1 + diff as i32;
+            let idx = prop_idx as usize;
+            if idx >= fast.len() {
+                return Err(Self::prop_oob_err(prop_idx, class, tick));
+            }
+            let fp = fast[idx];
+            count += 1;
 
             if fp.skip_or_need_decode(r, cold)? {
                 continue;
             }
 
-            let prop = &cold[fp.payload()];
-            let val = prop.decoder.decode(r)?;
-            self.apply_tracked_value(eid, class.kind, prop.track, tick, val);
+            let hp = tracked[fp.payload()];
+            let val = hp.decoder.decode(r, cold)?;
+            self.apply_tracked_value(eid, class.kind, hp.track, tick, val);
         }
+        self.props_decoded += count;
         Ok(())
     }
 
@@ -1390,76 +1550,159 @@ impl EntityWorld {
             }
             ClassKind::DynamicProp => {
                 let dp = &mut self.dynamic_props[eid];
+                let mut changed = false;
                 match (slot, val) {
-                    (TrackSlot::OriginVec3, DecodedValue::Vec3(v)) => dp.origin = v,
-                    (TrackSlot::OriginXY, DecodedValue::Vec2([x, y])) => {
-                        dp.origin[0] = x;
-                        dp.origin[1] = y;
+                    (TrackSlot::OriginVec3, DecodedValue::Vec3(v)) => {
+                        if dp.origin != v {
+                            dp.origin = v;
+                            changed = true;
+                        }
                     }
-                    (TrackSlot::OriginZ, DecodedValue::Float(z)) => dp.origin[2] = z,
-                    (TrackSlot::Angles, DecodedValue::Vec3(a)) => dp.angles = a,
+                    (TrackSlot::OriginXY, DecodedValue::Vec2([x, y])) => {
+                        if dp.origin[0] != x || dp.origin[1] != y {
+                            dp.origin[0] = x;
+                            dp.origin[1] = y;
+                            changed = true;
+                        }
+                    }
+                    (TrackSlot::OriginZ, DecodedValue::Float(z)) => {
+                        if dp.origin[2] != z {
+                            dp.origin[2] = z;
+                            changed = true;
+                        }
+                    }
+                    (TrackSlot::Angles, DecodedValue::Vec3(a)) => {
+                        if dp.angles != a {
+                            dp.angles = a;
+                            changed = true;
+                        }
+                    }
                     (TrackSlot::ModelIndex, DecodedValue::Int(mi)) => {
-                        dp.model_index = if mi > 0 { mi as u16 } else { 0 };
+                        let v = if mi > 0 { mi as u16 } else { 0 };
+                        if dp.model_index != v {
+                            dp.model_index = v;
+                            changed = true;
+                        }
                     }
                     (TrackSlot::Skin, DecodedValue::Int(s)) => {
-                        dp.skin = s.clamp(-128, 127) as i8;
+                        let v = s.clamp(-128, 127) as i8;
+                        if dp.skin != v {
+                            dp.skin = v;
+                            changed = true;
+                        }
                     }
                     (TrackSlot::Body, DecodedValue::Int(b)) => {
-                        dp.body = (b.max(0) as u32 & 0xFFFF) as u16;
+                        let v = (b.max(0) as u32 & 0xFFFF) as u16;
+                        if dp.body != v {
+                            dp.body = v;
+                            changed = true;
+                        }
                     }
                     (TrackSlot::ModelScale, DecodedValue::Float(sc)) => {
-                        if sc.is_finite() && sc > 0.05 && sc < 20.0 {
+                        if sc.is_finite() && sc > 0.05 && sc < 20.0 && dp.scale != sc {
                             dp.scale = sc;
+                            changed = true;
                         }
                     }
                     (TrackSlot::Effects, DecodedValue::Int(ef)) => {
-                        dp.effects = (ef as u32 & 0xFFFF) as u16;
+                        let v = (ef as u32 & 0xFFFF) as u16;
+                        if dp.effects != v {
+                            dp.effects = v;
+                            changed = true;
+                        }
                     }
                     (TrackSlot::MoveParent, DecodedValue::Int(h)) => {
                         let u = h as u32;
-                        dp.move_parent = if u == 0 || u == 0x1F_FFFF || (u & 0x7FF) == 0x7FF {
+                        let v = if u == 0 || u == 0x1F_FFFF || (u & 0x7FF) == 0x7FF {
                             0
                         } else {
                             (u & 0x7FF) as u16
                         };
+                        if dp.move_parent != v {
+                            dp.move_parent = v;
+                            changed = true;
+                        }
                     }
-                    (TrackSlot::TeamNum, DecodedValue::Int(t)) => dp.team = t.clamp(0, 255) as u8,
+                    (TrackSlot::TeamNum, DecodedValue::Int(t)) => {
+                        let v = t.clamp(0, 255) as u8;
+                        if dp.team != v {
+                            dp.team = v;
+                            changed = true;
+                        }
+                    }
                     _ => {}
+                }
+                if changed {
+                    self.props_dirty = true;
                 }
             }
             ClassKind::Wearable => {
                 let wr = &mut self.wearables[eid];
+                let mut changed = false;
                 match (slot, val) {
                     (TrackSlot::ModelIndex, DecodedValue::Int(mi)) => {
-                        wr.model_index = if mi > 0 { mi as u16 } else { 0 };
+                        let v = if mi > 0 { mi as u16 } else { 0 };
+                        if wr.model_index != v {
+                            wr.model_index = v;
+                            changed = true;
+                        }
                     }
                     (TrackSlot::Skin, DecodedValue::Int(s)) => {
-                        wr.skin = s.clamp(-128, 127) as i8;
+                        let v = s.clamp(-128, 127) as i8;
+                        if wr.skin != v {
+                            wr.skin = v;
+                            changed = true;
+                        }
                     }
                     (TrackSlot::Effects, DecodedValue::Int(ef)) => {
-                        wr.effects = (ef as u32 & 0xFFFF) as u16;
+                        let v = (ef as u32 & 0xFFFF) as u16;
+                        if wr.effects != v {
+                            wr.effects = v;
+                            changed = true;
+                        }
                     }
                     (TrackSlot::OwnerEntity, DecodedValue::Int(h)) => {
                         let u = h as u32;
-                        wr.owner_entity = if u == 0 || u == 0x1F_FFFF || (u & 0x7FF) == 0x7FF {
+                        let v = if u == 0 || u == 0x1F_FFFF || (u & 0x7FF) == 0x7FF {
                             0
                         } else {
                             (u & 0x7FF) as u16
                         };
+                        if wr.owner_entity != v {
+                            wr.owner_entity = v;
+                            changed = true;
+                        }
                     }
                     (TrackSlot::MoveParent, DecodedValue::Int(h)) => {
                         let u = h as u32;
-                        wr.move_parent = if u == 0 || u == 0x1F_FFFF || (u & 0x7FF) == 0x7FF {
+                        let v = if u == 0 || u == 0x1F_FFFF || (u & 0x7FF) == 0x7FF {
                             0
                         } else {
                             (u & 0x7FF) as u16
                         };
+                        if wr.move_parent != v {
+                            wr.move_parent = v;
+                            changed = true;
+                        }
                     }
-                    (TrackSlot::TeamNum, DecodedValue::Int(t)) => wr.team = t.clamp(0, 255) as u8,
+                    (TrackSlot::TeamNum, DecodedValue::Int(t)) => {
+                        let v = t.clamp(0, 255) as u8;
+                        if wr.team != v {
+                            wr.team = v;
+                            changed = true;
+                        }
+                    }
                     (TrackSlot::DisguiseWearable, DecodedValue::Int(d)) => {
-                        wr.disguise_wearable = d != 0;
+                        let v = d != 0;
+                        if wr.disguise_wearable != v {
+                            wr.disguise_wearable = v;
+                            changed = true;
+                        }
                     }
                     _ => {}
+                }
+                if changed {
+                    self.wearables_dirty = true;
                 }
             }
             ClassKind::ViewModel => {
@@ -1569,13 +1812,6 @@ fn entity_angle_matrix(angles_deg: [f32; 3]) -> [[f32; 3]; 3] {
     ]
 }
 
-/// Source Engine TF2 protocol 24 `CDeltaBitsReader::ReadNextPropIndex`:
-/// `0` = end of prop list, `1` + `ReadUBitVar()` = delta to next prop index.
-#[inline(always)]
-fn read_prop_index(r: &mut BitReader<'_>, last: i32) -> Result<Option<i32>, DemoError> {
-    Ok(r.read_prop_index_delta()?.map(|diff| last + 1 + diff as i32))
-}
-
 /// Exact Valve `RecvProxy_SimulationTime` + `GetNetworkBase(tick, entity)`.
 /// Unwraps the 8-bit `m_flSimulationTime` offset (`addt`) around `server_tick`.
 #[inline]
@@ -1669,13 +1905,14 @@ pub fn decode_temp_entities(
         };
 
         let fast = &class.fast_props;
+        let tracked = &class.tracked_props;
         let cold = &class.props;
         let mut prop_idx: i32 = -1;
 
         match class.kind {
             ClassKind::TempAnimEvent => {
-                while let Some(next_idx) = read_prop_index(r, prop_idx)? {
-                    prop_idx = next_idx;
+                while let Some(diff) = r.read_prop_index_delta()? {
+                    prop_idx += 1 + diff as i32;
                     let fp = *fast.get(prop_idx as usize).ok_or_else(|| {
                         DemoError::Protocol(format!(
                             "TempEntities prop {prop_idx} out of bounds for {}",
@@ -1685,10 +1922,10 @@ pub fn decode_temp_entities(
                     if fp.skip_or_need_decode(r, cold)? {
                         continue;
                     }
-                    let prop = &cold[fp.payload()];
-                    let val = prop.decoder.decode(r)?;
+                    let hp = tracked[fp.payload()];
+                    let val = hp.decoder.decode(r, cold)?;
                     if let DecodedValue::Int(v) = val {
-                        match prop.track {
+                        match hp.track {
                             TrackSlot::TePlayer => anim_ehandle = v as u32,
                             TrackSlot::TeEvent => anim_event = v.clamp(0, 255) as u8,
                             TrackSlot::TeData => anim_data = v.clamp(0, 65535) as u16,
@@ -1707,8 +1944,8 @@ pub fn decode_temp_entities(
                 }
             }
             ClassKind::TempFireBullets => {
-                while let Some(next_idx) = read_prop_index(r, prop_idx)? {
-                    prop_idx = next_idx;
+                while let Some(diff) = r.read_prop_index_delta()? {
+                    prop_idx += 1 + diff as i32;
                     let fp = *fast.get(prop_idx as usize).ok_or_else(|| {
                         DemoError::Protocol(format!(
                             "TempEntities prop {prop_idx} out of bounds for {}",
@@ -1718,10 +1955,10 @@ pub fn decode_temp_entities(
                     if fp.skip_or_need_decode(r, cold)? {
                         continue;
                     }
-                    let prop = &cold[fp.payload()];
-                    let val = prop.decoder.decode(r)?;
+                    let hp = tracked[fp.payload()];
+                    let val = hp.decoder.decode(r, cold)?;
                     if let DecodedValue::Int(v) = val {
-                        match prop.track {
+                        match hp.track {
                             TrackSlot::TePlayer => fb_player = v,
                             TrackSlot::TeWeaponId => fb_weapon_id = v.clamp(0, 65535) as u16,
                             TrackSlot::TeMode => fb_mode = v.clamp(0, 255) as u8,
@@ -1739,8 +1976,8 @@ pub fn decode_temp_entities(
                 }
             }
             _ => {
-                while let Some(next_idx) = read_prop_index(r, prop_idx)? {
-                    prop_idx = next_idx;
+                while let Some(diff) = r.read_prop_index_delta()? {
+                    prop_idx += 1 + diff as i32;
                     let fp = *fast.get(prop_idx as usize).ok_or_else(|| {
                         DemoError::Protocol(format!(
                             "TempEntities prop {prop_idx} out of bounds for {}",
@@ -1748,7 +1985,7 @@ pub fn decode_temp_entities(
                         ))
                     })?;
                     if !fp.skip_or_need_decode(r, cold)? {
-                        cold[fp.payload()].decoder.skip(r)?;
+                        tracked[fp.payload()].decoder.skip(r, cold)?;
                     }
                 }
             }
@@ -1798,7 +2035,7 @@ mod tests {
     use super::{decode_simulation_tick, decode_temp_entities, read_usercmd_buttons, DecodedTempEvent};
     use crate::bitreader::PaddedBuf;
     use crate::datatable::{
-        ClassKind, CompiledClass, CompiledProp, DataTables, FastProp, PropDecoder, TrackSlot,
+        ClassKind, CompiledClass, CompiledProp, DataTables, PropDecoder, TrackSlot,
     };
 
     struct BitWriter {
@@ -1855,22 +2092,14 @@ mod tests {
             mk_int_prop("m_iEvent", 6, true, TrackSlot::TeEvent),
             mk_int_prop("m_nData", 16, true, TrackSlot::TeData),
         ];
-        let anim_fast = anim_props
-            .iter()
-            .enumerate()
-            .map(|(i, p)| FastProp::from_compiled(i, p, true))
-            .collect();
+        let (anim_fast, anim_tracked) = CompiledClass::build_fast_tables(&anim_props, true);
 
         let fb_props = vec![
             mk_int_prop("m_iPlayer", 8, false, TrackSlot::TePlayer),
             mk_int_prop("m_iWeaponID", 8, true, TrackSlot::TeWeaponId),
             mk_int_prop("m_iMode", 2, true, TrackSlot::TeMode),
         ];
-        let fb_fast = fb_props
-            .iter()
-            .enumerate()
-            .map(|(i, p)| FastProp::from_compiled(i, p, true))
-            .collect();
+        let (fb_fast, fb_tracked) = CompiledClass::build_fast_tables(&fb_props, true);
 
         DataTables {
             classes: vec![
@@ -1880,6 +2109,7 @@ mod tests {
                     dt_name: "DT_TEPlayerAnimEvent".into(),
                     kind: ClassKind::TempAnimEvent,
                     fast_props: anim_fast,
+                    tracked_props: anim_tracked,
                     props: anim_props,
                 },
                 CompiledClass {
@@ -1888,6 +2118,7 @@ mod tests {
                     dt_name: "DT_TEFireBullets".into(),
                     kind: ClassKind::TempFireBullets,
                     fast_props: fb_fast,
+                    tracked_props: fb_tracked,
                     props: fb_props,
                 },
             ],

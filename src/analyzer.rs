@@ -11,7 +11,7 @@ use crate::gameevent::{
 };
 use crate::netmsg::{read_net_message_fast, NetMessage, ServerInfo};
 use crate::stringtable::StringTableStore;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 // Official TF2 `TF_DMG_CUSTOM_*` values from `source-sdk-2013/src/game/shared/tf/tf_shareddefs.h`
@@ -161,11 +161,48 @@ pub struct DemoReport {
     pub clips: Vec<ClipWindow>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 struct AimSample {
     tick: i32,
     pitch: f32,
     yaw: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AimRing {
+    buf: [AimSample; 16],
+    write_idx: u8,
+    len: u8,
+}
+
+impl Default for AimRing {
+    fn default() -> Self {
+        Self {
+            buf: [AimSample::default(); 16],
+            write_idx: 0,
+            len: 0,
+        }
+    }
+}
+
+impl AimRing {
+    #[inline(always)]
+    fn push(&mut self, tick: i32, pitch: f32, yaw: f32) {
+        self.buf[self.write_idx as usize] = AimSample { tick, pitch, yaw };
+        self.write_idx = (self.write_idx + 1) & 15;
+        if self.len < 16 {
+            self.len += 1;
+        }
+    }
+
+    #[inline(always)]
+    fn latest(&self) -> Option<AimSample> {
+        if self.len == 0 {
+            None
+        } else {
+            Some(self.buf[((self.write_idx + 15) & 15) as usize])
+        }
+    }
 }
 
 struct PendingStreak {
@@ -180,7 +217,7 @@ pub(crate) struct HighlightTracker {
     stats_by_uid: HashMap<u16, PlayerStats>,
     highlights: Vec<Highlight>,
     active_streaks: HashMap<u16, PendingStreak>,
-    aim_history: Vec<VecDeque<AimSample>>,
+    aim_history: Box<[AimRing; 128]>,
 }
 
 impl HighlightTracker {
@@ -193,19 +230,19 @@ impl HighlightTracker {
             stats_by_uid: HashMap::new(),
             highlights: Vec::new(),
             active_streaks: HashMap::new(),
-            aim_history: vec![VecDeque::with_capacity(16); 128],
+            aim_history: Box::new([AimRing::default(); 128]),
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn record_pov_aim(&mut self, pov_eid: u16, tick: i32, pitch: f32, yaw: f32) {
         let idx = pov_eid as usize;
         if idx < self.aim_history.len() {
-            push_aim_sample(&mut self.aim_history[idx], tick, pitch, yaw);
+            self.aim_history[idx].push(tick, pitch, yaw);
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn record_updated_players_aim(
         &mut self,
         tick: i32,
@@ -215,7 +252,7 @@ impl HighlightTracker {
         for eid in iter_u128_ones(world.active_players & !1u128) {
             let p = &world.players[eid];
             if p.last_update_tick == tick && Some(eid as u16) != pov_entity_id {
-                push_aim_sample(&mut self.aim_history[eid], tick, p.eye_pitch, p.eye_yaw);
+                self.aim_history[eid].push(tick, p.eye_pitch, p.eye_yaw);
             }
         }
     }
@@ -238,7 +275,7 @@ impl HighlightTracker {
             &self.cfg,
             st,
             world,
-            &self.aim_history,
+            &*self.aim_history,
             &mut self.stats_by_uid,
             &mut self.active_streaks,
             &mut self.highlights,
@@ -570,7 +607,7 @@ fn process_death(
     cfg: &AnalyzerConfig,
     st: &StringTableStore,
     world: &EntityWorld,
-    aim_history: &[VecDeque<AimSample>],
+    aim_history: &[AimRing],
     stats: &mut HashMap<u16, PlayerStats>,
     active_streaks: &mut HashMap<u16, PendingStreak>,
     highlights: &mut Vec<Highlight>,
@@ -1024,21 +1061,16 @@ fn build_clip_windows(highlights: &[Highlight], pad_before: i32, pad_after: i32)
     clips
 }
 
-fn push_aim_sample(buf: &mut VecDeque<AimSample>, tick: i32, pitch: f32, yaw: f32) {
-    if buf.len() >= 16 {
-        buf.pop_front();
-    }
-    buf.push_back(AimSample { tick, pitch, yaw });
-}
-
 /// Compute maximum angular snap (in degrees) inside `[kill_tick - max_age_ticks ..= kill_tick]`.
-fn compute_flick_degrees(hist: &VecDeque<AimSample>, kill_tick: i32, max_age_ticks: i32) -> Option<f32> {
-    let latest = hist.back()?;
+fn compute_flick_degrees(hist: &AimRing, kill_tick: i32, max_age_ticks: i32) -> Option<f32> {
+    let latest = hist.latest()?;
     if (kill_tick - latest.tick).abs() > 4 {
         return None;
     }
     let mut max_delta = 0.0f32;
-    for s in hist.iter() {
+    let n = hist.len as usize;
+    for i in 0..n {
+        let s = hist.buf[i];
         let age = latest.tick - s.tick;
         if age >= 1 && age <= max_age_ticks {
             let dp = angle_diff(latest.pitch, s.pitch);

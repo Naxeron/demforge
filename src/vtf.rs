@@ -5,14 +5,17 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GpuTexFormat {
     Rgba8Srgb,
+    Bgra8Srgb,
     Bc1RgbaSrgb,
     Bc2Srgb,
     Bc3Srgb,
     Rgba8Unorm,
+    Bgra8Unorm,
     Bc1RgbaUnorm,
     Bc2Unorm,
     Bc3Unorm,
     Rgba16Sfloat,
+    B10G11R11Ufloat,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -319,15 +322,49 @@ fn decode_vtf_with_srgb(bytes: &[u8], srgb: bool) -> Option<DecodedVtf> {
         });
     }
 
-    // Uncompressed (or small <4px BC) -> convert each mip to RGBA8
-    let mut data = Vec::new();
+    // Fast direct-copy path for native RGBA8888 / BGRA8888 (zero swizzle, zero temp Vecs!)
+    if matches!(hdr.image_fmt, FMT_RGBA8888 | FMT_BGRA8888) {
+        let total: usize = chain.iter().map(|&(_, _, _, sz)| sz).sum();
+        let mut data = Vec::with_capacity(total);
+        let mut mips = Vec::with_capacity(chain.len());
+        for (mw, mh, off, sz) in chain {
+            let dst_off = data.len();
+            data.extend_from_slice(bytes.get(off..off + sz)?);
+            mips.push(DecodedMip {
+                width: mw,
+                height: mh,
+                offset: dst_off,
+                size: sz,
+            });
+        }
+        let format = match (hdr.image_fmt, srgb) {
+            (FMT_RGBA8888, true) => GpuTexFormat::Rgba8Srgb,
+            (FMT_RGBA8888, false) => GpuTexFormat::Rgba8Unorm,
+            (FMT_BGRA8888, true) => GpuTexFormat::Bgra8Srgb,
+            (FMT_BGRA8888, false) => GpuTexFormat::Bgra8Unorm,
+            _ => unreachable!(),
+        };
+        return Some(DecodedVtf {
+            width: base_w,
+            height: base_h,
+            format,
+            data,
+            mips,
+        });
+    }
+
+    // Uncompressed (or small <4px BC) -> convert each mip directly into a single pre-allocated RGBA8 buffer
+    let total_rgba: usize = chain
+        .iter()
+        .map(|&(mw, mh, _, _)| (mw as usize) * (mh as usize) * 4)
+        .sum();
+    let mut data = Vec::with_capacity(total_rgba);
     let mut mips = Vec::with_capacity(chain.len());
     for (mw, mh, off, sz) in chain {
         let raw = bytes.get(off..off + sz)?;
-        let rgba = convert_slice_to_rgba8(raw, mw, mh, hdr.image_fmt)?;
         let dst_off = data.len();
-        let len = rgba.len();
-        data.extend_from_slice(&rgba);
+        convert_slice_into_rgba8(raw, mw, mh, hdr.image_fmt, &mut data)?;
+        let len = data.len() - dst_off;
         mips.push(DecodedMip {
             width: mw,
             height: mh,
@@ -463,56 +500,80 @@ pub fn decode_vtf_to_rgba8(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
 }
 
 fn convert_slice_to_rgba8(raw: &[u8], w: u32, h: u32, fmt: i32) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity((w as usize) * (h as usize) * 4);
+    convert_slice_into_rgba8(raw, w, h, fmt, &mut out)?;
+    Some(out)
+}
+
+fn convert_slice_into_rgba8(
+    raw: &[u8],
+    w: u32,
+    h: u32,
+    fmt: i32,
+    out: &mut Vec<u8>,
+) -> Option<()> {
     let px = (w as usize) * (h as usize);
     match fmt {
-        FMT_DXT1 | FMT_DXT1_ONEBITALPHA => Some(decompress_bc1(raw, w, h)),
-        FMT_DXT3 => Some(decompress_bc2(raw, w, h)),
-        FMT_DXT5 => Some(decompress_bc3(raw, w, h)),
-        FMT_RGBA8888 => Some(raw.get(..px * 4)?.to_vec()),
+        FMT_DXT1 | FMT_DXT1_ONEBITALPHA => {
+            out.extend_from_slice(&decompress_bc1(raw, w, h));
+            Some(())
+        }
+        FMT_DXT3 => {
+            out.extend_from_slice(&decompress_bc2(raw, w, h));
+            Some(())
+        }
+        FMT_DXT5 => {
+            out.extend_from_slice(&decompress_bc3(raw, w, h));
+            Some(())
+        }
+        FMT_RGBA8888 => {
+            out.extend_from_slice(raw.get(..px * 4)?);
+            Some(())
+        }
         FMT_BGRA8888 => {
-            let mut out = Vec::with_capacity(px * 4);
+            out.reserve(px * 4);
             for c in raw.get(..px * 4)?.chunks_exact(4) {
                 out.extend_from_slice(&[c[2], c[1], c[0], c[3]]);
             }
-            Some(out)
+            Some(())
         }
         FMT_BGRX8888 => {
-            let mut out = Vec::with_capacity(px * 4);
+            out.reserve(px * 4);
             for c in raw.get(..px * 4)?.chunks_exact(4) {
                 out.extend_from_slice(&[c[2], c[1], c[0], 255]);
             }
-            Some(out)
+            Some(())
         }
         FMT_ABGR8888 => {
-            let mut out = Vec::with_capacity(px * 4);
+            out.reserve(px * 4);
             for c in raw.get(..px * 4)?.chunks_exact(4) {
                 out.extend_from_slice(&[c[3], c[2], c[1], c[0]]);
             }
-            Some(out)
+            Some(())
         }
         FMT_ARGB8888 => {
-            let mut out = Vec::with_capacity(px * 4);
+            out.reserve(px * 4);
             for c in raw.get(..px * 4)?.chunks_exact(4) {
                 out.extend_from_slice(&[c[1], c[2], c[3], c[0]]);
             }
-            Some(out)
+            Some(())
         }
         FMT_RGB888 => {
-            let mut out = Vec::with_capacity(px * 4);
+            out.reserve(px * 4);
             for c in raw.get(..px * 3)?.chunks_exact(3) {
                 out.extend_from_slice(&[c[0], c[1], c[2], 255]);
             }
-            Some(out)
+            Some(())
         }
         FMT_BGR888 => {
-            let mut out = Vec::with_capacity(px * 4);
+            out.reserve(px * 4);
             for c in raw.get(..px * 3)?.chunks_exact(3) {
                 out.extend_from_slice(&[c[2], c[1], c[0], 255]);
             }
-            Some(out)
+            Some(())
         }
         FMT_RGB565 => {
-            let mut out = Vec::with_capacity(px * 4);
+            out.reserve(px * 4);
             for c in raw.get(..px * 2)?.chunks_exact(2) {
                 let v = u16::from_le_bytes([c[0], c[1]]);
                 let r = (((v >> 11) & 31) * 255 / 31) as u8;
@@ -520,10 +581,10 @@ fn convert_slice_to_rgba8(raw: &[u8], w: u32, h: u32, fmt: i32) -> Option<Vec<u8
                 let b = ((v & 31) * 255 / 31) as u8;
                 out.extend_from_slice(&[r, g, b, 255]);
             }
-            Some(out)
+            Some(())
         }
         FMT_BGR565 => {
-            let mut out = Vec::with_capacity(px * 4);
+            out.reserve(px * 4);
             for c in raw.get(..px * 2)?.chunks_exact(2) {
                 let v = u16::from_le_bytes([c[0], c[1]]);
                 let b = (((v >> 11) & 31) * 255 / 31) as u8;
@@ -531,10 +592,10 @@ fn convert_slice_to_rgba8(raw: &[u8], w: u32, h: u32, fmt: i32) -> Option<Vec<u8
                 let r = ((v & 31) * 255 / 31) as u8;
                 out.extend_from_slice(&[r, g, b, 255]);
             }
-            Some(out)
+            Some(())
         }
         FMT_BGRA4444 => {
-            let mut out = Vec::with_capacity(px * 4);
+            out.reserve(px * 4);
             for c in raw.get(..px * 2)?.chunks_exact(2) {
                 let v = u16::from_le_bytes([c[0], c[1]]);
                 let b = ((v & 15) * 17) as u8;
@@ -543,10 +604,10 @@ fn convert_slice_to_rgba8(raw: &[u8], w: u32, h: u32, fmt: i32) -> Option<Vec<u8
                 let a = (((v >> 12) & 15) * 17) as u8;
                 out.extend_from_slice(&[r, g, b, a]);
             }
-            Some(out)
+            Some(())
         }
         FMT_BGRA5551 => {
-            let mut out = Vec::with_capacity(px * 4);
+            out.reserve(px * 4);
             for c in raw.get(..px * 2)?.chunks_exact(2) {
                 let v = u16::from_le_bytes([c[0], c[1]]);
                 let b = ((v & 31) * 255 / 31) as u8;
@@ -555,48 +616,48 @@ fn convert_slice_to_rgba8(raw: &[u8], w: u32, h: u32, fmt: i32) -> Option<Vec<u8
                 let a = if (v & 0x8000) != 0 { 255 } else { 0 };
                 out.extend_from_slice(&[r, g, b, a]);
             }
-            Some(out)
+            Some(())
         }
         FMT_I8 => {
-            let mut out = Vec::with_capacity(px * 4);
+            out.reserve(px * 4);
             for &g in raw.get(..px)? {
                 out.extend_from_slice(&[g, g, g, 255]);
             }
-            Some(out)
+            Some(())
         }
         FMT_IA88 => {
-            let mut out = Vec::with_capacity(px * 4);
+            out.reserve(px * 4);
             for c in raw.get(..px * 2)?.chunks_exact(2) {
                 out.extend_from_slice(&[c[0], c[0], c[0], c[1]]);
             }
-            Some(out)
+            Some(())
         }
         FMT_A8 => {
-            let mut out = Vec::with_capacity(px * 4);
+            out.reserve(px * 4);
             for &a in raw.get(..px)? {
                 out.extend_from_slice(&[255, 255, 255, a]);
             }
-            Some(out)
+            Some(())
         }
         FMT_UV88 => {
-            let mut out = Vec::with_capacity(px * 4);
+            out.reserve(px * 4);
             for c in raw.get(..px * 2)?.chunks_exact(2) {
                 // Signed 8-bit DuDv offsets -> unsigned [0..255] centered at 128
                 let u = (c[0] as i8 as i16 + 128).clamp(0, 255) as u8;
                 let v = (c[1] as i8 as i16 + 128).clamp(0, 255) as u8;
                 out.extend_from_slice(&[u, v, 255, 255]);
             }
-            Some(out)
+            Some(())
         }
         FMT_RGBA16161616 => {
-            let mut out = Vec::with_capacity(px * 4);
+            out.reserve(px * 4);
             for c in raw.get(..px * 8)?.chunks_exact(8) {
                 out.extend_from_slice(&[c[1], c[3], c[5], c[7]]);
             }
-            Some(out)
+            Some(())
         }
         FMT_RGBA16161616F => {
-            let mut out = Vec::with_capacity(px * 4);
+            out.reserve(px * 4);
             for c in raw.get(..px * 8)?.chunks_exact(8) {
                 let r = f16_to_f32(u16::from_le_bytes([c[0], c[1]]));
                 let g = f16_to_f32(u16::from_le_bytes([c[2], c[3]]));
@@ -605,7 +666,7 @@ fn convert_slice_to_rgba8(raw: &[u8], w: u32, h: u32, fmt: i32) -> Option<Vec<u8
                 let to_u8 = |v: f32| (v.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0).round() as u8;
                 out.extend_from_slice(&[to_u8(r), to_u8(g), to_u8(b), (a.clamp(0.0, 1.0) * 255.0) as u8]);
             }
-            Some(out)
+            Some(())
         }
         _ => None,
     }
@@ -776,36 +837,87 @@ fn decompress_bc3(raw: &[u8], w: u32, h: u32) -> Vec<u8> {
 }
 
 /// Decode a Valve RGBS compressed-HDR skybox VTF (`$hdrcompressedTexture`) into true linear
-/// `R16G16B16A16_SFLOAT` using Valve's exact `sky_hdr_dx9.cpp` + `sky_hdr_compressed_rgbs_ps2x.fxc`
+/// `B10G11R11_UFLOAT_PACK32` (half the size of RGBA16F with full HDR range & zero wasted alpha!)
+/// using Valve's exact `sky_hdr_dx9.cpp` + `sky_hdr_compressed_rgbs_ps2x.fxc`
 /// decode (`linear = (rgb / 255.0) * (a / 255.0) * 8.0 * color_tint`).
 pub fn decode_vtf_rgbs_hdr(bytes: &[u8], tint: [f32; 3]) -> Option<DecodedVtf> {
     let (w, h, rgba) = decode_vtf_to_rgba8(bytes)?;
     let texels = (w as usize) * (h as usize);
-    let mut fp16 = Vec::with_capacity(texels * 8);
-    let one_f16 = f32_to_f16(1.0).to_le_bytes();
+    let mut packed = Vec::with_capacity(texels * 4);
+    let inv255 = 1.0f32 / 255.0;
+    let s_r = inv255 * inv255 * 8.0 * tint[0];
+    let s_g = inv255 * inv255 * 8.0 * tint[1];
+    let s_b = inv255 * inv255 * 8.0 * tint[2];
     for px in rgba.chunks_exact(4) {
-        let scale = (px[3] as f32 / 255.0) * 8.0;
-        let r = (px[0] as f32 / 255.0) * scale * tint[0];
-        let g = (px[1] as f32 / 255.0) * scale * tint[1];
-        let b = (px[2] as f32 / 255.0) * scale * tint[2];
-        fp16.extend_from_slice(&f32_to_f16(r).to_le_bytes());
-        fp16.extend_from_slice(&f32_to_f16(g).to_le_bytes());
-        fp16.extend_from_slice(&f32_to_f16(b).to_le_bytes());
-        fp16.extend_from_slice(&one_f16);
+        let a = px[3] as f32;
+        let r = px[0] as f32 * a * s_r;
+        let g = px[1] as f32 * a * s_g;
+        let b = px[2] as f32 * a * s_b;
+        packed.extend_from_slice(&pack_r11g11b10f(r, g, b).to_le_bytes());
     }
-    let size = fp16.len();
+    let size = packed.len();
     Some(DecodedVtf {
         width: w,
         height: h,
-        format: GpuTexFormat::Rgba16Sfloat,
+        format: GpuTexFormat::B10G11R11Ufloat,
         mips: vec![DecodedMip {
             width: w,
             height: h,
             offset: 0,
             size,
         }],
-        data: fp16,
+        data: packed,
     })
+}
+
+/// Convert non-negative `f32` to 11-bit unsigned float (5-bit exp bias 15, 6-bit mantissa)
+/// for `VK_FORMAT_B10G11R11_UFLOAT_PACK32`.
+#[inline(always)]
+pub fn f32_to_ufloat11(v: f32) -> u32 {
+    if !(v > 0.0) {
+        return 0;
+    }
+    let bits = v.to_bits();
+    let exp = ((bits >> 23) & 0xff) as i32 - 127;
+    let frac = bits & 0x007f_ffff;
+    if exp > 15 {
+        return 0x7bf; // max finite (65024.0)
+    }
+    if exp < -14 {
+        if exp < -20 {
+            return 0;
+        }
+        return (frac | 0x0080_0000) >> (-14 - exp + 17);
+    }
+    (((exp + 15) as u32) << 6) | (frac >> 17)
+}
+
+/// Convert non-negative `f32` to 10-bit unsigned float (5-bit exp bias 15, 5-bit mantissa)
+/// for `VK_FORMAT_B10G11R11_UFLOAT_PACK32`.
+#[inline(always)]
+pub fn f32_to_ufloat10(v: f32) -> u32 {
+    if !(v > 0.0) {
+        return 0;
+    }
+    let bits = v.to_bits();
+    let exp = ((bits >> 23) & 0xff) as i32 - 127;
+    let frac = bits & 0x007f_ffff;
+    if exp > 15 {
+        return 0x3df; // max finite (64512.0)
+    }
+    if exp < -14 {
+        if exp < -19 {
+            return 0;
+        }
+        return (frac | 0x0080_0000) >> (-14 - exp + 18);
+    }
+    (((exp + 15) as u32) << 5) | (frac >> 18)
+}
+
+/// Pack linear HDR `(r, g, b)` into Vulkan `VK_FORMAT_B10G11R11_UFLOAT_PACK32` (`u32`).
+#[inline(always)]
+pub fn pack_r11g11b10f(r: f32, g: f32, b: f32) -> u32 {
+    f32_to_ufloat11(r) | (f32_to_ufloat11(g) << 11) | (f32_to_ufloat10(b) << 22)
 }
 
 /// Convert IEEE-754 `f32` to IEEE-754 binary16 (`u16` half-float) for `R16G16B16A16_SFLOAT` lightmaps.
@@ -871,4 +983,51 @@ fn mip_byte_size(w: u32, h: u32, fmt: i32) -> Option<usize> {
         FMT_I8 | FMT_A8 => px,
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ufloat11_to_f32(bits: u32) -> f32 {
+        let exp = ((bits >> 6) & 0x1f) as i32;
+        let mant = (bits & 0x3f) as f32;
+        if exp == 0 {
+            (mant / 64.0) * 2.0f32.powi(-14)
+        } else {
+            (1.0 + mant / 64.0) * 2.0f32.powi(exp - 15)
+        }
+    }
+
+    fn ufloat10_to_f32(bits: u32) -> f32 {
+        let exp = ((bits >> 5) & 0x1f) as i32;
+        let mant = (bits & 0x1f) as f32;
+        if exp == 0 {
+            (mant / 32.0) * 2.0f32.powi(-14)
+        } else {
+            (1.0 + mant / 32.0) * 2.0f32.powi(exp - 15)
+        }
+    }
+
+    #[test]
+    fn r11g11b10f_packing_roundtrip() {
+        assert_eq!(f32_to_ufloat11(0.0), 0);
+        assert_eq!(f32_to_ufloat11(-5.0), 0);
+        assert_eq!(f32_to_ufloat11(f32::NAN), 0);
+        assert_eq!(f32_to_ufloat10(0.0), 0);
+        assert_eq!(f32_to_ufloat10(-1.0), 0);
+        assert_eq!(f32_to_ufloat10(f32::NAN), 0);
+        assert_eq!(f32_to_ufloat11(1e9), 0x7bf);
+        assert_eq!(f32_to_ufloat10(1e9), 0x3df);
+
+        for &v in &[0.0005f32, 0.01, 0.18, 0.55, 1.0, 2.5, 16.0, 32.0] {
+            let p = pack_r11g11b10f(v, v * 0.5, v * 1.25);
+            let r = ufloat11_to_f32(p & 0x7ff);
+            let g = ufloat11_to_f32((p >> 11) & 0x7ff);
+            let b = ufloat10_to_f32((p >> 22) & 0x3ff);
+            assert!((r - v).abs() <= v * 0.03 + 1e-4, "r={r} v={v}");
+            assert!((g - v * 0.5).abs() <= v * 0.02 + 1e-4, "g={g} v={v}");
+            assert!((b - v * 1.25).abs() <= v * 0.05 + 1e-4, "b={b} v={v}");
+        }
+    }
 }

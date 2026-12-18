@@ -180,6 +180,20 @@ impl<'a> BitReader<'a> {
         Ok(())
     }
 
+    /// Fast unchecked-addition skip for small bounded bit counts (`n <= 256`).
+    #[inline(always)]
+    pub fn skip_bits_small(&mut self, n: usize) -> Result<(), BitError> {
+        let next = self.bit_pos + n;
+        if next > self.end_bit {
+            return Err(BitError::UnexpectedEof {
+                requested_bits: n,
+                remaining_bits: self.bits_left(),
+            });
+        }
+        self.bit_pos = next;
+        Ok(())
+    }
+
     /// Carve out a zero-copy sub-reader covering the next `n` bits, advancing
     /// `self` past those `n` bits immediately.
     #[inline(always)]
@@ -315,8 +329,45 @@ impl<'a> BitReader<'a> {
     }
 
     /// Source Engine `bf_read::ReadVarInt32` (unsigned LEB128, up to 5 bytes).
-    #[inline]
+    #[inline(always)]
     pub fn read_varint32(&mut self) -> Result<u32, BitError> {
+        if self.bit_pos + 40 <= self.end_bit {
+            let byte_idx = self.bit_pos >> 3;
+            let bit_off = self.bit_pos & 7;
+            // SAFETY: `bit_pos + 40 <= end_bit`, PaddedBuf guarantees 16 trailing zero bytes.
+            let word =
+                unsafe { (self.base.add(byte_idx) as *const u64).read_unaligned().to_le() }
+                    >> bit_off;
+            let b0 = (word & 0xFF) as u32;
+            if b0 < 0x80 {
+                self.bit_pos += 8;
+                return Ok(b0);
+            }
+            let b1 = ((word >> 8) & 0xFF) as u32;
+            let r1 = (b0 & 0x7F) | ((b1 & 0x7F) << 7);
+            if b1 < 0x80 {
+                self.bit_pos += 16;
+                return Ok(r1);
+            }
+            let b2 = ((word >> 16) & 0xFF) as u32;
+            let r2 = r1 | ((b2 & 0x7F) << 14);
+            if b2 < 0x80 {
+                self.bit_pos += 24;
+                return Ok(r2);
+            }
+            let b3 = ((word >> 24) & 0xFF) as u32;
+            let r3 = r2 | ((b3 & 0x7F) << 21);
+            if b3 < 0x80 {
+                self.bit_pos += 32;
+                return Ok(r3);
+            }
+            let b4 = ((word >> 32) & 0xFF) as u32;
+            if b4 < 0x80 {
+                self.bit_pos += 40;
+                return Ok(r3 | ((b4 & 0x7F) << 28));
+            }
+            return Err(BitError::InvalidVarInt);
+        }
         let mut result: u32 = 0;
         for shift in (0..35).step_by(7) {
             let b = self.read_u8()? as u32;
@@ -329,18 +380,52 @@ impl<'a> BitReader<'a> {
     }
 
     /// Source Engine `bf_read::ReadSignedVarInt32` (ZigZag-encoded VarInt32).
-    #[inline]
+    #[inline(always)]
     pub fn read_svarint32(&mut self) -> Result<i32, BitError> {
         let v = self.read_varint32()?;
         Ok(((v >> 1) as i32) ^ (-((v & 1) as i32)))
     }
 
     /// Source Engine `bf_read::ReadBitCoord` (from `src/tier1/bitbuf.cpp`).
-    #[inline]
+    /// Single unaligned `u64` load on the hot path (max 22 bits).
+    #[inline(always)]
     pub fn read_bit_coord(&mut self) -> Result<f32, BitError> {
         const COORD_INTEGER_BITS: usize = 14;
         const COORD_FRACTIONAL_BITS: usize = 5;
         const COORD_RESOLUTION: f32 = 1.0 / (1u32 << COORD_FRACTIONAL_BITS) as f32;
+
+        if self.bit_pos + 22 <= self.end_bit {
+            let byte_idx = self.bit_pos >> 3;
+            let bit_off = self.bit_pos & 7;
+            let word =
+                unsafe { (self.base.add(byte_idx) as *const u64).read_unaligned().to_le() }
+                    >> bit_off;
+            let flags = word & 3;
+            if flags == 0 {
+                self.bit_pos += 2;
+                return Ok(0.0);
+            }
+            let sign = ((word >> 2) & 1) != 0;
+            let mut cur = word >> 3;
+            let mut consumed = 3usize;
+            let int_val = if (flags & 1) != 0 {
+                let v = ((cur & 0x3FFF) as u32) + 1;
+                cur >>= COORD_INTEGER_BITS;
+                consumed += COORD_INTEGER_BITS;
+                v
+            } else {
+                0
+            };
+            let frac_val = if (flags & 2) != 0 {
+                consumed += COORD_FRACTIONAL_BITS;
+                (cur & 0x1F) as u32
+            } else {
+                0
+            };
+            self.bit_pos += consumed;
+            let val = int_val as f32 + frac_val as f32 * COORD_RESOLUTION;
+            return Ok(if sign { -val } else { val });
+        }
 
         let flags = self.read_u32(2)?;
         let has_int = (flags & 1) != 0;
@@ -363,9 +448,18 @@ impl<'a> BitReader<'a> {
         Ok(if sign { -val } else { val })
     }
 
-    /// Fast skip for `ReadBitCoord` with zero float math.
+    /// Fast skip for `ReadBitCoord` with zero float math and zero branches on the hot path.
     #[inline(always)]
     pub fn skip_bit_coord(&mut self) -> Result<(), BitError> {
+        if self.bit_pos + 22 <= self.end_bit {
+            let byte_idx = self.bit_pos >> 3;
+            let bit_off = self.bit_pos & 7;
+            let w = unsafe { (self.base.add(byte_idx) as *const u16).read_unaligned().to_le() };
+            let flags = ((w >> bit_off) & 3) as usize;
+            const SKIP: [usize; 4] = [2, 17, 8, 22];
+            self.bit_pos += SKIP[flags];
+            return Ok(());
+        }
         let flags = self.read_u32(2)?;
         if flags != 0 {
             let skip = 1
@@ -376,9 +470,25 @@ impl<'a> BitReader<'a> {
         Ok(())
     }
 
-    /// Fast skip for `ReadBitCoordMP` with zero float math.
+    /// Fast skip for `ReadBitCoordMP` with zero float math and zero branches on the hot path.
     #[inline(always)]
     pub fn skip_bit_coord_mp(&mut self, integral: bool, low_precision: bool) -> Result<(), BitError> {
+        if self.bit_pos + 22 <= self.end_bit {
+            let byte_idx = self.bit_pos >> 3;
+            let bit_off = self.bit_pos & 7;
+            let w = unsafe { (self.base.add(byte_idx) as *const u16).read_unaligned().to_le() };
+            let flags = ((w >> bit_off) & 3) as usize;
+            // flags bit0 = in_bounds, bit1 = has_int
+            let table: &[usize; 4] = if integral {
+                &[2, 2, 17, 14]
+            } else if low_precision {
+                &[6, 6, 20, 17]
+            } else {
+                &[8, 8, 22, 19]
+            };
+            self.bit_pos += table[flags];
+            return Ok(());
+        }
         let flags = self.read_u32(2)?;
         let in_bounds = (flags & 1) != 0;
         let has_int = (flags & 2) != 0;
@@ -398,12 +508,59 @@ impl<'a> BitReader<'a> {
     }
 
     /// Source Engine `bf_read::ReadBitCoordMP` (from `src/tier1/bitbuf.cpp`).
-    #[inline]
+    /// Single unaligned `u64` load on the hot path (max 22 bits).
+    #[inline(always)]
     pub fn read_bit_coord_mp(&mut self, integral: bool, low_precision: bool) -> Result<f32, BitError> {
         const COORD_INTEGER_BITS: usize = 14;
         const COORD_INTEGER_BITS_MP: usize = 11;
         const COORD_FRACTIONAL_BITS: usize = 5;
         const COORD_FRACTIONAL_BITS_MP_LOW: usize = 3;
+
+        if self.bit_pos + 22 <= self.end_bit {
+            let byte_idx = self.bit_pos >> 3;
+            let bit_off = self.bit_pos & 7;
+            let word =
+                unsafe { (self.base.add(byte_idx) as *const u64).read_unaligned().to_le() }
+                    >> bit_off;
+            let in_bounds = (word & 1) != 0;
+            let has_int = (word & 2) != 0;
+
+            if integral {
+                if !has_int {
+                    self.bit_pos += 2;
+                    return Ok(0.0);
+                }
+                let sign = ((word >> 2) & 1) != 0;
+                let (int_bits, mask) = if in_bounds {
+                    (COORD_INTEGER_BITS_MP, 0x7FFu64)
+                } else {
+                    (COORD_INTEGER_BITS, 0x3FFFu64)
+                };
+                let int_val = (((word >> 3) & mask) as u32 + 1) as f32;
+                self.bit_pos += 3 + int_bits;
+                return Ok(if sign { -int_val } else { int_val });
+            }
+
+            let sign = ((word >> 2) & 1) != 0;
+            let (int_bits, int_val) = if has_int {
+                if in_bounds {
+                    (COORD_INTEGER_BITS_MP, (((word >> 3) & 0x7FF) as u32) + 1)
+                } else {
+                    (COORD_INTEGER_BITS, (((word >> 3) & 0x3FFF) as u32) + 1)
+                }
+            } else {
+                (0, 0)
+            };
+            let (frac_bits, frac_mask, res) = if low_precision {
+                (COORD_FRACTIONAL_BITS_MP_LOW, 0x7u64, 0.125f32)
+            } else {
+                (COORD_FRACTIONAL_BITS, 0x1Fu64, 0.03125f32)
+            };
+            let frac_val = ((word >> (3 + int_bits)) & frac_mask) as u32;
+            self.bit_pos += 3 + int_bits + frac_bits;
+            let val = int_val as f32 + frac_val as f32 * res;
+            return Ok(if sign { -val } else { val });
+        }
 
         let in_bounds = self.read_bit()?;
         let has_int = self.read_bit()?;
@@ -666,5 +823,57 @@ mod tests {
         let mut r = buf.bit_reader();
         assert_eq!(r.read_bit_coord().unwrap(), 0.0);
         assert_eq!(r.read_bit_coord().unwrap(), -10.5);
+
+        let mut r2 = buf.bit_reader();
+        r2.skip_bit_coord().unwrap();
+        r2.skip_bit_coord().unwrap();
+        assert_eq!(r2.bit_pos(), r.bit_pos());
+    }
+
+    #[test]
+    fn bit_coord_mp_fast_and_skip_parity() {
+        let mut bits: u128 = 0;
+        let mut shift = 0u32;
+        let mut push = |val: u64, n: u32| {
+            bits |= (val as u128) << shift;
+            shift += n;
+        };
+        // 1) CoordMP normal: in_bounds=1, has_int=1, sign=1, int=41 (11b -> 42), frac=8 (5b -> 0.25) => -42.25
+        push(0b11, 2);
+        push(1, 1);
+        push(41, 11);
+        push(8, 5);
+        // 2) CoordMP low_precision: in_bounds=0, has_int=1, sign=0, int=99 (14b -> 100), frac=5 (3b -> 0.625) => +100.625
+        push(0b10, 2);
+        push(0, 1);
+        push(99, 14);
+        push(5, 3);
+        // 3) CoordMP frac-only: in_bounds=0, has_int=0, sign=1, frac=16 (5b -> 0.5) => -0.5
+        push(0b00, 2);
+        push(1, 1);
+        push(16, 5);
+        // 4) CoordMP integral zero: in_bounds=1, has_int=0 => 0.0
+        push(0b01, 2);
+        // 5) CoordMP integral non-zero: in_bounds=1, has_int=1, sign=1, int=5 (11b -> 6) => -6.0
+        push(0b11, 2);
+        push(1, 1);
+        push(5, 11);
+
+        let bytes = bits.to_le_bytes();
+        let buf = PaddedBuf::from_slice(&bytes);
+        let mut r = buf.bit_reader();
+        assert_eq!(r.read_bit_coord_mp(false, false).unwrap(), -42.25);
+        assert_eq!(r.read_bit_coord_mp(false, true).unwrap(), 100.625);
+        assert_eq!(r.read_bit_coord_mp(false, false).unwrap(), -0.5);
+        assert_eq!(r.read_bit_coord_mp(true, false).unwrap(), 0.0);
+        assert_eq!(r.read_bit_coord_mp(true, false).unwrap(), -6.0);
+
+        let mut rs = buf.bit_reader();
+        rs.skip_bit_coord_mp(false, false).unwrap();
+        rs.skip_bit_coord_mp(false, true).unwrap();
+        rs.skip_bit_coord_mp(false, false).unwrap();
+        rs.skip_bit_coord_mp(true, false).unwrap();
+        rs.skip_bit_coord_mp(true, false).unwrap();
+        assert_eq!(rs.bit_pos(), r.bit_pos());
     }
 }

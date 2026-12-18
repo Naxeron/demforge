@@ -4,14 +4,16 @@
 //! loaded directly from TF2's VPKs & BSP pakfiles via `src/mdl.rs` + `src/anim.rs`.
 
 use crate::anim::{ClassAnimSet, ViewModelAnimSet, IDENTITY_3X4};
+use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::mdl::{load_mdl, MdlBone, MdlSubmesh, ParsedMdl};
-use crate::timeline::{DemoTimeline, UsedDemoModels};
+use crate::timeline::{DemoTimeline, ModelStreamBatch, UsedDemoModels};
 use crate::vpk::{AssetStore, VmtInfo, ZipPak};
 use crate::vtf::{decode_vtf, decode_vtf_linear, DecodedVtf};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 pub const MAX_CHAR_TEXTURES: usize = 2048;
 
@@ -167,10 +169,7 @@ pub struct ClassModelPack {
 
 #[inline]
 fn model_worker_threads() -> usize {
-    std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .clamp(1, 16)
+    crate::sched::worker_threads_live().clamp(1, 8)
 }
 
 /// Reusable O(1) vertex deduplication table (replaces per-submesh `HashMap<u32, u32>`).
@@ -203,6 +202,119 @@ impl ModelRemapScratch {
     }
 }
 
+/// Process-wide session cache for stock TF2 VPK model assets (`ParsedMdl`, `VmtInfo`, `DecodedVtf`).
+/// Only caches assets NOT overridden by a map's embedded `pak` so custom map assets stay 100% exact,
+/// while making demo-to-demo switching in DemForge Studio skip ~95% of VPK I/O & VTF decoding!
+struct StockAssetCache {
+    mdls: RwLock<FxHashMap<String, Option<Arc<ParsedMdl>>>>,
+    vmts: RwLock<FxHashMap<String, VmtInfo>>,
+    vtfs: RwLock<FxHashMap<String, Option<Arc<DecodedVtf>>>>,
+}
+
+impl StockAssetCache {
+    fn for_tf_dir(tf_dir: &Path) -> Arc<Self> {
+        static CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<StockAssetCache>>>> = OnceLock::new();
+        let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut guard = map.lock().unwrap();
+        Arc::clone(guard.entry(tf_dir.to_path_buf()).or_insert_with(|| {
+            Arc::new(Self {
+                mdls: RwLock::new(FxHashMap::default()),
+                vmts: RwLock::new(FxHashMap::default()),
+                vtfs: RwLock::new(FxHashMap::default()),
+            })
+        }))
+    }
+
+    #[inline]
+    fn is_stock_path(assets: &AssetStore, path: &str) -> bool {
+        match assets.pak.as_deref() {
+            None => true,
+            Some(pak) => {
+                let norm = path.replace('\\', "/").to_ascii_lowercase();
+                !pak.contains_key(&norm)
+            }
+        }
+    }
+
+    fn load_mdl_cached(&self, assets: &AssetStore, path: &str) -> Option<Arc<ParsedMdl>> {
+        let norm = path.replace('\\', "/").to_ascii_lowercase();
+        let stock = assets
+            .pak
+            .as_deref()
+            .map_or(true, |pak| !pak.contains_key(&norm));
+        if stock {
+            if let Some(hit) = self.mdls.read().unwrap().get(&norm) {
+                return hit.clone();
+            }
+        }
+        let parsed = load_mdl(assets, path).map(Arc::new);
+        if stock {
+            self.mdls.write().unwrap().insert(norm, parsed.clone());
+        }
+        parsed
+    }
+
+    fn resolve_vmt_cached(&self, assets: &AssetStore, mat_path: &str) -> VmtInfo {
+        let mut norm = mat_path.replace('\\', "/").to_ascii_lowercase();
+        let vmt_file = if norm.starts_with("materials/") {
+            if norm.ends_with(".vmt") {
+                norm.clone()
+            } else {
+                format!("{norm}.vmt")
+            }
+        } else if norm.ends_with(".vmt") {
+            format!("materials/{norm}")
+        } else {
+            format!("materials/{norm}.vmt")
+        };
+        let stock = assets
+            .pak
+            .as_deref()
+            .map_or(true, |pak| !pak.contains_key(&vmt_file));
+        if stock {
+            if let Some(hit) = self.vmts.read().unwrap().get(&vmt_file) {
+                return hit.clone();
+            }
+        }
+        let info = assets.resolve_vmt(mat_path);
+        if stock {
+            let _ = &mut norm;
+            self.vmts.write().unwrap().insert(vmt_file, info.clone());
+        }
+        info
+    }
+
+    fn decode_vtf_cached(
+        &self,
+        assets: &AssetStore,
+        cache_key: &str,
+        vtf_path: &str,
+        linear: bool,
+    ) -> Option<Arc<DecodedVtf>> {
+        let stock = Self::is_stock_path(assets, vtf_path);
+        if stock {
+            if let Some(hit) = self.vtfs.read().unwrap().get(cache_key) {
+                return hit.clone();
+            }
+        }
+        let dec = assets.read_file(vtf_path).and_then(|bytes| {
+            let d = if linear {
+                decode_vtf_linear(&bytes)
+            } else {
+                decode_vtf(&bytes)
+            };
+            d.map(Arc::new)
+        });
+        if stock {
+            self.vtfs
+                .write()
+                .unwrap()
+                .insert(cache_key.to_string(), dec.clone());
+        }
+        dec
+    }
+}
+
 /// Session-cached base pack of all 9 animated TF2 classes + bodyparts + stock primary weapons + fallback rocket.
 /// Built ONCE per `tf_dir` across all CPU cores, then cloned in ~1.5 ms on every subsequent demo load!
 struct BaseModelCache {
@@ -210,9 +322,9 @@ struct BaseModelCache {
     indices: Vec<u32>,
     textures: Vec<Arc<DecodedVtf>>,
     materials: Vec<GpuModelMaterial>,
-    vtf_cache: HashMap<String, u32>,
-    mat_cache: HashMap<String, (u32, u32)>,
-    colortint_cache: HashMap<String, [f32; 3]>,
+    vtf_cache: FxHashMap<String, u32>,
+    mat_cache: FxHashMap<String, (u32, u32)>,
+    colortint_cache: FxHashMap<String, [f32; 3]>,
     class_meshes: [[MeshSlice; 2]; 10],
     class_bodyparts: [Vec<BodyPartSlices>; 10],
     class_anims: [Option<Arc<ClassAnimSet>>; 10],
@@ -237,6 +349,8 @@ impl BaseModelCache {
     }
 
     fn build(tf_dir: &Path) -> Self {
+        let _mod_worker_guard = crate::sched::restrict_worker_off_critical(2);
+        let t_base = std::time::Instant::now();
         let assets = AssetStore::open_tf2(tf_dir, None);
         if assets.is_empty() {
             return Self::empty();
@@ -382,9 +496,13 @@ impl BaseModelCache {
             std::array::from_fn(|i| weap_out[i].lock().unwrap().take());
         let rocket_loaded = rocket_out.into_inner().unwrap();
 
+        crate::prof::mark("models.base_stageA_mdls_anims", t_base);
+        let t_base_b = std::time::Instant::now();
         // Stage B: Collect all unique material paths in deterministic order & resolve VMTs + VTFs IN PARALLEL!
+        let stock_cache = StockAssetCache::for_tf_dir(tf_dir);
         let mut unique_mats: Vec<String> = Vec::with_capacity(128);
-        let mut seen_mats: HashSet<String> = HashSet::with_capacity(128);
+        let mut seen_mats: FxHashSet<String> = FxHashSet::default();
+        seen_mats.reserve(128);
         let mut add_mats = |list: &[Option<String>]| {
             for mp in list.iter().flatten() {
                 if seen_mats.insert(mp.clone()) {
@@ -414,12 +532,15 @@ impl BaseModelCache {
 
         let mut textures = vec![Arc::new(DecodedVtf::solid_rgba8(4, 4, vec![255u8; 4 * 4 * 4], true))];
         let mut materials = vec![GpuModelMaterial::default()];
-        let mut vtf_cache: HashMap<String, u32> = HashMap::with_capacity(128);
-        let mut mat_cache: HashMap<String, (u32, u32)> = HashMap::with_capacity(128);
-        let mut colortint_cache: HashMap<String, [f32; 3]> = HashMap::new();
+        let mut vtf_cache: FxHashMap<String, u32> = FxHashMap::default();
+        vtf_cache.reserve(128);
+        let mut mat_cache: FxHashMap<String, (u32, u32)> = FxHashMap::default();
+        mat_cache.reserve(128);
+        let mut colortint_cache: FxHashMap<String, [f32; 3]> = FxHashMap::default();
 
         resolve_and_load_materials_parallel(
             &assets,
+            &stock_cache,
             &unique_mats,
             &mut textures,
             &mut materials,
@@ -429,6 +550,8 @@ impl BaseModelCache {
             n_threads,
         );
 
+        crate::prof::mark("models.base_stageB_mats_vtfs", t_base_b);
+        let t_base_c = std::time::Instant::now();
         // Stage C: Pack vertices/indices cleanly using reusable O(1) remap scratch!
         let mut vertices: Vec<ModelVertex> = Vec::with_capacity(80_000);
         let mut indices: Vec<u32> = Vec::with_capacity(240_000);
@@ -515,6 +638,7 @@ impl BaseModelCache {
             );
         }
 
+        crate::prof::mark("models.base_stageC_pack", t_base_c);
         Self {
             vertices,
             indices,
@@ -537,9 +661,9 @@ impl BaseModelCache {
             indices: Vec::new(),
             textures: vec![Arc::new(DecodedVtf::solid_rgba8(4, 4, vec![255u8; 4 * 4 * 4], true))],
             materials: vec![GpuModelMaterial::default()],
-            vtf_cache: HashMap::new(),
-            mat_cache: HashMap::new(),
-            colortint_cache: HashMap::new(),
+            vtf_cache: FxHashMap::default(),
+            mat_cache: FxHashMap::default(),
+            colortint_cache: FxHashMap::default(),
             class_meshes: [[MeshSlice::default(); 2]; 10],
             class_bodyparts: std::array::from_fn(|_| Vec::new()),
             class_anims: std::array::from_fn(|_| None),
@@ -552,9 +676,9 @@ impl BaseModelCache {
         &self,
     ) -> (
         ClassModelPack,
-        HashMap<String, u32>,
-        HashMap<String, (u32, u32)>,
-        HashMap<String, [f32; 3]>,
+        FxHashMap<String, u32>,
+        FxHashMap<String, (u32, u32)>,
+        FxHashMap<String, [f32; 3]>,
     ) {
         let pack = ClassModelPack {
             vertices: self.vertices.clone(),
@@ -656,42 +780,18 @@ impl ClassModelPack {
         model_precache: &[String],
         used_models: &UsedDemoModels,
     ) -> Self {
+        let _mod_worker_guard = crate::sched::restrict_worker_off_critical(2);
+        let t_dm = std::time::Instant::now();
         let base = BaseModelCache::get_or_build(tf_dir);
         let (mut pack, mut vtf_cache, mut mat_cache, mut colortint_cache) = base.clone_into_pack();
+        crate::prof::mark("models.demo_wait_base", t_dm);
 
         let assets = AssetStore::with_shared_pak(tf_dir, pak);
         if assets.is_empty() {
             return pack;
         }
+        let stock_cache = StockAssetCache::for_tf_dir(tf_dir);
         let n_threads = model_worker_threads();
-
-        // =====================================================================
-        // Build deduplicated worklist directly from `used_models` (O(1) vs 10M-row scan!)
-        // =====================================================================
-        enum DemoModelJob {
-            VmArm {
-                arm_mi: Option<u16>,
-                fallback_cls: Option<usize>,
-                path: String,
-                seqs: Vec<u16>,
-            },
-            Weapon {
-                mi: u16,
-                path: String,
-            },
-            Wearable {
-                mi: u16,
-                path: String,
-            },
-            ProjOrProp {
-                mi: u16,
-                path: String,
-                is_proj: bool,
-                is_buildable: bool,
-                proj_skins: Vec<i32>,
-                prop_skins: Vec<i32>,
-            },
-        }
 
         let mut jobs: Vec<DemoModelJob> = Vec::with_capacity(
             used_models.vm_seqs_by_arm_mi.len()
@@ -769,7 +869,7 @@ impl ClassModelPack {
             });
         }
 
-        // 2 & 3. Projectiles + Dynamic Props deduplicated by `model_index` (matching original `parsed_cache` semantics!)
+        // 2 & 3. Projectiles + Dynamic Props deduplicated by `model_index`
         struct ProjPropSpec {
             mi: u16,
             path: String,
@@ -779,7 +879,7 @@ impl ClassModelPack {
             prop_skins: Vec<i32>,
         }
         let mut pp_specs: Vec<ProjPropSpec> = Vec::new();
-        let mut pp_by_mi: HashMap<u16, usize> = HashMap::new();
+        let mut pp_by_mi: FxHashMap<u16, usize> = FxHashMap::default();
 
         for &(mi, skin) in &used_models.projs {
             let Some(path) = model_precache.get(mi as usize) else {
@@ -845,401 +945,753 @@ impl ClassModelPack {
             });
         }
 
-        // =====================================================================
-        // STAGE A: Parse ALL demo MDLs, viewmodel animations, & resolve material paths IN PARALLEL!
-        // =====================================================================
-        enum LoadedDemoModel {
-            VmArm {
-                arm_mi: Option<u16>,
-                fallback_cls: Option<usize>,
-                path: String,
-                parsed: ParsedMdl,
-                anim: ViewModelAnimSet,
-                skin_mats: [Vec<Option<String>>; 2],
-                has_skin1: bool,
-            },
-            Weapon {
-                mi: u16,
-                path: String,
-                parsed: ParsedMdl,
-                skin_mats: [Vec<Option<String>>; 2],
-                has_skin1: bool,
-            },
-            Wearable {
-                mi: u16,
-                parsed: ParsedMdl,
-                skin_mats: [Vec<Option<String>>; 2],
-                has_skin1: bool,
-            },
-            ProjOrProp {
-                mi: u16,
-                parsed: ParsedMdl,
-                y_aligned: bool,
-                /// `(skin, is_proj_entry, resolved_submesh_mats)`
-                skin_entries: Vec<(i32, bool, Vec<Option<String>>)>,
-            },
-        }
-
-        let results: Vec<Mutex<Option<LoadedDemoModel>>> =
-            (0..jobs.len()).map(|_| Mutex::new(None)).collect();
-        let next_job = AtomicUsize::new(0);
-
-        std::thread::scope(|s| {
-            let assets_ref = &assets;
-            let jobs_ref = &jobs;
-            let results_ref = &results;
-            let next_ref = &next_job;
-            let workers = n_threads.min(jobs_ref.len()).max(1);
-            for _ in 0..workers {
-                s.spawn(move || loop {
-                    let ji = next_ref.fetch_add(1, Ordering::Relaxed);
-                    if ji >= jobs_ref.len() {
-                        break;
-                    }
-                    let loaded = match &jobs_ref[ji] {
-                        DemoModelJob::VmArm {
-                            arm_mi,
-                            fallback_cls,
-                            path,
-                            seqs,
-                        } => load_mdl(assets_ref, path).and_then(|parsed| {
-                            let anim = ViewModelAnimSet::load(
-                                assets_ref,
-                                path,
-                                parsed.bones.clone(),
-                                seqs,
-                            )?;
-                            let has_skin1 = parsed.num_skinfamilies > 1;
-                            let s0 = resolve_submesh_mats(assets_ref, &parsed, &parsed.submeshes, 0);
-                            let s1 = if has_skin1 {
-                                resolve_submesh_mats(assets_ref, &parsed, &parsed.submeshes, 1)
-                            } else {
-                                Vec::new()
-                            };
-                            Some(LoadedDemoModel::VmArm {
-                                arm_mi: *arm_mi,
-                                fallback_cls: *fallback_cls,
-                                path: path.clone(),
-                                parsed,
-                                anim,
-                                skin_mats: [s0, s1],
-                                has_skin1,
-                            })
-                        }),
-                        DemoModelJob::Weapon { mi, path } => {
-                            load_mdl(assets_ref, path).map(|parsed| {
-                                let has_skin1 = parsed.num_skinfamilies > 1;
-                                let s0 =
-                                    resolve_submesh_mats(assets_ref, &parsed, &parsed.submeshes, 0);
-                                let s1 = if has_skin1 {
-                                    resolve_submesh_mats(assets_ref, &parsed, &parsed.submeshes, 1)
-                                } else {
-                                    Vec::new()
-                                };
-                                LoadedDemoModel::Weapon {
-                                    mi: *mi,
-                                    path: path.clone(),
-                                    parsed,
-                                    skin_mats: [s0, s1],
-                                    has_skin1,
-                                }
-                            })
-                        }
-                        DemoModelJob::Wearable { mi, path } => {
-                            load_mdl(assets_ref, path).and_then(|parsed| {
-                                if parsed.bones.is_empty() {
-                                    return None;
-                                }
-                                let has_skin1 = parsed.num_skinfamilies > 1;
-                                let s0 =
-                                    resolve_submesh_mats(assets_ref, &parsed, &parsed.submeshes, 0);
-                                let s1 = if has_skin1 {
-                                    resolve_submesh_mats(assets_ref, &parsed, &parsed.submeshes, 1)
-                                } else {
-                                    Vec::new()
-                                };
-                                Some(LoadedDemoModel::Wearable {
-                                    mi: *mi,
-                                    parsed,
-                                    skin_mats: [s0, s1],
-                                    has_skin1,
-                                })
-                            })
-                        }
-                        DemoModelJob::ProjOrProp {
-                            mi,
-                            path,
-                            is_proj,
-                            is_buildable,
-                            proj_skins,
-                            prop_skins,
-                        } => load_mdl(assets_ref, path).map(|mut parsed| {
-                            let y_aligned = if *is_proj {
-                                let ya = is_longer_along_y(&parsed);
-                                if ya {
-                                    rotate_y_forward_to_x(&mut parsed);
-                                }
-                                ya
-                            } else {
-                                if *is_buildable {
-                                    parsed.convert_maya_yup_to_source_zup();
-                                }
-                                false
-                            };
-                            let mut skin_entries =
-                                Vec::with_capacity(proj_skins.len() + prop_skins.len());
-                            for &sk in proj_skins {
-                                let mats = resolve_submesh_mats(
-                                    assets_ref,
-                                    &parsed,
-                                    &parsed.submeshes,
-                                    sk,
-                                );
-                                skin_entries.push((sk, true, mats));
-                            }
-                            for &sk in prop_skins {
-                                let mats = resolve_submesh_mats(
-                                    assets_ref,
-                                    &parsed,
-                                    &parsed.submeshes,
-                                    sk,
-                                );
-                                skin_entries.push((sk, false, mats));
-                            }
-                            LoadedDemoModel::ProjOrProp {
-                                mi: *mi,
-                                parsed,
-                                y_aligned,
-                                skin_entries,
-                            }
-                        }),
-                    };
-                    if let Some(m) = loaded {
-                        *results_ref[ji].lock().unwrap() = Some(m);
-                    }
-                });
-            }
-        });
-        let loaded_models: Vec<LoadedDemoModel> = results
-            .into_iter()
-            .filter_map(|m| m.into_inner().unwrap())
-            .collect();
-
-        // =====================================================================
-        // STAGE B: Resolve ALL new VMTs and decode ALL new VTFs IN PARALLEL!
-        // =====================================================================
-        let mut new_mats: Vec<String> = Vec::with_capacity(256);
-        let mut seen_new_mats: HashSet<String> = HashSet::with_capacity(256);
-        let mut collect_mats = |list: &[Option<String>]| {
-            for mp in list.iter().flatten() {
-                if !mat_cache.contains_key(mp) && seen_new_mats.insert(mp.clone()) {
-                    new_mats.push(mp.clone());
-                }
-            }
-        };
-        for m in &loaded_models {
-            match m {
-                LoadedDemoModel::VmArm { skin_mats, .. }
-                | LoadedDemoModel::Weapon { skin_mats, .. }
-                | LoadedDemoModel::Wearable { skin_mats, .. } => {
-                    collect_mats(&skin_mats[0]);
-                    collect_mats(&skin_mats[1]);
-                }
-                LoadedDemoModel::ProjOrProp { skin_entries, .. } => {
-                    for (_, _, mats) in skin_entries {
-                        collect_mats(mats);
-                    }
-                }
-            }
-        }
-
-        resolve_and_load_materials_parallel(
+        process_demo_model_jobs(
             &assets,
-            &new_mats,
-            &mut pack.textures,
-            &mut pack.materials,
+            &stock_cache,
+            &jobs,
+            &mut pack,
             &mut vtf_cache,
             &mut mat_cache,
             &mut colortint_cache,
             n_threads,
+            true,
         );
+        pack
+    }
 
-        // =====================================================================
-        // STAGE C: Pack each model's vertices/indices IN PARALLEL, then merge in one pre-reserved pass!
-        // =====================================================================
-        enum PackedModelMeta {
-            VmArm {
-                arm_mi: Option<u16>,
-                fallback_cls: Option<usize>,
-                path: String,
-                vp: ViewModelArmPack,
-            },
-            Weapon {
-                mi: u16,
-                wm: WeaponMesh,
-            },
-            Wearable {
-                mi: u16,
-                wm: WearableMesh,
-            },
-            ProjOrProp {
-                mi: u16,
-                entries: Vec<(i32, DynamicModelEntry)>,
-            },
+    /// Incrementally decode, texture, and pack live demo models as `ModelStreamBatch`es arrive
+    /// DURING `DemoTimeline`'s frame loop — overlapping ~95% of demo model loading with parsing!
+    pub fn load_streaming(
+        tf_dir: &Path,
+        pak_rx: Receiver<Option<Arc<ZipPak>>>,
+        batch_rx: Receiver<ModelStreamBatch>,
+    ) -> Self {
+        Self::load_streaming_inner(tf_dir, pak_rx, batch_rx, None::<fn(Vec<Arc<DecodedVtf>>)>).0
+    }
+
+    /// Same as `load_streaming`, but also invokes `on_tex_chunk` with newly appended
+    /// `Vec<Arc<DecodedVtf>>` batches (starting with the base 9 class textures at ~58 ms, then
+    /// every >=16 MiB / >=20-texture batch during `tl.frame_loop`) so Vulkan uploads model textures
+    /// incrementally while the GPU would otherwise sit idle! Returns `(pack, streamed_tex_count)`.
+    pub fn load_streaming_with_tex_hook<F>(
+        tf_dir: &Path,
+        pak_rx: Receiver<Option<Arc<ZipPak>>>,
+        batch_rx: Receiver<ModelStreamBatch>,
+        on_tex_chunk: F,
+    ) -> (Self, usize)
+    where
+        F: FnMut(Vec<Arc<DecodedVtf>>),
+    {
+        Self::load_streaming_inner(tf_dir, pak_rx, batch_rx, Some(on_tex_chunk))
+    }
+
+    fn load_streaming_inner<F>(
+        tf_dir: &Path,
+        pak_rx: Receiver<Option<Arc<ZipPak>>>,
+        batch_rx: Receiver<ModelStreamBatch>,
+        mut on_tex_chunk: Option<F>,
+    ) -> (Self, usize)
+    where
+        F: FnMut(Vec<Arc<DecodedVtf>>),
+    {
+        let _mod_worker_guard = crate::sched::restrict_worker_live();
+        let t_stream = std::time::Instant::now();
+        let base = BaseModelCache::get_or_build(tf_dir);
+        let (mut pack, mut vtf_cache, mut mat_cache, mut colortint_cache) = base.clone_into_pack();
+        crate::prof::mark("models.stream_base_ready", t_stream);
+
+        let mut sent_tex = 0usize;
+        if let Some(ref mut cb) = on_tex_chunk {
+            if !pack.textures.is_empty() {
+                cb(pack.textures.clone());
+                sent_tex = pack.textures.len();
+            }
         }
-        struct PackedModelChunk {
-            vertices: Vec<ModelVertex>,
-            indices: Vec<u32>,
-            meta: PackedModelMeta,
+
+        let pak = pak_rx.recv().ok().flatten();
+        let assets = AssetStore::with_shared_pak(tf_dir, pak);
+        if assets.is_empty() {
+            return (pack, sent_tex);
         }
+        let stock_cache = StockAssetCache::for_tf_dir(tf_dir);
 
-        let packed_slots: Vec<Mutex<Option<PackedModelChunk>>> =
-            (0..loaded_models.len()).map(|_| Mutex::new(None)).collect();
-        let next_pack = AtomicUsize::new(0);
-        // Move `loaded_models` into per-index Mutexes so workers take ownership with zero clones
-        let loaded_slots: Vec<Mutex<Option<LoadedDemoModel>>> =
-            loaded_models.into_iter().map(|m| Mutex::new(Some(m))).collect();
+        let mut model_precache: Vec<String> = Vec::new();
+        let mut seen_weapons: FxHashSet<u16> = FxHashSet::default();
+        let mut seen_wearables: FxHashSet<u16> = FxHashSet::default();
+        let mut seen_proj_skins: FxHashSet<(u16, i32)> = FxHashSet::default();
+        let mut seen_prop_skins: FxHashSet<(u16, i32)> = FxHashSet::default();
+        let mut pp_is_proj: FxHashMap<u16, bool> = FxHashMap::default();
+        let mut vm_seqs_by_arm_mi: FxHashMap<u16, Vec<u16>> = FxHashMap::default();
+        let mut vm_arm_order: Vec<u16> = Vec::new();
+        let mut pov_classes = [false; 10];
+        let mut batch_jobs: Vec<DemoModelJob> = Vec::with_capacity(128);
 
-        std::thread::scope(|s| {
-            let loaded_ref = &loaded_slots;
-            let packed_ref = &packed_slots;
-            let mat_cache_ref = &mat_cache;
-            let ct_ref = &colortint_cache;
-            let next_ref = &next_pack;
-            let workers = n_threads.min(loaded_ref.len()).max(1);
-            for _ in 0..workers {
-                s.spawn(move || {
-                    let mut remap = ModelRemapScratch::new();
-                    loop {
-                        let i = next_ref.fetch_add(1, Ordering::Relaxed);
-                        if i >= loaded_ref.len() {
-                            break;
+        let mut ingest_batch = |b: ModelStreamBatch,
+                                model_precache: &mut Vec<String>,
+                                batch_jobs: &mut Vec<DemoModelJob>,
+                                pp_batch_idx: &mut FxHashMap<u16, usize>| {
+            if let Some(mp) = b.model_precache {
+                *model_precache = mp;
+            }
+            for cls in 1..=9 {
+                if b.pov_classes[cls] {
+                    pov_classes[cls] = true;
+                }
+            }
+            for (arm_mi, seq) in b.vm_seqs {
+                let entry = vm_seqs_by_arm_mi.entry(arm_mi).or_insert_with(|| {
+                    vm_arm_order.push(arm_mi);
+                    Vec::new()
+                });
+                if !entry.contains(&seq) {
+                    entry.push(seq);
+                }
+            }
+            for weap_mi in b.weapons {
+                if !seen_weapons.insert(weap_mi) {
+                    continue;
+                }
+                if let Some(path) = model_precache.get(weap_mi as usize) {
+                    if path.ends_with(".mdl") && !path.starts_with('*') {
+                        batch_jobs.push(DemoModelJob::Weapon {
+                            mi: weap_mi,
+                            path: path.clone(),
+                        });
+                    }
+                }
+            }
+            for wr_mi in b.wearables {
+                if !seen_wearables.insert(wr_mi) {
+                    continue;
+                }
+                if let Some(path) = model_precache.get(wr_mi as usize) {
+                    let lower = path.to_ascii_lowercase();
+                    if lower.ends_with(".mdl")
+                        && !lower.starts_with('*')
+                        && !lower.contains("v_models/")
+                        && !lower.contains("/gibs/")
+                    {
+                        batch_jobs.push(DemoModelJob::Wearable {
+                            mi: wr_mi,
+                            path: path.clone(),
+                        });
+                    }
+                }
+            }
+            for (mi, skin) in b.projs {
+                if !seen_proj_skins.insert((mi, skin)) {
+                    continue;
+                }
+                let Some(path) = model_precache.get(mi as usize) else {
+                    continue;
+                };
+                if !path.ends_with(".mdl") || path.starts_with('*') {
+                    continue;
+                }
+                pp_is_proj.insert(mi, true);
+                if let Some(&ji) = pp_batch_idx.get(&mi) {
+                    if let DemoModelJob::ProjOrProp {
+                        is_proj,
+                        proj_skins,
+                        ..
+                    } = &mut batch_jobs[ji]
+                    {
+                        *is_proj = true;
+                        if !proj_skins.contains(&skin) {
+                            proj_skins.push(skin);
                         }
-                        let Some(m) = loaded_ref[i].lock().unwrap().take() else {
-                            continue;
+                    }
+                } else {
+                    let ji = batch_jobs.len();
+                    pp_batch_idx.insert(mi, ji);
+                    batch_jobs.push(DemoModelJob::ProjOrProp {
+                        mi,
+                        path: path.clone(),
+                        is_proj: true,
+                        is_buildable: false,
+                        proj_skins: vec![skin],
+                        prop_skins: Vec::new(),
+                    });
+                }
+            }
+            for (mi, skin) in b.props {
+                if seen_proj_skins.contains(&(mi, skin)) || !seen_prop_skins.insert((mi, skin)) {
+                    continue;
+                }
+                let Some(path) = model_precache.get(mi as usize) else {
+                    continue;
+                };
+                if !path.ends_with(".mdl") || path.starts_with('*') {
+                    continue;
+                }
+                let lower = path.to_ascii_lowercase();
+                if lower.contains("models/player/") || lower.contains("v_models/") {
+                    continue;
+                }
+                let already_proj = pp_is_proj.get(&mi).copied().unwrap_or(false);
+                if let Some(&ji) = pp_batch_idx.get(&mi) {
+                    if let DemoModelJob::ProjOrProp {
+                        proj_skins,
+                        prop_skins,
+                        ..
+                    } = &mut batch_jobs[ji]
+                    {
+                        if !proj_skins.contains(&skin) && !prop_skins.contains(&skin) {
+                            prop_skins.push(skin);
+                        }
+                    }
+                } else {
+                    let ji = batch_jobs.len();
+                    pp_batch_idx.insert(mi, ji);
+                    batch_jobs.push(DemoModelJob::ProjOrProp {
+                        mi,
+                        path: path.clone(),
+                        is_proj: already_proj,
+                        is_buildable: !already_proj && lower.contains("/buildables/"),
+                        proj_skins: Vec::new(),
+                        prop_skins: vec![skin],
+                    });
+                }
+            }
+        };
+
+        let mut pp_batch_idx: FxHashMap<u16, usize> = FxHashMap::default();
+        while let Ok(first) = batch_rx.recv() {
+            batch_jobs.clear();
+            pp_batch_idx.clear();
+            ingest_batch(first, &mut model_precache, &mut batch_jobs, &mut pp_batch_idx);
+            while let Ok(more) = batch_rx.try_recv() {
+                ingest_batch(more, &mut model_precache, &mut batch_jobs, &mut pp_batch_idx);
+            }
+            if !batch_jobs.is_empty() {
+                crate::sched::refresh_worker_live();
+                let n_threads = model_worker_threads();
+                process_demo_model_jobs(
+                    &assets,
+                    &stock_cache,
+                    &batch_jobs,
+                    &mut pack,
+                    &mut vtf_cache,
+                    &mut mat_cache,
+                    &mut colortint_cache,
+                    n_threads,
+                    false,
+                );
+                if let Some(ref mut cb) = on_tex_chunk {
+                    let new_cnt = pack.textures.len() - sent_tex;
+                    if new_cnt > 0 {
+                        let new_bytes: usize = pack.textures[sent_tex..]
+                            .iter()
+                            .map(|t| t.data.len())
+                            .sum();
+                        if new_cnt >= 20 || new_bytes >= 16 * 1024 * 1024 {
+                            cb(pack.textures[sent_tex..].to_vec());
+                            sent_tex = pack.textures.len();
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(ref mut cb) = on_tex_chunk {
+            if pack.textures.len() > sent_tex {
+                cb(pack.textures[sent_tex..].to_vec());
+                sent_tex = pack.textures.len();
+            }
+        }
+
+        // Load POV viewmodel arms once all observed sequences have been collected (~3-6 ms,
+        // overlapping completely with `tl.smooth_and_jumps`!)
+        let t_vm = std::time::Instant::now();
+        let mut vm_jobs: Vec<DemoModelJob> = Vec::with_capacity(vm_arm_order.len() + 2);
+        let mut covered_vm_classes = [false; 10];
+        for arm_mi in vm_arm_order {
+            let Some(path) = model_precache.get(arm_mi as usize) else {
+                continue;
+            };
+            let lower = path.to_ascii_lowercase();
+            if !lower.ends_with(".mdl") || lower.starts_with('*') {
+                continue;
+            }
+            for &(cls_id, slug, _) in &CLASS_INFO {
+                if lower.contains(&format!("c_{slug}_arms")) {
+                    covered_vm_classes[cls_id] = true;
+                }
+            }
+            let seqs = vm_seqs_by_arm_mi.remove(&arm_mi).unwrap_or_default();
+            vm_jobs.push(DemoModelJob::VmArm {
+                arm_mi: Some(arm_mi),
+                fallback_cls: None,
+                path: lower,
+                seqs,
+            });
+        }
+        for cls_id in 1..=9 {
+            if pov_classes[cls_id] && !covered_vm_classes[cls_id] {
+                if let Some(&(_, slug, _)) = CLASS_INFO.iter().find(|c| c.0 == cls_id) {
+                    vm_jobs.push(DemoModelJob::VmArm {
+                        arm_mi: None,
+                        fallback_cls: Some(cls_id),
+                        path: format!("models/weapons/c_models/c_{slug}_arms.mdl"),
+                        seqs: Vec::new(),
+                    });
+                }
+            }
+        }
+        if !vm_jobs.is_empty() {
+            crate::sched::refresh_worker_live();
+            let n_threads = model_worker_threads();
+            process_demo_model_jobs(
+                &assets,
+                &stock_cache,
+                &vm_jobs,
+                &mut pack,
+                &mut vtf_cache,
+                &mut mat_cache,
+                &mut colortint_cache,
+                n_threads,
+                false,
+            );
+        }
+        crate::prof::mark("models.stream_final_vm_arms", t_vm);
+        (pack, sent_tex)
+    }
+}
+
+enum DemoModelJob {
+    VmArm {
+        arm_mi: Option<u16>,
+        fallback_cls: Option<usize>,
+        path: String,
+        seqs: Vec<u16>,
+    },
+    Weapon {
+        mi: u16,
+        path: String,
+    },
+    Wearable {
+        mi: u16,
+        path: String,
+    },
+    ProjOrProp {
+        mi: u16,
+        path: String,
+        is_proj: bool,
+        is_buildable: bool,
+        proj_skins: Vec<i32>,
+        prop_skins: Vec<i32>,
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_demo_model_jobs(
+    assets: &AssetStore,
+    stock_cache: &StockAssetCache,
+    jobs: &[DemoModelJob],
+    pack: &mut ClassModelPack,
+    vtf_cache: &mut FxHashMap<String, u32>,
+    mat_cache: &mut FxHashMap<String, (u32, u32)>,
+    colortint_cache: &mut FxHashMap<String, [f32; 3]>,
+    n_threads: usize,
+    log_prof: bool,
+) {
+    if jobs.is_empty() {
+        return;
+    }
+    let t_dm_a = std::time::Instant::now();
+
+    enum LoadedDemoModel {
+        VmArm {
+            arm_mi: Option<u16>,
+            fallback_cls: Option<usize>,
+            path: String,
+            parsed: Arc<ParsedMdl>,
+            anim: ViewModelAnimSet,
+            skin_mats: [Vec<Option<String>>; 2],
+            has_skin1: bool,
+        },
+        Weapon {
+            mi: u16,
+            path: String,
+            parsed: Arc<ParsedMdl>,
+            skin_mats: [Vec<Option<String>>; 2],
+            has_skin1: bool,
+        },
+        Wearable {
+            mi: u16,
+            parsed: Arc<ParsedMdl>,
+            skin_mats: [Vec<Option<String>>; 2],
+            has_skin1: bool,
+        },
+        ProjOrProp {
+            mi: u16,
+            parsed: Arc<ParsedMdl>,
+            y_aligned: bool,
+            /// `(skin, is_proj_entry, resolved_submesh_mats)`
+            skin_entries: Vec<(i32, bool, Vec<Option<String>>)>,
+        },
+    }
+
+    let results: Vec<Mutex<Option<LoadedDemoModel>>> =
+        (0..jobs.len()).map(|_| Mutex::new(None)).collect();
+    let next_job = AtomicUsize::new(0);
+
+    std::thread::scope(|s| {
+        let results_ref = &results;
+        let next_ref = &next_job;
+        let workers = n_threads.min(jobs.len()).max(1);
+        for _ in 0..workers {
+            s.spawn(move || loop {
+                let ji = next_ref.fetch_add(1, Ordering::Relaxed);
+                if ji >= jobs.len() {
+                    break;
+                }
+                let loaded = match &jobs[ji] {
+                    DemoModelJob::VmArm {
+                        arm_mi,
+                        fallback_cls,
+                        path,
+                        seqs,
+                    } => stock_cache.load_mdl_cached(assets, path).and_then(|parsed| {
+                        let anim =
+                            ViewModelAnimSet::load(assets, path, parsed.bones.clone(), seqs)?;
+                        let raw_has_skin1 = parsed.num_skinfamilies > 1;
+                        let s0 = resolve_submesh_mats(assets, &parsed, &parsed.submeshes, 0);
+                        let s1 = if raw_has_skin1 {
+                            resolve_submesh_mats(assets, &parsed, &parsed.submeshes, 1)
+                        } else {
+                            Vec::new()
                         };
-                        let mut lv: Vec<ModelVertex> = Vec::new();
-                        let mut li: Vec<u32> = Vec::new();
-                        let meta_opt = match m {
-                            LoadedDemoModel::VmArm {
-                                arm_mi,
-                                fallback_cls,
-                                path,
-                                parsed,
-                                anim,
-                                skin_mats,
-                                has_skin1,
-                            } => {
-                                let s0 = append_submeshes_preresolved(
-                                    &parsed,
-                                    &parsed.submeshes,
-                                    &skin_mats[0],
-                                    mat_cache_ref,
-                                    &mut lv,
-                                    &mut li,
-                                    &mut remap,
-                                );
-                                if s0.is_empty() {
-                                    None
-                                } else {
-                                    let s1 = if has_skin1 {
-                                        let s = append_submeshes_preresolved(
-                                            &parsed,
-                                            &parsed.submeshes,
-                                            &skin_mats[1],
-                                            mat_cache_ref,
-                                            &mut lv,
-                                            &mut li,
-                                            &mut remap,
-                                        );
-                                        if s.is_empty() { s0 } else { s }
-                                    } else {
-                                        s0
-                                    };
-                                    Some(PackedModelMeta::VmArm {
-                                        arm_mi,
-                                        fallback_cls,
-                                        path,
-                                        vp: ViewModelArmPack {
-                                            skins: [s0, s1],
-                                            anim,
-                                        },
-                                    })
-                                }
-                            }
+                        let has_skin1 = raw_has_skin1 && s1 != s0;
+                        Some(LoadedDemoModel::VmArm {
+                            arm_mi: *arm_mi,
+                            fallback_cls: *fallback_cls,
+                            path: path.clone(),
+                            parsed,
+                            anim,
+                            skin_mats: [s0, s1],
+                            has_skin1,
+                        })
+                    }),
+                    DemoModelJob::Weapon { mi, path } => {
+                        stock_cache.load_mdl_cached(assets, path).map(|parsed| {
+                            let raw_has_skin1 = parsed.num_skinfamilies > 1;
+                            let s0 = resolve_submesh_mats(assets, &parsed, &parsed.submeshes, 0);
+                            let s1 = if raw_has_skin1 {
+                                resolve_submesh_mats(assets, &parsed, &parsed.submeshes, 1)
+                            } else {
+                                Vec::new()
+                            };
+                            let has_skin1 = raw_has_skin1 && s1 != s0;
                             LoadedDemoModel::Weapon {
-                                mi,
-                                path,
+                                mi: *mi,
+                                path: path.clone(),
                                 parsed,
-                                skin_mats,
+                                skin_mats: [s0, s1],
                                 has_skin1,
-                            } => pack_weapon_mesh(
+                            }
+                        })
+                    }
+                    DemoModelJob::Wearable { mi, path } => {
+                        stock_cache.load_mdl_cached(assets, path).and_then(|parsed| {
+                            if parsed.bones.is_empty() {
+                                return None;
+                            }
+                            let raw_has_skin1 = parsed.num_skinfamilies > 1;
+                            let s0 = resolve_submesh_mats(assets, &parsed, &parsed.submeshes, 0);
+                            let s1 = if raw_has_skin1 {
+                                resolve_submesh_mats(assets, &parsed, &parsed.submeshes, 1)
+                            } else {
+                                Vec::new()
+                            };
+                            let has_skin1 = raw_has_skin1 && s1 != s0;
+                            Some(LoadedDemoModel::Wearable {
+                                mi: *mi,
                                 parsed,
-                                &path,
-                                &skin_mats,
+                                skin_mats: [s0, s1],
                                 has_skin1,
+                            })
+                        })
+                    }
+                    DemoModelJob::ProjOrProp {
+                        mi,
+                        path,
+                        is_proj,
+                        is_buildable,
+                        proj_skins,
+                        prop_skins,
+                    } => stock_cache.load_mdl_cached(assets, path).map(|parsed_arc| {
+                        let (parsed, y_aligned) = if *is_proj {
+                            let ya = is_longer_along_y(&parsed_arc);
+                            if ya {
+                                let mut cloned = (*parsed_arc).clone();
+                                rotate_y_forward_to_x(&mut cloned);
+                                (Arc::new(cloned), true)
+                            } else {
+                                (parsed_arc, false)
+                            }
+                        } else if *is_buildable {
+                            let mut cloned = (*parsed_arc).clone();
+                            cloned.convert_maya_yup_to_source_zup();
+                            (Arc::new(cloned), false)
+                        } else {
+                            (parsed_arc, false)
+                        };
+                        let mut skin_entries =
+                            Vec::with_capacity(proj_skins.len() + prop_skins.len());
+                        for &sk in proj_skins {
+                            let mats = resolve_submesh_mats(assets, &parsed, &parsed.submeshes, sk);
+                            skin_entries.push((sk, true, mats));
+                        }
+                        for &sk in prop_skins {
+                            let mats = resolve_submesh_mats(assets, &parsed, &parsed.submeshes, sk);
+                            skin_entries.push((sk, false, mats));
+                        }
+                        LoadedDemoModel::ProjOrProp {
+                            mi: *mi,
+                            parsed,
+                            y_aligned,
+                            skin_entries,
+                        }
+                    }),
+                };
+                if let Some(m) = loaded {
+                    *results_ref[ji].lock().unwrap() = Some(m);
+                }
+            });
+        }
+    });
+    let loaded_models: Vec<LoadedDemoModel> = results
+        .into_iter()
+        .filter_map(|m| m.into_inner().unwrap())
+        .collect();
+
+    if log_prof {
+        crate::prof::mark("models.demo_stageA_mdls", t_dm_a);
+    }
+    let t_dm_b = std::time::Instant::now();
+
+    let mut new_mats: Vec<String> = Vec::with_capacity(256);
+    let mut seen_new_mats: FxHashSet<String> = FxHashSet::default();
+    seen_new_mats.reserve(256);
+    let mut collect_mats = |list: &[Option<String>]| {
+        for mp in list.iter().flatten() {
+            if !mat_cache.contains_key(mp) && seen_new_mats.insert(mp.clone()) {
+                new_mats.push(mp.clone());
+            }
+        }
+    };
+    for m in &loaded_models {
+        match m {
+            LoadedDemoModel::VmArm { skin_mats, .. }
+            | LoadedDemoModel::Weapon { skin_mats, .. }
+            | LoadedDemoModel::Wearable { skin_mats, .. } => {
+                collect_mats(&skin_mats[0]);
+                collect_mats(&skin_mats[1]);
+            }
+            LoadedDemoModel::ProjOrProp { skin_entries, .. } => {
+                for (_, _, mats) in skin_entries {
+                    collect_mats(mats);
+                }
+            }
+        }
+    }
+
+    resolve_and_load_materials_parallel(
+        assets,
+        stock_cache,
+        &new_mats,
+        &mut pack.textures,
+        &mut pack.materials,
+        vtf_cache,
+        mat_cache,
+        colortint_cache,
+        n_threads,
+    );
+
+    if log_prof {
+        crate::prof::mark("models.demo_stageB_mats_vtfs", t_dm_b);
+    }
+    let t_dm_c = std::time::Instant::now();
+
+    enum PackedModelMeta {
+        VmArm {
+            arm_mi: Option<u16>,
+            fallback_cls: Option<usize>,
+            path: String,
+            vp: ViewModelArmPack,
+        },
+        Weapon {
+            mi: u16,
+            wm: WeaponMesh,
+        },
+        Wearable {
+            mi: u16,
+            wm: WearableMesh,
+        },
+        ProjOrProp {
+            mi: u16,
+            entries: Vec<(i32, DynamicModelEntry)>,
+        },
+    }
+    struct PackedModelChunk {
+        vertices: Vec<ModelVertex>,
+        indices: Vec<u32>,
+        meta: PackedModelMeta,
+    }
+
+    let packed_slots: Vec<Mutex<Option<PackedModelChunk>>> =
+        (0..loaded_models.len()).map(|_| Mutex::new(None)).collect();
+    let next_pack = AtomicUsize::new(0);
+    let loaded_slots: Vec<Mutex<Option<LoadedDemoModel>>> =
+        loaded_models.into_iter().map(|m| Mutex::new(Some(m))).collect();
+
+    std::thread::scope(|s| {
+        let loaded_ref = &loaded_slots;
+        let packed_ref = &packed_slots;
+        let mat_cache_ref = &*mat_cache;
+        let ct_ref = &*colortint_cache;
+        let next_ref = &next_pack;
+        let workers = n_threads.min(loaded_ref.len()).max(1);
+        for _ in 0..workers {
+            s.spawn(move || {
+                let mut remap = ModelRemapScratch::new();
+                loop {
+                    let i = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if i >= loaded_ref.len() {
+                        break;
+                    }
+                    let Some(m) = loaded_ref[i].lock().unwrap().take() else {
+                        continue;
+                    };
+                    let mut lv: Vec<ModelVertex> = Vec::new();
+                    let mut li: Vec<u32> = Vec::new();
+                    let meta_opt = match m {
+                        LoadedDemoModel::VmArm {
+                            arm_mi,
+                            fallback_cls,
+                            path,
+                            parsed,
+                            anim,
+                            skin_mats,
+                            has_skin1,
+                        } => {
+                            let s0 = append_submeshes_preresolved(
+                                &parsed,
+                                &parsed.submeshes,
+                                &skin_mats[0],
                                 mat_cache_ref,
                                 &mut lv,
                                 &mut li,
                                 &mut remap,
-                            )
-                            .map(|wm| PackedModelMeta::Weapon { mi, wm }),
-                            LoadedDemoModel::Wearable {
-                                mi,
-                                parsed,
-                                skin_mats,
-                                has_skin1,
-                            } => {
-                                let default_tint = skin_mats[0]
-                                    .first()
-                                    .and_then(|o| o.as_ref())
-                                    .and_then(|mp| ct_ref.get(mp).copied())
-                                    .unwrap_or([1.0, 1.0, 1.0]);
-                                let s0 = append_submeshes_preresolved(
-                                    &parsed,
-                                    &parsed.submeshes,
-                                    &skin_mats[0],
-                                    mat_cache_ref,
-                                    &mut lv,
-                                    &mut li,
-                                    &mut remap,
-                                );
-                                if s0.is_empty() {
-                                    None
+                            );
+                            if s0.is_empty() {
+                                None
+                            } else {
+                                let s1 = if has_skin1 {
+                                    let s = append_submeshes_preresolved(
+                                        &parsed,
+                                        &parsed.submeshes,
+                                        &skin_mats[1],
+                                        mat_cache_ref,
+                                        &mut lv,
+                                        &mut li,
+                                        &mut remap,
+                                    );
+                                    if s.is_empty() { s0 } else { s }
                                 } else {
-                                    let s1 = if has_skin1 {
-                                        let s = append_submeshes_preresolved(
-                                            &parsed,
-                                            &parsed.submeshes,
-                                            &skin_mats[1],
-                                            mat_cache_ref,
-                                            &mut lv,
-                                            &mut li,
-                                            &mut remap,
-                                        );
-                                        if s.is_empty() { s0 } else { s }
-                                    } else {
-                                        s0
-                                    };
-                                    Some(PackedModelMeta::Wearable {
-                                        mi,
-                                        wm: WearableMesh {
-                                            skins: [s0, s1],
-                                            bones: parsed.bones,
-                                            default_tint,
-                                        },
-                                    })
-                                }
+                                    s0
+                                };
+                                Some(PackedModelMeta::VmArm {
+                                    arm_mi,
+                                    fallback_cls,
+                                    path,
+                                    vp: ViewModelArmPack {
+                                        skins: [s0, s1],
+                                        anim,
+                                    },
+                                })
                             }
-                            LoadedDemoModel::ProjOrProp {
-                                mi,
-                                parsed,
-                                y_aligned,
-                                skin_entries,
-                            } => {
-                                let mut entries = Vec::with_capacity(skin_entries.len());
-                                for (skin, is_proj_entry, mats) in skin_entries {
-                                    let slice = append_submeshes_preresolved(
+                        }
+                        LoadedDemoModel::Weapon {
+                            mi,
+                            path,
+                            parsed,
+                            skin_mats,
+                            has_skin1,
+                        } => pack_weapon_mesh_ref(
+                            &parsed,
+                            &path,
+                            &skin_mats,
+                            has_skin1,
+                            mat_cache_ref,
+                            &mut lv,
+                            &mut li,
+                            &mut remap,
+                        )
+                        .map(|wm| PackedModelMeta::Weapon { mi, wm }),
+                        LoadedDemoModel::Wearable {
+                            mi,
+                            parsed,
+                            skin_mats,
+                            has_skin1,
+                        } => {
+                            let default_tint = skin_mats[0]
+                                .first()
+                                .and_then(|o| o.as_ref())
+                                .and_then(|mp| ct_ref.get(mp).copied())
+                                .unwrap_or([1.0, 1.0, 1.0]);
+                            let s0 = append_submeshes_preresolved(
+                                &parsed,
+                                &parsed.submeshes,
+                                &skin_mats[0],
+                                mat_cache_ref,
+                                &mut lv,
+                                &mut li,
+                                &mut remap,
+                            );
+                            if s0.is_empty() {
+                                None
+                            } else {
+                                let s1 = if has_skin1 {
+                                    let s = append_submeshes_preresolved(
+                                        &parsed,
+                                        &parsed.submeshes,
+                                        &skin_mats[1],
+                                        mat_cache_ref,
+                                        &mut lv,
+                                        &mut li,
+                                        &mut remap,
+                                    );
+                                    if s.is_empty() { s0 } else { s }
+                                } else {
+                                    s0
+                                };
+                                Some(PackedModelMeta::Wearable {
+                                    mi,
+                                    wm: WearableMesh {
+                                        skins: [s0, s1],
+                                        bones: parsed.bones.clone(),
+                                        default_tint,
+                                    },
+                                })
+                            }
+                        }
+                        LoadedDemoModel::ProjOrProp {
+                            mi,
+                            parsed,
+                            y_aligned,
+                            skin_entries,
+                        } => {
+                            let mut entries = Vec::with_capacity(skin_entries.len());
+                            let mut emitted_by_mats: Vec<(Vec<Option<String>>, MeshSlice)> =
+                                Vec::with_capacity(skin_entries.len());
+                            for (skin, is_proj_entry, mats) in skin_entries {
+                                let slice = if let Some((_, existing)) =
+                                    emitted_by_mats.iter().find(|(m, _)| m == &mats)
+                                {
+                                    *existing
+                                } else {
+                                    let s = append_submeshes_preresolved(
                                         &parsed,
                                         &parsed.submeshes,
                                         &mats,
@@ -1248,113 +1700,119 @@ impl ClassModelPack {
                                         &mut li,
                                         &mut remap,
                                     );
-                                    if !slice.is_empty() {
-                                        entries.push((
-                                            skin,
-                                            DynamicModelEntry {
-                                                slice,
-                                                is_y_aligned_proj: if is_proj_entry {
-                                                    y_aligned
-                                                } else {
-                                                    false
-                                                },
-                                            },
-                                        ));
+                                    if !s.is_empty() {
+                                        emitted_by_mats.push((mats, s));
                                     }
-                                }
-                                if entries.is_empty() {
-                                    None
-                                } else {
-                                    Some(PackedModelMeta::ProjOrProp { mi, entries })
+                                    s
+                                };
+                                if !slice.is_empty() {
+                                    entries.push((
+                                        skin,
+                                        DynamicModelEntry {
+                                            slice,
+                                            is_y_aligned_proj: if is_proj_entry {
+                                                y_aligned
+                                            } else {
+                                                false
+                                            },
+                                        },
+                                    ));
                                 }
                             }
-                        };
-                        if let Some(meta) = meta_opt {
-                            *packed_ref[i].lock().unwrap() = Some(PackedModelChunk {
-                                vertices: lv,
-                                indices: li,
-                                meta,
-                            });
-                        }
-                    }
-                });
-            }
-        });
-
-        let chunks: Vec<PackedModelChunk> = packed_slots
-            .into_iter()
-            .filter_map(|m| m.into_inner().unwrap())
-            .collect();
-        let extra_verts: usize = chunks.iter().map(|c| c.vertices.len()).sum();
-        let extra_indices: usize = chunks.iter().map(|c| c.indices.len()).sum();
-        pack.vertices.reserve(extra_verts);
-        pack.indices.reserve(extra_indices);
-
-        let shift_slice = |s: MeshSlice, idx_off: u32| -> MeshSlice {
-            if s.is_empty() {
-                s
-            } else {
-                MeshSlice {
-                    first_index: s.first_index + idx_off,
-                    index_count: s.index_count,
-                }
-            }
-        };
-
-        for ch in chunks {
-            let v_off = pack.vertices.len() as u32;
-            let idx_off = pack.indices.len() as u32;
-            pack.vertices.extend_from_slice(&ch.vertices);
-            pack.indices.extend(ch.indices.iter().map(|&idx| idx + v_off));
-
-            match ch.meta {
-                PackedModelMeta::VmArm {
-                    arm_mi,
-                    fallback_cls,
-                    path,
-                    mut vp,
-                } => {
-                    vp.skins[0] = shift_slice(vp.skins[0], idx_off);
-                    vp.skins[1] = shift_slice(vp.skins[1], idx_off);
-                    if let Some(mi) = arm_mi {
-                        for &(cls_id, slug, _) in &CLASS_INFO {
-                            if path.contains(&format!("c_{slug}_arms")) {
-                                pack.viewmodel_arms_by_class[cls_id] = Some(vp.clone());
+                            if entries.is_empty() {
+                                None
+                            } else {
+                                Some(PackedModelMeta::ProjOrProp { mi, entries })
                             }
                         }
-                        pack.precache_vm_arms.insert(mi, vp);
-                    } else if let Some(cls_id) = fallback_cls {
-                        if pack.viewmodel_arms_by_class[cls_id].is_none() {
-                            pack.viewmodel_arms_by_class[cls_id] = Some(vp);
-                        }
+                    };
+                    if let Some(meta) = meta_opt {
+                        *packed_ref[i].lock().unwrap() = Some(PackedModelChunk {
+                            vertices: lv,
+                            indices: li,
+                            meta,
+                        });
                     }
                 }
-                PackedModelMeta::Weapon { mi, mut wm } => {
-                    wm.skins[0] = shift_slice(wm.skins[0], idx_off);
-                    wm.skins[1] = shift_slice(wm.skins[1], idx_off);
-                    pack.precache_weapons.insert(mi, wm);
+            });
+        }
+    });
+
+    let chunks: Vec<PackedModelChunk> = packed_slots
+        .into_iter()
+        .filter_map(|m| m.into_inner().unwrap())
+        .collect();
+    let extra_verts: usize = chunks.iter().map(|c| c.vertices.len()).sum();
+    let extra_indices: usize = chunks.iter().map(|c| c.indices.len()).sum();
+    pack.vertices.reserve(extra_verts);
+    pack.indices.reserve(extra_indices);
+
+    let shift_slice = |s: MeshSlice, idx_off: u32| -> MeshSlice {
+        if s.is_empty() {
+            s
+        } else {
+            MeshSlice {
+                first_index: s.first_index + idx_off,
+                index_count: s.index_count,
+            }
+        }
+    };
+
+    for ch in chunks {
+        let v_off = pack.vertices.len() as u32;
+        let idx_off = pack.indices.len() as u32;
+        pack.vertices.extend_from_slice(&ch.vertices);
+        pack.indices.extend(ch.indices.iter().map(|&idx| idx + v_off));
+
+        match ch.meta {
+            PackedModelMeta::VmArm {
+                arm_mi,
+                fallback_cls,
+                path,
+                mut vp,
+            } => {
+                vp.skins[0] = shift_slice(vp.skins[0], idx_off);
+                vp.skins[1] = shift_slice(vp.skins[1], idx_off);
+                if let Some(mi) = arm_mi {
+                    for &(cls_id, slug, _) in &CLASS_INFO {
+                        if path.contains(&format!("c_{slug}_arms")) {
+                            pack.viewmodel_arms_by_class[cls_id] = Some(vp.clone());
+                        }
+                    }
+                    pack.precache_vm_arms.insert(mi, vp);
+                } else if let Some(cls_id) = fallback_cls {
+                    if pack.viewmodel_arms_by_class[cls_id].is_none() {
+                        pack.viewmodel_arms_by_class[cls_id] = Some(vp);
+                    }
+                }
+            }
+            PackedModelMeta::Weapon { mi, mut wm } => {
+                wm.skins[0] = shift_slice(wm.skins[0], idx_off);
+                wm.skins[1] = shift_slice(wm.skins[1], idx_off);
+                pack.precache_weapons.insert(mi, wm);
+                pack.loaded_dynamic_models += 1;
+            }
+            PackedModelMeta::Wearable { mi, mut wm } => {
+                wm.skins[0] = shift_slice(wm.skins[0], idx_off);
+                wm.skins[1] = shift_slice(wm.skins[1], idx_off);
+                pack.precache_wearables.insert(mi, wm);
+                pack.loaded_wearables += 1;
+            }
+            PackedModelMeta::ProjOrProp { mi, entries } => {
+                for (skin, mut entry) in entries {
+                    if pack.precache_props.contains_key(&(mi, skin)) {
+                        continue;
+                    }
+                    entry.slice = shift_slice(entry.slice, idx_off);
+                    pack.precache_props.insert((mi, skin), entry);
                     pack.loaded_dynamic_models += 1;
-                }
-                PackedModelMeta::Wearable { mi, mut wm } => {
-                    wm.skins[0] = shift_slice(wm.skins[0], idx_off);
-                    wm.skins[1] = shift_slice(wm.skins[1], idx_off);
-                    pack.precache_wearables.insert(mi, wm);
-                    pack.loaded_wearables += 1;
-                }
-                PackedModelMeta::ProjOrProp { mi, entries } => {
-                    for (skin, mut entry) in entries {
-                        if pack.precache_props.contains_key(&(mi, skin)) {
-                            continue;
-                        }
-                        entry.slice = shift_slice(entry.slice, idx_off);
-                        pack.precache_props.insert((mi, skin), entry);
-                        pack.loaded_dynamic_models += 1;
-                    }
                 }
             }
         }
+    }
 
-        pack
+    if log_prof {
+        crate::prof::mark("models.demo_stageC_pack_merge", t_dm_c);
     }
 }
 
@@ -1374,19 +1832,20 @@ fn resolve_submesh_mats(
 #[allow(clippy::too_many_arguments)]
 fn resolve_and_load_materials_parallel(
     assets: &AssetStore,
+    stock_cache: &StockAssetCache,
     new_mats: &[String],
     textures: &mut Vec<Arc<DecodedVtf>>,
     materials: &mut Vec<GpuModelMaterial>,
-    vtf_cache: &mut HashMap<String, u32>,
-    mat_cache: &mut HashMap<String, (u32, u32)>,
-    colortint_cache: &mut HashMap<String, [f32; 3]>,
+    vtf_cache: &mut FxHashMap<String, u32>,
+    mat_cache: &mut FxHashMap<String, (u32, u32)>,
+    colortint_cache: &mut FxHashMap<String, [f32; 3]>,
     n_threads: usize,
 ) {
     if new_mats.is_empty() {
         return;
     }
 
-    // 1. Resolve all VMTs in parallel!
+    // 1. Resolve all VMTs in parallel (hitting session `StockAssetCache` for stock VPK materials)!
     let vmt_slots: Vec<Mutex<Option<VmtInfo>>> =
         (0..new_mats.len()).map(|_| Mutex::new(None)).collect();
     let next_vmt = AtomicUsize::new(0);
@@ -1400,7 +1859,7 @@ fn resolve_and_load_materials_parallel(
                 if i >= new_mats.len() {
                     break;
                 }
-                let info = assets.resolve_vmt(&new_mats[i]);
+                let info = stock_cache.resolve_vmt_cached(assets, &new_mats[i]);
                 *slots_ref[i].lock().unwrap() = Some(info);
             });
         }
@@ -1412,7 +1871,8 @@ fn resolve_and_load_materials_parallel(
 
     // 2. Collect unique `(vtf_path, linear)` not already in `vtf_cache`!
     let mut vtf_jobs: Vec<(String, String, bool)> = Vec::with_capacity(resolved_vmts.len() * 2);
-    let mut queued_vtfs: HashSet<String> = HashSet::with_capacity(resolved_vmts.len() * 2);
+    let mut queued_vtfs: FxHashSet<String> = FxHashSet::default();
+    queued_vtfs.reserve(resolved_vmts.len() * 2);
     let mut enqueue_vtf = |opt_path: Option<&str>, linear: bool| {
         let Some(p) = opt_path else {
             return;
@@ -1433,32 +1893,34 @@ fn resolve_and_load_materials_parallel(
         enqueue_vtf(vmt.phongexponenttexture.as_deref(), true);
     }
 
-    // 3. Read + decode ALL unique VTFs in parallel!
+    // 3. Read + decode ALL unique VTFs in parallel (LPT-sorted + session `StockAssetCache`!)
     if !vtf_jobs.is_empty() {
-        let dec_slots: Vec<Mutex<Option<DecodedVtf>>> =
+        let mut order: Vec<(usize, usize)> = vtf_jobs
+            .iter()
+            .enumerate()
+            .map(|(i, (_, path, _))| (assets.est_read_cost(path), i))
+            .collect();
+        order.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+
+        let dec_slots: Vec<Mutex<Option<Arc<DecodedVtf>>>> =
             (0..vtf_jobs.len()).map(|_| Mutex::new(None)).collect();
         let next_vtf = AtomicUsize::new(0);
         std::thread::scope(|s| {
             let jobs_ref = &vtf_jobs;
+            let order_ref = &order;
             let slots_ref = &dec_slots;
             let next_ref = &next_vtf;
             let workers = n_threads.min(jobs_ref.len()).max(1);
             for _ in 0..workers {
                 s.spawn(move || loop {
-                    let i = next_ref.fetch_add(1, Ordering::Relaxed);
-                    if i >= jobs_ref.len() {
+                    let wi = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if wi >= order_ref.len() {
                         break;
                     }
-                    let (_, ref path, linear) = jobs_ref[i];
-                    if let Some(bytes) = assets.read_file(path) {
-                        let dec = if linear {
-                            decode_vtf_linear(&bytes)
-                        } else {
-                            decode_vtf(&bytes)
-                        };
-                        if let Some(d) = dec {
-                            *slots_ref[i].lock().unwrap() = Some(d);
-                        }
+                    let i = order_ref[wi].1;
+                    let (ref key, ref path, linear) = jobs_ref[i];
+                    if let Some(d) = stock_cache.decode_vtf_cached(assets, key, path, linear) {
+                        *slots_ref[i].lock().unwrap() = Some(d);
                     }
                 });
             }
@@ -1469,14 +1931,14 @@ fn resolve_and_load_materials_parallel(
             }
             if let Some(dec) = slot.into_inner().unwrap() {
                 let id = textures.len() as u32;
-                textures.push(Arc::new(dec));
+                textures.push(dec);
                 vtf_cache.insert(key, id);
             }
         }
     }
 
     // 4. Register GpuModelMaterials + packed material cache entries!
-    let lookup_vtf = |vtf_cache: &HashMap<String, u32>, opt_path: Option<&str>, linear: bool| -> u32 {
+    let lookup_vtf = |vtf_cache: &FxHashMap<String, u32>, opt_path: Option<&str>, linear: bool| -> u32 {
         let Some(p) = opt_path else {
             return 0;
         };
@@ -1586,7 +2048,21 @@ fn pack_weapon_mesh(
     path: &str,
     skin_mats: &[Vec<Option<String>>; 2],
     has_skin1: bool,
-    mat_cache: &HashMap<String, (u32, u32)>,
+    mat_cache: &FxHashMap<String, (u32, u32)>,
+    vertices: &mut Vec<ModelVertex>,
+    indices: &mut Vec<u32>,
+    remap: &mut ModelRemapScratch,
+) -> Option<WeaponMesh> {
+    pack_weapon_mesh_ref(&parsed, path, skin_mats, has_skin1, mat_cache, vertices, indices, remap)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pack_weapon_mesh_ref(
+    parsed: &ParsedMdl,
+    path: &str,
+    skin_mats: &[Vec<Option<String>>; 2],
+    has_skin1: bool,
+    mat_cache: &FxHashMap<String, (u32, u32)>,
     vertices: &mut Vec<ModelVertex>,
     indices: &mut Vec<u32>,
     remap: &mut ModelRemapScratch,
@@ -1611,7 +2087,7 @@ fn pack_weapon_mesh(
     };
 
     let s0 = append_submeshes_preresolved(
-        &parsed,
+        parsed,
         &parsed.submeshes,
         &skin_mats[0],
         mat_cache,
@@ -1624,7 +2100,7 @@ fn pack_weapon_mesh(
     }
     let s1 = if has_skin1 {
         let s = append_submeshes_preresolved(
-            &parsed,
+            parsed,
             &parsed.submeshes,
             &skin_mats[1],
             mat_cache,
@@ -1639,7 +2115,7 @@ fn pack_weapon_mesh(
 
     Some(WeaponMesh {
         skins: [s0, s1],
-        bones: parsed.bones,
+        bones: parsed.bones.clone(),
         root_pose_to_bone,
         use_left_hand,
         path_lower: path.replace('\\', "/").to_ascii_lowercase(),
@@ -1650,7 +2126,7 @@ fn append_submeshes_preresolved(
     parsed: &ParsedMdl,
     submeshes: &[MdlSubmesh],
     mat_paths: &[Option<String>],
-    mat_cache: &HashMap<String, (u32, u32)>,
+    mat_cache: &FxHashMap<String, (u32, u32)>,
     vertices: &mut Vec<ModelVertex>,
     indices: &mut Vec<u32>,
     remap: &mut ModelRemapScratch,

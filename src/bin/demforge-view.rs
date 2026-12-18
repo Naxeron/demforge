@@ -6,19 +6,20 @@ use demforge::anim::{
 };
 use demforge::browser::{
     auto_detect_tf_dir, default_demo_dir, locate_map_bsp, scan_demo_dir, sort_demos, DemoSort,
-    SequenceClip,
+    FolderScan, SequenceClip,
 };
-use demforge::bsp::{angle_matrix, load_bsp_with_pak_hook, BspWorld};
+use demforge::bsp::{angle_matrix, load_bsp_streaming, BspWorld, ReadyLightmap};
 use demforge::demo::peek_header_file;
 use demforge::export::{render_json, render_sequence_json, render_sequence_vdm, render_vdm};
 use demforge::gui::{
     build_ui, configure_style, CameraMode, GuiState, LeftTab, LoadedMapStats, RightTab, SPEEDS,
 };
-use demforge::hud_assets::Tf2HudAssets;
+use demforge::hud_assets::{PreloadedHudAssets, Tf2HudAssets};
 use demforge::math::{cross3, len3, source_angles_forward, source_angles_right, Mat4};
 use demforge::models::ClassModelPack;
-use demforge::timeline::{DemoTimeline, PlayerAnimEventKind, SampledFrame, UsedDemoModels};
+use demforge::timeline::{DemoTimeline, ModelStreamBatch, PlayerAnimEventKind, SampledFrame};
 use demforge::vpk::ZipPak;
+use demforge::vtf::DecodedVtf;
 use demforge::vk_renderer::{
     DynamicLight, EguiDrawData, EntityInstance, FxVertex, HudVertex, ModelDraw, Sky3dView,
     SkyCamBasis, SubmodelDraw, VkRenderer, MAX_BONE_MATRICES, MAX_DYNAMIC_LIGHTS,
@@ -137,149 +138,332 @@ fn parse_cli() -> CliOpts {
     }
 }
 
+struct WorldPrintStats {
+    brush_faces: usize,
+    disp_faces: usize,
+    static_props: usize,
+    overlay_count: usize,
+    stages_len: usize,
+    has_sky_camera: bool,
+    triangles: usize,
+    textures: usize,
+    cubemaps: usize,
+    has_lut: bool,
+    has_skybox: bool,
+    missing_textures: usize,
+    bounds_min: [f32; 3],
+    bounds_max: [f32; 3],
+}
+
+impl WorldPrintStats {
+    fn from_world(w: &BspWorld) -> Self {
+        Self {
+            brush_faces: w.brush_faces,
+            disp_faces: w.disp_faces,
+            static_props: w.static_props,
+            overlay_count: w.overlay_count,
+            stages_len: w.stages.len(),
+            has_sky_camera: w.sky_camera.is_some(),
+            triangles: w.indices.len() / 3,
+            textures: w.textures.len(),
+            cubemaps: w.cubemaps.len(),
+            has_lut: w.color_lut_rgba.is_some(),
+            has_skybox: w.env.has_skybox,
+            missing_textures: w.missing_textures.len(),
+            bounds_min: w.bounds_min,
+            bounds_max: w.bounds_max,
+        }
+    }
+
+    fn empty() -> Self {
+        Self {
+            brush_faces: 0,
+            disp_faces: 0,
+            static_props: 0,
+            overlay_count: 0,
+            stages_len: 0,
+            has_sky_camera: false,
+            triangles: 0,
+            textures: 0,
+            cubemaps: 0,
+            has_lut: false,
+            has_skybox: false,
+            missing_textures: 0,
+            bounds_min: [0.0; 3],
+            bounds_max: [0.0; 3],
+        }
+    }
+}
+
+enum StreamLoadMsg {
+    /// Emitted as soon as BSP geometry + textures + cubemaps are ready (with real lightmap if
+    /// LZMA already finished, or 1x1 placeholder while LZMA finishes in background).
+    WorldBase {
+        map_name: String,
+        world: Result<BspWorld, String>,
+        pak: Option<Arc<ZipPak>>,
+    },
+    /// Emitted once `LUMP_LIGHTING_HDR` LZMA finishes (only when `WorldBase` used a placeholder).
+    Lightmap(ReadyLightmap),
+    /// Emitted incrementally as base + dynamic model textures decode during `tl.frame_loop`
+    /// so Vulkan uploads them while the GPU would otherwise sit idle!
+    ModelTextures(Vec<Arc<DecodedVtf>>),
+    /// Emitted as soon as streaming model loading completes (`streamed_tex_count` textures were
+    /// already emitted via `ModelTextures` in exact prefix order).
+    Models {
+        pack: ClassModelPack,
+        streamed_tex_count: usize,
+    },
+    /// Emitted as soon as timeline parsing + parallel smoothing completes.
+    Timeline(Result<DemoTimeline, String>),
+    /// Always emitted last after every subtask completes.
+    Done { elapsed_ms: f64 },
+}
+
 struct LoadedDemoBundle {
     timeline: Result<DemoTimeline, String>,
     bsp: Option<(String, Result<BspWorld, String>)>,
     pak: Option<Arc<ZipPak>>,
     models: Option<ClassModelPack>,
+    elapsed_ms: f64,
 }
 
-/// Load a demo timeline, its BSP world (when not already resident), and its dynamic model pack
-/// with full pipeline parallelism:
+/// Spawn a fully pipelined, streaming demo + BSP + dynamic model loader on a background
+/// coordinator thread:
 /// - Peeks the 1072-byte `HL2DEMO` header (~0.05 ms) to learn `map_name` immediately
-/// - Runs `DemoTimeline::load`, `load_bsp_with_pak_hook`, and `ClassModelPack::preload_base_models`
-///   simultaneously across CPU cores
-/// - Hands the parsed `Arc<ZipPak>` to `ClassModelPack::load_for_demo_with_pak` as soon as BSP
-///   Stage 1 finishes (~25 ms), overlapping demo model loading with `LUMP_LIGHTING_HDR` LZMA!
-fn load_demo_bundle_parallel(
-    demo_path: &Path,
+/// - Runs `DemoTimeline::load_with_model_stream`, `load_bsp_streaming`, and
+///   `ClassModelPack::load_streaming` simultaneously across CPU cores
+/// - Streams `ModelStreamBatch`es incrementally DURING `DemoTimeline`'s frame loop so ~95% of
+///   dynamic weapons/wearables/props decode while the demo is still being parsed
+/// - Emits `WorldBase` BEFORE joining `LUMP_LIGHTING_HDR` LZMA so Vulkan uploads world meshes
+///   and textures DURING the LZMA wait, followed by a ~1-2.5 ms `Lightmap` swap!
+fn spawn_streaming_demo_load(
+    demo_path: PathBuf,
     pov_only: bool,
-    tf_dir: Option<&Path>,
-    map_override: Option<&Path>,
-    cur_loaded_map: &str,
+    tf_dir: Option<PathBuf>,
+    map_override: Option<PathBuf>,
+    cur_loaded_map: String,
     cur_loaded_pak: Option<Arc<ZipPak>>,
-) -> LoadedDemoBundle {
-    let peeked_map = peek_header_file(demo_path).ok().map(|h| h.map_name);
+    stream_model_textures: bool,
+) -> Receiver<StreamLoadMsg> {
+    let (out_tx, out_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let t0 = Instant::now();
+        let peeked_map = peek_header_file(&demo_path).ok().map(|h| h.map_name);
 
-    if let Some(ref map_name) = peeked_map {
-        let same_map = !cur_loaded_map.is_empty() && map_name.as_str() == cur_loaded_map;
-        if same_map {
-            let (models_tx, models_rx) = mpsc::channel::<(Vec<String>, UsedDemoModels)>();
-            let cur_pak_ref = cur_loaded_pak.clone();
-            let (tl_res, models) = std::thread::scope(|s| {
-                let h_base = tf_dir.map(|tf| s.spawn(move || ClassModelPack::preload_base_models(tf)));
-                let h_mods = tf_dir.map(|tf| {
-                    let pak_c = cur_pak_ref.clone();
-                    s.spawn(move || {
-                        let (precache, used) = models_rx.recv().ok()?;
-                        Some(ClassModelPack::load_for_used_models(tf, pak_c, &precache, &used))
-                    })
-                });
-                let mut tx_opt = Some(models_tx);
-                let tl = DemoTimeline::load_with_models_hook(demo_path, pov_only, |p, u| {
-                    if let Some(tx) = tx_opt.take() {
-                        let _ = tx.send((p, u));
-                    }
-                })
-                .map_err(|e| e.to_string());
-                drop(tx_opt);
-                if let Some(h) = h_base {
-                    let _ = h.join();
-                }
-                let mods = h_mods.and_then(|h| h.join().ok().flatten());
-                (tl, mods)
-            });
-            return LoadedDemoBundle {
-                timeline: tl_res,
-                bsp: None,
-                pak: cur_loaded_pak,
-                models,
-            };
-        }
-
-        let bsp_path = map_override
-            .map(Path::to_path_buf)
-            .or_else(|| tf_dir.and_then(|tf| locate_map_bsp(tf, map_name)));
-        if let (Some(bp), Some(tf)) = (bsp_path.as_deref().filter(|p| p.exists()), tf_dir) {
-            let (pak_tx, pak_rx) = mpsc::channel::<Option<Arc<ZipPak>>>();
-            let (models_tx, models_rx) = mpsc::channel::<(Vec<String>, UsedDemoModels)>();
-            let (tl_res, bsp_and_pak, models) = std::thread::scope(|s| {
-                let h_base = s.spawn(move || ClassModelPack::preload_base_models(tf));
-                let h_bsp = s.spawn(move || {
-                    let mut tx_opt = Some(pak_tx);
-                    let res = load_bsp_with_pak_hook(bp, tf, |pak| {
-                        if let Some(tx) = tx_opt.take() {
-                            let _ = tx.send(pak);
-                        }
-                    });
-                    if let Some(tx) = tx_opt.take() {
-                        let _ = tx.send(None);
-                    }
-                    res
-                });
-                let h_mods = s.spawn(move || {
-                    let (precache, used) = models_rx.recv().ok()?;
-                    let early_pak = pak_rx.recv().ok().flatten();
-                    Some(ClassModelPack::load_for_used_models(
-                        tf, early_pak, &precache, &used,
-                    ))
-                });
-
-                let mut mtx = Some(models_tx);
-                let tl_res = DemoTimeline::load_with_models_hook(demo_path, pov_only, |p, u| {
-                    if let Some(tx) = mtx.take() {
-                        let _ = tx.send((p, u));
-                    }
-                })
-                .map_err(|e| e.to_string());
-                drop(mtx);
-
-                let _ = h_base.join();
-                let models = h_mods.join().ok().flatten();
-                let bsp_res = h_bsp
-                    .join()
-                    .unwrap_or_else(|_| Err("BSP loader thread panicked".into()));
-                (tl_res, bsp_res, models)
-            });
-
-            let (bsp_out, final_pak) = match bsp_and_pak {
-                Ok((world, pak)) => (Some((map_name.clone(), Ok(world))), pak),
-                Err(e) => (Some((map_name.clone(), Err(e))), None),
-            };
-            return LoadedDemoBundle {
-                timeline: tl_res,
-                bsp: bsp_out,
-                pak: final_pak,
-                models,
-            };
-        }
-    }
-
-    // Fallback when BSP is missing or header peek failed
-    let tl_res = DemoTimeline::load(demo_path, pov_only).map_err(|e| e.to_string());
-    match &tl_res {
-        Ok(tl) => {
-            let map_name = tl.header.map_name.clone();
-            let bsp_out = if !cur_loaded_map.is_empty() && map_name == cur_loaded_map {
+        if let Some(ref map_name) = peeked_map {
+            let same_map = !cur_loaded_map.is_empty() && map_name.as_str() == cur_loaded_map;
+            let bsp_path = if same_map {
                 None
             } else {
-                Some((map_name, Err("BSP file not found".into())))
+                map_override
+                    .clone()
+                    .or_else(|| tf_dir.as_deref().and_then(|tf| locate_map_bsp(tf, map_name)))
+                    .filter(|p| p.exists())
             };
-            let models = tf_dir.map(|tf| ClassModelPack::load_for_demo_with_pak(tf, None, Some(tl)));
-            LoadedDemoBundle {
-                timeline: tl_res,
-                bsp: bsp_out,
-                pak: None,
-                models,
+
+            let (pak_tx, pak_rx) = mpsc::channel::<Option<Arc<ZipPak>>>();
+            let (batch_tx, batch_rx) = mpsc::channel::<ModelStreamBatch>();
+
+            if same_map {
+                let _ = pak_tx.send(cur_loaded_pak.clone());
+            } else if bsp_path.is_none() || tf_dir.is_none() {
+                let _ = pak_tx.send(None);
+                let _ = out_tx.send(StreamLoadMsg::WorldBase {
+                    map_name: map_name.clone(),
+                    world: Err("BSP file not found".into()),
+                    pak: None,
+                });
+            }
+
+            std::thread::scope(|s| {
+                let out_ref = &out_tx;
+                let tf_ref = tf_dir.as_deref();
+                let dp_ref = demo_path.as_path();
+
+                let h_bsp = if let (Some(bp), Some(tf)) = (bsp_path.as_deref(), tf_ref) {
+                    let map_c = map_name.clone();
+                    Some(s.spawn(move || {
+                        let t_bsp = Instant::now();
+                        let mut pak_tx_opt = Some(pak_tx);
+                        let pak_for_world: std::cell::RefCell<Option<Arc<ZipPak>>> =
+                            std::cell::RefCell::new(None);
+                        let mut emitted_world = false;
+                        let res = load_bsp_streaming(
+                            bp,
+                            tf,
+                            |pak| {
+                                demforge::prof::mark("bundle.pak_ready", t_bsp);
+                                *pak_for_world.borrow_mut() = pak.clone();
+                                if let Some(tx) = pak_tx_opt.take() {
+                                    let _ = tx.send(pak);
+                                }
+                            },
+                            |world| {
+                                demforge::prof::mark("bundle.world_base_ready", t_bsp);
+                                emitted_world = true;
+                                let _ = out_ref.send(StreamLoadMsg::WorldBase {
+                                    map_name: map_c.clone(),
+                                    world: Ok(world),
+                                    pak: pak_for_world.borrow_mut().take(),
+                                });
+                            },
+                        );
+                        if let Some(tx) = pak_tx_opt.take() {
+                            let _ = tx.send(None);
+                        }
+                        match res {
+                            Ok((Some(lm), _)) => {
+                                demforge::prof::mark("bundle.lightmap_ready", t_bsp);
+                                let _ = out_ref.send(StreamLoadMsg::Lightmap(lm));
+                            }
+                            Ok((None, _)) => {}
+                            Err(e) => {
+                                if !emitted_world {
+                                    let _ = out_ref.send(StreamLoadMsg::WorldBase {
+                                        map_name: map_c,
+                                        world: Err(e),
+                                        pak: None,
+                                    });
+                                }
+                            }
+                        }
+                        demforge::prof::mark("bundle.bsp_total", t_bsp);
+                    }))
+                } else {
+                    drop(pak_tx);
+                    None
+                };
+
+                let h_mods = tf_ref.map(|tf| {
+                    s.spawn(move || {
+                        let t_m = Instant::now();
+                        let (pack, streamed_tex_count) = if stream_model_textures {
+                            ClassModelPack::load_streaming_with_tex_hook(
+                                tf,
+                                pak_rx,
+                                batch_rx,
+                                |chunk| {
+                                    let _ = out_ref.send(StreamLoadMsg::ModelTextures(chunk));
+                                },
+                            )
+                        } else {
+                            (ClassModelPack::load_streaming(tf, pak_rx, batch_rx), 0)
+                        };
+                        demforge::prof::mark("bundle.demo_models", t_m);
+                        let _ = out_ref.send(StreamLoadMsg::Models {
+                            pack,
+                            streamed_tex_count,
+                        });
+                    })
+                });
+
+                let t_tl = Instant::now();
+                let tl_res = DemoTimeline::load_with_model_stream(
+                    dp_ref,
+                    pov_only,
+                    move |batch| {
+                        let _ = batch_tx.send(batch);
+                    },
+                    || {
+                        demforge::prof::mark("bundle.tl_models_ready", t_tl);
+                    },
+                )
+                .map_err(|e| e.to_string());
+                demforge::prof::mark("bundle.tl_total", t_tl);
+                let _ = out_ref.send(StreamLoadMsg::Timeline(tl_res));
+
+                if let Some(h) = h_mods {
+                    let _ = h.join();
+                }
+                if let Some(h) = h_bsp {
+                    let _ = h.join();
+                }
+            });
+        } else {
+            // Header peek failed (corrupt or missing demo file) — avoid wasting time on models/BSP
+            let tl_res = DemoTimeline::load(&demo_path, pov_only).map_err(|e| e.to_string());
+            let _ = out_tx.send(StreamLoadMsg::Timeline(tl_res));
+        }
+
+        let _ = out_tx.send(StreamLoadMsg::Done {
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
+        });
+    });
+    out_rx
+}
+
+/// Drain a `spawn_streaming_demo_load` stream into a complete atomic `LoadedDemoBundle`
+/// (used for interactive demo switching so the viewport never flashes an unlit placeholder frame).
+fn collect_streaming_demo_load(rx: Receiver<StreamLoadMsg>) -> LoadedDemoBundle {
+    let mut timeline: Option<Result<DemoTimeline, String>> = None;
+    let mut bsp: Option<(String, Result<BspWorld, String>)> = None;
+    let mut pak: Option<Arc<ZipPak>> = None;
+    let mut models: Option<ClassModelPack> = None;
+    let mut pending_lm: Option<ReadyLightmap> = None;
+    let mut elapsed_ms = 0.0;
+
+    while let Ok(msg) = rx.recv() {
+        match msg {
+            StreamLoadMsg::WorldBase {
+                map_name,
+                world,
+                pak: p,
+            } => {
+                pak = p;
+                bsp = Some((map_name, world));
+            }
+            StreamLoadMsg::Lightmap(lm) => {
+                pending_lm = Some(lm);
+            }
+            StreamLoadMsg::ModelTextures(_) => {}
+            StreamLoadMsg::Models { pack, .. } => {
+                models = Some(pack);
+            }
+            StreamLoadMsg::Timeline(tl) => {
+                timeline = Some(tl);
+            }
+            StreamLoadMsg::Done { elapsed_ms: ms } => {
+                elapsed_ms = ms;
+                break;
             }
         }
-        Err(_) => LoadedDemoBundle {
-            timeline: tl_res,
-            bsp: None,
-            pak: None,
-            models: None,
-        },
     }
+
+    if let (Some((_, Ok(w))), Some(lm)) = (&mut bsp, pending_lm.take()) {
+        w.lightmap_width = lm.width;
+        w.lightmap_height = lm.height;
+        w.lightmap_b10g11r11 = lm.pixels;
+    }
+
+    LoadedDemoBundle {
+        timeline: timeline.unwrap_or_else(|| Err("Demo loader exited unexpectedly".into())),
+        bsp,
+        pak,
+        models,
+        elapsed_ms,
+    }
+}
+
+fn spawn_hud_preload(tf_dir: PathBuf) -> Receiver<PreloadedHudAssets> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let pre = PreloadedHudAssets::load_bg(&tf_dir);
+        let _ = tx.send(pre);
+    });
+    rx
+}
+
+fn spawn_browser_scan(browser_dir: PathBuf, tf_dir: Option<PathBuf>) -> Receiver<FolderScan> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _guard = demforge::sched::restrict_worker_off_critical(2);
+        let t = Instant::now();
+        let scan = scan_demo_dir(&browser_dir, tf_dir.as_deref());
+        demforge::prof::mark("app.scan_demo_dir", t);
+        let _ = tx.send(scan);
+    });
+    rx
 }
 
 struct AsyncLoadResult {
@@ -302,9 +486,14 @@ struct ViewerApp {
     loaded_map_name: String,
     loaded_map_pak: Option<Arc<ZipPak>>,
     timeline: Option<DemoTimeline>,
-    initial_bsp: Option<BspWorld>,
-    initial_class_models: Option<ClassModelPack>,
     model_pack: ClassModelPack,
+
+    // Startup streaming / preload channels (all launched at t = 0 before EventLoop!)
+    startup_t0: Instant,
+    startup_demo_path: Option<PathBuf>,
+    startup_stream_rx: Option<Receiver<StreamLoadMsg>>,
+    hud_rx: Option<Receiver<PreloadedHudAssets>>,
+    browser_scan_rx: Option<Receiver<FolderScan>>,
 
     // IMPORTANT: `renderer` MUST be declared before `window` so Vulkan destroys
     // its swapchain & VkSurfaceKHR BEFORE winit destroys the underlying wl_surface!
@@ -368,97 +557,30 @@ struct ViewerApp {
 
 impl ViewerApp {
     fn new(
-        initial_timeline: Option<DemoTimeline>,
-        initial_bsp: BspWorld,
-        initial_has_bsp: bool,
-        initial_pak: Option<Arc<ZipPak>>,
-        initial_class_models: Option<ClassModelPack>,
+        startup_t0: Instant,
+        startup_stream_rx: Option<Receiver<StreamLoadMsg>>,
+        hud_rx: Option<Receiver<PreloadedHudAssets>>,
+        browser_dir: PathBuf,
+        browser_scan_rx: Option<Receiver<FolderScan>>,
         opts: &CliOpts,
     ) -> Self {
-        let browser_dir = opts
-            .browse_dir
-            .clone()
-            .or_else(|| {
-                opts.demo_path
-                    .as_ref()
-                    .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-            })
-            .unwrap_or_else(|| default_demo_dir(opts.tf_dir.as_deref()));
-
-        let scan = scan_demo_dir(&browser_dir, opts.tf_dir.as_deref());
-
-        let (start_tick, sampled, initial_pos, cam_mode, loaded_map_name, map_stats) =
-            if let Some(ref tl) = initial_timeline {
-                let st = opts
-                    .start_tick
-                    .or_else(|| {
-                        tl.highlights
-                            .first()
-                            .map(|h| (h.start_tick - 132).max(tl.min_tick()))
-                    })
-                    .unwrap_or_else(|| tl.min_tick()) as f64;
-                let mut samp = SampledFrame::default();
-                tl.sample_into(st, &mut samp);
-                let pos = if samp.pov_origin != [0.0; 3] {
-                    samp.pov_origin
-                } else {
-                    [
-                        (initial_bsp.bounds_min[0] + initial_bsp.bounds_max[0]) * 0.5,
-                        (initial_bsp.bounds_min[1] + initial_bsp.bounds_max[1]) * 0.5,
-                        (initial_bsp.bounds_min[2] + initial_bsp.bounds_max[2]) * 0.5 + 256.0,
-                    ]
-                };
-                let cm = if tl.is_stv {
-                    CameraMode::Free
-                } else {
-                    CameraMode::Pov
-                };
-                let stats = LoadedMapStats {
-                    map_name: tl.header.map_name.clone(),
-                    has_bsp: initial_has_bsp,
-                    triangles: initial_bsp.indices.len() / 3,
-                    textures: initial_bsp.textures.len(),
-                    static_props: initial_bsp.static_props,
-                    missing_textures: initial_bsp.missing_textures.len(),
-                };
-                let loaded_name = if initial_has_bsp {
-                    tl.header.map_name.clone()
-                } else {
-                    String::new()
-                };
-                (st, samp, pos, cm, loaded_name, stats)
-            } else {
-                (
-                    0.0,
-                    SampledFrame::default(),
-                    [0.0, 0.0, 128.0],
-                    CameraMode::Pov,
-                    String::new(),
-                    LoadedMapStats::default(),
-                )
-            };
-
         let egui_ctx = egui::Context::default();
         configure_style(&egui_ctx);
-        let hud_assets = opts
-            .tf_dir
-            .as_deref()
-            .map(|tf| Tf2HudAssets::load(&egui_ctx, tf))
-            .unwrap_or_default();
 
         let tf_dir_input = opts
             .tf_dir
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let browser_dir_input = scan.dir.to_string_lossy().into_owned();
+        let browser_dir_input = browser_dir.to_string_lossy().into_owned();
+        let sync_preload = startup_stream_rx.is_some();
 
-        let mut gui = GuiState {
+        let gui = GuiState {
             visible: !opts.no_gui,
             show_left: true,
             show_right: true,
             show_timeline: true,
-            left_tab: if initial_timeline.is_some() {
+            left_tab: if opts.demo_path.is_some() {
                 LeftTab::Highlights
             } else {
                 LeftTab::MediaPool
@@ -466,21 +588,21 @@ impl ViewerApp {
             right_tab: RightTab::Inspector,
             tf_dir: opts.tf_dir.clone(),
             tf_dir_input,
-            browser_dir: scan.dir,
+            browser_dir,
             browser_dir_input,
-            subdirs: scan.subdirs,
-            demo_entries: scan.demos,
+            subdirs: Vec::new(),
+            demo_entries: Vec::new(),
             search_query: String::new(),
             sort_mode: DemoSort::Newest,
             batch_scanning: false,
             batch_scan_progress: String::new(),
-            current_demo_path: if initial_timeline.is_some() {
+            current_demo_path: if sync_preload {
                 opts.demo_path.clone()
             } else {
                 None
             },
             loading_message: None,
-            map_stats,
+            map_stats: LoadedMapStats::default(),
             pov_highlights_only: opts.pov_highlights_only,
             fov_deg: 75.0,
             vm_fov_deg: 70.0,
@@ -504,29 +626,24 @@ impl ViewerApp {
             timeline_zoom: 1.0,
             timeline_scroll: 0.0,
             timeline_follow_playhead: true,
-            hud_assets,
+            hud_assets: Tf2HudAssets::default(),
             status_toast: None,
             toast_age_secs: 0.0,
             fps: 0.0,
             frame_ms: 0.0,
         };
 
-        // Populate initial demo highlight count in browser list if preloaded
-        if let (Some(tl), Some(p)) = (&initial_timeline, &opts.demo_path) {
-            if let Some(entry) = gui.demo_entries.iter_mut().find(|e| &e.path == p) {
-                entry.scanned_highlights = Some(tl.highlights.len());
-                entry.scanned_kills = Some(tl.kills.len() as u32);
-            }
-        }
-
         let mut app = Self {
             map_override: opts.map_override.clone(),
-            loaded_map_name,
-            loaded_map_pak: initial_pak,
-            timeline: initial_timeline,
-            initial_bsp: Some(initial_bsp),
-            initial_class_models,
+            loaded_map_name: String::new(),
+            loaded_map_pak: None,
+            timeline: None,
             model_pack: ClassModelPack::empty(),
+            startup_t0,
+            startup_demo_path: opts.demo_path.clone(),
+            startup_stream_rx,
+            hud_rx,
+            browser_scan_rx,
             renderer: None,
             egui_ctx,
             egui_state: None,
@@ -539,13 +656,13 @@ impl ViewerApp {
             load_rx: None,
             scan_rx: None,
             models_rx: None,
-            cur_tick: start_tick,
+            cur_tick: 0.0,
             playing: true,
             speed_idx: 3, // 1.0x
             highlight_cursor: -1,
-            sampled,
-            cam_mode,
-            free_pos: initial_pos,
+            sampled: SampledFrame::default(),
+            cam_mode: CameraMode::Pov,
+            free_pos: [0.0, 0.0, 128.0],
             free_pitch: 15.0,
             free_yaw: 0.0,
             follow_entity: 1,
@@ -575,15 +692,15 @@ impl ViewerApp {
         };
 
         // Only preload standalone base 9 classes when launching directly into the empty Media Pool;
-        // when opening a demo, `request_load_demo` loads base + demo models together in one pass!
-        if app.initial_class_models.is_none() && opts.demo_path.is_none() {
+        // when opening a demo, `spawn_streaming_demo_load` loads base + demo models together!
+        if !sync_preload && opts.demo_path.is_none() {
             if let Some(tf) = app.gui.tf_dir.clone() {
                 app.spawn_class_model_loader(tf);
             }
         }
 
-        // If a demo path was given interactively (not preloaded synchronously), start async load right away
-        if app.timeline.is_none() {
+        // If a demo path was given interactively (not sync_preload), start async load immediately
+        if !sync_preload {
             if let Some(p) = opts.demo_path.clone() {
                 app.request_load_demo(p, opts.start_tick);
             }
@@ -643,28 +760,50 @@ impl ViewerApp {
         self.load_rx = Some(rx);
 
         std::thread::spawn(move || {
-            let t0 = Instant::now();
-            let bundle = load_demo_bundle_parallel(
-                &path,
+            let stream_rx = spawn_streaming_demo_load(
+                path.clone(),
                 pov_only,
-                tf_dir.as_deref(),
-                map_override.as_deref(),
-                &cur_loaded_map,
+                tf_dir,
+                map_override,
+                cur_loaded_map,
                 cur_loaded_pak,
+                false,
             );
+            let bundle = collect_streaming_demo_load(stream_rx);
             let _ = tx.send(AsyncLoadResult {
                 path,
                 timeline: bundle.timeline,
                 bsp: bundle.bsp,
                 pak: bundle.pak,
                 models: bundle.models,
-                elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
+                elapsed_ms: bundle.elapsed_ms,
                 jump_to_tick,
             });
         });
     }
 
     fn poll_async_workers(&mut self) {
+        // 0. Poll background HUD asset preload & initial browser directory scan
+        if let Some(pre) = self.hud_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.hud_rx = None;
+            let t = Instant::now();
+            self.gui.hud_assets = Tf2HudAssets::from_preloaded(&self.egui_ctx, pre);
+            demforge::prof::mark("app.hud_assets_finalize", t);
+        }
+        if let Some(scan) = self.browser_scan_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.browser_scan_rx = None;
+            self.gui.browser_dir = scan.dir;
+            self.gui.browser_dir_input = self.gui.browser_dir.to_string_lossy().into_owned();
+            self.gui.subdirs = scan.subdirs;
+            self.gui.demo_entries = scan.demos;
+            if let (Some(tl), Some(p)) = (&self.timeline, &self.gui.current_demo_path) {
+                if let Some(entry) = self.gui.demo_entries.iter_mut().find(|e| &e.path == p) {
+                    entry.scanned_highlights = Some(tl.highlights.len());
+                    entry.scanned_kills = Some(tl.kills.len() as u32);
+                }
+            }
+        }
+
         // 1. Poll demo + BSP loader
         let load_done = self.load_rx.as_ref().and_then(|rx| rx.try_recv().ok());
         if let Some(res) = load_done {
@@ -673,24 +812,35 @@ impl ViewerApp {
             match res.timeline {
                 Ok(tl) => {
                     let map_name = tl.header.map_name.clone();
+                    let mut models_opt = res.models;
                     if let Some((new_map, bsp_res)) = res.bsp {
                         match bsp_res {
                             Ok(new_bsp) => {
+                                let stats = LoadedMapStats {
+                                    map_name: new_map.clone(),
+                                    has_bsp: true,
+                                    triangles: new_bsp.indices.len() / 3,
+                                    textures: new_bsp.textures.len(),
+                                    static_props: new_bsp.static_props,
+                                    missing_textures: new_bsp.missing_textures.len(),
+                                };
+                                let pack_taken = models_opt.take().filter(|p| p.has_models());
                                 if let Some(r) = self.renderer.as_mut() {
-                                    if let Err(e) = r.replace_world(&new_bsp) {
+                                    let up_res = if let Some(ref pack) = pack_taken {
+                                        r.replace_world_and_models(&new_bsp, pack)
+                                    } else {
+                                        r.replace_world(&new_bsp)
+                                    };
+                                    if let Err(e) = up_res {
                                         self.gui.set_toast(format!("Vulkan upload error: {e}"));
                                     } else {
-                                        self.loaded_map_name = new_map.clone();
+                                        self.loaded_map_name = new_map;
                                         self.loaded_map_pak = res.pak.clone();
-                                        self.gui.map_stats = LoadedMapStats {
-                                            map_name: new_map,
-                                            has_bsp: true,
-                                            triangles: new_bsp.indices.len() / 3,
-                                            textures: new_bsp.textures.len(),
-                                            static_props: new_bsp.static_props,
-                                            missing_textures: new_bsp.missing_textures.len(),
-                                        };
+                                        self.gui.map_stats = stats;
                                     }
+                                }
+                                if let Some(pack) = pack_taken {
+                                    self.model_pack = pack;
                                 }
                             }
                             Err(_) => {
@@ -712,7 +862,7 @@ impl ViewerApp {
                         }
                     }
 
-                    if let Some(pack) = res.models {
+                    if let Some(pack) = models_opt {
                         if pack.has_models() {
                             if let Some(r) = self.renderer.as_mut() {
                                 if let Err(e) = r.upload_class_models(&pack) {
@@ -2490,11 +2640,13 @@ impl ApplicationHandler for ViewerApp {
         let attrs = WindowAttributes::default()
             .with_title(title)
             .with_inner_size(LogicalSize::new(1600.0, 920.0));
+        let t_win = Instant::now();
         let window = Arc::new(
             event_loop
                 .create_window(attrs)
                 .expect("create Wayland/X11 window"),
         );
+        demforge::prof::mark("resumed.create_window", t_win);
         let egui_state = egui_winit::State::new(
             self.egui_ctx.clone(),
             egui::ViewportId::ROOT,
@@ -2503,13 +2655,240 @@ impl ApplicationHandler for ViewerApp {
             None,
             None,
         );
-        let bsp = self.initial_bsp.take().unwrap_or_else(BspWorld::empty);
-        let init_pack = self.initial_class_models.take();
-        let renderer = VkRenderer::new(&window, &bsp, init_pack.as_ref(), self.vsync)
+        let t_vk = Instant::now();
+        let mut renderer = VkRenderer::new(&window, &BspWorld::empty(), None, self.vsync)
             .expect("init Vulkan 1.3 renderer");
-        if let Some(pack) = init_pack {
-            self.model_pack = pack;
+        demforge::prof::mark("resumed.VkRenderer::new", t_vk);
+
+        // Full CPU <-> GPU streaming startup preload (--bench-frames / --screenshot):
+        // Vulkan is now live (~10-13 ms from t=0), so finalize HUD/browser immediately (~t=15 ms)
+        // while CPU loaders run, then upload ModelTextures, WorldBase, Models, and Lightmap
+        // in arrival order WHILE DemoTimeline / LZMA continue running on their isolated cores!
+        if let Some(rx) = self.startup_stream_rx.take() {
+            let _upload_guard = demforge::sched::restrict_worker_live();
+
+            // Finalize HUD assets + browser scan right now (~t=15 ms) instead of blocking at the end!
+            if let Some(srx) = self.browser_scan_rx.take() {
+                if let Ok(scan) = srx.recv() {
+                    self.gui.browser_dir = scan.dir;
+                    self.gui.browser_dir_input = self.gui.browser_dir.to_string_lossy().into_owned();
+                    self.gui.subdirs = scan.subdirs;
+                    self.gui.demo_entries = scan.demos;
+                }
+            }
+            if let Some(hrx) = self.hud_rx.take() {
+                if let Ok(pre) = hrx.recv() {
+                    let t_h = Instant::now();
+                    self.gui.hud_assets = Tf2HudAssets::from_preloaded(&self.egui_ctx, pre);
+                    demforge::prof::mark("app.hud_assets_finalize", t_h);
+                }
+            }
+
+            let mut world_stats = WorldPrintStats::empty();
+            let mut has_bsp = false;
+            let mut loaded_map_name = String::new();
+            let mut loaded_pak: Option<Arc<ZipPak>> = None;
+            let mut timeline_opt: Option<Result<DemoTimeline, String>> = None;
+            let mut done = false;
+
+            while !done {
+                let first = match rx.recv() {
+                    Ok(m) => m,
+                    Err(_) => break,
+                };
+                let mut pending_world: Option<(String, Result<BspWorld, String>, Option<Arc<ZipPak>>)> =
+                    None;
+                let mut pending_lm: Option<ReadyLightmap> = None;
+                let mut pending_model_tex: Vec<Arc<DecodedVtf>> = Vec::new();
+                let mut pending_models: Option<(ClassModelPack, usize)> = None;
+
+                let mut ingest = |m: StreamLoadMsg| match m {
+                    StreamLoadMsg::WorldBase {
+                        map_name,
+                        world,
+                        pak,
+                    } => {
+                        pending_world = Some((map_name, world, pak));
+                    }
+                    StreamLoadMsg::Lightmap(lm) => {
+                        pending_lm = Some(lm);
+                    }
+                    StreamLoadMsg::ModelTextures(chunk) => {
+                        pending_model_tex.extend(chunk);
+                    }
+                    StreamLoadMsg::Models {
+                        pack,
+                        streamed_tex_count,
+                    } => {
+                        pending_models = Some((pack, streamed_tex_count));
+                    }
+                    StreamLoadMsg::Timeline(tl) => {
+                        timeline_opt = Some(tl);
+                    }
+                    StreamLoadMsg::Done { .. } => {
+                        done = true;
+                    }
+                };
+                ingest(first);
+                while let Ok(more) = rx.try_recv() {
+                    ingest(more);
+                }
+
+                // Refresh live worker affinity before each upload batch so freed critical cores help
+                demforge::sched::refresh_worker_live();
+
+                // 1. Append any newly decoded model texture chunks immediately (strict prefix order!)
+                if !pending_model_tex.is_empty() {
+                    renderer
+                        .append_char_textures(&pending_model_tex)
+                        .expect("append startup model textures");
+                }
+
+                // 2. If WorldBase and Lightmap both arrived together, embed Lightmap before upload!
+                if let (Some((_, Ok(w), _)), Some(_)) = (&mut pending_world, pending_lm.as_ref()) {
+                    if let Some(lm_owned) = pending_lm.take() {
+                        w.lightmap_width = lm_owned.width;
+                        w.lightmap_height = lm_owned.height;
+                        w.lightmap_b10g11r11 = lm_owned.pixels;
+                    }
+                }
+
+                // 3. Upload WorldBase (combining with unstreamed Models if both arrived together!)
+                if let Some((map_name, world_res, pak)) = pending_world.take() {
+                    match world_res {
+                        Ok(w) => {
+                            world_stats = WorldPrintStats::from_world(&w);
+                            has_bsp = true;
+                            loaded_map_name = map_name;
+                            loaded_pak = pak;
+                            if matches!(pending_models, Some((_, 0))) {
+                                let (pack, _) = pending_models.take().unwrap();
+                                if pack.has_models() {
+                                    renderer
+                                        .replace_world_and_models(&w, &pack)
+                                        .expect("upload startup world + models");
+                                    self.model_pack = pack;
+                                } else {
+                                    renderer
+                                        .replace_world(&w)
+                                        .expect("upload startup world");
+                                }
+                            } else {
+                                renderer
+                                    .replace_world(&w)
+                                    .expect("upload startup world");
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "Warning: BSP load failed ({e}), continuing without map geometry"
+                            );
+                            has_bsp = false;
+                        }
+                    }
+                }
+
+                // 4. Finalize Models (uploads ONLY unstreamed tail textures + Direct ReBAR buffers!)
+                if let Some((pack, streamed_tex_count)) = pending_models.take() {
+                    if pack.has_models() {
+                        renderer
+                            .finalize_class_models(&pack, streamed_tex_count)
+                            .expect("finalize startup models");
+                        self.model_pack = pack;
+                    }
+                }
+
+                // 5. Swap dedicated HDR lightmap if it arrived after WorldBase (~1-2.5 ms!)
+                if let Some(lm) = pending_lm.take() {
+                    renderer
+                        .update_lightmap(lm.width, lm.height, &lm.pixels)
+                        .expect("update startup lightmap");
+                }
+            }
+            drop(_upload_guard);
+
+            let tl = timeline_opt
+                .unwrap_or_else(|| Err("Demo loader exited unexpectedly".into()))
+                .expect("failed to load demo");
+            let total_ms = self.startup_t0.elapsed().as_secs_f64() * 1e3;
+
+            println!(
+                "Loaded demo '{}' ({} ticks, {} highlights) in {:.1} ms",
+                tl.header.map_name,
+                tl.ticks.len(),
+                tl.highlights.len(),
+                total_ms
+            );
+            println!(
+                "Loaded BSP ({} brushes + {} disps + {} static props + {} overlays, {} PVS stage(s), sky3d={} -> {} tris, {} tex, {} cubemaps, lut={}, {} dyn models, {} hats/wearables, {} vm_arms, {} explosions, {} tracers, skybox={})",
+                world_stats.brush_faces,
+                world_stats.disp_faces,
+                world_stats.static_props,
+                world_stats.overlay_count,
+                world_stats.stages_len,
+                world_stats.has_sky_camera,
+                world_stats.triangles,
+                world_stats.textures,
+                world_stats.cubemaps,
+                world_stats.has_lut,
+                self.model_pack.loaded_dynamic_models,
+                self.model_pack.loaded_wearables,
+                self.model_pack.precache_vm_arms.len(),
+                tl.explosions.len(),
+                tl.tracers.len(),
+                world_stats.has_skybox
+            );
+
+            let st = self
+                .start_tick_override
+                .take()
+                .or_else(|| {
+                    tl.highlights
+                        .first()
+                        .map(|h| (h.start_tick - 132).max(tl.min_tick()))
+                })
+                .unwrap_or_else(|| tl.min_tick()) as f64;
+            let mut samp = SampledFrame::default();
+            tl.sample_into(st, &mut samp);
+            let pos = if samp.pov_origin != [0.0; 3] {
+                samp.pov_origin
+            } else {
+                [
+                    (world_stats.bounds_min[0] + world_stats.bounds_max[0]) * 0.5,
+                    (world_stats.bounds_min[1] + world_stats.bounds_max[1]) * 0.5,
+                    (world_stats.bounds_min[2] + world_stats.bounds_max[2]) * 0.5 + 256.0,
+                ]
+            };
+            self.cam_mode = if tl.is_stv {
+                CameraMode::Free
+            } else {
+                CameraMode::Pov
+            };
+            self.cur_tick = st;
+            self.sampled = samp;
+            self.free_pos = pos;
+            self.loaded_map_name = if has_bsp { loaded_map_name } else { String::new() };
+            self.loaded_map_pak = loaded_pak;
+            self.gui.map_stats = LoadedMapStats {
+                map_name: tl.header.map_name.clone(),
+                has_bsp,
+                triangles: world_stats.triangles,
+                textures: world_stats.textures,
+                static_props: world_stats.static_props,
+                missing_textures: world_stats.missing_textures,
+            };
+            self.gui.left_tab = LeftTab::Highlights;
+            self.gui.current_demo_path = self.startup_demo_path.clone();
+            if let Some(ref p) = self.startup_demo_path {
+                if let Some(entry) = self.gui.demo_entries.iter_mut().find(|e| &e.path == p) {
+                    entry.scanned_highlights = Some(tl.highlights.len());
+                    entry.scanned_kills = Some(tl.kills.len() as u32);
+                }
+            }
+            window.set_title(&format!("DemForge Studio — {}", tl.header.map_name));
+            self.timeline = Some(tl);
         }
+
         self.egui_state = Some(egui_state);
         self.window = Some(window);
         self.renderer = Some(renderer);
@@ -2795,86 +3174,52 @@ fn write_ppm(path: &Path, w: u32, h: u32, rgba: &[u8]) -> std::io::Result<()> {
 }
 
 fn main() {
+    let _ = demforge::prof::origin();
+    let t_startup = Instant::now();
     let opts = parse_cli();
 
-    // Only block synchronously before opening the window if running automated
+    // Only block synchronously before presenting Frame 1 if running automated
     // --screenshot or --bench-frames on an explicit demo file.
     // Normal launches (including double-click with zero arguments!) open the GUI immediately!
     let sync_preload =
         opts.demo_path.is_some() && (opts.screenshot.is_some() || opts.bench_frames.is_some());
 
-    let (initial_tl, initial_bsp, initial_has_bsp, initial_pak, initial_class_models) = if sync_preload {
-        let demo_path = opts.demo_path.as_ref().unwrap();
-        let t0 = Instant::now();
-        let bundle = load_demo_bundle_parallel(
+    // Launch ALL background work at t = 0.0 ms BEFORE EventLoop + Window + Vulkan initialization!
+    let startup_stream_rx = if sync_preload {
+        let demo_path = opts.demo_path.clone().unwrap();
+        Some(spawn_streaming_demo_load(
             demo_path,
             opts.pov_highlights_only,
-            opts.tf_dir.as_deref(),
-            opts.map_override.as_deref(),
-            "",
+            opts.tf_dir.clone(),
+            opts.map_override.clone(),
+            String::new(),
             None,
-        );
-        let tl = bundle.timeline.expect("failed to load demo");
-        let (bsp, has_bsp) = match bundle.bsp {
-            Some((_, Ok(w))) => (w, true),
-            Some((_, Err(e))) => {
-                eprintln!("Warning: BSP load failed ({e}), continuing without map geometry");
-                (BspWorld::empty(), false)
-            }
-            None => (BspWorld::empty(), false),
-        };
-        let class_models = bundle.models;
-        println!(
-            "Loaded demo '{}' ({} ticks, {} highlights) in {:.1} ms",
-            tl.header.map_name,
-            tl.ticks.len(),
-            tl.highlights.len(),
-            t0.elapsed().as_secs_f64() * 1e3
-        );
-        let dyn_mod_count = class_models
-            .as_ref()
-            .map(|m| m.loaded_dynamic_models)
-            .unwrap_or(0);
-        let wear_count = class_models
-            .as_ref()
-            .map(|m| m.loaded_wearables)
-            .unwrap_or(0);
-        let vm_arms_count = class_models
-            .as_ref()
-            .map(|m| m.precache_vm_arms.len())
-            .unwrap_or(0);
-        println!(
-            "Loaded BSP ({} brushes + {} disps + {} static props + {} overlays, {} PVS stage(s), sky3d={} -> {} tris, {} tex, {} cubemaps, lut={}, {} dyn models, {} hats/wearables, {} vm_arms, {} explosions, {} tracers, skybox={})",
-            bsp.brush_faces,
-            bsp.disp_faces,
-            bsp.static_props,
-            bsp.overlay_count,
-            bsp.stages.len(),
-            bsp.sky_camera.is_some(),
-            bsp.indices.len() / 3,
-            bsp.textures.len(),
-            bsp.cubemaps.len(),
-            bsp.color_lut_rgba.is_some(),
-            dyn_mod_count,
-            wear_count,
-            vm_arms_count,
-            tl.explosions.len(),
-            tl.tracers.len(),
-            bsp.env.has_skybox
-        );
-        (Some(tl), bsp, has_bsp, bundle.pak, class_models)
+            true,
+        ))
     } else {
-        (None, BspWorld::empty(), false, None, None)
+        None
     };
+
+    let hud_rx = opts.tf_dir.clone().map(spawn_hud_preload);
+    let browser_dir = opts
+        .browse_dir
+        .clone()
+        .or_else(|| {
+            opts.demo_path
+                .as_ref()
+                .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        })
+        .unwrap_or_else(|| default_demo_dir(opts.tf_dir.as_deref()));
+    let browser_scan_rx = Some(spawn_browser_scan(browser_dir.clone(), opts.tf_dir.clone()));
 
     let event_loop = EventLoop::new().expect("create event loop");
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut app = ViewerApp::new(
-        initial_tl,
-        initial_bsp,
-        initial_has_bsp,
-        initial_pak,
-        initial_class_models,
+        t_startup,
+        startup_stream_rx,
+        hud_rx,
+        browser_dir,
+        browser_scan_rx,
         &opts,
     );
     event_loop.run_app(&mut app).expect("run event loop");

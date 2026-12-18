@@ -397,6 +397,108 @@ impl PropDecoder {
     }
 }
 
+/// Compact `Copy` L1-hot decoder for tracked properties (zero `String`s, zero `Box`es).
+/// Stored densely in `CompiledClass::tracked_props` so `decode_prop_list` never touches
+/// the cold 85 KiB `CompiledClass::props` array during hot demo playback!
+#[derive(Debug, Clone, Copy)]
+pub enum HotDecoder {
+    Int {
+        bits: u8,
+        unsigned: bool,
+        varint: bool,
+    },
+    Float(FloatDecoder),
+    Vector {
+        elem: FloatDecoder,
+        is_normal: bool,
+    },
+    VectorXy {
+        elem: FloatDecoder,
+    },
+    FallbackCold(u32),
+}
+
+impl HotDecoder {
+    #[inline(always)]
+    pub fn decode(self, r: &mut BitReader<'_>, cold: &[CompiledProp]) -> Result<DecodedValue, DemoError> {
+        Ok(match self {
+            HotDecoder::Int {
+                bits,
+                unsigned,
+                varint,
+            } => {
+                let v = if varint {
+                    if unsigned {
+                        r.read_varint32()? as i32
+                    } else {
+                        r.read_svarint32()?
+                    }
+                } else if unsigned {
+                    r.read_u32(bits as usize)? as i32
+                } else {
+                    r.read_i32(bits as usize)?
+                };
+                DecodedValue::Int(v)
+            }
+            HotDecoder::Float(fd) => DecodedValue::Float(fd.decode(r)?),
+            HotDecoder::Vector { elem, is_normal } => {
+                let x = elem.decode(r)?;
+                let y = elem.decode(r)?;
+                let z = if is_normal {
+                    let sign = r.read_bit()?;
+                    let sq = x * x + y * y;
+                    let z = if sq < 1.0 { (1.0 - sq).sqrt() } else { 0.0 };
+                    if sign { -z } else { z }
+                } else {
+                    elem.decode(r)?
+                };
+                DecodedValue::Vec3([x, y, z])
+            }
+            HotDecoder::VectorXy { elem } => {
+                let x = elem.decode(r)?;
+                let y = elem.decode(r)?;
+                DecodedValue::Vec2([x, y])
+            }
+            HotDecoder::FallbackCold(idx) => cold[idx as usize].decoder.decode(r)?,
+        })
+    }
+
+    #[inline(always)]
+    pub fn skip(self, r: &mut BitReader<'_>, cold: &[CompiledProp]) -> Result<(), DemoError> {
+        match self {
+            HotDecoder::Int { bits, varint, .. } => {
+                if varint {
+                    let _ = r.read_varint32()?;
+                } else {
+                    r.skip_bits(bits as usize)?;
+                }
+            }
+            HotDecoder::Float(fd) => fd.skip(r)?,
+            HotDecoder::Vector { elem, is_normal } => {
+                elem.skip(r)?;
+                elem.skip(r)?;
+                if is_normal {
+                    r.skip_bits(1)?;
+                } else {
+                    elem.skip(r)?;
+                }
+            }
+            HotDecoder::VectorXy { elem } => {
+                elem.skip(r)?;
+                elem.skip(r)?;
+            }
+            HotDecoder::FallbackCold(idx) => cold[idx as usize].decoder.skip(r)?,
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct HotTrackedProp {
+    pub decoder: HotDecoder,
+    pub track: TrackSlot,
+}
+
 /// Compact 4-byte hot-path descriptor for every flattened property in a `CompiledClass`.
 ///
 /// Packing the hot loop into 4 bytes/prop shrinks `CTFPlayer`'s 885-prop table from
@@ -410,31 +512,35 @@ impl FastProp {
     const PAYLOAD_MASK: u32 = 0x00FF_FFFF;
 
     const K_FIXED_BITS: u32 = 0;
-    const K_VARINT: u32 = 1;
-    const K_STRING: u32 = 2;
-    const K_COORD: u32 = 3;
-    const K_COORD_MP: u32 = 4;
-    const K_COORD_MP_LOW: u32 = 5;
-    const K_COORD_MP_INT: u32 = 6;
-    const K_VEC_COORD: u32 = 7;
-    const K_VEC_COORD_MP: u32 = 8;
-    const K_VEC_COORD_MP_LOW: u32 = 9;
-    const K_VEC_COORD_MP_INT: u32 = 10;
-    const K_VECXY_COORD: u32 = 11;
-    const K_VECXY_COORD_MP: u32 = 12;
-    const K_VECXY_COORD_MP_LOW: u32 = 13;
-    const K_VECXY_COORD_MP_INT: u32 = 14;
-    const K_COMPLEX_SKIP: u32 = 15; // payload = index into `CompiledClass::props`
-    const K_TRACKED: u32 = 16;      // payload = index into `CompiledClass::props`
+    const K_TRACKED: u32 = 1;       // payload = index into `CompiledClass::tracked_props`
+    const K_VARINT: u32 = 2;
+    const K_STRING: u32 = 3;
+    const K_COORD: u32 = 4;
+    const K_COORD_MP: u32 = 5;
+    const K_COORD_MP_LOW: u32 = 6;
+    const K_COORD_MP_INT: u32 = 7;
+    const K_VEC_COORD: u32 = 8;
+    const K_VEC_COORD_MP: u32 = 9;
+    const K_VEC_COORD_MP_LOW: u32 = 10;
+    const K_VEC_COORD_MP_INT: u32 = 11;
+    const K_VECXY_COORD: u32 = 12;
+    const K_VECXY_COORD_MP: u32 = 13;
+    const K_VECXY_COORD_MP_LOW: u32 = 14;
+    const K_VECXY_COORD_MP_INT: u32 = 15;
+    const K_COMPLEX_SKIP: u32 = 16; // payload = index into `CompiledClass::props`
 
     #[inline(always)]
     const fn pack(kind: u32, payload: u32) -> Self {
         Self((kind << Self::KIND_SHIFT) | (payload & Self::PAYLOAD_MASK))
     }
 
-    pub fn from_compiled(idx: usize, prop: &CompiledProp, tracked_class: bool) -> Self {
-        if tracked_class && prop.track != TrackSlot::None {
-            return Self::pack(Self::K_TRACKED, idx as u32);
+    pub fn from_compiled(
+        idx: usize,
+        prop: &CompiledProp,
+        tracked_idx: Option<usize>,
+    ) -> Self {
+        if let Some(ti) = tracked_idx {
+            return Self::pack(Self::K_TRACKED, ti as u32);
         }
         match &prop.decoder {
             PropDecoder::Int { bits, varint, .. } => {
@@ -499,7 +605,8 @@ impl FastProp {
     }
 
     /// Execute the fast skip inline; returns `Ok(true)` if skipped, `Ok(false)` if this
-    /// prop is tracked and needs full decoding from `CompiledClass::props[self.payload()]`.
+    /// prop is tracked and needs decoding from `CompiledClass::tracked_props[self.payload()]`.
+    /// Checks `K_FIXED_BITS` and `K_TRACKED` directly before any jump table (~85% of all props!).
     #[inline(always)]
     pub fn skip_or_need_decode(
         self,
@@ -508,11 +615,24 @@ impl FastProp {
     ) -> Result<bool, DemoError> {
         let kind = self.0 >> Self::KIND_SHIFT;
         if kind == Self::K_FIXED_BITS {
-            r.skip_bits((self.0 & Self::PAYLOAD_MASK) as usize)?;
+            r.skip_bits_small((self.0 & Self::PAYLOAD_MASK) as usize)?;
             return Ok(true);
         }
+        if kind == Self::K_TRACKED {
+            return Ok(false);
+        }
+        self.skip_variable(kind, r, cold_props)?;
+        Ok(true)
+    }
+
+    #[inline(never)]
+    fn skip_variable(
+        self,
+        kind: u32,
+        r: &mut BitReader<'_>,
+        cold_props: &[CompiledProp],
+    ) -> Result<(), DemoError> {
         match kind {
-            Self::K_TRACKED => return Ok(false),
             Self::K_VARINT => {
                 let _ = r.read_varint32()?;
             }
@@ -566,7 +686,7 @@ impl FastProp {
                     .skip(r)?;
             }
         }
-        Ok(true)
+        Ok(())
     }
 }
 
@@ -586,8 +706,55 @@ pub struct CompiledClass {
     pub kind: ClassKind,
     /// Hot 4-byte-per-prop skip/dispatch table (L1d-friendly).
     pub fast_props: Vec<FastProp>,
-    /// Cold metadata + full decoders for tracked/complex props.
+    /// Compact `Copy` L1d-hot decoders for tracked properties only (indexed by `K_TRACKED` payload).
+    pub tracked_props: Vec<HotTrackedProp>,
+    /// Cold metadata + full decoders for complex array skips / inspection.
     pub props: Vec<CompiledProp>,
+}
+
+impl CompiledClass {
+    /// Build compact L1-friendly `(fast_props, tracked_props)` tables from flattened `CompiledProp`s.
+    pub fn build_fast_tables(
+        flat: &[CompiledProp],
+        tracked_class: bool,
+    ) -> (Vec<FastProp>, Vec<HotTrackedProp>) {
+        let mut fast_props = Vec::with_capacity(flat.len());
+        let mut tracked_props = Vec::new();
+        for (i, p) in flat.iter().enumerate() {
+            let ti = if tracked_class && p.track != TrackSlot::None {
+                let id = tracked_props.len();
+                let dec = match &p.decoder {
+                    PropDecoder::Int {
+                        bits,
+                        unsigned,
+                        varint,
+                    } => HotDecoder::Int {
+                        bits: *bits,
+                        unsigned: *unsigned,
+                        varint: *varint,
+                    },
+                    PropDecoder::Float(fd) => HotDecoder::Float(*fd),
+                    PropDecoder::Vector { elem, is_normal } => HotDecoder::Vector {
+                        elem: *elem,
+                        is_normal: *is_normal,
+                    },
+                    PropDecoder::VectorXy { elem } => HotDecoder::VectorXy { elem: *elem },
+                    PropDecoder::String | PropDecoder::Array { .. } => {
+                        HotDecoder::FallbackCold(i as u32)
+                    }
+                };
+                tracked_props.push(HotTrackedProp {
+                    decoder: dec,
+                    track: p.track,
+                });
+                Some(id)
+            } else {
+                None
+            };
+            fast_props.push(FastProp::from_compiled(i, p, ti));
+        }
+        (fast_props, tracked_props)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -686,6 +853,7 @@ impl DataTables {
                 dt_name: String::new(),
                 kind: ClassKind::Other,
                 fast_props: Vec::new(),
+                tracked_props: Vec::new(),
                 props: Vec::new(),
             };
             (max_id as usize) + 1
@@ -695,17 +863,14 @@ impl DataTables {
             let kind = classify_server_class(&info.class_name, &raw_tables, &info.dt_name, track_scene);
             let flat = flatten_send_table(&raw_tables, &info.dt_name, kind, track_scene)?;
             let tracked_class = kind != ClassKind::Other;
-            let fast_props = flat
-                .iter()
-                .enumerate()
-                .map(|(i, p)| FastProp::from_compiled(i, p, tracked_class))
-                .collect();
+            let (fast_props, tracked_props) = CompiledClass::build_fast_tables(&flat, tracked_class);
             classes[info.class_id as usize] = CompiledClass {
                 class_id: info.class_id,
                 class_name: info.class_name,
                 dt_name: info.dt_name,
                 kind,
                 fast_props,
+                tracked_props,
                 props: flat,
             };
         }

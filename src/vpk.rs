@@ -1,6 +1,7 @@
 //! From-scratch Valve VPK (v1/v2) reader, embedded BSP pakfile (ZIP) reader,
 //! loose `tf/` + `tf/download/` filesystem overlay, and DX9 VMT material resolver.
 
+use crate::fxhash::{hash_bytes, FxHashMap};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::File;
@@ -208,19 +209,127 @@ fn normalize_path_cow(path: &str) -> Cow<'_, str> {
     }
 }
 
-#[derive(Debug, Clone)]
+/// Compact flat-arena FxHash path index with ZERO per-entry `String` heap allocations
+/// and zero HashMap rehashes during build!
+struct FlatPathIndex {
+    arena: Vec<u8>,
+    /// Per-entry `(arena_ofs, arena_len, hash64)`
+    keys: Vec<(u32, u16, u64)>,
+    /// Open-addressed linear-probing table storing `entry_idx + 1` (`0` = empty)
+    slots: Vec<u32>,
+    mask: usize,
+}
+
+impl FlatPathIndex {
+    fn with_capacity(est_entries: usize, est_bytes: usize) -> Self {
+        Self {
+            arena: Vec::with_capacity(est_bytes),
+            keys: Vec::with_capacity(est_entries),
+            slots: Vec::new(),
+            mask: 0,
+        }
+    }
+
+    #[inline]
+    fn push_entry_range(&mut self, start: usize) -> usize {
+        let end = self.arena.len();
+        let len = (end - start).min(u16::MAX as usize) as u16;
+        let h = hash_bytes(&self.arena[start..start + len as usize]);
+        let idx = self.keys.len();
+        self.keys.push((start as u32, len, h));
+        idx
+    }
+
+    fn finish_index(&mut self) {
+        let n = self.keys.len();
+        if n == 0 {
+            self.slots.clear();
+            self.mask = 0;
+            return;
+        }
+        let cap = (n * 2).next_power_of_two().max(16);
+        let mask = cap - 1;
+        let mut slots = vec![0u32; cap];
+        for (idx, &(ofs, len, h)) in self.keys.iter().enumerate() {
+            let mut slot = (h as usize) & mask;
+            let key = &self.arena[ofs as usize..ofs as usize + len as usize];
+            loop {
+                let cur = slots[slot];
+                if cur == 0 {
+                    slots[slot] = (idx as u32) + 1;
+                    break;
+                }
+                let prev_idx = (cur - 1) as usize;
+                let (pofs, plen, ph) = self.keys[prev_idx];
+                if ph == h
+                    && plen == len
+                    && &self.arena[pofs as usize..pofs as usize + plen as usize] == key
+                {
+                    // Last write wins, matching `HashMap::insert` semantics
+                    slots[slot] = (idx as u32) + 1;
+                    break;
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+        self.slots = slots;
+        self.mask = mask;
+    }
+
+    #[inline]
+    fn get(&self, key: &str) -> Option<usize> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let kb = key.as_bytes();
+        let h = hash_bytes(kb);
+        let mut slot = (h as usize) & self.mask;
+        loop {
+            let cur = self.slots[slot];
+            if cur == 0 {
+                return None;
+            }
+            let idx = (cur - 1) as usize;
+            let (ofs, len, eh) = self.keys[idx];
+            if eh == h && len as usize == kb.len() {
+                let o = ofs as usize;
+                if &self.arena[o..o + kb.len()] == kb {
+                    return Some(idx);
+                }
+            }
+            slot = (slot + 1) & self.mask;
+        }
+    }
+
+    #[inline]
+    fn contains(&self, key: &str) -> bool {
+        self.get(key).is_some()
+    }
+
+    fn iter_names(&self) -> impl Iterator<Item = &str> {
+        self.keys.iter().filter_map(|&(ofs, len, _)| {
+            let o = ofs as usize;
+            std::str::from_utf8(&self.arena[o..o + len as usize]).ok()
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
 struct VpkEntry {
     archive_index: u16,
+    preload_len: u16,
+    preload_ofs: u32,
     entry_offset: u32,
     entry_length: u32,
-    preload: Vec<u8>,
 }
 
 pub struct VpkArchive {
     dir_path: PathBuf,
     prefix: PathBuf,
     data_section_offset: u64,
-    entries: HashMap<String, VpkEntry>,
+    dir_data: Vec<u8>,
+    index: FlatPathIndex,
+    entries: Vec<VpkEntry>,
     dir_file: OnceLock<Option<File>>,
     archive_files: Vec<OnceLock<Option<File>>>,
 }
@@ -247,22 +356,16 @@ fn is_kept_vpk_ext(ext: &[u8]) -> bool {
         || ext.eq_ignore_ascii_case(b"vbsp")
 }
 
-#[inline]
-fn push_ascii_lower_bytes(dst: &mut String, src: &[u8]) {
-    if let Ok(s) = std::str::from_utf8(src) {
-        for ch in s.chars() {
-            dst.push(ch.to_ascii_lowercase());
-        }
-    } else {
-        let s = String::from_utf8_lossy(src);
-        for ch in s.chars() {
-            dst.push(ch.to_ascii_lowercase());
-        }
+#[inline(always)]
+fn push_ascii_lower_arena(dst: &mut Vec<u8>, src: &[u8]) {
+    dst.reserve(src.len());
+    for &b in src {
+        dst.push(b.to_ascii_lowercase());
     }
 }
 
 impl VpkArchive {
-    /// Open and index a `*_dir.vpk` archive.
+    /// Open and index a `*_dir.vpk` archive with zero per-entry heap allocations.
     pub fn open(dir_path: &Path) -> std::io::Result<Self> {
         let data = std::fs::read(dir_path)?;
         if data.len() < 12 {
@@ -297,10 +400,15 @@ impl VpkArchive {
             ));
         }
 
-        let mut entries = HashMap::with_capacity(24576);
+        let est_entries = (tree_size / 40).max(1024);
+        let mut index = FlatPathIndex::with_capacity(est_entries, tree_size);
+        let mut entries = Vec::with_capacity(est_entries);
         let mut max_archive_idx: usize = 0;
         let mut pos = header_size;
         let tree_end = header_size + tree_size;
+
+        let mut ext_lower = Vec::with_capacity(16);
+        let mut dir_lower = Vec::with_capacity(256);
 
         while pos < tree_end {
             let Some(ext) = read_cstr_bytes(&data, &mut pos) else {
@@ -310,6 +418,10 @@ impl VpkArchive {
                 break;
             }
             let keep_ext = is_kept_vpk_ext(ext);
+            if keep_ext {
+                ext_lower.clear();
+                push_ascii_lower_arena(&mut ext_lower, ext);
+            }
             loop {
                 let Some(dir) = read_cstr_bytes(&data, &mut pos) else {
                     break;
@@ -318,6 +430,11 @@ impl VpkArchive {
                     break;
                 }
                 let is_root_dir = dir == b" ";
+                if keep_ext && !is_root_dir {
+                    dir_lower.clear();
+                    push_ascii_lower_arena(&mut dir_lower, dir);
+                    dir_lower.push(b'/');
+                }
                 loop {
                     let Some(name) = read_cstr_bytes(&data, &mut pos) else {
                         break;
@@ -340,11 +457,7 @@ impl VpkArchive {
                     if pos + preload_bytes > tree_end {
                         break;
                     }
-                    let preload = if keep_ext && preload_bytes > 0 {
-                        data[pos..pos + preload_bytes].to_vec()
-                    } else {
-                        Vec::new()
-                    };
+                    let preload_ofs = pos as u32;
                     pos += preload_bytes;
 
                     if keep_ext {
@@ -352,32 +465,26 @@ impl VpkArchive {
                         {
                             max_archive_idx = (archive_index as usize) + 1;
                         }
-                        let cap = if is_root_dir {
-                            name.len() + 1 + ext.len()
-                        } else {
-                            dir.len() + 1 + name.len() + 1 + ext.len()
-                        };
-                        let mut full = String::with_capacity(cap);
+                        let start = index.arena.len();
                         if !is_root_dir {
-                            push_ascii_lower_bytes(&mut full, dir);
-                            full.push('/');
+                            index.arena.extend_from_slice(&dir_lower);
                         }
-                        push_ascii_lower_bytes(&mut full, name);
-                        full.push('.');
-                        push_ascii_lower_bytes(&mut full, ext);
-                        entries.insert(
-                            full,
-                            VpkEntry {
-                                archive_index,
-                                entry_offset,
-                                entry_length,
-                                preload,
-                            },
-                        );
+                        push_ascii_lower_arena(&mut index.arena, name);
+                        index.arena.push(b'.');
+                        index.arena.extend_from_slice(&ext_lower);
+                        index.push_entry_range(start);
+                        entries.push(VpkEntry {
+                            archive_index,
+                            preload_len: preload_bytes as u16,
+                            preload_ofs,
+                            entry_offset,
+                            entry_length,
+                        });
                     }
                 }
             }
         }
+        index.finish_index();
 
         let dir_str = dir_path.to_string_lossy();
         let prefix_str = dir_str
@@ -394,6 +501,8 @@ impl VpkArchive {
             dir_path: dir_path.to_path_buf(),
             prefix: PathBuf::from(prefix_str),
             data_section_offset: (header_size + tree_size) as u64,
+            dir_data: data,
+            index,
             entries,
             dir_file: OnceLock::new(),
             archive_files,
@@ -414,13 +523,28 @@ impl VpkArchive {
         }
     }
 
+    #[inline]
+    pub fn contains_key(&self, normalized_path: &str) -> bool {
+        self.index.contains(normalized_path)
+    }
+
     pub fn read_file(&self, normalized_path: &str) -> Option<Vec<u8>> {
-        let e = self.entries.get(normalized_path)?;
-        let mut out = Vec::with_capacity(e.preload.len() + e.entry_length as usize);
-        out.extend_from_slice(&e.preload);
-        if e.entry_length > 0 {
+        let idx = self.index.get(normalized_path)?;
+        let e = self.entries[idx];
+        let plen = e.preload_len as usize;
+        let elen = e.entry_length as usize;
+        let mut out = Vec::with_capacity(plen + elen);
+        if plen > 0 {
+            let po = e.preload_ofs as usize;
+            out.extend_from_slice(&self.dir_data[po..po + plen]);
+        }
+        if elen > 0 {
             let start = out.len();
-            out.resize(start + e.entry_length as usize, 0);
+            // SAFETY: `read_at_file` / `read_exact` fills every byte of `out[start..start+elen]`
+            // before returning `Some(())`; on failure `out` is dropped (`u8` has no Drop).
+            unsafe {
+                out.set_len(start + elen);
+            }
             if e.archive_index == 0x7fff {
                 let f = self
                     .dir_file
@@ -467,12 +591,13 @@ struct ZipEntry {
 }
 
 /// Read-only index over a BSP's embedded `LUMP_PAKFILE` (standard ZIP archive).
-/// Supports zero-copy slicing over an `Arc<Vec<u8>>` BSP buffer!
+/// Supports zero-copy slicing over an `Arc<Vec<u8>>` BSP buffer with flat-arena FxHash lookup!
 pub struct ZipPak {
     backing: Arc<Vec<u8>>,
     base: usize,
     len: usize,
-    entries: HashMap<String, ZipEntry>,
+    index: FlatPathIndex,
+    entries: Vec<ZipEntry>,
 }
 
 impl ZipPak {
@@ -484,10 +609,12 @@ impl ZipPak {
     pub fn from_arc_slice(backing: Arc<Vec<u8>>, base: usize, len: usize) -> Self {
         let end_bound = base.saturating_add(len).min(backing.len());
         let data = &backing[base.min(end_bound)..end_bound];
-        let mut entries = HashMap::new();
+        let mut index = FlatPathIndex::with_capacity(0, 0);
+        let mut entries = Vec::new();
         if let Some(eocd) = find_eocd(data) {
             let total_entries =
                 u16::from_le_bytes(data[eocd + 10..eocd + 12].try_into().unwrap()) as usize;
+            index = FlatPathIndex::with_capacity(total_entries, total_entries * 44);
             entries.reserve(total_entries);
             let cd_size =
                 u32::from_le_bytes(data[eocd + 12..eocd + 16].try_into().unwrap()) as usize;
@@ -513,52 +640,37 @@ impl ZipPak {
                 let name_end = (name_start + name_len).min(end);
                 let raw_name = &data[name_start..name_end];
                 if has_kept_zip_ext(raw_name) {
-                    let mut name = String::with_capacity(raw_name.len());
+                    let start = index.arena.len();
                     let mut leading = true;
-                    if let Ok(s) = std::str::from_utf8(raw_name) {
-                        for ch in s.chars() {
-                            let c = if ch == '\\' {
-                                '/'
-                            } else {
-                                ch.to_ascii_lowercase()
-                            };
-                            if leading && c == '/' {
-                                continue;
-                            }
-                            leading = false;
-                            name.push(c);
+                    for &b in raw_name {
+                        let c = if b == b'\\' {
+                            b'/'
+                        } else {
+                            b.to_ascii_lowercase()
+                        };
+                        if leading && c == b'/' {
+                            continue;
                         }
-                    } else {
-                        for ch in String::from_utf8_lossy(raw_name).chars() {
-                            let c = if ch == '\\' {
-                                '/'
-                            } else {
-                                ch.to_ascii_lowercase()
-                            };
-                            if leading && c == '/' {
-                                continue;
-                            }
-                            leading = false;
-                            name.push(c);
-                        }
+                        leading = false;
+                        index.arena.push(c);
                     }
-                    entries.insert(
-                        name,
-                        ZipEntry {
-                            local_header_off,
-                            comp_size,
-                            uncomp_size,
-                            method,
-                        },
-                    );
+                    index.push_entry_range(start);
+                    entries.push(ZipEntry {
+                        local_header_off,
+                        comp_size,
+                        uncomp_size,
+                        method,
+                    });
                 }
                 pos = name_end + extra_len + comment_len;
             }
+            index.finish_index();
         }
         Self {
             backing,
             base: base.min(end_bound),
             len: end_bound.saturating_sub(base.min(end_bound)),
+            index,
             entries,
         }
     }
@@ -588,13 +700,32 @@ impl ZipPak {
         &self.backing[self.base..self.base + self.len]
     }
 
+    #[inline]
+    pub fn contains_key(&self, normalized_path: &str) -> bool {
+        self.index.contains(normalized_path)
+    }
+
+    /// Return compressed byte size for LPT scheduling of parallel LZMA VTF decodes.
+    #[inline]
+    pub fn entry_comp_size(&self, normalized_path: &str) -> Option<usize> {
+        let idx = self.index.get(normalized_path)?;
+        let e = self.entries[idx];
+        Some(if e.method == 14 {
+            // LZMA costs ~16x more CPU per byte than uncompressed reads
+            e.comp_size.saturating_mul(16)
+        } else {
+            e.uncomp_size
+        })
+    }
+
     pub fn entry_names(&self) -> impl Iterator<Item = &str> {
-        self.entries.keys().map(|s| s.as_str())
+        self.index.iter_names()
     }
 
     pub fn read_file(&self, normalized_path: &str) -> Option<Vec<u8>> {
         let data = self.data();
-        let e = self.entries.get(normalized_path)?;
+        let idx = self.index.get(normalized_path)?;
+        let e = self.entries[idx];
         let lh = e.local_header_off;
         if lh + 30 > data.len() || &data[lh..lh + 4] != b"PK\x03\x04" {
             return None;
@@ -667,10 +798,39 @@ fn find_eocd(data: &[u8]) -> Option<usize> {
     None
 }
 
-/// Shared immutable TF2/HL2 VPK index + loose roots cached once per `tf_dir` for the process.
+/// Shared immutable TF2/HL2 VPK index + pre-indexed loose roots cached once per `tf_dir`.
 pub struct VpkBundle {
     pub vpks: Vec<VpkArchive>,
     pub loose_roots: Vec<PathBuf>,
+    /// Pre-indexed loose files under `{tf, tf/download}/{materials,models,scripts}` so
+    /// `has_file`/`read_file` misses execute ZERO kernel `statx()` syscalls!
+    pub loose_files: FxHashMap<String, PathBuf>,
+}
+
+fn index_loose_subtree(dir: &Path, rel_prefix: &str, out: &mut FxHashMap<String, PathBuf>) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.filter_map(|e| e.ok()) {
+        let p = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let Some(name_os) = p.file_name() else {
+            continue;
+        };
+        let name = name_os.to_string_lossy();
+        let key = if rel_prefix.is_empty() {
+            name.to_ascii_lowercase()
+        } else {
+            format!("{rel_prefix}/{}", name.to_ascii_lowercase())
+        };
+        if ft.is_dir() {
+            index_loose_subtree(&p, &key, out);
+        } else if ft.is_file() {
+            out.entry(key).or_insert(p);
+        }
+    }
 }
 
 impl VpkBundle {
@@ -691,25 +851,6 @@ impl VpkBundle {
             }
         }
 
-        // Parse all 4 VPK directory trees in parallel (~5 ms instead of ~30 ms)!
-        let vpks: Vec<VpkArchive> = if paths.len() > 1 {
-            std::thread::scope(|s| {
-                let handles: Vec<_> = paths
-                    .iter()
-                    .map(|p| s.spawn(move || VpkArchive::open(p).ok()))
-                    .collect();
-                handles
-                    .into_iter()
-                    .filter_map(|h| h.join().ok().flatten())
-                    .collect()
-            })
-        } else {
-            paths
-                .iter()
-                .filter_map(|p| VpkArchive::open(p).ok())
-                .collect()
-        };
-
         let mut loose_roots = Vec::new();
         if tf_dir.is_dir() {
             loose_roots.push(tf_dir.to_path_buf());
@@ -718,21 +859,58 @@ impl VpkBundle {
         if dl.is_dir() {
             loose_roots.push(dl);
         }
-        Self { vpks, loose_roots }
+
+        let t_vpk = std::time::Instant::now();
+        // Parse all 4 VPK directory trees + index loose asset dirs IN PARALLEL!
+        let (vpks, loose_files) = std::thread::scope(|s| {
+            let roots_ref = &loose_roots;
+            let h_loose = s.spawn(move || {
+                let mut map = FxHashMap::default();
+                for root in roots_ref {
+                    for sub in ["materials", "models", "scripts"] {
+                        let d = root.join(sub);
+                        if d.is_dir() {
+                            index_loose_subtree(&d, sub, &mut map);
+                        }
+                    }
+                }
+                map
+            });
+            let handles: Vec<_> = paths
+                .iter()
+                .map(|p| s.spawn(move || VpkArchive::open(p).ok()))
+                .collect();
+            let vpks: Vec<VpkArchive> = handles
+                .into_iter()
+                .filter_map(|h| h.join().ok().flatten())
+                .collect();
+            let loose_files = h_loose.join().unwrap_or_default();
+            (vpks, loose_files)
+        });
+
+        crate::prof::mark("vpk.open_bundle", t_vpk);
+        Self {
+            vpks,
+            loose_roots,
+            loose_files,
+        }
     }
 }
 
-/// Return the process-cached `Arc<VpkBundle>` for `tf_dir` (opens VPK directories once in parallel).
+/// Return the process-cached `Arc<VpkBundle>` for `tf_dir` (strict single-flight: concurrent
+/// callers wait on the shared `OnceLock` instead of opening all 4 VPKs twice!).
 pub fn shared_tf2_vpks(tf_dir: &Path) -> Arc<VpkBundle> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<VpkBundle>>>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<OnceLock<Arc<VpkBundle>>>>>> = OnceLock::new();
     let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let key = tf_dir.to_path_buf();
-    if let Some(existing) = map.lock().unwrap().get(&key) {
-        return Arc::clone(existing);
-    }
-    let opened = Arc::new(VpkBundle::open(tf_dir));
-    let mut guard = map.lock().unwrap();
-    Arc::clone(guard.entry(key).or_insert(opened))
+    let cell = {
+        let mut guard = map.lock().unwrap();
+        Arc::clone(
+            guard
+                .entry(tf_dir.to_path_buf())
+                .or_insert_with(|| Arc::new(OnceLock::new())),
+        )
+    };
+    Arc::clone(cell.get_or_init(|| Arc::new(VpkBundle::open(tf_dir))))
 }
 
 /// Combined vanilla TF2 asset filesystem:
@@ -814,6 +992,7 @@ impl AssetStore {
         self.base.vpks.is_empty() && self.pak.is_none()
     }
 
+    #[inline]
     pub fn read_file(&self, path: &str) -> Option<Vec<u8>> {
         let norm = normalize_path_cow(path);
         let key = norm.as_ref();
@@ -827,15 +1006,35 @@ impl AssetStore {
                 return Some(bytes);
             }
         }
-        for root in &self.base.loose_roots {
-            let p = root.join(key);
-            if p.is_file() {
-                if let Ok(bytes) = std::fs::read(&p) {
-                    return Some(bytes);
+        if let Some(p) = self.base.loose_files.get(key) {
+            if let Ok(bytes) = std::fs::read(p) {
+                return Some(bytes);
+            }
+        }
+        if !is_indexed_loose_prefix(key) {
+            for root in &self.base.loose_roots {
+                let p = root.join(key);
+                if p.is_file() {
+                    if let Ok(bytes) = std::fs::read(&p) {
+                        return Some(bytes);
+                    }
                 }
             }
         }
         None
+    }
+
+    /// Estimate CPU decode cost for LPT work scheduling (higher for LZMA-compressed pak entries).
+    #[inline]
+    pub fn est_read_cost(&self, path: &str) -> usize {
+        let norm = normalize_path_cow(path);
+        let key = norm.as_ref();
+        if let Some(pak) = &self.pak {
+            if let Some(c) = pak.entry_comp_size(key) {
+                return c;
+            }
+        }
+        1024
     }
 
     /// Resolve a material name into parsed DX9 VMT properties.
@@ -877,12 +1076,18 @@ impl AssetStore {
         let norm = normalize_path_cow(path);
         let key = norm.as_ref();
         if let Some(pak) = &self.pak {
-            if pak.entries.contains_key(key) {
+            if pak.contains_key(key) {
                 return true;
             }
         }
-        if self.base.vpks.iter().any(|v| v.entries.contains_key(key)) {
+        if self.base.vpks.iter().any(|v| v.contains_key(key)) {
             return true;
+        }
+        if self.base.loose_files.contains_key(key) {
+            return true;
+        }
+        if is_indexed_loose_prefix(key) {
+            return false;
         }
         self.base.loose_roots.iter().any(|r| r.join(key).is_file())
     }
@@ -1030,7 +1235,7 @@ impl AssetStore {
 
             // Inside Proxies, only check for TextureScroll rate
             if in_proxies_depth.is_some() {
-                if let Some((k, v)) = parse_kv(line) {
+                if let Some((k, v)) = parse_kv_slices(line) {
                     if k.eq_ignore_ascii_case("texturescrollrate") {
                         if let Ok(r) = v.trim().parse::<f32>() {
                             if r.abs() > 0.01 {
@@ -1042,29 +1247,38 @@ impl AssetStore {
                 continue;
             }
 
-            if let Some((k, v)) = parse_kv(line) {
-                let kl = k.to_ascii_lowercase();
-                match kl.as_str() {
+            if let Some((k, v)) = parse_kv_slices(line) {
+                let mut kbuf = [0u8; 40];
+                let kb = k.as_bytes();
+                let kl = if kb.len() <= kbuf.len() {
+                    for (dst, &b) in kbuf.iter_mut().zip(kb.iter()) {
+                        *dst = b.to_ascii_lowercase();
+                    }
+                    std::str::from_utf8(&kbuf[..kb.len()]).unwrap_or("")
+                } else {
+                    ""
+                };
+                match kl {
                     "$basetexture" if out.basetexture.is_none() => {
-                        out.basetexture = Some(normalize_vtf_path(&v));
+                        out.basetexture = Some(normalize_vtf_path(v));
                     }
                     "$hdrbasetexture" if out.hdr_basetexture.is_none() => {
-                        out.hdr_basetexture = Some(normalize_vtf_path(&v));
+                        out.hdr_basetexture = Some(normalize_vtf_path(v));
                     }
                     "$hdrcompressedtexture" if out.hdr_compressed_texture.is_none() => {
-                        out.hdr_compressed_texture = Some(normalize_vtf_path(&v));
+                        out.hdr_compressed_texture = Some(normalize_vtf_path(v));
                     }
                     "$basetexture2" if out.basetexture2.is_none() => {
-                        out.basetexture2 = Some(normalize_vtf_path(&v));
+                        out.basetexture2 = Some(normalize_vtf_path(v));
                     }
                     "$blendmodulatetexture" if out.blendmodulatetexture.is_none() => {
-                        out.blendmodulatetexture = Some(normalize_vtf_path(&v));
+                        out.blendmodulatetexture = Some(normalize_vtf_path(v));
                     }
                     "$bumpmap" if out.bumpmap.is_none() => {
-                        out.bumpmap = Some(normalize_vtf_path(&v));
+                        out.bumpmap = Some(normalize_vtf_path(v));
                     }
                     "$detail" if out.detail.is_none() => {
-                        out.detail = Some(normalize_vtf_path(&v));
+                        out.detail = Some(normalize_vtf_path(v));
                     }
                     "$detailscale" => {
                         if let Ok(sc) = v.trim().parse::<f32>() {
@@ -1086,18 +1300,18 @@ impl AssetStore {
                         }
                     }
                     "$lightwarptexture" if out.lightwarptexture.is_none() => {
-                        out.lightwarptexture = Some(normalize_vtf_path(&v));
+                        out.lightwarptexture = Some(normalize_vtf_path(v));
                     }
                     "$phongexponenttexture" if out.phongexponenttexture.is_none() => {
-                        out.phongexponenttexture = Some(normalize_vtf_path(&v));
+                        out.phongexponenttexture = Some(normalize_vtf_path(v));
                     }
                     "$ssbump" => {
-                        if parse_vmt_bool(&v) {
+                        if parse_vmt_bool(v) {
                             out.ssbump = true;
                         }
                     }
                     "$phong" => {
-                        if parse_vmt_bool(&v) {
+                        if parse_vmt_bool(v) {
                             out.phong = true;
                         }
                     }
@@ -1123,7 +1337,7 @@ impl AssetStore {
                         }
                     }
                     "$phongfresnelranges" => {
-                        if let Some(r) = parse_vmt_vec3(&v) {
+                        if let Some(r) = parse_vmt_vec3(v) {
                             out.phong_fresnel_ranges = [
                                 r[0].clamp(0.0, 10.0),
                                 r[1].clamp(0.0, 10.0),
@@ -1132,17 +1346,17 @@ impl AssetStore {
                         }
                     }
                     "$phongalbedotint" => {
-                        if parse_vmt_bool(&v) {
+                        if parse_vmt_bool(v) {
                             out.phong_albedo_tint = true;
                         }
                     }
                     "$basemapalphaphongmask" => {
-                        if parse_vmt_bool(&v) {
+                        if parse_vmt_bool(v) {
                             out.basemap_alpha_phong_mask = true;
                         }
                     }
                     "$halflambert" => {
-                        if parse_vmt_bool(&v) {
+                        if parse_vmt_bool(v) {
                             out.halflambert = true;
                         }
                     }
@@ -1156,22 +1370,22 @@ impl AssetStore {
                         }
                     }
                     "$envmaptint" => {
-                        if let Some(c) = parse_vmt_color_raw(&v, 0.0, 4.0) {
+                        if let Some(c) = parse_vmt_color_raw(v, 0.0, 4.0) {
                             out.envmap_tint = c;
                         }
                     }
                     "$normalmapalphaenvmapmask" => {
-                        if parse_vmt_bool(&v) {
+                        if parse_vmt_bool(v) {
                             out.normalmap_alpha_envmap_mask = true;
                         }
                     }
                     "$basealphaenvmapmask" => {
-                        if parse_vmt_bool(&v) {
+                        if parse_vmt_bool(v) {
                             out.basemap_alpha_envmap_mask = true;
                         }
                     }
                     "$rimlight" => {
-                        if parse_vmt_bool(&v) {
+                        if parse_vmt_bool(v) {
                             out.rimlight = true;
                         }
                     }
@@ -1190,17 +1404,17 @@ impl AssetStore {
                         }
                     }
                     "$rimmask" => {
-                        if parse_vmt_bool(&v) {
+                        if parse_vmt_bool(v) {
                             out.rimmask = true;
                         }
                     }
                     "$blendtintbybasealpha" => {
-                        if parse_vmt_bool(&v) {
+                        if parse_vmt_bool(v) {
                             out.blend_tint_by_base_alpha = true;
                         }
                     }
                     "$colortint_base" => {
-                        if let Some(c) = parse_vmt_color(&v) {
+                        if let Some(c) = parse_vmt_color(v) {
                             out.colortint_base = Some(c);
                         }
                     }
@@ -1212,38 +1426,38 @@ impl AssetStore {
                         }
                     }
                     "$alphatest" => {
-                        if parse_vmt_bool(&v) {
+                        if parse_vmt_bool(v) {
                             out.alphatest = true;
                         }
                     }
                     "$translucent" => {
-                        if parse_vmt_bool(&v) {
+                        if parse_vmt_bool(v) {
                             out.translucent = true;
                         }
                     }
                     "$additive" => {
-                        if parse_vmt_bool(&v) {
+                        if parse_vmt_bool(v) {
                             out.additive = true;
                             out.translucent = true;
                         }
                     }
                     "$nocull" => {
-                        if parse_vmt_bool(&v) {
+                        if parse_vmt_bool(v) {
                             out.nocull = true;
                         }
                     }
                     "$selfillum" => {
-                        if parse_vmt_bool(&v) {
+                        if parse_vmt_bool(v) {
                             out.selfillum = true;
                         }
                     }
                     "$selfillumtint" => {
-                        if let Some(c) = parse_vmt_color_raw(&v, 0.0, 8.0) {
+                        if let Some(c) = parse_vmt_color_raw(v, 0.0, 8.0) {
                             out.selfillum_tint = c;
                         }
                     }
                     "%compilewater" => {
-                        if parse_vmt_bool(&v) {
+                        if parse_vmt_bool(v) {
                             out.is_water = true;
                             out.translucent = true;
                         }
@@ -1257,7 +1471,7 @@ impl AssetStore {
                         }
                     }
                     "$fogcolor" | "$refracttint" if water_fog_color.is_none() => {
-                        if let Some(c) = parse_vmt_color(&v) {
+                        if let Some(c) = parse_vmt_color(v) {
                             water_fog_color = Some(c);
                         }
                     }
@@ -1268,12 +1482,12 @@ impl AssetStore {
                         }
                     }
                     "$color" | "$color2" => {
-                        if let Some(c) = parse_vmt_color(&v) {
+                        if let Some(c) = parse_vmt_color(v) {
                             out.color_tint = c;
                         }
                     }
                     "include" if include_target.is_none() => {
-                        include_target = Some(v);
+                        include_target = Some(v.to_string());
                     }
                     _ => {}
                 }
@@ -1380,41 +1594,47 @@ fn strip_vmt_comment(line: &str) -> &str {
     line
 }
 
-fn parse_kv(line: &str) -> Option<(String, String)> {
-    let mut tokens = Vec::with_capacity(2);
-    let mut chars = line.chars().peekable();
-    while let Some(&c) = chars.peek() {
-        if c.is_whitespace() {
-            chars.next();
-            continue;
+#[inline]
+fn is_indexed_loose_prefix(key: &str) -> bool {
+    key.starts_with("materials/") || key.starts_with("models/") || key.starts_with("scripts/")
+}
+
+#[inline]
+fn parse_kv_slices(line: &str) -> Option<(&str, &str)> {
+    let b = line.as_bytes();
+    let n = b.len();
+    let mut i = 0usize;
+    let mut toks = [""; 2];
+    let mut found = 0usize;
+    while i < n && found < 2 {
+        while i < n && b[i].is_ascii_whitespace() {
+            i += 1;
         }
-        if c == '"' {
-            chars.next();
-            let mut tok = String::new();
-            while let Some(ch) = chars.next() {
-                if ch == '"' {
-                    break;
-                }
-                tok.push(ch);
-            }
-            tokens.push(tok);
-        } else {
-            let mut tok = String::new();
-            while let Some(&ch) = chars.peek() {
-                if ch.is_whitespace() || ch == '"' {
-                    break;
-                }
-                tok.push(ch);
-                chars.next();
-            }
-            tokens.push(tok);
-        }
-        if tokens.len() >= 2 {
+        if i >= n {
             break;
         }
+        if b[i] == b'"' {
+            i += 1;
+            let start = i;
+            while i < n && b[i] != b'"' {
+                i += 1;
+            }
+            toks[found] = &line[start..i];
+            found += 1;
+            if i < n {
+                i += 1;
+            }
+        } else {
+            let start = i;
+            while i < n && !b[i].is_ascii_whitespace() && b[i] != b'"' {
+                i += 1;
+            }
+            toks[found] = &line[start..i];
+            found += 1;
+        }
     }
-    if tokens.len() >= 2 {
-        Some((tokens[0].clone(), tokens[1].clone()))
+    if found >= 2 {
+        Some((toks[0], toks[1]))
     } else {
         None
     }
