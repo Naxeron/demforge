@@ -62,6 +62,31 @@ pub struct BspWorld {
     pub missing_textures: Vec<String>,
 }
 
+impl BspWorld {
+    /// Minimal placeholder world for instant GUI startup before a demo/map is opened,
+    /// or for entity-only preview when a demo's `.bsp` is not installed locally.
+    pub fn empty() -> Self {
+        Self {
+            vertices: Vec::new(),
+            indices: Vec::new(),
+            textures: vec![DecodedVtf {
+                width: 1,
+                height: 1,
+                format: GpuTexFormat::Rgba8Srgb,
+                data: vec![255, 255, 255, 255],
+            }],
+            lightmap_width: 1,
+            lightmap_height: 1,
+            lightmap_rgba: vec![255, 255, 255, 255],
+            bounds_min: [-512.0; 3],
+            bounds_max: [512.0; 3],
+            brush_faces: 0,
+            disp_faces: 0,
+            missing_textures: Vec::new(),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct LumpDir {
     ofs: usize,

@@ -1,5 +1,6 @@
 pub mod analyzer;
 pub mod bitreader;
+pub mod browser;
 pub mod datatable;
 pub mod demo;
 pub mod entity;

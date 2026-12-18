@@ -1,12 +1,18 @@
-use demforge::analyzer::{analyze_file, AnalyzerConfig, ScanMode};
+use demforge::analyzer::{analyze_file, AnalyzerConfig, HighlightKind, ScanMode};
+use demforge::browser::{
+    auto_detect_tf_dir, default_demo_dir, scan_demo_dir, sort_demos, DemoSort, SequenceClip,
+};
 use demforge::bsp::{load_bsp, BspWorld};
-use demforge::export::{render_json, render_vdm};
-use demforge::gui::{build_ui, configure_style, CameraMode, DemoListItem, GuiState, SideTab, SPEEDS};
+use demforge::export::{render_json, render_sequence_json, render_sequence_vdm, render_vdm};
+use demforge::gui::{
+    build_ui, configure_style, CameraMode, GuiState, LeftTab, LoadedMapStats, RightTab, SPEEDS,
+};
 use demforge::math::{source_angles_forward, source_angles_right, Mat4};
 use demforge::timeline::{DemoTimeline, SampledFrame};
 use demforge::vk_renderer::{EguiDrawData, EntityInstance, HudVertex, VkRenderer};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::time::Instant;
 use winit::application::ApplicationHandler;
@@ -17,8 +23,9 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowAttributes, WindowId};
 
 struct CliOpts {
-    demo_path: PathBuf,
-    tf_dir: PathBuf,
+    demo_path: Option<PathBuf>,
+    browse_dir: Option<PathBuf>,
+    tf_dir: Option<PathBuf>,
     map_override: Option<PathBuf>,
     pov_highlights_only: bool,
     vsync: bool,
@@ -31,10 +38,11 @@ struct CliOpts {
 fn parse_cli() -> CliOpts {
     let mut args = std::env::args().skip(1);
     let mut demo_path: Option<PathBuf> = None;
+    let mut browse_dir: Option<PathBuf> = None;
     let mut tf_dir: Option<PathBuf> = None;
     let mut map_override: Option<PathBuf> = None;
     let mut pov_highlights_only = false;
-    let mut vsync = false;
+    let mut vsync_flag: Option<bool> = None;
     let mut no_gui = false;
     let mut bench_frames: Option<u64> = None;
     let mut screenshot: Option<PathBuf> = None;
@@ -44,43 +52,51 @@ fn parse_cli() -> CliOpts {
         match arg.as_str() {
             "-h" | "--help" => {
                 eprintln!(
-                    "demforge-view — native Vulkan 1.3 bindless TF2 3D demo studio\n\n\
+                    "demforge-view — native Vulkan 1.3 TF2 Demo Studio\n\n\
                      USAGE:\n  \
-                       demforge-view [OPTIONS] <demo.dem>\n\n\
+                       demforge-view [OPTIONS] [demo.dem | demo_folder/]\n\n\
+                     Double-click or run with no arguments to open the Media Pool & Welcome Studio.\n\n\
                      OPTIONS:\n  \
                        --tf-dir <DIR>         Path to TF2 'tf/' folder (auto-detected if omitted)\n  \
                        --bsp <FILE>           Override .bsp map file path\n  \
                        --pov                  Filter highlight markers to recording POV player\n  \
-                       --vsync                Start with FIFO VSync enabled (default: uncapped)\n  \
-                       --no-gui               Start with GUI hidden (press H to toggle)\n  \
+                       --vsync                Force FIFO VSync ON (default in interactive GUI)\n  \
+                       --uncapped             Run uncapped (IMMEDIATE present mode)\n  \
+                       --no-gui               Start in fullscreen 3D monitor mode (press H to toggle)\n  \
                        --tick <N>             Start at specific tick\n  \
                        --screenshot <FILE>    Save a rendered PPM screenshot and exit\n  \
                        --bench-frames <N>     Render N frames, print FPS/frame-time telemetry, and exit\n\n\
-                     CONTROLS:\n  \
-                       H / F1           Toggle full GUI overlay\n  \
-                       F2               Toggle left Inspector sidebar\n  \
+                     SHORTCUTS:\n  \
+                       H / F1           Toggle fullscreen 3D monitor (hide/show panels)\n  \
+                       F2 / F3 / F4     Toggle Media Pool / Inspector / Timeline panels\n  \
                        1 / 2 / 3        Camera: POV / Free-Cam / Follow Player\n  \
                        WASD + Space/Q   Fly in Free-Cam (Shift = 3x speed, RMB or Tab = mouse look)\n  \
-                       [ / ]            Cycle followed player\n  \
-                       Space / K        Play / Pause\n  \
-                       Left / Right     Seek +/- 1s (Shift = +/- 5 ticks)\n  \
-                       - / =            Playback speed (0.1x .. 8x)\n  \
+                       Space / K        Play / Pause (J / L = slower / faster)\n  \
+                       Left / Right     Seek +/- 1s (Shift = +/- 1 tick)\n  \
+                       I / O            Mark Cut In / Out on timeline\n  \
                        N / P            Jump to Next / Previous highlight (<1 ms)\n  \
-                       V                Toggle VSync (IMMEDIATE vs FIFO)\n  \
-                       Esc              Release mouse / quit"
+                       [ / ]            Cycle followed player\n  \
+                       V                Toggle VSync / Uncapped\n  \
+                       Ctrl+Q           Quit"
                 );
                 std::process::exit(0);
             }
             "--tf-dir" => tf_dir = args.next().map(PathBuf::from),
             "--bsp" => map_override = args.next().map(PathBuf::from),
             "--pov" => pov_highlights_only = true,
-            "--vsync" => vsync = true,
+            "--vsync" => vsync_flag = Some(true),
+            "--uncapped" => vsync_flag = Some(false),
             "--no-gui" => no_gui = true,
             "--bench-frames" => bench_frames = args.next().and_then(|s| s.parse().ok()),
             "--screenshot" => screenshot = args.next().map(PathBuf::from),
             "--tick" => start_tick = args.next().and_then(|s| s.parse().ok()),
-            other if !other.starts_with('-') && demo_path.is_none() => {
-                demo_path = Some(PathBuf::from(other));
+            other if !other.starts_with('-') && demo_path.is_none() && browse_dir.is_none() => {
+                let p = PathBuf::from(other);
+                if p.is_dir() {
+                    browse_dir = Some(p);
+                } else {
+                    demo_path = Some(p);
+                }
             }
             other => {
                 eprintln!("unknown argument: {other}");
@@ -89,15 +105,14 @@ fn parse_cli() -> CliOpts {
         }
     }
 
-    let demo_path = demo_path.unwrap_or_else(|| {
-        eprintln!("usage: demforge-view [OPTIONS] <demo.dem> (run --help for controls)");
-        std::process::exit(1);
-    });
-
-    let tf_dir = tf_dir.unwrap_or_else(|| auto_detect_tf_dir(&demo_path));
+    let tf_dir = tf_dir.or_else(|| auto_detect_tf_dir(demo_path.as_deref()));
+    // Interactive studio defaults to VSync (native 360Hz on DP-1, quiet GPU while browsing);
+    // benchmark mode defaults to uncapped unless --vsync is explicitly requested.
+    let vsync = vsync_flag.unwrap_or(bench_frames.is_none());
 
     CliOpts {
         demo_path,
+        browse_dir,
         tf_dir,
         map_override,
         pov_highlights_only,
@@ -109,64 +124,25 @@ fn parse_cli() -> CliOpts {
     }
 }
 
-fn auto_detect_tf_dir(demo_path: &Path) -> PathBuf {
-    for anc in demo_path.ancestors().skip(1) {
-        if anc.join("maps").is_dir() && anc.join("tf2_textures_dir.vpk").exists() {
-            return anc.to_path_buf();
-        }
-        if anc.join("tf").join("maps").is_dir() {
-            return anc.join("tf");
-        }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        let candidates = [
-            PathBuf::from(&home).join(".local/share/Steam/steamapps/common/Team Fortress 2/tf"),
-            PathBuf::from(&home).join(
-                ".var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/common/Team Fortress 2/tf",
-            ),
-            PathBuf::from(&home).join(".steam/steam/steamapps/common/Team Fortress 2/tf"),
-        ];
-        for c in candidates {
-            if c.join("maps").is_dir() {
-                return c;
-            }
-        }
-    }
-    PathBuf::from(".")
+struct AsyncLoadResult {
+    path: PathBuf,
+    timeline: Result<DemoTimeline, String>,
+    bsp: Option<(String, Result<BspWorld, String>)>,
+    elapsed_ms: f64,
+    jump_to_tick: Option<i32>,
 }
 
-fn scan_sibling_demos(demo_path: &Path) -> Vec<DemoListItem> {
-    let Some(dir) = demo_path.parent() else {
-        return Vec::new();
-    };
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut items: Vec<DemoListItem> = rd
-        .filter_map(|e| e.ok())
-        .filter_map(|e| {
-            let p = e.path();
-            if p.extension().and_then(|s| s.to_str()) != Some("dem") {
-                return None;
-            }
-            let name = p.file_name()?.to_string_lossy().into_owned();
-            let size_mb = e.metadata().map(|m| m.len() as f32 / 1e6).unwrap_or(0.0);
-            Some(DemoListItem {
-                path: p,
-                name,
-                size_mb,
-            })
-        })
-        .collect();
-    items.sort_by(|a, b| a.name.cmp(&b.name));
-    items
+struct BatchScanResult {
+    counts: Vec<(PathBuf, usize, u32)>,
+    elapsed_ms: f64,
 }
 
 struct ViewerApp {
-    tf_dir: PathBuf,
+    map_override: Option<PathBuf>,
     loaded_map_name: String,
-    timeline: DemoTimeline,
-    bsp: Option<BspWorld>,
+    timeline: Option<DemoTimeline>,
+    initial_bsp: Option<BspWorld>,
+
     // IMPORTANT: `renderer` MUST be declared before `window` so Vulkan destroys
     // its swapchain & VkSurfaceKHR BEFORE winit destroys the underlying wl_surface!
     renderer: Option<VkRenderer>,
@@ -176,8 +152,13 @@ struct ViewerApp {
     vsync: bool,
     bench_frames: Option<u64>,
     screenshot: Option<PathBuf>,
+    start_tick_override: Option<i32>,
 
     gui: GuiState,
+
+    // Background worker channels
+    load_rx: Option<Receiver<AsyncLoadResult>>,
+    scan_rx: Option<Receiver<BatchScanResult>>,
 
     // Playback & timeline state
     cur_tick: f64,
@@ -186,7 +167,7 @@ struct ViewerApp {
     highlight_cursor: isize,
     sampled: SampledFrame,
 
-    // Camera state
+    // Camera & input state
     cam_mode: CameraMode,
     free_pos: [f32; 3],
     free_pitch: f32,
@@ -194,6 +175,8 @@ struct ViewerApp {
     follow_entity: u8,
     mouse_look_rmb: bool,
     mouse_look_locked: bool,
+    cursor_pos_points: Option<egui::Pos2>,
+    last_viewport_rect: Option<egui::Rect>,
     keys: HashSet<KeyCode>,
 
     // Reusable per-frame geometry buffers
@@ -210,47 +193,146 @@ struct ViewerApp {
 }
 
 impl ViewerApp {
-    fn new(timeline: DemoTimeline, bsp: BspWorld, opts: &CliOpts) -> Self {
-        let start_tick = opts
-            .start_tick
+    fn new(
+        initial_timeline: Option<DemoTimeline>,
+        initial_bsp: BspWorld,
+        initial_has_bsp: bool,
+        opts: &CliOpts,
+    ) -> Self {
+        let browser_dir = opts
+            .browse_dir
+            .clone()
             .or_else(|| {
-                timeline
-                    .highlights
-                    .first()
-                    .map(|h| (h.start_tick - 132).max(timeline.min_tick()))
+                opts.demo_path
+                    .as_ref()
+                    .and_then(|p| p.parent().map(|d| d.to_path_buf()))
             })
-            .unwrap_or_else(|| timeline.min_tick()) as f64;
+            .unwrap_or_else(|| default_demo_dir(opts.tf_dir.as_deref()));
 
-        let mut sampled = SampledFrame::default();
-        timeline.sample_into(start_tick, &mut sampled);
+        let scan = scan_demo_dir(&browser_dir, opts.tf_dir.as_deref());
 
-        let initial_pos = if sampled.pov_origin != [0.0; 3] {
-            sampled.pov_origin
-        } else {
-            [
-                (bsp.bounds_min[0] + bsp.bounds_max[0]) * 0.5,
-                (bsp.bounds_min[1] + bsp.bounds_max[1]) * 0.5,
-                (bsp.bounds_min[2] + bsp.bounds_max[2]) * 0.5 + 256.0,
-            ]
-        };
-
-        let cam_mode = if timeline.is_stv {
-            CameraMode::Free
-        } else {
-            CameraMode::Pov
-        };
-
-        let loaded_map_name = timeline.header.map_name.clone();
-        let demo_list = scan_sibling_demos(&opts.demo_path);
+        let (start_tick, sampled, initial_pos, cam_mode, loaded_map_name, map_stats) =
+            if let Some(ref tl) = initial_timeline {
+                let st = opts
+                    .start_tick
+                    .or_else(|| {
+                        tl.highlights
+                            .first()
+                            .map(|h| (h.start_tick - 132).max(tl.min_tick()))
+                    })
+                    .unwrap_or_else(|| tl.min_tick()) as f64;
+                let mut samp = SampledFrame::default();
+                tl.sample_into(st, &mut samp);
+                let pos = if samp.pov_origin != [0.0; 3] {
+                    samp.pov_origin
+                } else {
+                    [
+                        (initial_bsp.bounds_min[0] + initial_bsp.bounds_max[0]) * 0.5,
+                        (initial_bsp.bounds_min[1] + initial_bsp.bounds_max[1]) * 0.5,
+                        (initial_bsp.bounds_min[2] + initial_bsp.bounds_max[2]) * 0.5 + 256.0,
+                    ]
+                };
+                let cm = if tl.is_stv {
+                    CameraMode::Free
+                } else {
+                    CameraMode::Pov
+                };
+                let stats = LoadedMapStats {
+                    map_name: tl.header.map_name.clone(),
+                    has_bsp: initial_has_bsp,
+                    triangles: initial_bsp.indices.len() / 3,
+                    textures: initial_bsp.textures.len(),
+                    missing_textures: initial_bsp.missing_textures.len(),
+                };
+                let loaded_name = if initial_has_bsp {
+                    tl.header.map_name.clone()
+                } else {
+                    String::new()
+                };
+                (st, samp, pos, cm, loaded_name, stats)
+            } else {
+                (
+                    0.0,
+                    SampledFrame::default(),
+                    [0.0, 0.0, 128.0],
+                    CameraMode::Pov,
+                    String::new(),
+                    LoadedMapStats::default(),
+                )
+            };
 
         let egui_ctx = egui::Context::default();
         configure_style(&egui_ctx);
 
-        Self {
+        let tf_dir_input = opts
+            .tf_dir
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let browser_dir_input = scan.dir.to_string_lossy().into_owned();
+
+        let mut gui = GuiState {
+            visible: !opts.no_gui,
+            show_left: true,
+            show_right: true,
+            show_timeline: true,
+            left_tab: if initial_timeline.is_some() {
+                LeftTab::Highlights
+            } else {
+                LeftTab::MediaPool
+            },
+            right_tab: RightTab::Inspector,
             tf_dir: opts.tf_dir.clone(),
+            tf_dir_input,
+            browser_dir: scan.dir,
+            browser_dir_input,
+            subdirs: scan.subdirs,
+            demo_entries: scan.demos,
+            search_query: String::new(),
+            sort_mode: DemoSort::Newest,
+            batch_scanning: false,
+            batch_scan_progress: String::new(),
+            current_demo_path: if initial_timeline.is_some() {
+                opts.demo_path.clone()
+            } else {
+                None
+            },
+            loading_message: None,
+            map_stats,
+            pov_highlights_only: opts.pov_highlights_only,
+            fov_deg: 75.0,
+            fly_speed: 650.0,
+            show_killfeed: true,
+            show_sightlines: true,
+            mark_in: None,
+            mark_out: None,
+            sequence: Vec::new(),
+            selected_clip_id: None,
+            next_clip_id: 1,
+            playing_sequence: false,
+            seq_play_index: 0,
+            timeline_zoom: 1.0,
+            timeline_scroll: 0.0,
+            timeline_follow_playhead: true,
+            status_toast: None,
+            toast_age_secs: 0.0,
+            fps: 0.0,
+            frame_ms: 0.0,
+        };
+
+        // Populate initial demo highlight count in browser list if preloaded
+        if let (Some(tl), Some(p)) = (&initial_timeline, &opts.demo_path) {
+            if let Some(entry) = gui.demo_entries.iter_mut().find(|e| &e.path == p) {
+                entry.scanned_highlights = Some(tl.highlights.len());
+                entry.scanned_kills = Some(tl.kills.len() as u32);
+            }
+        }
+
+        let mut app = Self {
+            map_override: opts.map_override.clone(),
             loaded_map_name,
-            timeline,
-            bsp: Some(bsp),
+            timeline: initial_timeline,
+            initial_bsp: Some(initial_bsp),
             renderer: None,
             egui_ctx,
             egui_state: None,
@@ -258,17 +340,10 @@ impl ViewerApp {
             vsync: opts.vsync,
             bench_frames: opts.bench_frames,
             screenshot: opts.screenshot.clone(),
-            gui: GuiState {
-                visible: !opts.no_gui,
-                show_sidebar: true,
-                active_tab: SideTab::Highlights,
-                pov_highlights_only: opts.pov_highlights_only,
-                demo_list,
-                current_demo_path: opts.demo_path.clone(),
-                status_toast: None,
-                fps: 0.0,
-                frame_ms: 0.0,
-            },
+            start_tick_override: opts.start_tick,
+            gui,
+            load_rx: None,
+            scan_rx: None,
             cur_tick: start_tick,
             playing: true,
             speed_idx: 3, // 1.0x
@@ -281,6 +356,8 @@ impl ViewerApp {
             follow_entity: 1,
             mouse_look_rmb: false,
             mouse_look_locked: false,
+            cursor_pos_points: None,
+            last_viewport_rect: None,
             keys: HashSet::new(),
             instances: Vec::with_capacity(512),
             hud_verts: Vec::new(),
@@ -290,7 +367,16 @@ impl ViewerApp {
             bench_start: None,
             bench_count: 0,
             bench_frame_ms: Vec::with_capacity(opts.bench_frames.unwrap_or(0) as usize),
+        };
+
+        // If a demo path was given interactively (not preloaded synchronously), start async load right away
+        if app.timeline.is_none() {
+            if let Some(p) = opts.demo_path.clone() {
+                app.request_load_demo(p, opts.start_tick);
+            }
         }
+
+        app
     }
 
     fn set_cursor_grab(&mut self, locked: bool) {
@@ -308,20 +394,274 @@ impl ViewerApp {
         }
     }
 
-    fn jump_highlight(&mut self, dir: isize) {
-        if self.timeline.highlights.is_empty() {
+    fn navigate_browser(&mut self, dir: PathBuf) {
+        let scan = scan_demo_dir(&dir, self.gui.tf_dir.as_deref());
+        self.gui.browser_dir = scan.dir;
+        self.gui.browser_dir_input = self.gui.browser_dir.to_string_lossy().into_owned();
+        self.gui.subdirs = scan.subdirs;
+        self.gui.demo_entries = scan.demos;
+        sort_demos(&mut self.gui.demo_entries, self.gui.sort_mode);
+        self.gui.batch_scan_progress.clear();
+    }
+
+    fn request_load_demo(&mut self, path: PathBuf, jump_to_tick: Option<i32>) {
+        let fname = path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+        self.gui.loading_message = Some(format!("Loading {fname}..."));
+
+        let pov_only = self.gui.pov_highlights_only;
+        let cur_loaded_map = self.loaded_map_name.clone();
+        let tf_dir = self.gui.tf_dir.clone();
+        let map_override = self.map_override.clone();
+
+        let (tx, rx) = mpsc::channel();
+        self.load_rx = Some(rx);
+
+        std::thread::spawn(move || {
+            let t0 = Instant::now();
+            let tl_res = DemoTimeline::load(&path, pov_only).map_err(|e| e.to_string());
+            let bsp_res = match &tl_res {
+                Ok(tl) => {
+                    let map_name = tl.header.map_name.clone();
+                    if map_name == cur_loaded_map && !cur_loaded_map.is_empty() {
+                        None // already resident on GPU!
+                    } else {
+                        let bsp_path = map_override.or_else(|| {
+                            tf_dir
+                                .as_ref()
+                                .map(|tf| tf.join("maps").join(format!("{map_name}.bsp")))
+                        });
+                        match (bsp_path, tf_dir.as_ref()) {
+                            (Some(bp), Some(tf)) if bp.exists() => {
+                                Some((map_name, load_bsp(&bp, tf)))
+                            }
+                            _ => Some((map_name, Err("BSP file not found".into()))),
+                        }
+                    }
+                }
+                Err(_) => None,
+            };
+            let _ = tx.send(AsyncLoadResult {
+                path,
+                timeline: tl_res,
+                bsp: bsp_res,
+                elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
+                jump_to_tick,
+            });
+        });
+    }
+
+    fn poll_async_workers(&mut self) {
+        // 1. Poll demo + BSP loader
+        let load_done = self.load_rx.as_ref().and_then(|rx| rx.try_recv().ok());
+        if let Some(res) = load_done {
+            self.load_rx = None;
+            self.gui.loading_message = None;
+            match res.timeline {
+                Ok(tl) => {
+                    let map_name = tl.header.map_name.clone();
+                    if let Some((new_map, bsp_res)) = res.bsp {
+                        match bsp_res {
+                            Ok(new_bsp) => {
+                                if let Some(r) = self.renderer.as_mut() {
+                                    if let Err(e) = r.replace_world(&new_bsp) {
+                                        self.gui.set_toast(format!("Vulkan upload error: {e}"));
+                                    } else {
+                                        self.loaded_map_name = new_map.clone();
+                                        self.gui.map_stats = LoadedMapStats {
+                                            map_name: new_map,
+                                            has_bsp: true,
+                                            triangles: new_bsp.indices.len() / 3,
+                                            textures: new_bsp.textures.len(),
+                                            missing_textures: new_bsp.missing_textures.len(),
+                                        };
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                // Still open demo cleanly in entity-only mode!
+                                if let Some(r) = self.renderer.as_mut() {
+                                    let _ = r.replace_world(&BspWorld::empty());
+                                }
+                                self.loaded_map_name.clear();
+                                self.gui.map_stats = LoadedMapStats {
+                                    map_name: new_map,
+                                    has_bsp: false,
+                                    triangles: 0,
+                                    textures: 0,
+                                    missing_textures: 0,
+                                };
+                            }
+                        }
+                    }
+
+                    let start_tick = res
+                        .jump_to_tick
+                        .or(self.start_tick_override.take())
+                        .or_else(|| {
+                            tl.highlights
+                                .first()
+                                .map(|h| (h.start_tick - 132).max(tl.min_tick()))
+                        })
+                        .unwrap_or_else(|| tl.min_tick())
+                        .clamp(tl.min_tick(), tl.max_tick())
+                        as f64;
+
+                    let hl_cnt = tl.highlights.len();
+                    let kill_cnt = tl.kills.len() as u32;
+                    let is_stv = tl.is_stv;
+                    self.timeline = Some(tl);
+                    self.cur_tick = start_tick;
+                    self.highlight_cursor = -1;
+                    self.gui.mark_in = None;
+                    self.gui.mark_out = None;
+                    self.gui.timeline_zoom = 1.0;
+                    self.gui.timeline_scroll = 0.0;
+                    self.cam_mode = if is_stv {
+                        CameraMode::Free
+                    } else {
+                        CameraMode::Pov
+                    };
+
+                    if let Some(tl_ref) = &self.timeline {
+                        tl_ref.sample_into(self.cur_tick, &mut self.sampled);
+                        if self.sampled.pov_origin != [0.0; 3] {
+                            self.free_pos = self.sampled.pov_origin;
+                            self.free_pitch = self.sampled.pov_angles[0];
+                            self.free_yaw = self.sampled.pov_angles[1];
+                        }
+                    }
+
+                    // Update Media Pool cache badge for this demo
+                    if let Some(entry) = self
+                        .gui
+                        .demo_entries
+                        .iter_mut()
+                        .find(|e| e.path == res.path)
+                    {
+                        entry.scanned_highlights = Some(hl_cnt);
+                        entry.scanned_kills = Some(kill_cnt);
+                    }
+
+                    self.gui.current_demo_path = Some(res.path);
+                    self.gui.set_toast(format!(
+                        "Loaded {map_name} ({hl_cnt} highlights) in {:.0} ms",
+                        res.elapsed_ms
+                    ));
+                }
+                Err(e) => {
+                    self.gui.set_toast(format!("Failed to load demo: {e}"));
+                }
+            }
+        }
+
+        // 2. Poll parallel folder highlight scanner
+        let scan_done = self.scan_rx.as_ref().and_then(|rx| rx.try_recv().ok());
+        if let Some(res) = scan_done {
+            self.scan_rx = None;
+            self.gui.batch_scanning = false;
+            let mut total_hl = 0usize;
+            for (path, hl, kills) in res.counts {
+                total_hl += hl;
+                if let Some(e) = self.gui.demo_entries.iter_mut().find(|d| d.path == path) {
+                    e.scanned_highlights = Some(hl);
+                    e.scanned_kills = Some(kills);
+                }
+            }
+            if self.gui.sort_mode == DemoSort::Highlights {
+                sort_demos(&mut self.gui.demo_entries, self.gui.sort_mode);
+            }
+            self.gui.batch_scan_progress = format!(
+                "Scanned {} demos: {} highlights in {:.0} ms",
+                self.gui.demo_entries.len(),
+                total_hl,
+                res.elapsed_ms
+            );
+            self.gui.set_toast(self.gui.batch_scan_progress.clone());
+        }
+    }
+
+    fn start_batch_scan(&mut self) {
+        if self.gui.batch_scanning || self.gui.demo_entries.is_empty() {
             return;
         }
-        let n = self.timeline.highlights.len() as isize;
+        self.gui.batch_scanning = true;
+        self.gui.batch_scan_progress = format!("Scanning {} demos...", self.gui.demo_entries.len());
+
+        let paths: Vec<PathBuf> = self
+            .gui
+            .demo_entries
+            .iter()
+            .map(|e| e.path.clone())
+            .collect();
+        let pov_only = self.gui.pov_highlights_only;
+
+        let (tx, rx) = mpsc::channel();
+        self.scan_rx = Some(rx);
+
+        std::thread::spawn(move || {
+            let t0 = Instant::now();
+            let threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(1, 8)
+                .min(paths.len());
+            let next_idx = std::sync::atomic::AtomicUsize::new(0);
+            let results = std::sync::Mutex::new(Vec::with_capacity(paths.len()));
+
+            std::thread::scope(|s| {
+                for _ in 0..threads {
+                    let paths = &paths;
+                    let next_idx = &next_idx;
+                    let results = &results;
+                    s.spawn(move || {
+                        let mut cfg = AnalyzerConfig::default();
+                        cfg.mode = ScanMode::FullSpatial;
+                        cfg.pov_only = pov_only;
+                        loop {
+                            let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if i >= paths.len() {
+                                break;
+                            }
+                            if let Ok(rep) = analyze_file(&paths[i], &cfg) {
+                                results.lock().unwrap().push((
+                                    paths[i].clone(),
+                                    rep.highlights.len(),
+                                    rep.total_kills,
+                                ));
+                            }
+                        }
+                    });
+                }
+            });
+
+            let counts = results.into_inner().unwrap();
+            let _ = tx.send(BatchScanResult {
+                counts,
+                elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
+            });
+        });
+    }
+
+    fn jump_highlight(&mut self, dir: isize) {
+        let Some(tl) = &self.timeline else {
+            return;
+        };
+        if tl.highlights.is_empty() {
+            return;
+        }
+        let n = tl.highlights.len() as isize;
         let next = if self.highlight_cursor < 0 {
             if dir >= 0 { 0 } else { n - 1 }
         } else {
             (self.highlight_cursor + dir).rem_euclid(n)
         };
         self.highlight_cursor = next;
-        let h = &self.timeline.highlights[next as usize];
-        self.cur_tick = (h.start_tick - 132).max(self.timeline.min_tick()) as f64;
-        self.gui.status_toast = Some(format!(
+        let h = &tl.highlights[next as usize];
+        self.cur_tick = (h.start_tick - 132).max(tl.min_tick()) as f64;
+        self.gui.set_toast(format!(
             "HL {}/{}: [{}] {}",
             next + 1,
             n,
@@ -330,102 +670,143 @@ impl ViewerApp {
         ));
     }
 
-    fn switch_demo(&mut self, new_path: PathBuf) {
-        let t0 = Instant::now();
-        let tl = match DemoTimeline::load(&new_path, self.gui.pov_highlights_only) {
-            Ok(t) => t,
-            Err(e) => {
-                self.gui.status_toast = Some(format!("Load error: {e}"));
-                return;
-            }
+    fn add_clip_to_sequence(
+        &mut self,
+        start_tick: i32,
+        end_tick: i32,
+        label: String,
+        color_tag: u8,
+    ) {
+        let (Some(tl), Some(path)) = (&self.timeline, &self.gui.current_demo_path) else {
+            return;
         };
+        let a = start_tick.min(end_tick).clamp(tl.min_tick(), tl.max_tick());
+        let b = start_tick
+            .max(end_tick)
+            .max(a + 33)
+            .clamp(tl.min_tick(), tl.max_tick());
+        let id = self.gui.next_clip_id;
+        self.gui.next_clip_id += 1;
+        let demo_name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.gui.sequence.push(SequenceClip {
+            id,
+            demo_path: path.clone(),
+            demo_name,
+            map_name: tl.header.map_name.clone(),
+            label: label.clone(),
+            start_tick: a,
+            end_tick: b,
+            speed: 1.0,
+            color_tag,
+        });
+        self.gui.selected_clip_id = Some(id);
+        self.gui.set_toast(format!("Added '{label}' to Sequence"));
+    }
 
-        let new_map = tl.header.map_name.clone();
-        if new_map != self.loaded_map_name {
-            let bsp_path = self.tf_dir.join("maps").join(format!("{new_map}.bsp"));
-            match load_bsp(&bsp_path, &self.tf_dir) {
-                Ok(new_bsp) => {
-                    if let Some(r) = self.renderer.as_mut() {
-                        if let Err(e) = r.replace_world(&new_bsp) {
-                            self.gui.status_toast = Some(format!("Vulkan upload error: {e}"));
-                            return;
-                        }
-                    }
-                    self.loaded_map_name = new_map.clone();
-                }
-                Err(e) => {
-                    self.gui.status_toast = Some(format!("Map '{new_map}' missing: {e}"));
-                    return;
-                }
+    fn jump_to_sequence_clip(&mut self, clip_id: u64) {
+        let Some(clip) = self.gui.sequence.iter().find(|c| c.id == clip_id).cloned() else {
+            return;
+        };
+        if self.gui.current_demo_path.as_ref() == Some(&clip.demo_path) {
+            if let Some(tl) = &self.timeline {
+                self.cur_tick = (clip.start_tick as f64)
+                    .clamp(tl.min_tick() as f64, tl.max_tick() as f64);
+                tl.sample_into(self.cur_tick, &mut self.sampled);
             }
-        }
-
-        let start_tick = tl
-            .highlights
-            .first()
-            .map(|h| (h.start_tick - 132).max(tl.min_tick()))
-            .unwrap_or_else(|| tl.min_tick()) as f64;
-        self.timeline = tl;
-        self.cur_tick = start_tick;
-        self.highlight_cursor = -1;
-        self.cam_mode = if self.timeline.is_stv {
-            CameraMode::Free
         } else {
-            CameraMode::Pov
-        };
-        self.timeline.sample_into(self.cur_tick, &mut self.sampled);
-        if self.sampled.pov_origin != [0.0; 3] {
-            self.free_pos = self.sampled.pov_origin;
-            self.free_pitch = self.sampled.pov_angles[0];
-            self.free_yaw = self.sampled.pov_angles[1];
+            self.request_load_demo(clip.demo_path, Some(clip.start_tick));
         }
-        self.gui.current_demo_path = new_path;
-        self.gui.status_toast = Some(format!(
-            "Loaded {new_map} ({} highlights) in {:.0} ms",
-            self.timeline.highlights.len(),
-            t0.elapsed().as_secs_f64() * 1e3
-        ));
     }
 
     fn export_current_vdm(&mut self) {
+        let Some(path) = self.gui.current_demo_path.clone() else {
+            return;
+        };
         let mut cfg = AnalyzerConfig::default();
         cfg.mode = ScanMode::FullSpatial;
         cfg.pov_only = self.gui.pov_highlights_only;
-        match analyze_file(&self.gui.current_demo_path, &cfg) {
+        match analyze_file(&path, &cfg) {
             Ok(report) => {
-                let dest = self.gui.current_demo_path.with_extension("vdm");
+                let dest = path.with_extension("vdm");
                 match std::fs::write(&dest, render_vdm(&report)) {
-                    Ok(()) => {
-                        self.gui.status_toast = Some(format!(
-                            "Exported {}",
-                            dest.file_name().unwrap_or_default().to_string_lossy()
-                        ));
-                    }
-                    Err(e) => self.gui.status_toast = Some(format!("VDM write failed: {e}")),
+                    Ok(()) => self.gui.set_toast(format!(
+                        "Exported {}",
+                        dest.file_name().unwrap_or_default().to_string_lossy()
+                    )),
+                    Err(e) => self.gui.set_toast(format!("VDM write failed: {e}")),
                 }
             }
-            Err(e) => self.gui.status_toast = Some(format!("Analyze failed: {e}")),
+            Err(e) => self.gui.set_toast(format!("Analyze failed: {e}")),
         }
     }
 
     fn export_current_json(&mut self) {
+        let Some(path) = self.gui.current_demo_path.clone() else {
+            return;
+        };
         let mut cfg = AnalyzerConfig::default();
         cfg.mode = ScanMode::FullSpatial;
         cfg.pov_only = self.gui.pov_highlights_only;
-        match analyze_file(&self.gui.current_demo_path, &cfg) {
+        match analyze_file(&path, &cfg) {
             Ok(report) => {
-                let dest = self.gui.current_demo_path.with_extension("timeline.json");
+                let dest = path.with_extension("timeline.json");
                 match std::fs::write(&dest, render_json(&[report])) {
-                    Ok(()) => {
-                        self.gui.status_toast = Some(format!(
-                            "Exported {}",
-                            dest.file_name().unwrap_or_default().to_string_lossy()
-                        ));
-                    }
-                    Err(e) => self.gui.status_toast = Some(format!("JSON write failed: {e}")),
+                    Ok(()) => self.gui.set_toast(format!(
+                        "Exported {}",
+                        dest.file_name().unwrap_or_default().to_string_lossy()
+                    )),
+                    Err(e) => self.gui.set_toast(format!("JSON write failed: {e}")),
                 }
             }
-            Err(e) => self.gui.status_toast = Some(format!("Analyze failed: {e}")),
+            Err(e) => self.gui.set_toast(format!("Analyze failed: {e}")),
+        }
+    }
+
+    fn export_sequence_vdm(&mut self) {
+        if self.gui.sequence.is_empty() {
+            return;
+        }
+        let target_demo = self
+            .gui
+            .current_demo_path
+            .clone()
+            .unwrap_or_else(|| self.gui.sequence[0].demo_path.clone());
+        let clips: Vec<SequenceClip> = self
+            .gui
+            .sequence
+            .iter()
+            .filter(|c| c.demo_path == target_demo)
+            .cloned()
+            .collect();
+        if clips.is_empty() {
+            self.gui
+                .set_toast("No sequence clips belong to the active demo");
+            return;
+        }
+        let dest = target_demo.with_extension("vdm");
+        match std::fs::write(&dest, render_sequence_vdm(&clips)) {
+            Ok(()) => self.gui.set_toast(format!(
+                "Exported Sequence VDM -> {}",
+                dest.file_name().unwrap_or_default().to_string_lossy()
+            )),
+            Err(e) => self.gui.set_toast(format!("Sequence VDM write failed: {e}")),
+        }
+    }
+
+    fn export_sequence_json(&mut self) {
+        if self.gui.sequence.is_empty() {
+            return;
+        }
+        let dest = self.gui.browser_dir.join("demforge_sequence.json");
+        match std::fs::write(&dest, render_sequence_json(&self.gui.sequence)) {
+            Ok(()) => self.gui.set_toast(format!(
+                "Exported Sequence -> {}",
+                dest.file_name().unwrap_or_default().to_string_lossy()
+            )),
+            Err(e) => self.gui.set_toast(format!("Sequence JSON write failed: {e}")),
         }
     }
 
@@ -434,21 +815,58 @@ impl ViewerApp {
         let dt = now.duration_since(self.last_frame).as_secs_f64().min(0.1);
         self.last_frame = now;
 
-        // Advance demo playback smoothly
-        let speed = SPEEDS[self.speed_idx];
-        if self.playing {
-            self.cur_tick += (dt * speed) / self.timeline.tick_interval as f64;
-            if self.cur_tick > self.timeline.max_tick() as f64 {
-                self.cur_tick = self.timeline.min_tick() as f64;
+        // Auto-expire status toast after 4.5s
+        if self.gui.status_toast.is_some() {
+            self.gui.toast_age_secs += dt as f32;
+            if self.gui.toast_age_secs > 4.5 {
+                self.gui.status_toast = None;
             }
         }
 
-        // Instant O(log N) sub-tick interpolation
-        self.timeline.sample_into(self.cur_tick, &mut self.sampled);
+        self.poll_async_workers();
 
-        // Free-Cam flight (when GUI isn't typing into a text box)
-        if self.cam_mode == CameraMode::Free && !self.egui_ctx.egui_wants_keyboard_input() {
-            let mut move_speed = 650.0f32;
+        // Advance playback (Sequence mode or normal continuous playback)
+        if let Some(tl) = &self.timeline {
+            if self.gui.playing_sequence && !self.gui.sequence.is_empty() {
+                let idx = self.gui.seq_play_index.min(self.gui.sequence.len() - 1);
+                let clip = self.gui.sequence[idx].clone();
+                if self.gui.current_demo_path.as_ref() == Some(&clip.demo_path) {
+                    if self.playing {
+                        self.cur_tick +=
+                            (dt * clip.speed as f64) / tl.tick_interval.max(0.001) as f64;
+                        if self.cur_tick >= clip.end_tick as f64 {
+                            let next_idx = idx + 1;
+                            if next_idx < self.gui.sequence.len() {
+                                self.gui.seq_play_index = next_idx;
+                                let next_id = self.gui.sequence[next_idx].id;
+                                self.jump_to_sequence_clip(next_id);
+                            } else {
+                                self.gui.playing_sequence = false;
+                                self.playing = false;
+                                self.gui.set_toast("Sequence playback finished");
+                            }
+                        }
+                    }
+                }
+            } else if self.playing {
+                let speed = SPEEDS[self.speed_idx];
+                self.cur_tick += (dt * speed) / tl.tick_interval.max(0.001) as f64;
+                if self.cur_tick > tl.max_tick() as f64 {
+                    self.cur_tick = tl.min_tick() as f64;
+                }
+            }
+        }
+
+        if let Some(tl) = &self.timeline {
+            tl.sample_into(self.cur_tick, &mut self.sampled);
+        }
+
+        // Free-Cam flight (only when a demo is open & not typing into an egui text box)
+        if self.timeline.is_some()
+            && self.cam_mode == CameraMode::Free
+            && !self.egui_ctx.egui_wants_keyboard_input()
+        {
+            let mut move_speed = self.gui.fly_speed;
             if self.keys.contains(&KeyCode::ShiftLeft) || self.keys.contains(&KeyCode::ShiftRight) {
                 move_speed *= 3.0;
             }
@@ -483,17 +901,18 @@ impl ViewerApp {
             }
         }
 
-        // Run egui layout pass
+        // Run egui NLE layout pass
         let (egui_primitives, egui_textures_delta, screen_points, ppp, actions) = {
             let win = self.window.as_ref().unwrap();
             let egui_state = self.egui_state.as_mut().unwrap();
             let raw_input = egui_state.take_egui_input(win);
             let mut ui_actions = None;
+            let tl_ref = self.timeline.as_ref();
             let full_output = self.egui_ctx.run_ui(raw_input, |ui| {
                 ui_actions = Some(build_ui(
                     ui,
                     &mut self.gui,
-                    &self.timeline,
+                    tl_ref,
                     &self.sampled,
                     self.cur_tick,
                     self.playing,
@@ -520,10 +939,15 @@ impl ViewerApp {
             )
         };
 
+        self.last_viewport_rect = actions.viewport_rect_points;
+
         // Apply UI actions immediately
         if let Some(t) = actions.seek_tick {
             self.cur_tick = t;
-            self.timeline.sample_into(self.cur_tick, &mut self.sampled);
+            self.gui.playing_sequence = false;
+            if let Some(tl) = &self.timeline {
+                tl.sample_into(self.cur_tick, &mut self.sampled);
+            }
         }
         if actions.toggle_play {
             self.playing = !self.playing;
@@ -532,7 +956,10 @@ impl ViewerApp {
             self.speed_idx = idx.min(SPEEDS.len() - 1);
         }
         if let Some(mode) = actions.set_cam_mode {
-            if mode == CameraMode::Free && self.cam_mode != CameraMode::Free && self.sampled.pov_origin != [0.0; 3] {
+            if mode == CameraMode::Free
+                && self.cam_mode != CameraMode::Free
+                && self.sampled.pov_origin != [0.0; 3]
+            {
                 self.free_pos = self.sampled.pov_origin;
                 self.free_pitch = self.sampled.pov_angles[0];
                 self.free_yaw = self.sampled.pov_angles[1];
@@ -542,13 +969,21 @@ impl ViewerApp {
             }
             self.cam_mode = mode;
         }
+        if actions.snap_free_to_pov && self.sampled.pov_origin != [0.0; 3] {
+            self.free_pos = self.sampled.pov_origin;
+            self.free_pitch = self.sampled.pov_angles[0];
+            self.free_yaw = self.sampled.pov_angles[1];
+            self.cam_mode = CameraMode::Free;
+        }
         if let Some(eid) = actions.follow_entity {
             self.follow_entity = eid;
             self.cam_mode = CameraMode::Follow;
         }
         if let Some(dir) = actions.jump_highlight_dir {
             self.jump_highlight(dir);
-            self.timeline.sample_into(self.cur_tick, &mut self.sampled);
+            if let Some(tl) = &self.timeline {
+                tl.sample_into(self.cur_tick, &mut self.sampled);
+            }
         }
         if actions.toggle_vsync {
             self.vsync = !self.vsync;
@@ -557,11 +992,14 @@ impl ViewerApp {
             }
         }
         if actions.toggle_pov_filter {
-            let p = self.gui.current_demo_path.clone();
-            if let Ok(tl) = DemoTimeline::load(&p, self.gui.pov_highlights_only) {
-                self.timeline.highlights = tl.highlights;
-                self.timeline.clips = tl.clips;
-                self.highlight_cursor = -1;
+            if let Some(p) = self.gui.current_demo_path.clone() {
+                if let Ok(tl_new) = DemoTimeline::load(&p, self.gui.pov_highlights_only) {
+                    if let Some(tl) = self.timeline.as_mut() {
+                        tl.highlights = tl_new.highlights;
+                        tl.clips = tl_new.clips;
+                        self.highlight_cursor = -1;
+                    }
+                }
             }
         }
         if actions.export_vdm {
@@ -570,11 +1008,149 @@ impl ViewerApp {
         if actions.export_json {
             self.export_current_json();
         }
+        if actions.export_sequence_vdm {
+            self.export_sequence_vdm();
+        }
+        if actions.export_sequence_json {
+            self.export_sequence_json();
+        }
+        if let Some(dir) = actions.navigate_dir {
+            self.navigate_browser(dir);
+        }
+        if actions.refresh_dir {
+            let dir = self.gui.browser_dir.clone();
+            self.navigate_browser(dir);
+        }
+        if let Some(new_tf) = actions.set_tf_dir {
+            self.gui.tf_dir = Some(new_tf.clone());
+            self.gui.tf_dir_input = new_tf.to_string_lossy().into_owned();
+            let dir = self.gui.browser_dir.clone();
+            self.navigate_browser(dir);
+            self.gui.set_toast("Updated TF2 assets directory");
+        }
+        if actions.resort_demos {
+            sort_demos(&mut self.gui.demo_entries, self.gui.sort_mode);
+        }
+        if actions.start_batch_scan {
+            self.start_batch_scan();
+        }
+        if actions.mark_in_now {
+            self.gui.mark_in = Some(self.cur_tick as i32);
+            self.gui
+                .set_toast(format!("Mark In set at tick {}", self.cur_tick as i32));
+        }
+        if actions.mark_out_now {
+            self.gui.mark_out = Some(self.cur_tick as i32);
+            self.gui
+                .set_toast(format!("Mark Out set at tick {}", self.cur_tick as i32));
+        }
+        if actions.clear_in_out {
+            self.gui.mark_in = None;
+            self.gui.mark_out = None;
+        }
+        if actions.add_range_clip {
+            if let Some(tl) = &self.timeline {
+                let start = self
+                    .gui
+                    .mark_in
+                    .unwrap_or_else(|| (self.cur_tick as i32 - 132).max(tl.min_tick()));
+                let end = self
+                    .gui
+                    .mark_out
+                    .unwrap_or_else(|| (self.cur_tick as i32 + 132).min(tl.max_tick()));
+                let idx = self.gui.sequence.len() + 1;
+                self.add_clip_to_sequence(start, end, format!("Cut #{idx}"), 1);
+            }
+        }
+        if let Some(hl_idx) = actions.add_highlight_clip {
+            if let Some(hl) = self
+                .timeline
+                .as_ref()
+                .and_then(|t| t.highlights.get(hl_idx))
+                .cloned()
+            {
+                let tag = match hl.kind {
+                    HighlightKind::Airshot | HighlightKind::AirHeadshot => 3,
+                    HighlightKind::MultiKill => 2,
+                    _ => 0,
+                };
+                let start = (hl.start_tick - 132).max(0);
+                let end = hl.end_tick + 99;
+                let lbl = format!("{}: {}", hl.kind.as_str(), hl.attacker);
+                self.add_clip_to_sequence(start, end, lbl, tag);
+            }
+        }
+        if actions.add_all_highlights_to_seq {
+            let items: Vec<(i32, i32, String)> = self
+                .timeline
+                .as_ref()
+                .map(|t| {
+                    t.highlights
+                        .iter()
+                        .map(|h| {
+                            (
+                                (h.start_tick - 132).max(t.min_tick()),
+                                (h.end_tick + 99).min(t.max_tick()),
+                                format!("{}: {}", h.kind.as_str(), h.attacker),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let count = items.len();
+            for (a, b, lbl) in items {
+                self.add_clip_to_sequence(a, b, lbl, 0);
+            }
+            if count > 0 {
+                self.gui.right_tab = RightTab::Sequence;
+                self.gui
+                    .set_toast(format!("Added {count} highlights to Sequence"));
+            }
+        }
+        if let Some(cid) = actions.jump_sequence_clip {
+            self.jump_to_sequence_clip(cid);
+        }
+        if actions.toggle_play_sequence {
+            if self.gui.playing_sequence {
+                self.gui.playing_sequence = false;
+            } else if !self.gui.sequence.is_empty() {
+                self.gui.playing_sequence = true;
+                self.gui.seq_play_index = 0;
+                self.playing = true;
+                let first_id = self.gui.sequence[0].id;
+                self.jump_to_sequence_clip(first_id);
+            }
+        }
         if let Some(new_demo) = actions.load_demo {
-            self.switch_demo(new_demo);
+            self.gui.playing_sequence = false;
+            self.request_load_demo(new_demo, None);
         }
 
-        // Compute active camera
+        // Compute active camera & viewport rectangle in physical pixels
+        let Some(renderer) = self.renderer.as_mut() else {
+            return;
+        };
+        if let Err(e) = renderer.update_egui_textures(&egui_textures_delta) {
+            eprintln!("egui texture upload error: {e}");
+        }
+
+        let (fb_w, fb_h) = renderer.extent();
+        let render_scene = self.timeline.is_some();
+        let viewport_px = if !self.gui.visible {
+            None // Fullscreen 3D monitor!
+        } else {
+            actions
+                .viewport_rect_points
+                .map(|r| [r.min.x * ppp, r.min.y * ppp, r.width() * ppp, r.height() * ppp])
+        };
+
+        let (vp_w, vp_h) = if let Some(vp) = viewport_px {
+            (vp[2].max(1.0), vp[3].max(1.0))
+        } else {
+            (fb_w.max(1) as f32, fb_h.max(1) as f32)
+        };
+        let aspect = vp_w / vp_h;
+
         let (cam_pos, cam_pitch, cam_yaw) = match self.cam_mode {
             CameraMode::Pov => {
                 let mut pos = self.sampled.pov_origin;
@@ -608,100 +1184,104 @@ impl ViewerApp {
             }
         };
 
-        let Some(renderer) = self.renderer.as_mut() else {
-            return;
-        };
-        if let Err(e) = renderer.update_egui_textures(&egui_textures_delta) {
-            eprintln!("egui texture upload error: {e}");
-        }
-
-        let (w, h) = renderer.extent();
-        let aspect = w as f32 / h.max(1) as f32;
         let view = Mat4::look_from_source_angles(cam_pos, cam_pitch, cam_yaw);
-        let proj = Mat4::perspective_reverse_z_vk(75.0, aspect, 4.0);
+        let proj = Mat4::perspective_reverse_z_vk(self.gui.fov_deg, aspect, 4.0);
         let view_proj = proj.mul(view);
 
-        // Build instanced 3D entities
+        // Build instanced 3D entities when a demo is open
         self.instances.clear();
-        for p in &self.sampled.players {
-            if !p.is_alive() {
-                continue;
-            }
-            if self.cam_mode == CameraMode::Pov && p.is_pov() {
-                continue;
-            }
-            let base_col: [f32; 3] = match p.team {
-                2 => [0.88, 0.24, 0.20],
-                3 => [0.22, 0.50, 0.88],
-                _ => [0.75, 0.75, 0.75],
-            };
-            let airborne = p.is_airborne();
-            let uber_ready = p.uber_pct >= 90;
-            let body_col = if uber_ready {
-                [1.0, 0.85, 0.22]
-            } else if airborne {
-                [
-                    (base_col[0] + 0.25).min(1.0),
-                    (base_col[1] + 0.22).min(1.0),
-                    (base_col[2] + 0.10).min(1.0),
-                ]
-            } else {
-                base_col
-            };
-            let yaw_rad = p.yaw.to_radians();
-            let pitch_rad = p.pitch.to_radians();
+        if render_scene {
+            for p in &self.sampled.players {
+                if !p.is_alive() {
+                    continue;
+                }
+                if self.cam_mode == CameraMode::Pov {
+                    if p.is_pov() {
+                        continue;
+                    }
+                    // Hide teammates clipping directly inside the POV camera head in spawn
+                    let dx = p.origin[0] - cam_pos[0];
+                    let dy = p.origin[1] - cam_pos[1];
+                    let dz = (p.origin[2] + 56.0) - cam_pos[2];
+                    if dx * dx + dy * dy + dz * dz < 28.0 * 28.0 {
+                        continue;
+                    }
+                }
+                let base_col: [f32; 3] = match p.team {
+                    2 => [0.88, 0.24, 0.20],
+                    3 => [0.22, 0.50, 0.88],
+                    _ => [0.75, 0.75, 0.75],
+                };
+                let airborne = p.is_airborne();
+                let uber_ready = p.uber_pct >= 90;
+                let body_col = if uber_ready {
+                    [1.0, 0.85, 0.22]
+                } else if airborne {
+                    [
+                        (base_col[0] + 0.25).min(1.0),
+                        (base_col[1] + 0.22).min(1.0),
+                        (base_col[2] + 0.10).min(1.0),
+                    ]
+                } else {
+                    base_col
+                };
+                let yaw_rad = p.yaw.to_radians();
+                let pitch_rad = p.pitch.to_radians();
 
-            self.instances.push(EntityInstance {
-                pos_yaw: [p.origin[0], p.origin[1], p.origin[2] + 28.0, yaw_rad],
-                scale_pad: [26.0, 26.0, 52.0, 0.0],
-                color: [
-                    body_col[0],
-                    body_col[1],
-                    body_col[2],
-                    if airborne || uber_ready { 0.35 } else { 0.0 },
-                ],
-            });
-            self.instances.push(EntityInstance {
-                pos_yaw: [p.origin[0], p.origin[1], p.origin[2] + 64.0, yaw_rad],
-                scale_pad: [16.0, 16.0, 16.0, pitch_rad],
-                color: [
-                    (body_col[0] * 1.15).min(1.0),
-                    (body_col[1] * 1.15).min(1.0),
-                    (body_col[2] * 1.15).min(1.0),
-                    0.15,
-                ],
-            });
-            let fwd = source_angles_forward(p.pitch, p.yaw);
-            self.instances.push(EntityInstance {
-                pos_yaw: [
-                    p.origin[0] + fwd[0] * 28.0,
-                    p.origin[1] + fwd[1] * 28.0,
-                    p.origin[2] + 62.0 + fwd[2] * 28.0,
-                    yaw_rad,
-                ],
-                scale_pad: [38.0, 4.0, 4.0, pitch_rad],
-                color: [1.0, 0.96, 0.85, 0.7],
-            });
+                self.instances.push(EntityInstance {
+                    pos_yaw: [p.origin[0], p.origin[1], p.origin[2] + 28.0, yaw_rad],
+                    scale_pad: [26.0, 26.0, 52.0, 0.0],
+                    color: [
+                        body_col[0],
+                        body_col[1],
+                        body_col[2],
+                        if airborne || uber_ready { 0.35 } else { 0.0 },
+                    ],
+                });
+                self.instances.push(EntityInstance {
+                    pos_yaw: [p.origin[0], p.origin[1], p.origin[2] + 64.0, yaw_rad],
+                    scale_pad: [16.0, 16.0, 16.0, pitch_rad],
+                    color: [
+                        (body_col[0] * 1.15).min(1.0),
+                        (body_col[1] * 1.15).min(1.0),
+                        (body_col[2] * 1.15).min(1.0),
+                        0.15,
+                    ],
+                });
+                if self.gui.show_sightlines {
+                    let fwd = source_angles_forward(p.pitch, p.yaw);
+                    self.instances.push(EntityInstance {
+                        pos_yaw: [
+                            p.origin[0] + fwd[0] * 28.0,
+                            p.origin[1] + fwd[1] * 28.0,
+                            p.origin[2] + 62.0 + fwd[2] * 28.0,
+                            yaw_rad,
+                        ],
+                        scale_pad: [38.0, 4.0, 4.0, pitch_rad],
+                        color: [1.0, 0.96, 0.85, 0.7],
+                    });
+                }
+            }
+
+            for pr in &self.sampled.projectiles {
+                let col = if pr.critical {
+                    [1.0, 0.92, 0.20, 1.0]
+                } else if pr.team == 2 {
+                    [1.0, 0.42, 0.18, 0.9]
+                } else if pr.team == 3 {
+                    [0.28, 0.76, 1.0, 0.9]
+                } else {
+                    [1.0, 1.0, 1.0, 0.9]
+                };
+                self.instances.push(EntityInstance {
+                    pos_yaw: [pr.origin[0], pr.origin[1], pr.origin[2], 0.0],
+                    scale_pad: [11.0, 11.0, 11.0, 0.0],
+                    color: col,
+                });
+            }
         }
 
-        for pr in &self.sampled.projectiles {
-            let col = if pr.critical {
-                [1.0, 0.92, 0.20, 1.0]
-            } else if pr.team == 2 {
-                [1.0, 0.42, 0.18, 0.9]
-            } else if pr.team == 3 {
-                [0.28, 0.76, 1.0, 0.9]
-            } else {
-                [1.0, 1.0, 1.0, 0.9]
-            };
-            self.instances.push(EntityInstance {
-                pos_yaw: [pr.origin[0], pr.origin[1], pr.origin[2], 0.0],
-                scale_pad: [11.0, 11.0, 11.0, 0.0],
-                color: col,
-            });
-        }
-
-        let egui_draw = if self.gui.visible {
+        let egui_draw = if !egui_primitives.is_empty() {
             Some(EguiDrawData {
                 primitives: &egui_primitives,
                 screen_size_points: screen_points,
@@ -712,7 +1292,7 @@ impl ViewerApp {
         };
 
         let draw_t0 = Instant::now();
-        if self.bench_frames.is_none() && self.fps_frames >= 1 {
+        if self.bench_frames.is_none() && self.fps_frames >= 2 {
             if let Some(shot_path) = self.screenshot.take() {
                 match renderer.draw_and_capture(
                     view_proj,
@@ -720,6 +1300,8 @@ impl ViewerApp {
                     &self.instances,
                     &self.hud_verts,
                     egui_draw.as_ref(),
+                    viewport_px,
+                    render_scene,
                 ) {
                     Ok((sw, sh, rgba)) => {
                         if let Err(e) = write_ppm(&shot_path, sw, sh, &rgba) {
@@ -741,6 +1323,8 @@ impl ViewerApp {
             &self.instances,
             &self.hud_verts,
             egui_draw.as_ref(),
+            viewport_px,
+            render_scene,
         ) {
             eprintln!("render error: {e}");
             event_loop.exit();
@@ -764,7 +1348,7 @@ impl ViewerApp {
                     self.gui.fps = fps;
                     self.gui.frame_ms = p50;
                     println!(
-                        "VULKAN BENCH [{} | {w}x{h} | gui={} | vsync={}]: {} frames in {:.2} ms -> {:.1} FPS (p50={p50:.3} ms, p99={p99:.3} ms)",
+                        "VULKAN BENCH [{} | {fb_w}x{fb_h} | gui={} | vsync={}]: {} frames in {:.2} ms -> {:.1} FPS (p50={p50:.3} ms, p99={p99:.3} ms)",
                         renderer.gpu_name(),
                         self.gui.visible,
                         renderer.vsync(),
@@ -779,6 +1363,8 @@ impl ViewerApp {
                             &self.instances,
                             &self.hud_verts,
                             egui_draw.as_ref(),
+                            viewport_px,
+                            render_scene,
                         ) {
                             let _ = write_ppm(&shot_path, sw, sh, &rgba);
                             println!("Saved screenshot {sw}x{sh} -> {}", shot_path.display());
@@ -790,7 +1376,7 @@ impl ViewerApp {
             }
         }
 
-        // Update FPS telemetry smoothly (fast initial update after 50ms, then every 250ms)
+        // Update FPS telemetry smoothly
         self.fps_frames += 1;
         let fps_dt = now.duration_since(self.fps_window_start).as_secs_f64();
         let refresh_window = if self.gui.fps == 0.0 { 0.05 } else { 0.25 };
@@ -798,10 +1384,18 @@ impl ViewerApp {
             self.gui.fps = self.fps_frames as f64 / fps_dt;
             self.gui.frame_ms = (fps_dt / self.fps_frames as f64) * 1e3;
             if let Some(win) = &self.window {
-                win.set_title(&format!(
-                    "demforge-view | {} | {:.0} FPS ({:.2} ms)",
-                    self.timeline.header.map_name, self.gui.fps, self.gui.frame_ms
-                ));
+                let title = if let Some(tl) = &self.timeline {
+                    format!(
+                        "DemForge Studio — {} | {:.0} FPS ({:.2} ms)",
+                        tl.header.map_name, self.gui.fps, self.gui.frame_ms
+                    )
+                } else {
+                    format!(
+                        "DemForge Studio | {:.0} FPS ({:.2} ms)",
+                        self.gui.fps, self.gui.frame_ms
+                    )
+                };
+                win.set_title(&title);
             }
             self.fps_window_start = now;
             self.fps_frames = 0;
@@ -814,9 +1408,14 @@ impl ApplicationHandler for ViewerApp {
         if self.window.is_some() {
             return;
         }
+        let title = if let Some(tl) = &self.timeline {
+            format!("DemForge Studio — {}", tl.header.map_name)
+        } else {
+            String::from("DemForge Studio")
+        };
         let attrs = WindowAttributes::default()
-            .with_title(format!("demforge-view — {}", self.timeline.header.map_name))
-            .with_inner_size(LogicalSize::new(1600.0, 900.0));
+            .with_title(title)
+            .with_inner_size(LogicalSize::new(1600.0, 920.0));
         let window = Arc::new(
             event_loop
                 .create_window(attrs)
@@ -830,23 +1429,43 @@ impl ApplicationHandler for ViewerApp {
             None,
             None,
         );
-        let bsp = self.bsp.take().expect("BSP already consumed");
-        let t0 = Instant::now();
+        let bsp = self.initial_bsp.take().unwrap_or_else(BspWorld::empty);
         let renderer = VkRenderer::new(&window, &bsp, self.vsync).expect("init Vulkan 1.3 renderer");
-        println!(
-            "Vulkan 1.3 ready on '{}' ({} textures + {}x{} lightmap uploaded in {:.1} ms)",
-            renderer.gpu_name(),
-            bsp.textures.len(),
-            bsp.lightmap_width,
-            bsp.lightmap_height,
-            t0.elapsed().as_secs_f64() * 1e3
-        );
         self.egui_state = Some(egui_state);
         self.window = Some(window);
         self.renderer = Some(renderer);
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        // Track cursor position in egui points for viewport-scoped mouse look
+        if let WindowEvent::CursorMoved { position, .. } = &event {
+            let scale = self
+                .window
+                .as_ref()
+                .map(|w| w.scale_factor() as f32)
+                .unwrap_or(1.0);
+            self.cursor_pos_points = Some(egui::Pos2::new(
+                position.x as f32 / scale,
+                position.y as f32 / scale,
+            ));
+        }
+
+        // Native Drag & Drop support for `.dem` files or folders!
+        if let WindowEvent::DroppedFile(path) = &event {
+            if path.is_dir() {
+                self.navigate_browser(path.clone());
+                self.gui.left_tab = LeftTab::MediaPool;
+            } else if path.extension().and_then(|s| s.to_str()) == Some("dem") {
+                if let Some(parent) = path.parent() {
+                    self.navigate_browser(parent.to_path_buf());
+                }
+                self.request_load_demo(path.clone(), None);
+            } else {
+                self.gui.set_toast("Drop a TF2 .dem file or folder");
+            }
+            return;
+        }
+
         if !self.mouse_look_locked && self.gui.visible {
             if let (Some(win), Some(es)) = (self.window.as_ref(), self.egui_state.as_mut()) {
                 let resp = es.on_window_event(win, &event);
@@ -872,14 +1491,24 @@ impl ApplicationHandler for ViewerApp {
                 ..
             } => {
                 let pressed = state == ElementState::Pressed;
-                self.mouse_look_rmb = pressed;
-                if pressed && self.cam_mode != CameraMode::Free {
-                    if self.sampled.pov_origin != [0.0; 3] {
-                        self.free_pos = self.sampled.pov_origin;
-                        self.free_pitch = self.sampled.pov_angles[0];
-                        self.free_yaw = self.sampled.pov_angles[1];
+                let in_monitor = !self.gui.visible
+                    || self
+                        .cursor_pos_points
+                        .zip(self.last_viewport_rect)
+                        .map(|(p, r)| r.contains(p))
+                        .unwrap_or(false);
+                if pressed && self.timeline.is_some() && in_monitor {
+                    self.mouse_look_rmb = true;
+                    if self.cam_mode != CameraMode::Free {
+                        if self.sampled.pov_origin != [0.0; 3] {
+                            self.free_pos = self.sampled.pov_origin;
+                            self.free_pitch = self.sampled.pov_angles[0];
+                            self.free_yaw = self.sampled.pov_angles[1];
+                        }
+                        self.cam_mode = CameraMode::Free;
                     }
-                    self.cam_mode = CameraMode::Free;
+                } else if !pressed {
+                    self.mouse_look_rmb = false;
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {
@@ -888,27 +1517,44 @@ impl ApplicationHandler for ViewerApp {
                 };
                 if event.state == ElementState::Pressed {
                     self.keys.insert(code);
+                    if self.egui_ctx.egui_wants_keyboard_input() {
+                        return;
+                    }
+                    let ctrl = self.keys.contains(&KeyCode::ControlLeft)
+                        || self.keys.contains(&KeyCode::ControlRight);
                     if !event.repeat {
+                        if ctrl && code == KeyCode::KeyQ {
+                            event_loop.exit();
+                            return;
+                        }
                         match code {
                             KeyCode::Escape => {
                                 if self.mouse_look_locked {
                                     self.set_cursor_grab(false);
-                                } else {
-                                    event_loop.exit();
+                                } else if !self.gui.visible {
+                                    self.gui.visible = true;
                                 }
                             }
                             KeyCode::KeyH | KeyCode::F1 => {
                                 self.gui.visible = !self.gui.visible;
                             }
                             KeyCode::F2 => {
-                                self.gui.show_sidebar = !self.gui.show_sidebar;
+                                self.gui.show_left = !self.gui.show_left;
+                            }
+                            KeyCode::F3 => {
+                                self.gui.show_right = !self.gui.show_right;
+                            }
+                            KeyCode::F4 => {
+                                self.gui.show_timeline = !self.gui.show_timeline;
                             }
                             KeyCode::Digit1 => {
                                 self.set_cursor_grab(false);
                                 self.cam_mode = CameraMode::Pov;
                             }
                             KeyCode::Digit2 => {
-                                if self.cam_mode != CameraMode::Free && self.sampled.pov_origin != [0.0; 3] {
+                                if self.cam_mode != CameraMode::Free
+                                    && self.sampled.pov_origin != [0.0; 3]
+                                {
                                     self.free_pos = self.sampled.pov_origin;
                                     self.free_pitch = self.sampled.pov_angles[0];
                                     self.free_yaw = self.sampled.pov_angles[1];
@@ -919,7 +1565,7 @@ impl ApplicationHandler for ViewerApp {
                                 self.set_cursor_grab(false);
                                 self.cam_mode = CameraMode::Follow;
                             }
-                            KeyCode::Tab => {
+                            KeyCode::Tab if self.timeline.is_some() => {
                                 if self.cam_mode != CameraMode::Free {
                                     if self.sampled.pov_origin != [0.0; 3] {
                                         self.free_pos = self.sampled.pov_origin;
@@ -934,9 +1580,25 @@ impl ApplicationHandler for ViewerApp {
                                 self.playing = !self.playing;
                             }
                             KeyCode::KeyK => self.playing = !self.playing,
-                            KeyCode::Minus => self.speed_idx = self.speed_idx.saturating_sub(1),
-                            KeyCode::Equal => {
+                            KeyCode::KeyJ | KeyCode::Minus => {
+                                self.speed_idx = self.speed_idx.saturating_sub(1);
+                            }
+                            KeyCode::KeyL | KeyCode::Equal => {
                                 self.speed_idx = (self.speed_idx + 1).min(SPEEDS.len() - 1);
+                            }
+                            KeyCode::KeyI if self.timeline.is_some() => {
+                                self.gui.mark_in = Some(self.cur_tick as i32);
+                                self.gui.set_toast(format!(
+                                    "Mark In set at tick {}",
+                                    self.cur_tick as i32
+                                ));
+                            }
+                            KeyCode::KeyO if self.timeline.is_some() => {
+                                self.gui.mark_out = Some(self.cur_tick as i32);
+                                self.gui.set_toast(format!(
+                                    "Mark Out set at tick {}",
+                                    self.cur_tick as i32
+                                ));
                             }
                             KeyCode::KeyN => self.jump_highlight(1),
                             KeyCode::KeyP => self.jump_highlight(-1),
@@ -971,23 +1633,26 @@ impl ApplicationHandler for ViewerApp {
                             _ => {}
                         }
                     }
-                    let shift = self.keys.contains(&KeyCode::ShiftLeft)
-                        || self.keys.contains(&KeyCode::ShiftRight);
-                    let step = if shift {
-                        5.0
-                    } else {
-                        1.0 / self.timeline.tick_interval as f64
-                    };
-                    match code {
-                        KeyCode::ArrowRight => {
-                            self.cur_tick = (self.cur_tick + step)
-                                .clamp(self.timeline.min_tick() as f64, self.timeline.max_tick() as f64);
+
+                    if let Some(tl) = &self.timeline {
+                        let shift = self.keys.contains(&KeyCode::ShiftLeft)
+                            || self.keys.contains(&KeyCode::ShiftRight);
+                        let step = if shift {
+                            1.0
+                        } else {
+                            1.0 / tl.tick_interval.max(0.001) as f64
+                        };
+                        match code {
+                            KeyCode::ArrowRight => {
+                                self.cur_tick = (self.cur_tick + step)
+                                    .clamp(tl.min_tick() as f64, tl.max_tick() as f64);
+                            }
+                            KeyCode::ArrowLeft => {
+                                self.cur_tick = (self.cur_tick - step)
+                                    .clamp(tl.min_tick() as f64, tl.max_tick() as f64);
+                            }
+                            _ => {}
                         }
-                        KeyCode::ArrowLeft => {
-                            self.cur_tick = (self.cur_tick - step)
-                                .clamp(self.timeline.min_tick() as f64, self.timeline.max_tick() as f64);
-                        }
-                        _ => {}
                     }
                 } else {
                     self.keys.remove(&code);
@@ -1007,7 +1672,8 @@ impl ApplicationHandler for ViewerApp {
         event: DeviceEvent,
     ) {
         if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event {
-            if self.cam_mode == CameraMode::Free && (self.mouse_look_rmb || self.mouse_look_locked) {
+            if self.cam_mode == CameraMode::Free && (self.mouse_look_rmb || self.mouse_look_locked)
+            {
                 let sens = 0.14f32;
                 self.free_yaw = (self.free_yaw - dx as f32 * sens).rem_euclid(360.0);
                 self.free_pitch = (self.free_pitch + dy as f32 * sens).clamp(-89.0, 89.0);
@@ -1042,40 +1708,47 @@ fn write_ppm(path: &Path, w: u32, h: u32, rgba: &[u8]) -> std::io::Result<()> {
 fn main() {
     let opts = parse_cli();
 
-    let t0 = Instant::now();
-    let timeline = DemoTimeline::load(&opts.demo_path, opts.pov_highlights_only)
-        .expect("failed to load demo");
-    println!(
-        "Loaded demo '{}' ({} ticks, {} highlights) in {:.1} ms",
-        timeline.header.map_name,
-        timeline.ticks.len(),
-        timeline.highlights.len(),
-        t0.elapsed().as_secs_f64() * 1e3
-    );
+    // Only block synchronously before opening the window if running automated
+    // --screenshot or --bench-frames on an explicit demo file.
+    // Normal launches (including double-click with zero arguments!) open the GUI immediately!
+    let sync_preload =
+        opts.demo_path.is_some() && (opts.screenshot.is_some() || opts.bench_frames.is_some());
 
-    let bsp_path = opts.map_override.clone().unwrap_or_else(|| {
-        opts.tf_dir
-            .join("maps")
-            .join(format!("{}.bsp", timeline.header.map_name))
-    });
-    let t1 = Instant::now();
-    let bsp = load_bsp(&bsp_path, &opts.tf_dir).unwrap_or_else(|e| {
-        eprintln!("Failed to load BSP {}: {e}", bsp_path.display());
-        std::process::exit(1);
-    });
-    println!(
-        "Loaded BSP '{}' ({} brush faces + {} disps -> {} tris, {} textures, {} missing) in {:.1} ms",
-        bsp_path.display(),
-        bsp.brush_faces,
-        bsp.disp_faces,
-        bsp.indices.len() / 3,
-        bsp.textures.len(),
-        bsp.missing_textures.len(),
-        t1.elapsed().as_secs_f64() * 1e3
-    );
+    let (initial_tl, initial_bsp, initial_has_bsp) = if sync_preload {
+        let demo_path = opts.demo_path.as_ref().unwrap();
+        let t0 = Instant::now();
+        let tl = DemoTimeline::load(demo_path, opts.pov_highlights_only)
+            .expect("failed to load demo");
+        println!(
+            "Loaded demo '{}' ({} ticks, {} highlights) in {:.1} ms",
+            tl.header.map_name,
+            tl.ticks.len(),
+            tl.highlights.len(),
+            t0.elapsed().as_secs_f64() * 1e3
+        );
+
+        let bsp_path = opts.map_override.clone().or_else(|| {
+            opts.tf_dir
+                .as_ref()
+                .map(|tf| tf.join("maps").join(format!("{}.bsp", tl.header.map_name)))
+        });
+        let (bsp, has_bsp) = match (bsp_path, opts.tf_dir.as_ref()) {
+            (Some(bp), Some(tf)) if bp.exists() => match load_bsp(&bp, tf) {
+                Ok(w) => (w, true),
+                Err(e) => {
+                    eprintln!("Warning: BSP load failed ({e}), continuing without map geometry");
+                    (BspWorld::empty(), false)
+                }
+            },
+            _ => (BspWorld::empty(), false),
+        };
+        (Some(tl), bsp, has_bsp)
+    } else {
+        (None, BspWorld::empty(), false)
+    };
 
     let event_loop = EventLoop::new().expect("create event loop");
     event_loop.set_control_flow(ControlFlow::Poll);
-    let mut app = ViewerApp::new(timeline, bsp, &opts);
+    let mut app = ViewerApp::new(initial_tl, initial_bsp, initial_has_bsp, &opts);
     event_loop.run_app(&mut app).expect("run event loop");
 }

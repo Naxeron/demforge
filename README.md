@@ -12,15 +12,20 @@ From-scratch **Team Fortress 2** (`.dem`, protocol 3/24) bitstream parser, highl
 - [`src/gameevent.rs`](src/gameevent.rs) — `svc_GameEventList` schema decoder and integer-dispatched `svc_GameEvent` parser.
 - [`src/datatable.rs`](src/datatable.rs) — `dem_datatables` parser, Valve-exact `SendTable` hierarchy flattener + pairwise `SPROP_CHANGES_OFTEN` sort, and 4-byte L1-cache `FastProp` skip table.
 - [`src/entity.rs`](src/entity.rs) — Bit-exact `svc_PacketEntities` delta decoder tracking `CTFPlayer` (including `m_vecViewOffset[2]` for exact POV eye height), `CWeaponMedigun`, and `CTFProjectile_*`.
-- [`src/analyzer.rs`](src/analyzer.rs) & [`src/export.rs`](src/export.rs) — Parallel LPT highlight detector (multi-kills, true airshots, mid-air headshots, entity-verified uber drops, flick headshots, long-range directs, market gardens), `.vdm` auto-jump scripts, and JSON timeline export.
+- [`src/analyzer.rs`](src/analyzer.rs), [`src/browser.rs`](src/browser.rs) & [`src/export.rs`](src/export.rs) — Parallel LPT highlight detector (multi-kills, true airshots, mid-air headshots, entity-verified uber drops, flick headshots, long-range directs, market gardens), 1072-byte fast demo header browser, custom Sequence EDL, `.vdm` auto-jump scripts, and JSON export.
 - [`src/timeline.rs`](src/timeline.rs) — Compact flat-array random-access timeline store for `<1 ms` scrubbing and smooth high-refresh sub-tick interpolation.
 
-### Native Vulkan 1.3 3D Preview (`demforge-view`, `--features viewer`)
+### Native Vulkan 1.3 Studio (`demforge-view`, `--features viewer`)
 - [`src/vpk.rs`](src/vpk.rs) — Valve VPK v1/v2 reader + embedded BSP `LUMP_PAKFILE` ZIP reader (Store, Deflate, and Valve `bsp_repack` ZIP method 14 LZMA) + VMT `$basetexture` / `Patch` resolver.
 - [`src/vtf.rs`](src/vtf.rs) — VTF v7.0–v7.5 parser uploading hardware BC1/BC2/BC3 blocks directly to Vulkan without CPU decompression.
 - [`src/bsp.rs`](src/bsp.rs) — VBSP v20 loader with Valve LZMA lump decompression, worldspawn brushes + terrain displacements (`LUMP_DISPINFO`), and shelf-packed `4096x4096` baked VRAD HDR lightmap atlas.
-- [`src/vk_renderer.rs`](src/vk_renderer.rs) — Raw `ash` Vulkan 1.3 renderer using Dynamic Rendering, Synchronization2, Reverse-Z `D32_SFLOAT` depth, **Bindless Descriptor Indexing** (`u_textures[1024]`) drawing the entire TF2 map in **1 draw call**, live `replace_world()` map hot-swapping, and a native premultiplied-sRGB Vulkan 1.3 `egui` overlay pass.
-- [`src/gui.rs`](src/gui.rs) & [`src/bin/demforge-view.rs`](src/bin/demforge-view.rs) — Interactive Wayland/X11 studio UI over the 3D viewport: top status/camera bar, collapsible left Inspector (**Highlights** with click-to-jump & one-click `.vdm`/JSON export, **Players** live scoreboard with click-to-follow, **Demos** browser with live map hot-swapping), and bottom timeline scrubber with clip bands, kill/highlight ticks, and hover tooltips.
+- [`src/vk_renderer.rs`](src/vk_renderer.rs) — Raw `ash` Vulkan 1.3 renderer using Dynamic Rendering, Synchronization2, Reverse-Z `D32_SFLOAT` depth, **Bindless Descriptor Indexing** (`u_textures[1024]`) drawing the entire TF2 map in **1 draw call**, sub-viewport Program Monitor rendering, live `replace_world()` map hot-swapping, and a native premultiplied-sRGB Vulkan 1.3 `egui` pass.
+- [`src/gui.rs`](src/gui.rs) & [`src/bin/demforge-view.rs`](src/bin/demforge-view.rs) — Double-click NLE studio workspace:
+  - **Zero-arg Welcome & Media Pool**: opens immediately with auto-detected TF2 demos (map, duration, POV/STV, date, size, local `.bsp` status), folder navigation, search/sort, drag-and-drop `.dem` loading, and parallel multi-core folder highlight scanning.
+  - **Framed 3D Program Monitor**: exact-aspect Vulkan viewport, live killfeed overlay, non-blocking async demo + BSP loading, and entity-only fallback when a map `.bsp` is missing.
+  - **Inspector, Sequence & Players**: FOV/fly-speed controls, Mark In/Out cut tool, editable fragmovie Sequence cut-list with per-clip speed & sequential playback, and live RED/BLU follow roster.
+  - **Multi-Track Zoomable Timeline**: Time Ruler, `V1 DEMO`, `S1 CLIPS`, and `E1 EVENTS` tracks with `Ctrl+Scroll` zoom, `<1 ms` scrubbing, and rich kill/highlight tooltips.
+- [`install-desktop.sh`](install-desktop.sh) & [`assets/`](assets/) — Installs `~/.local/bin/demforge-view`, `~/.local/share/applications/demforge.desktop`, SVG icon, and `*.dem` (`application/x-tf2-demo`) desktop file association.
 
 ## Build & Run
 
@@ -31,26 +36,30 @@ cargo build --release
 ./target/release/demforge --fast --bench /path/to/tf/demos
 ./target/release/demforge --pov --json timeline.json --vdm ./vdm_out /path/to/tf/demos
 
-# 2. Native Vulkan 1.3 3D previewer (requires glslangValidator + Vulkan 1.3 GPU)
+# 2. Native Vulkan 1.3 Studio GUI (requires glslangValidator + Vulkan 1.3 GPU)
 cargo build --release --features viewer --bin demforge-view
-./target/release/demforge-view --pov /path/to/demo.dem
+./target/release/demforge-view                    # Opens Welcome + Media Pool directly
+./target/release/demforge-view /path/to/demo.dem  # Opens directly into a demo
+
+# Install desktop launcher, ~/.local/bin binaries, icon, and *.dem file association
+./install-desktop.sh
 
 # Uncapped GPU benchmark + screenshot capture
-./target/release/demforge-view --pov --bench-frames 1000 --screenshot frame.ppm /path/to/demo.dem
+./target/release/demforge-view --pov --bench-frames 500 --screenshot frame.ppm /path/to/demo.dem
 ```
 
-### Viewer Controls
+### Studio Controls
 | Input | Action |
 | :--- | :--- |
-| `H` / `F1` | Toggle full GUI overlay (cinematic mode) |
-| `F2` | Toggle left Inspector sidebar |
+| `H` / `F1` | Toggle fullscreen 3D monitor (hide/show all panels) |
+| `F2` / `F3` / `F4` | Toggle Media Pool / Inspector / Timeline panels |
 | `1` / `2` / `3` | Camera: POV / Free-Cam / Follow Player |
-| `WASD` + `Space`/`Ctrl` (`Shift` 3×) | Fly in Free-Cam (`RMB` hold or `Tab` toggles mouse look) |
+| `WASD` + `Space`/`Ctrl` (`Shift` 3×) | Fly in Free-Cam (`RMB` drag in monitor or `Tab` toggles mouse look) |
 | `[` / `]` | Cycle followed player |
-| `Space` (`K` in Free-Cam) | Play / Pause |
-| `Left` / `Right` (`Shift` = ±5 ticks) | Seek ±1 second |
-| `-` / `=` | Playback speed (`0.1x` .. `8x`) |
+| `Space` (`K` in Free-Cam) | Play / Pause (`J` / `L` or `-` / `=` = slower / faster) |
+| `Left` / `Right` (`Shift` = ±1 tick) | Seek ±1 second / frame-accurate single-tick step |
+| `I` / `O` | Mark cut In / Out on the timeline |
 | `N` / `P` | Jump instantaneously (`<1 ms`) to Next / Previous highlight |
-| Drag bottom bar | Instant timeline scrubbing across the full demo |
-| `V` | Toggle VSync (`IMMEDIATE` uncapped vs `FIFO`) |
-| `Esc` | Release mouse grab / quit |
+| `Ctrl + Scroll` on timeline | Smooth cursor-anchored timeline zoom (`1x`..`32x`) |
+| `V` | Toggle VSync (`FIFO` vs `IMMEDIATE` uncapped) |
+| `Esc` / `Ctrl+Q` | Release mouse grab or exit fullscreen / Quit |

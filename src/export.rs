@@ -3,6 +3,7 @@
 //! - Clean dependency-free JSON timeline/index output
 
 use crate::analyzer::{ClipWindow, DemoReport, Highlight};
+use crate::browser::SequenceClip;
 use std::fmt::Write;
 use std::path::Path;
 
@@ -181,6 +182,89 @@ fn write_clip_json(out: &mut String, c: &ClipWindow) {
         json_str(&c.attacker),
         labels.join(",")
     );
+}
+
+/// Render a custom NLE sequence of clips (for one demo) into a native TF2 `.vdm` script,
+/// including `demo_timescale` commands if any clip uses slow-motion or fast-forward speed.
+pub fn render_sequence_vdm(clips: &[SequenceClip]) -> String {
+    let mut out = String::from("demoactions\n{\n");
+    let mut idx = 1usize;
+
+    let mut ordered: Vec<&SequenceClip> = clips.iter().collect();
+    ordered.sort_by_key(|c| c.start_tick);
+
+    if let Some(first) = ordered.first() {
+        if first.start_tick > 66 {
+            let _ = writeln!(
+                out,
+                "\t\"{idx}\"\n\t{{\n\t\tfactory \"SkipAhead\"\n\t\tname \"skip_intro\"\n\t\tstarttick \"32\"\n\t\tskiptotick \"{}\"\n\t}}",
+                first.start_tick
+            );
+            idx += 1;
+        }
+    }
+
+    for (i, clip) in ordered.iter().enumerate() {
+        if (clip.speed - 1.0).abs() > 0.01 {
+            let _ = writeln!(
+                out,
+                "\t\"{idx}\"\n\t{{\n\t\tfactory \"PlayCommands\"\n\t\tname \"speed_{i}\"\n\t\tstarttick \"{}\"\n\t\tcommands \"demo_timescale {:.2}\"\n\t}}",
+                clip.start_tick, clip.speed
+            );
+            idx += 1;
+            let _ = writeln!(
+                out,
+                "\t\"{idx}\"\n\t{{\n\t\tfactory \"PlayCommands\"\n\t\tname \"speed_reset_{i}\"\n\t\tstarttick \"{}\"\n\t\tcommands \"demo_timescale 1\"\n\t}}",
+                clip.end_tick
+            );
+            idx += 1;
+        }
+
+        if let Some(next) = ordered.get(i + 1) {
+            if next.start_tick > clip.end_tick + 33 {
+                let _ = writeln!(
+                    out,
+                    "\t\"{idx}\"\n\t{{\n\t\tfactory \"SkipAhead\"\n\t\tname \"skip_{i}\"\n\t\tstarttick \"{}\"\n\t\tskiptotick \"{}\"\n\t}}",
+                    clip.end_tick, next.start_tick
+                );
+                idx += 1;
+            }
+        } else {
+            let _ = writeln!(
+                out,
+                "\t\"{idx}\"\n\t{{\n\t\tfactory \"PlayCommands\"\n\t\tname \"end_stop\"\n\t\tstarttick \"{}\"\n\t\tcommands \"stopdemo\"\n\t}}",
+                clip.end_tick
+            );
+            idx += 1;
+        }
+    }
+
+    out.push_str("}\n");
+    out
+}
+
+/// Serialize a multi-demo NLE Sequence EDL into clean JSON.
+pub fn render_sequence_json(clips: &[SequenceClip]) -> String {
+    let mut out = String::from("{\n  \"sequence\": [\n");
+    for (i, c) in clips.iter().enumerate() {
+        let _ = write!(
+            out,
+            "    {{\"id\":{},\"demo\":{},\"map\":{},\"label\":{},\"start_tick\":{},\"end_tick\":{},\"speed\":{:.2}}}",
+            c.id,
+            json_str(&c.demo_path.to_string_lossy()),
+            json_str(&c.map_name),
+            json_str(&c.label),
+            c.start_tick,
+            c.end_tick,
+            c.speed
+        );
+        if i + 1 < clips.len() {
+            out.push(',');
+        }
+        out.push('\n');
+    }
+    out.push_str("  ]\n}\n");
+    out
 }
 
 fn json_str(s: &str) -> String {

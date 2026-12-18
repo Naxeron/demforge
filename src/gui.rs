@@ -1,16 +1,40 @@
-//! Compact, translucent `egui` studio overlay for `demforge-view`:
-//! - Top bar: map/demo info, camera mode selector, FPS/frame-time telemetry, VSync & panel toggles
-//! - Left panel: Highlights (clickable instant jump + .vdm/JSON export), Live Players (click to follow),
-//!   and Demo Browser (click any .dem in the folder to load & hot-swap maps live)
-//! - Bottom dock: transport controls, playback speed, and interactive timeline track with clip bands,
-//!   kill markers, highlight ticks, hover tooltips, and `<1 ms` drag scrubbing
+//! Native Vulkan 1.3 `egui` NLE Studio Workspace for `demforge-view`:
+//! - Top Studio Bar: branding, panel toggles, active demo badge, camera selector, export menu, FPS
+//! - Left Panel: Media Pool (full folder/demo browser with search, sort, parallel highlight scan)
+//!   & Highlights (auto-detected plays with one-click jump + add to Sequence)
+//! - Center Program Monitor: framed 3D Vulkan viewport (exact pixel rect!), live TF2 killfeed,
+//!   or Welcome / Quick-Open screen when launched with no demo
+//! - Right Panel: Inspector (camera FOV/speed, In/Out cut tool, clip editor), Sequence cut-list,
+//!   and live RED/BLU Players roster
+//! - Bottom Panel: Multi-track zoomable NLE timeline (Time Ruler, V1 Demo, S1 Clips, E1 Events)
 
 use crate::analyzer::HighlightKind;
+use crate::browser::{
+    format_unix_date, DemoEntry, DemoSort, DirEntryItem, SequenceClip,
+};
 use crate::timeline::{DemoTimeline, SampledFrame};
-use egui::{Align, Color32, CornerRadius, FontId, Layout, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
+use egui::{
+    Align, Color32, CornerRadius, FontId, Layout, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2,
+};
 use std::path::PathBuf;
 
 pub const SPEEDS: &[f64] = &[0.1, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0];
+
+// Crisp DaVinci-inspired dark studio palette
+const BG_TOPBAR: Color32 = Color32::from_rgb(15, 19, 27);
+const BG_PANEL: Color32 = Color32::from_rgb(18, 22, 31);
+const BG_CARD: Color32 = Color32::from_rgb(25, 31, 43);
+const BG_CARD_ACTIVE: Color32 = Color32::from_rgb(38, 46, 62);
+const BG_TRACK: Color32 = Color32::from_rgb(14, 18, 25);
+const BG_RULER: Color32 = Color32::from_rgb(20, 25, 35);
+const BORDER_SUBTLE: Color32 = Color32::from_rgb(42, 52, 69);
+const ACCENT_AMBER: Color32 = Color32::from_rgb(242, 140, 40);
+const ACCENT_EMERALD: Color32 = Color32::from_rgb(76, 214, 142);
+const ACCENT_BLUE: Color32 = Color32::from_rgb(88, 158, 240);
+const ACCENT_RED: Color32 = Color32::from_rgb(232, 86, 76);
+const TEXT_PRIMARY: Color32 = Color32::from_rgb(232, 238, 248);
+const TEXT_SECONDARY: Color32 = Color32::from_rgb(154, 168, 190);
+const TEXT_MUTED: Color32 = Color32::from_rgb(108, 122, 146);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CameraMode {
@@ -30,62 +54,140 @@ impl CameraMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SideTab {
+pub enum LeftTab {
+    MediaPool,
     Highlights,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RightTab {
+    Inspector,
+    Sequence,
     Players,
-    Demos,
 }
 
-#[derive(Debug, Clone)]
-pub struct DemoListItem {
-    pub path: PathBuf,
-    pub name: String,
-    pub size_mb: f32,
+/// Summary stats of the currently uploaded BSP map shown in the Inspector.
+#[derive(Debug, Clone, Default)]
+pub struct LoadedMapStats {
+    pub map_name: String,
+    pub has_bsp: bool,
+    pub triangles: usize,
+    pub textures: usize,
+    pub missing_textures: usize,
 }
 
-/// Persistent UI state owned by the viewer.
+/// Persistent UI state owned by the studio viewer.
 pub struct GuiState {
     pub visible: bool,
-    pub show_sidebar: bool,
-    pub active_tab: SideTab,
+    pub show_left: bool,
+    pub show_right: bool,
+    pub show_timeline: bool,
+    pub left_tab: LeftTab,
+    pub right_tab: RightTab,
+
+    // Demo browser / Media Pool state
+    pub tf_dir: Option<PathBuf>,
+    pub tf_dir_input: String,
+    pub browser_dir: PathBuf,
+    pub browser_dir_input: String,
+    pub subdirs: Vec<DirEntryItem>,
+    pub demo_entries: Vec<DemoEntry>,
+    pub search_query: String,
+    pub sort_mode: DemoSort,
+    pub batch_scanning: bool,
+    pub batch_scan_progress: String,
+
+    // Active demo & async loading status
+    pub current_demo_path: Option<PathBuf>,
+    pub loading_message: Option<String>,
+    pub map_stats: LoadedMapStats,
+
+    // Highlight & viewport preferences
     pub pov_highlights_only: bool,
-    pub demo_list: Vec<DemoListItem>,
-    pub current_demo_path: PathBuf,
+    pub fov_deg: f32,
+    pub fly_speed: f32,
+    pub show_killfeed: bool,
+    pub show_sightlines: bool,
+
+    // Editing / Timeline state
+    pub mark_in: Option<i32>,
+    pub mark_out: Option<i32>,
+    pub sequence: Vec<SequenceClip>,
+    pub selected_clip_id: Option<u64>,
+    pub next_clip_id: u64,
+    pub playing_sequence: bool,
+    pub seq_play_index: usize,
+    pub timeline_zoom: f32,
+    pub timeline_scroll: f32, // normalized [0..1] start of visible window
+    pub timeline_follow_playhead: bool,
+
+    // Status toast & telemetry
     pub status_toast: Option<String>,
+    pub toast_age_secs: f32,
     pub fps: f64,
     pub frame_ms: f64,
 }
 
-/// Actions emitted by UI interactions for the viewer loop to apply cleanly.
+impl GuiState {
+    pub fn set_toast(&mut self, msg: impl Into<String>) {
+        self.status_toast = Some(msg.into());
+        self.toast_age_secs = 0.0;
+    }
+}
+
+/// Actions emitted by UI interactions for the viewer loop to execute cleanly.
 #[derive(Default)]
 pub struct GuiActions {
+    pub viewport_rect_points: Option<Rect>,
     pub seek_tick: Option<f64>,
     pub toggle_play: bool,
     pub set_speed_idx: Option<usize>,
     pub set_cam_mode: Option<CameraMode>,
+    pub snap_free_to_pov: bool,
     pub follow_entity: Option<u8>,
     pub jump_highlight_dir: Option<isize>,
     pub toggle_vsync: bool,
     pub toggle_pov_filter: bool,
     pub export_vdm: bool,
     pub export_json: bool,
+    pub export_sequence_vdm: bool,
+    pub export_sequence_json: bool,
     pub load_demo: Option<PathBuf>,
+    pub navigate_dir: Option<PathBuf>,
+    pub refresh_dir: bool,
+    pub set_tf_dir: Option<PathBuf>,
+    pub start_batch_scan: bool,
+    pub resort_demos: bool,
+    pub mark_in_now: bool,
+    pub mark_out_now: bool,
+    pub clear_in_out: bool,
+    pub add_range_clip: bool,
+    pub add_highlight_clip: Option<usize>,
+    pub add_all_highlights_to_seq: bool,
+    pub jump_sequence_clip: Option<u64>,
+    pub toggle_play_sequence: bool,
 }
 
-/// Apply our crisp dark translucent studio theme once on startup.
+/// Apply our crisp DaVinci-style dark NLE studio visuals once on startup.
 pub fn configure_style(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
-    visuals.window_fill = Color32::from_rgba_unmultiplied(14, 18, 25, 224);
-    visuals.panel_fill = Color32::from_rgba_unmultiplied(13, 17, 24, 214);
-    visuals.faint_bg_color = Color32::from_rgba_unmultiplied(24, 30, 42, 200);
-    visuals.extreme_bg_color = Color32::from_rgba_unmultiplied(9, 12, 17, 235);
-    visuals.selection.bg_fill = Color32::from_rgb(228, 122, 36);
+    visuals.window_fill = BG_PANEL;
+    visuals.panel_fill = BG_PANEL;
+    visuals.faint_bg_color = BG_CARD;
+    visuals.extreme_bg_color = BG_TRACK;
+    visuals.selection.bg_fill = ACCENT_AMBER;
     visuals.selection.stroke = Stroke::new(1.0, Color32::WHITE);
-    visuals.widgets.noninteractive.bg_stroke =
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(70, 88, 112, 95));
-    visuals.widgets.inactive.weak_bg_fill = Color32::from_rgba_unmultiplied(30, 38, 52, 210);
-    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgba_unmultiplied(46, 58, 78, 235);
-    visuals.widgets.active.weak_bg_fill = Color32::from_rgb(228, 122, 36);
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER_SUBTLE);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
+    visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(30, 37, 51);
+    visuals.widgets.inactive.bg_fill = Color32::from_rgb(30, 37, 51);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(48, 60, 80));
+    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(44, 54, 74);
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(44, 54, 74);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(95, 118, 152));
+    visuals.widgets.active.weak_bg_fill = ACCENT_AMBER;
+    visuals.widgets.active.bg_fill = ACCENT_AMBER;
+    visuals.window_corner_radius = CornerRadius::same(6);
     ctx.set_visuals(visuals);
 }
 
@@ -93,7 +195,7 @@ pub fn configure_style(ctx: &egui::Context) {
 pub fn build_ui(
     root_ui: &mut egui::Ui,
     gui: &mut GuiState,
-    timeline: &DemoTimeline,
+    timeline: Option<&DemoTimeline>,
     sampled: &SampledFrame,
     cur_tick: f64,
     playing: bool,
@@ -103,477 +205,2238 @@ pub fn build_ui(
     vsync: bool,
 ) -> GuiActions {
     let mut actions = GuiActions::default();
+
+    // Fullscreen monitor mode (`H` / `F1` hides chrome completely)
     if !gui.visible {
+        if let Some(tl) = timeline {
+            // Paint only a whisper-quiet floating killfeed in fullscreen if enabled
+            if gui.show_killfeed {
+                let r = root_ui.max_rect();
+                paint_killfeed_overlay(root_ui, r, tl, cur_tick as i32);
+            }
+        }
         return actions;
     }
 
-    // 1. TOP BAR
-    egui::Panel::top("top_bar")
-        .exact_size(32.0)
+    // -------------------------------------------------------------------------
+    // 1. TOP STUDIO HEADER BAR
+    // -------------------------------------------------------------------------
+    egui::Panel::top("studio_top_bar")
+        .exact_size(36.0)
         .frame(
             egui::Frame::new()
-                .fill(Color32::from_rgba_unmultiplied(12, 16, 22, 225))
-                .inner_margin(egui::Margin::symmetric(10, 4)),
+                .fill(BG_TOPBAR)
+                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                .inner_margin(egui::Margin::symmetric(10, 5)),
         )
         .show(root_ui, |ui| {
             ui.horizontal_centered(|ui| {
+                // Studio brand
                 ui.label(
                     egui::RichText::new("DEMFORGE")
                         .strong()
-                        .color(Color32::from_rgb(245, 146, 46)),
+                        .size(14.0)
+                        .color(ACCENT_AMBER),
                 );
-                ui.separator();
                 ui.label(
-                    egui::RichText::new(&timeline.header.map_name)
+                    egui::RichText::new("STUDIO")
+                        .size(10.5)
                         .strong()
-                        .color(Color32::from_rgb(230, 236, 245)),
-                );
-                let kind_badge = if timeline.is_stv { "STV" } else { "POV" };
-                ui.label(
-                    egui::RichText::new(format!("[{kind_badge}]"))
-                        .small()
-                        .color(Color32::from_rgb(140, 175, 220)),
+                        .color(TEXT_MUTED),
                 );
                 ui.separator();
 
-                // Camera mode selector
-                for (m, key) in [
-                    (CameraMode::Pov, "1"),
-                    (CameraMode::Free, "2"),
-                    (CameraMode::Follow, "3"),
-                ] {
-                    let selected = cam_mode == m;
-                    if ui
-                        .selectable_label(selected, format!("{key}: {}", m.label()))
-                        .clicked()
-                    {
-                        actions.set_cam_mode = Some(m);
+                // Workspace panel toggles (subtle studio pills, reserving bright amber for transport/brand)
+                panel_toggle_pill(ui, &mut gui.show_left, "Media Pool", "Toggle Media Pool (F2)");
+                panel_toggle_pill(ui, &mut gui.show_right, "Inspector", "Toggle Inspector (F3)");
+                panel_toggle_pill(ui, &mut gui.show_timeline, "Timeline", "Toggle Timeline (F4)");
+
+                ui.separator();
+
+                // Active demo / map indicator
+                if let Some(tl) = timeline {
+                    let fname = gui
+                        .current_demo_path
+                        .as_ref()
+                        .and_then(|p| p.file_name())
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    ui.label(
+                        egui::RichText::new(&tl.header.map_name)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    let badge = if tl.is_stv { "STV" } else { "POV" };
+                    ui.label(
+                        egui::RichText::new(format!("[{badge}]"))
+                            .small()
+                            .color(ACCENT_BLUE),
+                    );
+                    if !fname.is_empty() {
+                        ui.label(egui::RichText::new(fname).small().color(TEXT_MUTED));
                     }
+
+                    ui.separator();
+
+                    // Camera mode switcher
+                    for (m, key) in [
+                        (CameraMode::Pov, "1"),
+                        (CameraMode::Free, "2"),
+                        (CameraMode::Follow, "3"),
+                    ] {
+                        if ui
+                            .selectable_label(cam_mode == m, format!("{key}: {}", m.label()))
+                            .clicked()
+                        {
+                            actions.set_cam_mode = Some(m);
+                        }
+                    }
+                } else {
+                    ui.label(
+                        egui::RichText::new("No demo loaded — pick one from Media Pool")
+                            .small()
+                            .color(TEXT_MUTED),
+                    );
                 }
 
-                ui.separator();
-                if ui
-                    .selectable_label(gui.show_sidebar, "Inspector")
-                    .clicked()
-                {
-                    gui.show_sidebar = !gui.show_sidebar;
-                }
-
-                let mut vs = vsync;
-                if ui.checkbox(&mut vs, "VSync").changed() {
-                    actions.toggle_vsync = true;
-                }
-
+                // Right-aligned Export, Fullscreen, VSync, FPS
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
-                        egui::RichText::new("H: Hide UI | RMB/Tab: Free-look")
+                        egui::RichText::new(format!("{:.0} FPS ({:.1} ms)", gui.fps, gui.frame_ms))
+                            .monospace()
                             .small()
-                            .color(Color32::from_rgb(130, 145, 165)),
+                            .color(ACCENT_EMERALD),
                     );
                     ui.separator();
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{:.0} FPS ({:.2} ms)",
-                            gui.fps, gui.frame_ms
-                        ))
-                        .monospace()
-                        .strong()
-                        .color(Color32::from_rgb(110, 232, 165)),
-                    );
-                });
-            });
-        });
 
-    // 2. BOTTOM STUDIO TIMELINE DOCK
-    egui::Panel::bottom("timeline_dock")
-        .exact_size(74.0)
-        .frame(
-            egui::Frame::new()
-                .fill(Color32::from_rgba_unmultiplied(12, 16, 22, 228))
-                .inner_margin(egui::Margin::symmetric(10, 6)),
-        )
-        .show(root_ui, |ui| {
-            let min_t = timeline.min_tick() as f64;
-            let max_t = timeline.max_tick() as f64;
-            let span = (max_t - min_t).max(1.0);
-            let tick_dt = timeline.tick_interval as f64;
-
-            // Transport controls row
-            ui.horizontal(|ui| {
-                if ui.button("<< -1s").clicked() {
-                    actions.seek_tick = Some((cur_tick - 1.0 / tick_dt).clamp(min_t, max_t));
-                }
-                if ui.button("< -5t").clicked() {
-                    actions.seek_tick = Some((cur_tick - 5.0).clamp(min_t, max_t));
-                }
-                let play_label = if playing { "Pause" } else { "Play" };
-                if ui
-                    .add(egui::Button::new(
-                        egui::RichText::new(play_label).strong(),
-                    ))
-                    .clicked()
-                {
-                    actions.toggle_play = true;
-                }
-                if ui.button("+5t >").clicked() {
-                    actions.seek_tick = Some((cur_tick + 5.0).clamp(min_t, max_t));
-                }
-                if ui.button("+1s >>").clicked() {
-                    actions.seek_tick = Some((cur_tick + 1.0 / tick_dt).clamp(min_t, max_t));
-                }
-
-                ui.separator();
-                if ui.button("Prev HL (P)").clicked() {
-                    actions.jump_highlight_dir = Some(-1);
-                }
-                if ui.button("Next HL (N)").clicked() {
-                    actions.jump_highlight_dir = Some(1);
-                }
-
-                ui.separator();
-                ui.label(egui::RichText::new("Speed:").small().color(Color32::GRAY));
-                for (idx, &sp) in SPEEDS.iter().enumerate() {
-                    let label = if sp < 1.0 {
-                        format!("{sp:.2}x")
-                    } else {
-                        format!("{sp:.0}x")
-                    };
-                    if ui.selectable_label(speed_idx == idx, label).clicked() {
-                        actions.set_speed_idx = Some(idx);
+                    let vs_label = if vsync { "VSync: ON" } else { "Uncapped" };
+                    if ui.selectable_label(vsync, vs_label).clicked() {
+                        actions.toggle_vsync = true;
                     }
-                }
 
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let cur_s = (cur_tick - min_t).max(0.0) * tick_dt;
-                    let tot_s = span * tick_dt;
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "tick {:6}/{:<6}  |  {} / {}",
-                            cur_tick as i32,
-                            timeline.max_tick(),
-                            fmt_time(cur_s),
-                            fmt_time(tot_s)
-                        ))
-                        .monospace()
-                        .color(Color32::from_rgb(220, 228, 240)),
-                    );
+                    if timeline.is_some() {
+                        if ui
+                            .button("Full (H)")
+                            .on_hover_text("Hide panels for fullscreen 3D monitor (H or F1)")
+                            .clicked()
+                        {
+                            gui.visible = false;
+                        }
+
+                        ui.menu_button("Export", |ui| {
+                            if ui
+                                .button("Export Highlights (.vdm)")
+                                .on_hover_text("Write TF2 auto-skip .vdm next to demo")
+                                .clicked()
+                            {
+                                actions.export_vdm = true;
+                                ui.close();
+                            }
+                            if ui
+                                .button("Export Highlights (.json)")
+                                .on_hover_text("Write highlight timeline JSON next to demo")
+                                .clicked()
+                            {
+                                actions.export_json = true;
+                                ui.close();
+                            }
+                            ui.separator();
+                            let has_seq = !gui.sequence.is_empty();
+                            if ui
+                                .add_enabled(has_seq, egui::Button::new("Export Sequence (.vdm)"))
+                                .clicked()
+                            {
+                                actions.export_sequence_vdm = true;
+                                ui.close();
+                            }
+                            if ui
+                                .add_enabled(has_seq, egui::Button::new("Export Sequence (.json)"))
+                                .clicked()
+                            {
+                                actions.export_sequence_json = true;
+                                ui.close();
+                            }
+                        });
+                    }
                 });
             });
-
-            ui.add_space(4.0);
-
-            // Custom-painted interactive scrubber track
-            let desired = Vec2::new(ui.available_width(), 28.0);
-            let (rect, resp) = ui.allocate_exact_size(desired, Sense::click_and_drag());
-            let painter = ui.painter_at(rect);
-
-            // Track backdrop
-            painter.rect_filled(rect, CornerRadius::same(4), Color32::from_rgb(22, 28, 38));
-
-            // Clip windows (shaded amber bands)
-            for c in &timeline.clips {
-                let x0 = rect.left() + (((c.start_tick as f64 - min_t) / span).clamp(0.0, 1.0) as f32) * rect.width();
-                let x1 = rect.left() + (((c.end_tick as f64 - min_t) / span).clamp(0.0, 1.0) as f32) * rect.width();
-                let cr = Rect::from_min_max(Pos2::new(x0, rect.top() + 2.0), Pos2::new(x1.max(x0 + 2.0), rect.bottom() - 2.0));
-                painter.rect_filled(cr, CornerRadius::same(2), Color32::from_rgba_unmultiplied(245, 166, 35, 42));
-            }
-
-            // Progress bar along bottom edge of track
-            let frac = ((cur_tick - min_t) / span).clamp(0.0, 1.0) as f32;
-            let prog_rect = Rect::from_min_max(
-                Pos2::new(rect.left(), rect.bottom() - 5.0),
-                Pos2::new(rect.left() + rect.width() * frac, rect.bottom()),
-            );
-            painter.rect_filled(prog_rect, CornerRadius::same(2), Color32::from_rgb(240, 136, 40));
-
-            // Kill markers (subtle red ticks)
-            for k in timeline.kills.iter().take(1500) {
-                let kx = rect.left() + (((k.tick as f64 - min_t) / span).clamp(0.0, 1.0) as f32) * rect.width();
-                painter.line_segment(
-                    [Pos2::new(kx, rect.top() + 10.0), Pos2::new(kx, rect.bottom() - 6.0)],
-                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(220, 72, 64, 105)),
-                );
-            }
-
-            // Highlight markers (gold = airshot/uber drop, cyan = streaks/flicks/gardens)
-            for hl in &timeline.highlights {
-                let hx = rect.left() + (((hl.peak_tick as f64 - min_t) / span).clamp(0.0, 1.0) as f32) * rect.width();
-                let col = highlight_color(hl.kind);
-                painter.rect_filled(
-                    Rect::from_min_max(Pos2::new(hx - 2.0, rect.top() + 2.0), Pos2::new(hx + 2.0, rect.bottom() - 2.0)),
-                    CornerRadius::same(1),
-                    col,
-                );
-            }
-
-            // Crisp white playhead needle
-            let px = rect.left() + rect.width() * frac;
-            painter.rect_filled(
-                Rect::from_min_max(Pos2::new(px - 1.5, rect.top()), Pos2::new(px + 1.5, rect.bottom())),
-                CornerRadius::same(1),
-                Color32::WHITE,
-            );
-            painter.rect_stroke(
-                rect,
-                CornerRadius::same(4),
-                Stroke::new(1.0, Color32::from_rgba_unmultiplied(90, 110, 140, 120)),
-                StrokeKind::Inside,
-            );
-
-            // Scrub interaction
-            if resp.clicked() || resp.dragged() {
-                if let Some(pos) = resp.interact_pointer_pos() {
-                    let f = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0) as f64;
-                    actions.seek_tick = Some(min_t + f * span);
-                }
-            }
-
-            // Hover tooltip showing tick/time and nearest highlight
-            if let Some(hover) = resp.hover_pos() {
-                let hf = ((hover.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0) as f64;
-                let h_tick = (min_t + hf * span) as i32;
-                let h_secs = (h_tick as f64 - min_t).max(0.0) * tick_dt;
-                let near_hl = timeline
-                    .highlights
-                    .iter()
-                    .min_by_key(|h| (h.peak_tick - h_tick).abs())
-                    .filter(|h| (h.peak_tick - h_tick).abs() < (span * 0.018).max(120.0) as i32);
-
-                let tip = if let Some(hl) = near_hl {
-                    format!(
-                        "tick {h_tick} ({})\n[{}] {} — {}",
-                        fmt_time(h_secs),
-                        hl.kind.as_str(),
-                        hl.attacker,
-                        hl.detail
-                    )
-                } else {
-                    format!("tick {h_tick} ({})", fmt_time(h_secs))
-                };
-                resp.on_hover_text(tip);
-            }
         });
 
-    // 3. LEFT SIDEBAR (HIGHLIGHTS / PLAYERS / DEMOS)
-    if gui.show_sidebar {
-        egui::Panel::left("inspector_panel")
-            .resizable(true)
-            .default_size(300.0)
-            .size_range(240.0..=460.0)
+    // -------------------------------------------------------------------------
+    // 2. BOTTOM MULTI-TRACK NLE TIMELINE DOCK
+    // -------------------------------------------------------------------------
+    if gui.show_timeline {
+        let dock_h = if timeline.is_some() { 184.0 } else { 44.0 };
+        egui::Panel::bottom("studio_timeline_dock")
+            .resizable(timeline.is_some())
+            .default_size(dock_h)
+            .size_range(if timeline.is_some() {
+                148.0..=300.0
+            } else {
+                44.0..=44.0
+            })
             .frame(
                 egui::Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(13, 17, 24, 212))
+                    .fill(BG_PANEL)
+                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                    .inner_margin(egui::Margin::symmetric(10, 6)),
+            )
+            .show(root_ui, |ui| {
+                if let Some(tl) = timeline {
+                    draw_nle_timeline(ui, gui, tl, cur_tick, playing, speed_idx, &mut actions);
+                } else {
+                    ui.horizontal_centered(|ui| {
+                        ui.label(
+                            egui::RichText::new("TIMELINE")
+                                .strong()
+                                .small()
+                                .color(TEXT_MUTED),
+                        );
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new(
+                                "Open a .dem file from the Media Pool or drop one here to load tracks, highlights, and cut markers.",
+                            )
+                            .small()
+                            .color(TEXT_SECONDARY),
+                        );
+                    });
+                }
+            });
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. LEFT PANEL: MEDIA POOL (DEMO BROWSER) & HIGHLIGHTS
+    // -------------------------------------------------------------------------
+    if gui.show_left {
+        egui::Panel::left("studio_left_panel")
+            .resizable(true)
+            .default_size(320.0)
+            .size_range(250.0..=480.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(BG_PANEL)
+                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
                     .inner_margin(egui::Margin::same(8)),
             )
             .show(root_ui, |ui| {
                 ui.horizontal(|ui| {
                     if ui
                         .selectable_label(
-                            gui.active_tab == SideTab::Highlights,
-                            format!("Highlights ({})", timeline.highlights.len()),
+                            gui.left_tab == LeftTab::MediaPool,
+                            format!("Media Pool ({})", gui.demo_entries.len()),
                         )
                         .clicked()
                     {
-                        gui.active_tab = SideTab::Highlights;
+                        gui.left_tab = LeftTab::MediaPool;
                     }
-                    let alive_cnt = sampled.players.iter().filter(|p| p.is_alive()).count();
+                    let hl_count = timeline.map(|t| t.highlights.len()).unwrap_or(0);
                     if ui
                         .selectable_label(
-                            gui.active_tab == SideTab::Players,
-                            format!("Players ({alive_cnt})"),
+                            gui.left_tab == LeftTab::Highlights,
+                            format!("Highlights ({hl_count})"),
                         )
                         .clicked()
                     {
-                        gui.active_tab = SideTab::Players;
-                    }
-                    if ui
-                        .selectable_label(
-                            gui.active_tab == SideTab::Demos,
-                            format!("Demos ({})", gui.demo_list.len()),
-                        )
-                        .clicked()
-                    {
-                        gui.active_tab = SideTab::Demos;
+                        gui.left_tab = LeftTab::Highlights;
                     }
                 });
                 ui.separator();
 
-                match gui.active_tab {
-                    SideTab::Highlights => {
-                        ui.horizontal(|ui| {
-                            let mut pov = gui.pov_highlights_only;
-                            if ui.checkbox(&mut pov, "POV only").changed() {
-                                gui.pov_highlights_only = pov;
-                                actions.toggle_pov_filter = true;
-                            }
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui.small_button("Export JSON").clicked() {
-                                    actions.export_json = true;
-                                }
-                                if ui.small_button("Export .vdm").clicked() {
-                                    actions.export_vdm = true;
-                                }
-                            });
-                        });
-                        if let Some(msg) = &gui.status_toast {
-                            ui.label(
-                                egui::RichText::new(msg)
-                                    .small()
-                                    .color(Color32::from_rgb(120, 232, 165)),
-                            );
-                        }
-                        ui.add_space(4.0);
+                match gui.left_tab {
+                    LeftTab::MediaPool => draw_media_pool(ui, gui, &mut actions),
+                    LeftTab::Highlights => draw_highlights_tab(ui, gui, timeline, &mut actions),
+                }
+            });
+    }
 
-                        egui::ScrollArea::vertical().show(ui, |ui| {
-                            if timeline.highlights.is_empty() {
-                                ui.label(
-                                    egui::RichText::new(
-                                        "No highlights matched current filter.\nUncheck 'POV only' to see all players.",
-                                    )
-                                    .weak(),
-                                );
-                            }
-                            for hl in &timeline.highlights {
-                                let col = highlight_color(hl.kind);
-                                let secs = (hl.peak_tick - timeline.min_tick()).max(0) as f64
-                                    * timeline.tick_interval as f64;
-                                let frame = egui::Frame::new()
-                                    .fill(Color32::from_rgba_unmultiplied(24, 31, 44, 210))
-                                    .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(70, 88, 115, 90)))
-                                    .corner_radius(CornerRadius::same(4))
-                                    .inner_margin(egui::Margin::same(6));
-                                let resp = frame
-                                    .show(ui, |ui| {
-                                        ui.set_width(ui.available_width());
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                egui::RichText::new(hl.kind.as_str().to_uppercase())
-                                                    .font(FontId::proportional(11.0))
-                                                    .strong()
-                                                    .color(col),
-                                            );
-                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                ui.label(
-                                                    egui::RichText::new(format!(
-                                                        "{} (t{})",
-                                                        fmt_time(secs),
-                                                        hl.peak_tick
-                                                    ))
-                                                    .monospace()
-                                                    .small()
-                                                    .color(Color32::from_rgb(160, 175, 195)),
-                                                );
-                                            });
-                                        });
-                                        ui.label(
-                                            egui::RichText::new(format!(
-                                                "{}  •  {}",
-                                                hl.attacker, hl.weapon
-                                            ))
-                                            .strong()
-                                            .color(Color32::from_rgb(232, 238, 248)),
-                                        );
-                                        ui.label(
-                                            egui::RichText::new(&hl.detail)
-                                                .small()
-                                                .color(Color32::from_rgb(175, 190, 210)),
-                                        );
-                                    })
-                                    .response
-                                    .interact(Sense::click());
-                                if resp.clicked() {
-                                    actions.seek_tick = Some(
-                                        (hl.start_tick - 132).max(timeline.min_tick()) as f64,
-                                    );
-                                }
-                                ui.add_space(4.0);
-                            }
-                        });
+    // -------------------------------------------------------------------------
+    // 4. RIGHT PANEL: INSPECTOR, SEQUENCE CUT-LIST & LIVE PLAYERS
+    // -------------------------------------------------------------------------
+    if gui.show_right {
+        egui::Panel::right("studio_right_panel")
+            .resizable(true)
+            .default_size(278.0)
+            .size_range(235.0..=420.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(BG_PANEL)
+                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                    .inner_margin(egui::Margin::same(8)),
+            )
+            .show(root_ui, |ui| {
+                ui.horizontal(|ui| {
+                    if ui
+                        .selectable_label(gui.right_tab == RightTab::Inspector, "Inspector")
+                        .clicked()
+                    {
+                        gui.right_tab = RightTab::Inspector;
                     }
-                    SideTab::Players => {
-                        ui.label(
-                            egui::RichText::new("Click any player to Follow in 3D")
-                                .small()
-                                .weak(),
-                        );
-                        ui.add_space(4.0);
-                        let mut alive: Vec<_> = sampled.players.iter().filter(|p| p.is_alive()).collect();
-                        alive.sort_by_key(|p| (p.team, p.entity_id));
-                        egui::ScrollArea::vertical().show(ui, |ui| {
-                            for p in alive {
-                                let name = timeline
-                                    .player_names
-                                    .get(p.entity_id as usize)
-                                    .filter(|s| !s.is_empty())
-                                    .map(|s| s.as_str())
-                                    .unwrap_or("Player");
-                                let team_col = match p.team {
-                                    2 => Color32::from_rgb(235, 86, 74),
-                                    3 => Color32::from_rgb(84, 156, 240),
-                                    _ => Color32::LIGHT_GRAY,
-                                };
-                                let cls = class_short(p.class_id);
-                                let selected = cam_mode == CameraMode::Follow && follow_entity == p.entity_id;
-                                let extra = if p.uber_pct > 0 {
-                                    format!("  {cls} | {} HP | {}% UBER", p.health, p.uber_pct)
-                                } else if p.is_airborne() {
-                                    format!("  {cls} | {} HP | AIR", p.health)
-                                } else {
-                                    format!("  {cls} | {} HP", p.health)
-                                };
-                                ui.horizontal(|ui| {
-                                    if ui
-                                        .selectable_label(
-                                            selected,
-                                            egui::RichText::new(name).color(team_col).strong(),
-                                        )
-                                        .clicked()
-                                    {
-                                        actions.follow_entity = Some(p.entity_id);
-                                    }
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        ui.label(
-                                            egui::RichText::new(extra)
-                                                .small()
-                                                .monospace()
-                                                .color(Color32::from_rgb(175, 188, 205)),
-                                        );
-                                    });
-                                });
-                            }
-                        });
+                    if ui
+                        .selectable_label(
+                            gui.right_tab == RightTab::Sequence,
+                            format!("Sequence ({})", gui.sequence.len()),
+                        )
+                        .clicked()
+                    {
+                        gui.right_tab = RightTab::Sequence;
                     }
-                    SideTab::Demos => {
-                        ui.label(
-                            egui::RichText::new("Click any .dem to load & hot-swap map")
-                                .small()
-                                .weak(),
-                        );
-                        ui.add_space(4.0);
-                        egui::ScrollArea::vertical().show(ui, |ui| {
-                            for item in &gui.demo_list {
-                                let is_cur = item.path == gui.current_demo_path;
-                                ui.horizontal(|ui| {
-                                    if ui.selectable_label(is_cur, &item.name).clicked() && !is_cur {
-                                        actions.load_demo = Some(item.path.clone());
-                                    }
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        ui.label(
-                                            egui::RichText::new(format!("{:.1} MB", item.size_mb))
-                                                .small()
-                                                .monospace()
-                                                .weak(),
-                                        );
-                                    });
-                                });
-                            }
-                        });
+                    let alive_cnt = sampled.players.iter().filter(|p| p.is_alive()).count();
+                    if ui
+                        .selectable_label(
+                            gui.right_tab == RightTab::Players,
+                            format!("Players ({alive_cnt})"),
+                        )
+                        .clicked()
+                    {
+                        gui.right_tab = RightTab::Players;
+                    }
+                });
+                ui.separator();
+
+                match gui.right_tab {
+                    RightTab::Inspector => {
+                        draw_inspector_tab(ui, gui, timeline, cam_mode, &mut actions);
+                    }
+                    RightTab::Sequence => {
+                        draw_sequence_tab(ui, gui, timeline, &mut actions);
+                    }
+                    RightTab::Players => {
+                        draw_players_tab(ui, timeline, sampled, cam_mode, follow_entity, &mut actions);
                     }
                 }
             });
     }
 
+    // -------------------------------------------------------------------------
+    // 5. CENTER PANEL: FRAMED 3D PROGRAM MONITOR OR WELCOME SCREEN
+    // -------------------------------------------------------------------------
+    egui::CentralPanel::default()
+        .frame(egui::Frame::NONE)
+        .show(root_ui, |ui| {
+            let full_rect = ui.max_rect();
+
+            if let Some(tl) = timeline {
+                // Reserve a crisp 4px dark monitor bezel around the live Vulkan viewport
+                let monitor_rect = full_rect.shrink(4.0);
+                if monitor_rect.width() > 32.0 && monitor_rect.height() > 32.0 {
+                    actions.viewport_rect_points = Some(monitor_rect);
+
+                    // Crisp 1px monitor frame border
+                    ui.painter().rect_stroke(
+                        monitor_rect,
+                        CornerRadius::same(3),
+                        Stroke::new(1.0, BORDER_SUBTLE),
+                        StrokeKind::Outside,
+                    );
+
+                    // Optional live TF2 killfeed in top-right of monitor
+                    if gui.show_killfeed {
+                        paint_killfeed_overlay(ui, monitor_rect, tl, cur_tick as i32);
+                    }
+
+                    // Missing BSP notice (entity-only fallback still works cleanly!)
+                    if !gui.map_stats.has_bsp && gui.loading_message.is_none() {
+                        let pill_pos = Pos2::new(monitor_rect.left() + 10.0, monitor_rect.top() + 10.0);
+                        paint_badge_pill(
+                            ui,
+                            pill_pos,
+                            &format!(
+                                "Map '{}.bsp' not found in tf/maps — 3D entities preview",
+                                tl.header.map_name
+                            ),
+                            Color32::from_rgba_unmultiplied(180, 95, 20, 215),
+                            Color32::WHITE,
+                        );
+                    }
+
+                    // Subtle bottom-left camera/hint badge inside monitor
+                    let cam_hint = match cam_mode {
+                        CameraMode::Pov => format!("POV  ·  {:.0}° FOV  ·  2: Free-Cam", gui.fov_deg),
+                        CameraMode::Free => format!(
+                            "FREE-CAM  ·  {:.0}° FOV  ·  RMB drag or Tab to look, WASD+Space/Q to fly",
+                            gui.fov_deg
+                        ),
+                        CameraMode::Follow => {
+                            let pname = tl
+                                .player_names
+                                .get(follow_entity as usize)
+                                .filter(|s| !s.is_empty())
+                                .map(|s| s.as_str())
+                                .unwrap_or("Player");
+                            format!("FOLLOW: {pname}  ·  [ / ] cycle players")
+                        }
+                    };
+                    paint_badge_pill(
+                        ui,
+                        Pos2::new(monitor_rect.left() + 10.0, monitor_rect.bottom() - 28.0),
+                        &cam_hint,
+                        Color32::from_rgba_unmultiplied(12, 16, 23, 185),
+                        TEXT_SECONDARY,
+                    );
+
+                    // Bottom-right status toast
+                    if let Some(toast) = &gui.status_toast {
+                        let galley = ui.painter().layout_no_wrap(
+                            toast.clone(),
+                            FontId::proportional(12.0),
+                            ACCENT_EMERALD,
+                        );
+                        let tw = galley.size().x + 18.0;
+                        paint_badge_pill(
+                            ui,
+                            Pos2::new(
+                                (monitor_rect.right() - tw - 10.0).max(monitor_rect.left() + 10.0),
+                                monitor_rect.bottom() - 28.0,
+                            ),
+                            toast,
+                            Color32::from_rgba_unmultiplied(14, 28, 22, 220),
+                            ACCENT_EMERALD,
+                        );
+                    }
+                }
+            } else {
+                // Welcome / Quick-Open Dashboard (no demo loaded yet)
+                draw_welcome_screen(ui, gui, &mut actions);
+            }
+
+            // Centered async loading overlay (shows over either Welcome or Monitor)
+            if let Some(msg) = &gui.loading_message {
+                let center = full_rect.center();
+                let box_rect = Rect::from_center_size(center, Vec2::new(340.0, 62.0));
+                ui.painter().rect_filled(
+                    box_rect,
+                    CornerRadius::same(8),
+                    Color32::from_rgba_unmultiplied(14, 18, 26, 240),
+                );
+                ui.painter().rect_stroke(
+                    box_rect,
+                    CornerRadius::same(8),
+                    Stroke::new(1.5, ACCENT_AMBER),
+                    StrokeKind::Inside,
+                );
+                ui.painter().text(
+                    Pos2::new(center.x, center.y - 8.0),
+                    egui::Align2::CENTER_CENTER,
+                    msg,
+                    FontId::proportional(13.5),
+                    TEXT_PRIMARY,
+                );
+                ui.painter().text(
+                    Pos2::new(center.x, center.y + 13.0),
+                    egui::Align2::CENTER_CENTER,
+                    "Parsing bitstream & uploading Vulkan map...",
+                    FontId::proportional(11.0),
+                    TEXT_MUTED,
+                );
+            }
+        });
+
     actions
+}
+
+// =============================================================================
+// MEDIA POOL (DEMO BROWSER)
+// =============================================================================
+
+fn draw_media_pool(ui: &mut egui::Ui, gui: &mut GuiState, actions: &mut GuiActions) {
+    // Quick bookmark chips
+    ui.horizontal_wrapped(|ui| {
+        if let Some(tf) = &gui.tf_dir {
+            let demos_sub = tf.join("demos");
+            if demos_sub.is_dir() && ui.small_button("TF2 Demos").clicked() {
+                actions.navigate_dir = Some(demos_sub);
+            }
+            if ui.small_button("TF2").clicked() {
+                actions.navigate_dir = Some(tf.clone());
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            if ui.small_button("Home").clicked() {
+                actions.navigate_dir = Some(PathBuf::from(home));
+            }
+        }
+        if let Some(parent) = gui.browser_dir.parent() {
+            if ui.small_button(".. Up").clicked() {
+                actions.navigate_dir = Some(parent.to_path_buf());
+            }
+        }
+        if ui
+            .small_button("Refresh")
+            .on_hover_text("Rescan current folder")
+            .clicked()
+        {
+            actions.refresh_dir = true;
+        }
+    });
+
+    ui.add_space(3.0);
+
+    // Editable folder path input
+    ui.horizontal(|ui| {
+        let resp = ui.add(
+            egui::TextEdit::singleline(&mut gui.browser_dir_input)
+                .desired_width(ui.available_width() - 36.0)
+                .hint_text("/path/to/demos")
+                .font(FontId::monospace(11.0)),
+        );
+        let go_clicked = ui.small_button("Go").clicked();
+        if (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) || go_clicked {
+            let p = PathBuf::from(gui.browser_dir_input.trim());
+            if p.is_dir() {
+                actions.navigate_dir = Some(p);
+            } else {
+                gui.set_toast("Folder does not exist");
+            }
+        }
+    });
+
+    ui.add_space(4.0);
+
+    // Search filter + Scan All Highlights button
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(&mut gui.search_query)
+                .desired_width(ui.available_width() - 84.0)
+                .hint_text("Search map, file, player..."),
+        );
+        if gui.batch_scanning {
+            ui.add_enabled(false, egui::Button::new("Scanning..."));
+        } else if ui
+            .button("Scan HL")
+            .on_hover_text("Parallel scan all demos in this folder for highlights & kills")
+            .clicked()
+        {
+            actions.start_batch_scan = true;
+        }
+    });
+
+    // Sort selector row
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new("Sort:").small().color(TEXT_MUTED));
+        for mode in DemoSort::ALL {
+            if ui
+                .selectable_label(gui.sort_mode == mode, egui::RichText::new(mode.label()).small())
+                .clicked()
+                && gui.sort_mode != mode
+            {
+                gui.sort_mode = mode;
+                actions.resort_demos = true;
+            }
+        }
+    });
+
+    if !gui.batch_scan_progress.is_empty() {
+        ui.label(
+            egui::RichText::new(&gui.batch_scan_progress)
+                .small()
+                .color(ACCENT_EMERALD),
+        );
+    }
+
+    ui.add_space(4.0);
+
+    let q = gui.search_query.trim().to_ascii_lowercase();
+
+    egui::ScrollArea::vertical()
+        .id_salt("media_pool_scroll")
+        .show(ui, |ui| {
+            // Subdirectories (clickable to navigate)
+            if !gui.subdirs.is_empty() && q.is_empty() {
+                for sub in &gui.subdirs {
+                    if ui
+                        .selectable_label(
+                            false,
+                            egui::RichText::new(format!("[DIR]  {}", sub.name))
+                                .small()
+                                .color(Color32::from_rgb(164, 198, 240)),
+                        )
+                        .clicked()
+                    {
+                        actions.navigate_dir = Some(sub.path.clone());
+                    }
+                }
+                if !gui.demo_entries.is_empty() {
+                    ui.separator();
+                }
+            }
+
+            if gui.demo_entries.is_empty() {
+                ui.add_space(12.0);
+                ui.label(
+                    egui::RichText::new("No .dem files in this folder.\nNavigate to a folder or drag & drop a .dem file onto the window.")
+                        .small()
+                        .color(TEXT_MUTED),
+                );
+                return;
+            }
+
+            let mut shown = 0usize;
+            for entry in &gui.demo_entries {
+                if !q.is_empty() {
+                    let hay = format!(
+                        "{} {} {}",
+                        entry.file_name, entry.map_name, entry.client_name
+                    )
+                    .to_ascii_lowercase();
+                    if !hay.contains(&q) {
+                        continue;
+                    }
+                }
+                shown += 1;
+
+                let is_active = gui.current_demo_path.as_ref() == Some(&entry.path);
+                let fill = if is_active { BG_CARD_ACTIVE } else { BG_CARD };
+                let stroke = if is_active {
+                    Stroke::new(1.5, ACCENT_AMBER)
+                } else {
+                    Stroke::new(1.0, BORDER_SUBTLE)
+                };
+
+                let resp = egui::Frame::new()
+                    .fill(fill)
+                    .stroke(stroke)
+                    .corner_radius(CornerRadius::same(5))
+                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+
+                        // Row 1: Map name + POV/STV badge + Duration
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(&entry.map_name)
+                                    .strong()
+                                    .color(if is_active { ACCENT_AMBER } else { TEXT_PRIMARY }),
+                            );
+                            let kind = if entry.is_stv { "STV" } else { "POV" };
+                            ui.label(
+                                egui::RichText::new(kind)
+                                    .small()
+                                    .color(if entry.is_stv {
+                                        Color32::from_rgb(178, 146, 240)
+                                    } else {
+                                        ACCENT_BLUE
+                                    }),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    egui::RichText::new(fmt_mmss(entry.duration_secs as f64))
+                                        .monospace()
+                                        .small()
+                                        .color(TEXT_PRIMARY),
+                                );
+                            });
+                        });
+
+                        // Row 2: Filename + Size
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&entry.file_name)
+                                        .small()
+                                        .color(TEXT_SECONDARY),
+                                )
+                                .truncate(),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    egui::RichText::new(format!("{:.1} MB", entry.size_mb()))
+                                        .monospace()
+                                        .small()
+                                        .color(TEXT_MUTED),
+                                );
+                            });
+                        });
+
+                        // Row 3: Date + Client + Badges (HL count / no bsp)
+                        ui.horizontal(|ui| {
+                            let meta = if entry.is_stv || entry.client_name.is_empty() {
+                                format_unix_date(entry.modified_epoch)
+                            } else {
+                                format!(
+                                    "{} · {}",
+                                    format_unix_date(entry.modified_epoch),
+                                    entry.client_name
+                                )
+                            };
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(meta)
+                                        .font(FontId::proportional(10.5))
+                                        .color(TEXT_MUTED),
+                                )
+                                .truncate(),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if let Some(hl) = entry.scanned_highlights {
+                                    let k = entry.scanned_kills.unwrap_or(0);
+                                    ui.label(
+                                        egui::RichText::new(format!("{hl} HL · {k}K"))
+                                            .font(FontId::monospace(10.5))
+                                            .strong()
+                                            .color(if hl > 0 {
+                                                Color32::from_rgb(255, 214, 48)
+                                            } else {
+                                                TEXT_MUTED
+                                            }),
+                                    );
+                                }
+                                if !entry.has_map_bsp {
+                                    ui.label(
+                                        egui::RichText::new("no bsp")
+                                            .font(FontId::proportional(10.0))
+                                            .color(Color32::from_rgb(230, 128, 86)),
+                                    );
+                                }
+                            });
+                        });
+                    })
+                    .response
+                    .interact(Sense::click());
+
+                if resp.clicked() && !is_active {
+                    actions.load_demo = Some(entry.path.clone());
+                } else if resp.double_clicked() {
+                    actions.load_demo = Some(entry.path.clone());
+                }
+                ui.add_space(4.0);
+            }
+
+            if shown == 0 {
+                ui.label(
+                    egui::RichText::new("No demos match your search filter.")
+                        .small()
+                        .color(TEXT_MUTED),
+                );
+            }
+        });
+}
+
+// =============================================================================
+// HIGHLIGHTS TAB
+// =============================================================================
+
+fn draw_highlights_tab(
+    ui: &mut egui::Ui,
+    gui: &mut GuiState,
+    timeline: Option<&DemoTimeline>,
+    actions: &mut GuiActions,
+) {
+    let Some(tl) = timeline else {
+        ui.label(
+            egui::RichText::new("Open a demo to inspect its detected highlights.")
+                .small()
+                .color(TEXT_MUTED),
+        );
+        return;
+    };
+
+    ui.horizontal(|ui| {
+        let mut pov = gui.pov_highlights_only;
+        if ui.checkbox(&mut pov, "POV only").changed() {
+            gui.pov_highlights_only = pov;
+            actions.toggle_pov_filter = true;
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if !tl.highlights.is_empty()
+                && ui
+                    .small_button("+ All to Seq")
+                    .on_hover_text("Append every detected highlight clip to the Sequence track")
+                    .clicked()
+            {
+                actions.add_all_highlights_to_seq = true;
+            }
+        });
+    });
+
+    ui.add_space(4.0);
+
+    egui::ScrollArea::vertical()
+        .id_salt("highlights_scroll")
+        .show(ui, |ui| {
+            if tl.highlights.is_empty() {
+                ui.label(
+                    egui::RichText::new(
+                        "No highlights matched current filter.\nUncheck 'POV only' to inspect all players.",
+                    )
+                    .small()
+                    .color(TEXT_MUTED),
+                );
+                return;
+            }
+
+            for (idx, hl) in tl.highlights.iter().enumerate() {
+                let col = highlight_color(hl.kind);
+                let secs = (hl.peak_tick - tl.min_tick()).max(0) as f64 * tl.tick_interval as f64;
+
+                let mut add_clicked = false;
+                let resp = egui::Frame::new()
+                    .fill(BG_CARD)
+                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(5))
+                    .inner_margin(egui::Margin::same(7))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(hl.kind.as_str().to_uppercase())
+                                    .font(FontId::proportional(11.0))
+                                    .strong()
+                                    .color(col),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .small_button("+ Seq")
+                                    .on_hover_text("Add this highlight to your Sequence cut-list")
+                                    .clicked()
+                                {
+                                    add_clicked = true;
+                                }
+                                ui.label(
+                                    egui::RichText::new(fmt_time(secs))
+                                        .monospace()
+                                        .small()
+                                        .color(TEXT_MUTED),
+                                );
+                            });
+                        });
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{}  ·  {}",
+                                sanitize_display_name(&hl.attacker),
+                                hl.weapon
+                            ))
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                        );
+                        ui.label(
+                            egui::RichText::new(sanitize_display_name(&hl.detail))
+                                .small()
+                                .color(TEXT_SECONDARY),
+                        );
+                    })
+                    .response
+                    .interact(Sense::click());
+
+                if add_clicked {
+                    actions.add_highlight_clip = Some(idx);
+                } else if resp.clicked() {
+                    actions.seek_tick = Some((hl.start_tick - 132).max(tl.min_tick()) as f64);
+                }
+                ui.add_space(4.0);
+            }
+        });
+}
+
+// =============================================================================
+// RIGHT PANEL: INSPECTOR, SEQUENCE & PLAYERS
+// =============================================================================
+
+fn draw_inspector_tab(
+    ui: &mut egui::Ui,
+    gui: &mut GuiState,
+    timeline: Option<&DemoTimeline>,
+    cam_mode: CameraMode,
+    actions: &mut GuiActions,
+) {
+    egui::ScrollArea::vertical()
+        .id_salt("inspector_scroll")
+        .show(ui, |ui| {
+            // 1. Active Demo Info
+            section_card(ui, "CLIP PROPERTIES", |ui| {
+                if let Some(tl) = timeline {
+                    let dur = (tl.max_tick() - tl.min_tick()).max(0) as f64 * tl.tick_interval as f64;
+                    let hz = if tl.tick_interval > 0.0 {
+                        1.0 / tl.tick_interval
+                    } else {
+                        66.7
+                    };
+                    kv_row(ui, "Map", &tl.header.map_name);
+                    kv_row(
+                        ui,
+                        "Type",
+                        if tl.is_stv { "SourceTV (STV)" } else { "POV Recording" },
+                    );
+                    if !tl.header.client_name.is_empty() {
+                        kv_row(ui, "Client", &tl.header.client_name);
+                    }
+                    kv_row(ui, "Duration", &format!("{} ({} ticks)", fmt_time(dur), tl.ticks.len()));
+                    kv_row(ui, "Tickrate", &format!("{hz:.1} Hz"));
+                    kv_row(
+                        ui,
+                        "World GPU",
+                        if gui.map_stats.has_bsp {
+                            format!(
+                                "{}k tris · {} tex",
+                                gui.map_stats.triangles / 1000,
+                                gui.map_stats.textures
+                            )
+                        } else {
+                            "No BSP loaded".into()
+                        }
+                        .as_str(),
+                    );
+                } else {
+                    ui.label(
+                        egui::RichText::new("No active demo.")
+                            .small()
+                            .color(TEXT_MUTED),
+                    );
+                }
+            });
+
+            ui.add_space(6.0);
+
+            // 2. Camera & Monitor Controls
+            section_card(ui, "CAMERA & MONITOR", |ui| {
+                ui.horizontal(|ui| {
+                    for m in [CameraMode::Pov, CameraMode::Free, CameraMode::Follow] {
+                        if ui.selectable_label(cam_mode == m, m.label()).clicked() {
+                            actions.set_cam_mode = Some(m);
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                ui.add(egui::Slider::new(&mut gui.fov_deg, 50.0..=120.0).text("FOV °"));
+                ui.add(
+                    egui::Slider::new(&mut gui.fly_speed, 200.0..=2200.0)
+                        .step_by(50.0)
+                        .text("Fly Speed"),
+                );
+                ui.checkbox(&mut gui.show_killfeed, "Live Killfeed Overlay");
+                ui.checkbox(&mut gui.show_sightlines, "Player Aim Sightlines");
+                if timeline.is_some() && ui.button("Snap Free-Cam to POV").clicked() {
+                    actions.snap_free_to_pov = true;
+                }
+            });
+
+            ui.add_space(6.0);
+
+            // 3. Mark In / Out Range Cut Tool
+            if let Some(tl) = timeline {
+                section_card(ui, "CUT RANGE (IN / OUT)", |ui| {
+                    let in_str = gui
+                        .mark_in
+                        .map(|t| format!("t{t} ({})", fmt_time((t - tl.min_tick()).max(0) as f64 * tl.tick_interval as f64)))
+                        .unwrap_or_else(|| "—".into());
+                    let out_str = gui
+                        .mark_out
+                        .map(|t| format!("t{t} ({})", fmt_time((t - tl.min_tick()).max(0) as f64 * tl.tick_interval as f64)))
+                        .unwrap_or_else(|| "—".into());
+                    kv_row(ui, "Mark In [I]", &in_str);
+                    kv_row(ui, "Mark Out [O]", &out_str);
+
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if ui.small_button("Set In [I]").clicked() {
+                            actions.mark_in_now = true;
+                        }
+                        if ui.small_button("Set Out [O]").clicked() {
+                            actions.mark_out_now = true;
+                        }
+                        if ui.small_button("Clear").clicked() {
+                            actions.clear_in_out = true;
+                        }
+                    });
+                    ui.add_space(4.0);
+                    let can_add = gui.mark_in.is_some() || gui.mark_out.is_some();
+                    if ui
+                        .add_enabled(
+                            can_add,
+                            egui::Button::new(
+                                egui::RichText::new("+ Add Cut to Sequence").strong(),
+                            ),
+                        )
+                        .clicked()
+                    {
+                        actions.add_range_clip = true;
+                    }
+                });
+            }
+
+            // 4. Selected Sequence Clip Inspector
+            if let Some(sel_id) = gui.selected_clip_id {
+                ui.add_space(6.0);
+                let mut delete_clip = false;
+                let mut jump_clip = false;
+                if let Some(clip) = gui.sequence.iter_mut().find(|c| c.id == sel_id) {
+                    section_card(ui, "SELECTED SEQUENCE CLIP", |ui| {
+                        ui.label(egui::RichText::new("Label").small().color(TEXT_MUTED));
+                        ui.text_edit_singleline(&mut clip.label);
+                        ui.add_space(3.0);
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("Start:").small());
+                            ui.add(egui::DragValue::new(&mut clip.start_tick).speed(5));
+                            ui.label(egui::RichText::new("End:").small());
+                            ui.add(egui::DragValue::new(&mut clip.end_tick).speed(5));
+                        });
+                        if clip.end_tick <= clip.start_tick {
+                            clip.end_tick = clip.start_tick + 33;
+                        }
+                        ui.add(
+                            egui::Slider::new(&mut clip.speed, 0.1..=4.0)
+                                .fixed_decimals(2)
+                                .text("Speed x"),
+                        );
+                        ui.horizontal(|ui| {
+                            if ui.button("Preview").clicked() {
+                                jump_clip = true;
+                            }
+                            if ui.button("Delete").clicked() {
+                                delete_clip = true;
+                            }
+                        });
+                    });
+                }
+                if jump_clip {
+                    actions.jump_sequence_clip = Some(sel_id);
+                }
+                if delete_clip {
+                    gui.sequence.retain(|c| c.id != sel_id);
+                    gui.selected_clip_id = None;
+                }
+            }
+
+            ui.add_space(6.0);
+
+            // 5. TF2 Assets Folder Config
+            section_card(ui, "TF2 ASSETS DIRECTORY", |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut gui.tf_dir_input)
+                        .desired_width(ui.available_width())
+                        .font(FontId::monospace(10.5))
+                        .hint_text(".../Team Fortress 2/tf"),
+                );
+                if ui.small_button("Apply TF2 Folder").clicked() {
+                    let p = PathBuf::from(gui.tf_dir_input.trim());
+                    if p.join("maps").is_dir() {
+                        actions.set_tf_dir = Some(p);
+                    } else {
+                        gui.set_toast("Folder must contain a 'maps/' directory");
+                    }
+                }
+            });
+        });
+}
+
+fn draw_sequence_tab(
+    ui: &mut egui::Ui,
+    gui: &mut GuiState,
+    timeline: Option<&DemoTimeline>,
+    actions: &mut GuiActions,
+) {
+    let tick_dt = timeline.map(|t| t.tick_interval).unwrap_or(0.015);
+    let total_secs: f64 = gui
+        .sequence
+        .iter()
+        .map(|c| c.duration_secs(tick_dt))
+        .sum();
+
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new(format!("Total: {}", fmt_time(total_secs)))
+                .monospace()
+                .strong()
+                .color(ACCENT_EMERALD),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let play_lbl = if gui.playing_sequence {
+                "Stop Seq"
+            } else {
+                "Play Seq"
+            };
+            if ui
+                .add_enabled(!gui.sequence.is_empty(), egui::Button::new(play_lbl))
+                .clicked()
+            {
+                actions.toggle_play_sequence = true;
+            }
+        });
+    });
+
+    ui.horizontal(|ui| {
+        let has_seq = !gui.sequence.is_empty();
+        if ui
+            .add_enabled(has_seq, egui::Button::new("Export .vdm").small())
+            .clicked()
+        {
+            actions.export_sequence_vdm = true;
+        }
+        if ui
+            .add_enabled(has_seq, egui::Button::new("Export JSON").small())
+            .clicked()
+        {
+            actions.export_sequence_json = true;
+        }
+        if ui
+            .add_enabled(has_seq, egui::Button::new("Clear").small())
+            .clicked()
+        {
+            gui.sequence.clear();
+            gui.selected_clip_id = None;
+            gui.playing_sequence = false;
+        }
+    });
+
+    ui.separator();
+
+    if gui.sequence.is_empty() {
+        ui.label(
+            egui::RichText::new(
+                "Your fragmovie Sequence is empty.\n\n• Press [I] and [O] on the timeline to mark a cut and click '+ Clip'\n• Or click '+ Seq' on any Highlight card!",
+            )
+            .small()
+            .color(TEXT_MUTED),
+        );
+        return;
+    }
+
+    let mut move_up: Option<usize> = None;
+    let mut move_down: Option<usize> = None;
+    let mut remove_idx: Option<usize> = None;
+
+    egui::ScrollArea::vertical()
+        .id_salt("sequence_scroll")
+        .show(ui, |ui| {
+            let len = gui.sequence.len();
+            for (i, clip) in gui.sequence.iter().enumerate() {
+                let is_sel = gui.selected_clip_id == Some(clip.id);
+                let is_playing_this = gui.playing_sequence && gui.seq_play_index == i;
+                let stroke = if is_playing_this {
+                    Stroke::new(1.5, ACCENT_EMERALD)
+                } else if is_sel {
+                    Stroke::new(1.5, ACCENT_AMBER)
+                } else {
+                    Stroke::new(1.0, BORDER_SUBTLE)
+                };
+                let resp = egui::Frame::new()
+                    .fill(if is_sel { BG_CARD_ACTIVE } else { BG_CARD })
+                    .stroke(stroke)
+                    .corner_radius(CornerRadius::same(5))
+                    .inner_margin(egui::Margin::same(6))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!("#{}", i + 1))
+                                    .monospace()
+                                    .strong()
+                                    .color(ACCENT_EMERALD),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&clip.label)
+                                        .strong()
+                                        .color(TEXT_PRIMARY),
+                                )
+                                .truncate(),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.small_button("x").clicked() {
+                                    remove_idx = Some(i);
+                                }
+                                if i + 1 < len && ui.small_button("v").clicked() {
+                                    move_down = Some(i);
+                                }
+                                if i > 0 && ui.small_button("^").clicked() {
+                                    move_up = Some(i);
+                                }
+                            });
+                        });
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} · {:.2}x · {:.1}s  (t{}..t{})",
+                                clip.map_name,
+                                clip.speed,
+                                clip.duration_secs(tick_dt),
+                                clip.start_tick,
+                                clip.end_tick
+                            ))
+                            .font(FontId::monospace(10.5))
+                            .color(TEXT_MUTED),
+                        );
+                    })
+                    .response
+                    .interact(Sense::click());
+
+                if resp.clicked() {
+                    gui.selected_clip_id = Some(clip.id);
+                    actions.jump_sequence_clip = Some(clip.id);
+                }
+                ui.add_space(4.0);
+            }
+        });
+
+    if let Some(i) = move_up {
+        gui.sequence.swap(i, i - 1);
+    } else if let Some(i) = move_down {
+        gui.sequence.swap(i, i + 1);
+    } else if let Some(i) = remove_idx {
+        let removed = gui.sequence.remove(i);
+        if gui.selected_clip_id == Some(removed.id) {
+            gui.selected_clip_id = None;
+        }
+        if gui.sequence.is_empty() {
+            gui.playing_sequence = false;
+        }
+    }
+}
+
+fn draw_players_tab(
+    ui: &mut egui::Ui,
+    timeline: Option<&DemoTimeline>,
+    sampled: &SampledFrame,
+    cam_mode: CameraMode,
+    follow_entity: u8,
+    actions: &mut GuiActions,
+) {
+    let Some(tl) = timeline else {
+        ui.label(
+            egui::RichText::new("Open a demo to view live players.")
+                .small()
+                .color(TEXT_MUTED),
+        );
+        return;
+    };
+
+    ui.label(
+        egui::RichText::new("Click any player to lock Follow camera in 3D")
+            .small()
+            .color(TEXT_MUTED),
+    );
+    ui.add_space(4.0);
+
+    let mut alive: Vec<_> = sampled.players.iter().filter(|p| p.is_alive()).collect();
+    alive.sort_by_key(|p| (p.team, p.entity_id));
+
+    egui::ScrollArea::vertical()
+        .id_salt("players_scroll")
+        .show(ui, |ui| {
+            for (team_id, team_label, team_col) in [
+                (2u8, "RED TEAM", ACCENT_RED),
+                (3u8, "BLU TEAM", ACCENT_BLUE),
+            ] {
+                let members: Vec<_> = alive.iter().copied().filter(|p| p.team == team_id).collect();
+                if members.is_empty() {
+                    continue;
+                }
+                ui.label(
+                    egui::RichText::new(format!("{team_label} ({})", members.len()))
+                        .font(FontId::proportional(11.0))
+                        .strong()
+                        .color(team_col),
+                );
+                ui.add_space(2.0);
+                for p in members {
+                    let name = sanitize_display_name(
+                        tl.player_names
+                            .get(p.entity_id as usize)
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.as_str())
+                            .unwrap_or("Player"),
+                    );
+                    let cls = class_short(p.class_id);
+                    let selected = cam_mode == CameraMode::Follow && follow_entity == p.entity_id;
+                    let extra = if p.uber_pct > 0 {
+                        format!("{cls} · {}HP · {}%", p.health, p.uber_pct)
+                    } else if p.is_airborne() {
+                        format!("{cls} · {}HP · AIR", p.health)
+                    } else {
+                        format!("{cls} · {}HP", p.health)
+                    };
+                    ui.horizontal(|ui| {
+                        if ui
+                            .selectable_label(
+                                selected,
+                                egui::RichText::new(name).color(team_col).strong(),
+                            )
+                            .clicked()
+                        {
+                            actions.follow_entity = Some(p.entity_id);
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                egui::RichText::new(extra)
+                                    .small()
+                                    .monospace()
+                                    .color(TEXT_SECONDARY),
+                            );
+                        });
+                    });
+                }
+                ui.add_space(6.0);
+            }
+        });
+}
+
+// =============================================================================
+// MULTI-TRACK ZOOMABLE NLE TIMELINE
+// =============================================================================
+
+fn draw_nle_timeline(
+    ui: &mut egui::Ui,
+    gui: &mut GuiState,
+    tl: &DemoTimeline,
+    cur_tick: f64,
+    playing: bool,
+    speed_idx: usize,
+    actions: &mut GuiActions,
+) {
+    let min_t = tl.min_tick() as f64;
+    let max_t = tl.max_tick() as f64;
+    let total_span = (max_t - min_t).max(1.0);
+    let tick_dt = tl.tick_interval as f64;
+
+    // 1. Transport, Cut & Zoom Controls Bar
+    ui.horizontal(|ui| {
+        if ui.small_button("|<").on_hover_text("Jump to start").clicked() {
+            actions.seek_tick = Some(min_t);
+        }
+        if ui.small_button("<< -1s").clicked() {
+            actions.seek_tick = Some((cur_tick - 1.0 / tick_dt).clamp(min_t, max_t));
+        }
+        if ui.small_button("< -1t").on_hover_text("Step back 1 tick").clicked() {
+            actions.seek_tick = Some((cur_tick - 1.0).clamp(min_t, max_t));
+        }
+
+        let play_btn = egui::Button::new(
+            egui::RichText::new(if playing { " Pause " } else { "  Play  " })
+                .strong()
+                .color(if playing { TEXT_PRIMARY } else { Color32::BLACK }),
+        )
+        .fill(if playing {
+            Color32::from_rgb(44, 56, 76)
+        } else {
+            ACCENT_AMBER
+        });
+        if ui.add(play_btn).clicked() {
+            actions.toggle_play = true;
+        }
+
+        if ui.small_button("+1t >").on_hover_text("Step forward 1 tick").clicked() {
+            actions.seek_tick = Some((cur_tick + 1.0).clamp(min_t, max_t));
+        }
+        if ui.small_button("+1s >>").clicked() {
+            actions.seek_tick = Some((cur_tick + 1.0 / tick_dt).clamp(min_t, max_t));
+        }
+        if ui.small_button(">|").on_hover_text("Jump to end").clicked() {
+            actions.seek_tick = Some(max_t);
+        }
+
+        ui.separator();
+
+        if ui.small_button("Prev HL").on_hover_text("Previous Highlight (P)").clicked() {
+            actions.jump_highlight_dir = Some(-1);
+        }
+        if ui.small_button("Next HL").on_hover_text("Next Highlight (N)").clicked() {
+            actions.jump_highlight_dir = Some(1);
+        }
+
+        ui.separator();
+
+        if ui.small_button("In [I]").on_hover_text("Mark cut In point at playhead (I)").clicked() {
+            actions.mark_in_now = true;
+        }
+        if ui.small_button("Out [O]").on_hover_text("Mark cut Out point at playhead (O)").clicked() {
+            actions.mark_out_now = true;
+        }
+        if ui
+            .small_button("+ Clip")
+            .on_hover_text("Add In..Out range to Sequence track")
+            .clicked()
+        {
+            actions.add_range_clip = true;
+        }
+
+        ui.separator();
+
+        for (idx, &sp) in SPEEDS.iter().enumerate() {
+            if idx == 0 || idx == 6 {
+                continue; // keep toolbar compact: 0.25x, 0.5x, 1x, 2x, 4x
+            }
+            let lbl = if sp < 1.0 {
+                format!("{sp:.2}x")
+            } else {
+                format!("{sp:.0}x")
+            };
+            if ui.selectable_label(speed_idx == idx, lbl).clicked() {
+                actions.set_speed_idx = Some(idx);
+            }
+        }
+
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.checkbox(&mut gui.timeline_follow_playhead, "Follow");
+            if ui.small_button("Fit").clicked() {
+                gui.timeline_zoom = 1.0;
+                gui.timeline_scroll = 0.0;
+            }
+            ui.add(
+                egui::Slider::new(&mut gui.timeline_zoom, 1.0..=32.0)
+                    .logarithmic(true)
+                    .show_value(false)
+                    .max_decimals(1),
+            )
+            .on_hover_text("Timeline zoom (or Ctrl + Scroll on tracks)");
+            ui.label(
+                egui::RichText::new(format!("{:.1}x", gui.timeline_zoom))
+                    .monospace()
+                    .small()
+                    .color(TEXT_MUTED),
+            );
+            ui.separator();
+
+            let cur_s = (cur_tick - min_t).max(0.0) * tick_dt;
+            let tot_s = total_span * tick_dt;
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} / {}  (t{})",
+                    fmt_time(cur_s),
+                    fmt_time(tot_s),
+                    cur_tick as i32
+                ))
+                .monospace()
+                .strong()
+                .color(TEXT_PRIMARY),
+            );
+        });
+    });
+
+    ui.add_space(5.0);
+
+    // Compute visible tick window from zoom & scroll
+    gui.timeline_zoom = gui.timeline_zoom.clamp(1.0, 32.0);
+    let vis_frac = 1.0 / gui.timeline_zoom as f64;
+    let max_scroll = (1.0 - vis_frac).max(0.0) as f32;
+    let playhead_norm = ((cur_tick - min_t) / total_span).clamp(0.0, 1.0) as f32;
+    if gui.timeline_follow_playhead && playing && gui.timeline_zoom > 1.01 {
+        let vis_f = vis_frac as f32;
+        if playhead_norm < gui.timeline_scroll || playhead_norm > gui.timeline_scroll + vis_f {
+            gui.timeline_scroll = (playhead_norm - vis_f * 0.2).clamp(0.0, max_scroll);
+        }
+    }
+    gui.timeline_scroll = gui.timeline_scroll.clamp(0.0, max_scroll);
+
+    let vis_start_t = min_t + (gui.timeline_scroll as f64) * total_span;
+    let vis_span_t = (vis_frac * total_span).max(1.0);
+    let vis_end_t = vis_start_t + vis_span_t;
+
+    // 2. Multi-Track Canvas (Header gutter + 4 horizontal lanes: Ruler, V1 Demo, S1 Clips, E1 Events)
+    let avail = ui.available_size();
+    let scrollbar_h = if gui.timeline_zoom > 1.01 { 12.0 } else { 0.0 };
+    let tracks_h = (avail.y - scrollbar_h - 4.0).max(96.0);
+    let (full_rect, resp) =
+        ui.allocate_exact_size(Vec2::new(avail.x, tracks_h), Sense::click_and_drag());
+
+    let gutter_w = 78.0f32.min(full_rect.width() * 0.2);
+    let gutter_rect = Rect::from_min_max(
+        full_rect.min,
+        Pos2::new(full_rect.left() + gutter_w, full_rect.bottom()),
+    );
+    let track_rect = Rect::from_min_max(
+        Pos2::new(gutter_rect.right(), full_rect.top()),
+        full_rect.max,
+    );
+
+    // Handle Ctrl+Scroll zoom & horizontal wheel pan over the track canvas
+    if resp.hovered() {
+        let (scroll_delta, ctrl) = ui.input(|i| (i.smooth_scroll_delta, i.modifiers.ctrl));
+        if ctrl && scroll_delta.y.abs() > 0.1 {
+            let factor = (1.0 + scroll_delta.y * 0.004).clamp(0.7, 1.45);
+            let old_zoom = gui.timeline_zoom;
+            let new_zoom = (old_zoom * factor).clamp(1.0, 32.0);
+            if let Some(hp) = resp.hover_pos() {
+                let cursor_f = ((hp.x - track_rect.left()) / track_rect.width().max(1.0)).clamp(0.0, 1.0);
+                let anchor_norm = gui.timeline_scroll + cursor_f / old_zoom;
+                gui.timeline_zoom = new_zoom;
+                let new_max = (1.0 - 1.0 / new_zoom).max(0.0);
+                gui.timeline_scroll = (anchor_norm - cursor_f / new_zoom).clamp(0.0, new_max);
+            } else {
+                gui.timeline_zoom = new_zoom;
+            }
+        } else if !ctrl && (scroll_delta.x.abs() > 0.1 || scroll_delta.y.abs() > 0.1) && gui.timeline_zoom > 1.01 {
+            let delta = if scroll_delta.x.abs() > scroll_delta.y.abs() {
+                -scroll_delta.x
+            } else {
+                -scroll_delta.y
+            };
+            let pan = (delta / track_rect.width().max(1.0)) * (1.0 / gui.timeline_zoom);
+            gui.timeline_scroll = (gui.timeline_scroll + pan).clamp(0.0, max_scroll);
+        }
+    }
+
+    let ruler_h = 20.0;
+    let lane_h = ((tracks_h - ruler_h) / 3.0).max(22.0);
+    let y_ruler = track_rect.top();
+    let y_v1 = y_ruler + ruler_h;
+    let y_s1 = y_v1 + lane_h;
+    let y_e1 = y_s1 + lane_h;
+
+    let painter = ui.painter_at(full_rect);
+
+    // Backgrounds
+    painter.rect_filled(full_rect, CornerRadius::same(4), BG_TRACK);
+    painter.rect_filled(gutter_rect, CornerRadius::same(4), Color32::from_rgb(18, 23, 33));
+    painter.rect_filled(
+        Rect::from_min_max(Pos2::new(track_rect.left(), y_ruler), Pos2::new(track_rect.right(), y_v1)),
+        CornerRadius::ZERO,
+        BG_RULER,
+    );
+
+    // Track lane labels in gutter
+    let lane_specs = [
+        (y_ruler, ruler_h, "TIME", TEXT_MUTED, Color32::TRANSPARENT),
+        (y_v1, lane_h, "V1  DEMO", ACCENT_BLUE, ACCENT_BLUE),
+        (y_s1, lane_h, "S1  CLIPS", ACCENT_EMERALD, ACCENT_EMERALD),
+        (y_e1, lane_h, "E1  EVENTS", ACCENT_AMBER, ACCENT_AMBER),
+    ];
+    for (ly, lh, label, col, bar_col) in lane_specs {
+        if bar_col != Color32::TRANSPARENT {
+            painter.rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(gutter_rect.left() + 2.0, ly + 3.0),
+                    Pos2::new(gutter_rect.left() + 5.0, ly + lh - 3.0),
+                ),
+                CornerRadius::same(1),
+                bar_col,
+            );
+        }
+        painter.text(
+            Pos2::new(gutter_rect.left() + 10.0, ly + lh * 0.5),
+            egui::Align2::LEFT_CENTER,
+            label,
+            FontId::monospace(10.0),
+            col,
+        );
+        // Horizontal lane separator
+        painter.line_segment(
+            [Pos2::new(full_rect.left(), ly), Pos2::new(full_rect.right(), ly)],
+            Stroke::new(1.0, Color32::from_rgb(30, 38, 52)),
+        );
+    }
+    painter.line_segment(
+        [
+            Pos2::new(gutter_rect.right(), full_rect.top()),
+            Pos2::new(gutter_rect.right(), full_rect.bottom()),
+        ],
+        Stroke::new(1.0, BORDER_SUBTLE),
+    );
+
+    let tick_to_x = |t: f64| -> f32 {
+        track_rect.left() + (((t - vis_start_t) / vis_span_t) as f32) * track_rect.width()
+    };
+
+    // Ruler time ticks (auto-scaled interval so labels never collide)
+    let vis_secs = vis_span_t * tick_dt;
+    let target_ticks = (track_rect.width() / 90.0).max(2.0) as f64;
+    let raw_step = vis_secs / target_ticks;
+    let step_secs = [0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0]
+        .into_iter()
+        .find(|&s| s >= raw_step)
+        .unwrap_or(600.0);
+    let start_sec = ((vis_start_t - min_t) * tick_dt / step_secs).floor() * step_secs;
+    let end_sec = (vis_end_t - min_t) * tick_dt;
+    let mut s = start_sec.max(0.0);
+    while s <= end_sec + 0.001 {
+        let t = min_t + s / tick_dt;
+        let x = tick_to_x(t);
+        if x >= track_rect.left() - 2.0 && x <= track_rect.right() + 2.0 {
+            painter.line_segment(
+                [Pos2::new(x, y_ruler + ruler_h - 6.0), Pos2::new(x, y_v1)],
+                Stroke::new(1.0, Color32::from_rgb(84, 98, 122)),
+            );
+            painter.line_segment(
+                [Pos2::new(x, y_v1), Pos2::new(x, full_rect.bottom())],
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(45, 56, 74, 55)),
+            );
+            painter.text(
+                Pos2::new(x + 3.0, y_ruler + 7.0),
+                egui::Align2::LEFT_CENTER,
+                fmt_mmss(s),
+                FontId::monospace(9.5),
+                TEXT_MUTED,
+            );
+        }
+        s += step_secs;
+    }
+
+    // Track V1: Main Demo Video Bar + Kill Density Sparkline + In/Out Work Range
+    let v1_rect = Rect::from_min_max(
+        Pos2::new(tick_to_x(min_t).max(track_rect.left()), y_v1 + 3.0),
+        Pos2::new(tick_to_x(max_t).min(track_rect.right()), y_s1 - 3.0),
+    );
+    if v1_rect.width() > 1.0 {
+        painter.rect_filled(v1_rect, CornerRadius::same(3), Color32::from_rgb(31, 52, 82));
+        painter.rect_stroke(
+            v1_rect,
+            CornerRadius::same(3),
+            Stroke::new(1.0, Color32::from_rgb(62, 102, 158)),
+            StrokeKind::Inside,
+        );
+        // Demo clip title inside V1 bar
+        let demo_title = format!(
+            "{}  ·  {}  ({:.1} Hz)",
+            tl.header.map_name,
+            if tl.is_stv { "STV" } else { "POV" },
+            1.0 / tl.tick_interval.max(0.001)
+        );
+        painter.text(
+            Pos2::new(v1_rect.left() + 8.0, v1_rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            demo_title,
+            FontId::proportional(11.0),
+            Color32::from_rgb(206, 226, 250),
+        );
+    }
+
+    // Mark In / Out shaded work area across V1 + S1
+    if let (Some(tin), Some(tout)) = (gui.mark_in, gui.mark_out) {
+        let a = tin.min(tout) as f64;
+        let b = tin.max(tout) as f64;
+        let x0 = tick_to_x(a).clamp(track_rect.left(), track_rect.right());
+        let x1 = tick_to_x(b).clamp(track_rect.left(), track_rect.right());
+        if x1 > x0 + 1.0 {
+            let io_rect = Rect::from_min_max(Pos2::new(x0, y_v1 + 1.0), Pos2::new(x1, y_e1 - 1.0));
+            painter.rect_filled(
+                io_rect,
+                CornerRadius::same(2),
+                Color32::from_rgba_unmultiplied(76, 214, 142, 42),
+            );
+            painter.line_segment(
+                [Pos2::new(x0, y_v1), Pos2::new(x0, y_e1)],
+                Stroke::new(2.0, ACCENT_EMERALD),
+            );
+            painter.line_segment(
+                [Pos2::new(x1, y_v1), Pos2::new(x1, y_e1)],
+                Stroke::new(2.0, ACCENT_EMERALD),
+            );
+        }
+    } else if let Some(tin) = gui.mark_in {
+        let x = tick_to_x(tin as f64);
+        if x >= track_rect.left() && x <= track_rect.right() {
+            painter.line_segment(
+                [Pos2::new(x, y_v1), Pos2::new(x, y_e1)],
+                Stroke::new(2.0, ACCENT_EMERALD),
+            );
+        }
+    }
+
+    // Track S1: Auto Clip Windows (subtle amber) + User Sequence Clips (bright emerald/orange)
+    for c in &tl.clips {
+        let x0 = tick_to_x(c.start_tick as f64).clamp(track_rect.left(), track_rect.right());
+        let x1 = tick_to_x(c.end_tick as f64).clamp(track_rect.left(), track_rect.right());
+        if x1 <= track_rect.left() || x0 >= track_rect.right() {
+            continue;
+        }
+        let cr = Rect::from_min_max(
+            Pos2::new(x0, y_s1 + 4.0),
+            Pos2::new(x1.max(x0 + 3.0), y_e1 - 4.0),
+        );
+        painter.rect_filled(
+            cr,
+            CornerRadius::same(3),
+            Color32::from_rgba_unmultiplied(242, 160, 40, 75),
+        );
+        painter.rect_stroke(
+            cr,
+            CornerRadius::same(3),
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(242, 160, 40, 165)),
+            StrokeKind::Inside,
+        );
+        if cr.width() > 54.0 {
+            let lbl = c.labels.first().map(|s| s.as_str()).unwrap_or("Auto");
+            painter.text(
+                Pos2::new(cr.left() + 5.0, cr.center().y),
+                egui::Align2::LEFT_CENTER,
+                lbl,
+                FontId::proportional(10.0),
+                Color32::from_rgb(255, 224, 165),
+            );
+        }
+    }
+
+    // User-authored Sequence clips for the active demo
+    let mut clicked_seq_clip: Option<u64> = None;
+    for clip in &gui.sequence {
+        if gui.current_demo_path.as_ref() != Some(&clip.demo_path) {
+            continue;
+        }
+        let x0 = tick_to_x(clip.start_tick as f64).clamp(track_rect.left(), track_rect.right());
+        let x1 = tick_to_x(clip.end_tick as f64).clamp(track_rect.left(), track_rect.right());
+        if x1 <= track_rect.left() || x0 >= track_rect.right() {
+            continue;
+        }
+        let is_sel = gui.selected_clip_id == Some(clip.id);
+        let cr = Rect::from_min_max(
+            Pos2::new(x0, y_s1 + 2.0),
+            Pos2::new(x1.max(x0 + 5.0), y_e1 - 2.0),
+        );
+        painter.rect_filled(
+            cr,
+            CornerRadius::same(3),
+            if is_sel {
+                Color32::from_rgb(46, 152, 102)
+            } else {
+                Color32::from_rgb(32, 112, 76)
+            },
+        );
+        painter.rect_stroke(
+            cr,
+            CornerRadius::same(3),
+            Stroke::new(if is_sel { 1.5 } else { 1.0 }, ACCENT_EMERALD),
+            StrokeKind::Inside,
+        );
+        if cr.width() > 42.0 {
+            painter.text(
+                Pos2::new(cr.left() + 5.0, cr.center().y),
+                egui::Align2::LEFT_CENTER,
+                &clip.label,
+                FontId::proportional(10.5),
+                Color32::WHITE,
+            );
+        }
+        if resp.clicked() {
+            if let Some(p) = resp.interact_pointer_pos() {
+                if cr.contains(p) {
+                    clicked_seq_clip = Some(clip.id);
+                }
+            }
+        }
+    }
+
+    // Track E1: Kills (red notches) + Highlight Pins (color-coded diamonds/bars)
+    for k in tl.kills.iter().take(2500) {
+        let kt = k.tick as f64;
+        if kt < vis_start_t || kt > vis_end_t {
+            continue;
+        }
+        let kx = tick_to_x(kt);
+        painter.line_segment(
+            [Pos2::new(kx, y_e1 + 7.0), Pos2::new(kx, full_rect.bottom() - 4.0)],
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(232, 82, 72, 120)),
+        );
+    }
+    for hl in &tl.highlights {
+        let ht = hl.peak_tick as f64;
+        if ht < vis_start_t || ht > vis_end_t {
+            continue;
+        }
+        let hx = tick_to_x(ht);
+        let col = highlight_color(hl.kind);
+        painter.rect_filled(
+            Rect::from_min_max(
+                Pos2::new(hx - 2.5, y_e1 + 3.0),
+                Pos2::new(hx + 2.5, full_rect.bottom() - 3.0),
+            ),
+            CornerRadius::same(1),
+            col,
+        );
+    }
+
+    // Full-height Playhead + Orange Cap in Ruler
+    let px = tick_to_x(cur_tick);
+    if px >= track_rect.left() - 2.0 && px <= track_rect.right() + 2.0 {
+        painter.line_segment(
+            [Pos2::new(px, y_ruler), Pos2::new(px, full_rect.bottom())],
+            Stroke::new(2.0, Color32::WHITE),
+        );
+        // Playhead top cap triangle
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                Pos2::new(px - 6.0, y_ruler),
+                Pos2::new(px + 6.0, y_ruler),
+                Pos2::new(px, y_ruler + 10.0),
+            ],
+            ACCENT_AMBER,
+            Stroke::NONE,
+        ));
+    }
+
+    painter.rect_stroke(
+        full_rect,
+        CornerRadius::same(4),
+        Stroke::new(1.0, BORDER_SUBTLE),
+        StrokeKind::Inside,
+    );
+
+    // Scrub / select clip interaction
+    if let Some(cid) = clicked_seq_clip {
+        gui.selected_clip_id = Some(cid);
+        gui.right_tab = RightTab::Inspector;
+        actions.jump_sequence_clip = Some(cid);
+    } else if resp.clicked() || resp.dragged() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            if pos.x >= track_rect.left() {
+                let f = ((pos.x - track_rect.left()) / track_rect.width().max(1.0)).clamp(0.0, 1.0) as f64;
+                actions.seek_tick = Some((vis_start_t + f * vis_span_t).clamp(min_t, max_t));
+            }
+        }
+    }
+
+    // Rich hover tooltip (shows exact tick/time + nearest highlight or kill)
+    if let Some(hover) = resp.hover_pos() {
+        if hover.x >= track_rect.left() {
+            let hf = ((hover.x - track_rect.left()) / track_rect.width().max(1.0)).clamp(0.0, 1.0) as f64;
+            let h_tick = (vis_start_t + hf * vis_span_t) as i32;
+            let h_secs = (h_tick as f64 - min_t).max(0.0) * tick_dt;
+            let tol = (vis_span_t * 0.015).max(20.0) as i32;
+            let near_hl = tl
+                .highlights
+                .iter()
+                .min_by_key(|h| (h.peak_tick - h_tick).abs())
+                .filter(|h| (h.peak_tick - h_tick).abs() <= tol);
+            let near_kill = tl
+                .kills
+                .iter()
+                .min_by_key(|k| (k.tick - h_tick).abs())
+                .filter(|k| (k.tick - h_tick).abs() <= tol);
+
+            let tip = if let Some(hl) = near_hl {
+                format!(
+                    "{}  (tick {h_tick})\n[{}] {} · {}\n{}",
+                    fmt_time(h_secs),
+                    hl.kind.as_str(),
+                    hl.attacker,
+                    hl.weapon,
+                    hl.detail
+                )
+            } else if let Some(k) = near_kill {
+                format!(
+                    "{}  (tick {h_tick})\n{} [{}] {}",
+                    fmt_time(h_secs),
+                    k.attacker,
+                    k.weapon,
+                    k.victim
+                )
+            } else {
+                format!("{}  (tick {h_tick})", fmt_time(h_secs))
+            };
+            resp.on_hover_text(tip);
+        }
+    }
+
+    // Horizontal pan scrollbar when zoomed in (> 1.0x)
+    if gui.timeline_zoom > 1.01 {
+        ui.add_space(3.0);
+        let (sb_rect, sb_resp) =
+            ui.allocate_exact_size(Vec2::new(avail.x, 10.0), Sense::click_and_drag());
+        let sb_track = Rect::from_min_max(
+            Pos2::new(sb_rect.left() + gutter_w, sb_rect.top()),
+            sb_rect.max,
+        );
+        let p = ui.painter_at(sb_rect);
+        p.rect_filled(sb_track, CornerRadius::same(4), BG_RULER);
+        let thumb_w = (sb_track.width() * (vis_frac as f32)).max(24.0);
+        let thumb_x = sb_track.left()
+            + if max_scroll > 0.0 {
+                (gui.timeline_scroll / max_scroll) * (sb_track.width() - thumb_w)
+            } else {
+                0.0
+            };
+        let thumb = Rect::from_min_max(
+            Pos2::new(thumb_x, sb_track.top() + 1.0),
+            Pos2::new(thumb_x + thumb_w, sb_track.bottom() - 1.0),
+        );
+        p.rect_filled(thumb, CornerRadius::same(4), Color32::from_rgb(76, 94, 124));
+        if sb_resp.clicked() || sb_resp.dragged() {
+            if let Some(pos) = sb_resp.interact_pointer_pos() {
+                let frac = ((pos.x - sb_track.left() - thumb_w * 0.5)
+                    / (sb_track.width() - thumb_w).max(1.0))
+                .clamp(0.0, 1.0);
+                gui.timeline_scroll = frac * max_scroll;
+            }
+        }
+    }
+}
+
+// =============================================================================
+// WELCOME / QUICK-OPEN DASHBOARD (DOUBLE-CLICK LANDING SCREEN)
+// =============================================================================
+
+fn draw_welcome_screen(ui: &mut egui::Ui, gui: &mut GuiState, actions: &mut GuiActions) {
+    let area = ui.max_rect();
+    ui.painter()
+        .rect_filled(area, CornerRadius::ZERO, Color32::from_rgb(13, 16, 22));
+
+    egui::ScrollArea::vertical()
+        .id_salt("welcome_scroll")
+        .show(ui, |ui| {
+            let max_w = (area.width() - 48.0).clamp(320.0, 740.0);
+            let pad_x = ((area.width() - max_w) * 0.5).max(16.0);
+
+            ui.add_space(28.0);
+            ui.horizontal(|ui| {
+                ui.add_space(pad_x);
+                ui.vertical(|ui| {
+                    ui.set_width(max_w);
+
+                    // Hero Header
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("DEMFORGE")
+                                .size(28.0)
+                                .strong()
+                                .color(ACCENT_AMBER),
+                        );
+                        ui.label(
+                            egui::RichText::new("STUDIO")
+                                .size(28.0)
+                                .color(TEXT_PRIMARY),
+                        );
+                    });
+                    ui.label(
+                        egui::RichText::new(
+                            "Native Vulkan 1.3 TF2 Demo Browser, 3D Replay Monitor & Highlight Sequence Editor",
+                        )
+                        .size(13.0)
+                        .color(TEXT_SECONDARY),
+                    );
+
+                    ui.add_space(14.0);
+
+                    // TF2 installation status & Quick Actions bar
+                    egui::Frame::new()
+                        .fill(BG_CARD)
+                        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(egui::Margin::same(12))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                let (dot_rect, _) =
+                                    ui.allocate_exact_size(Vec2::new(10.0, 10.0), Sense::hover());
+                                if let Some(tf) = &gui.tf_dir {
+                                    ui.painter().circle_filled(dot_rect.center(), 4.0, ACCENT_EMERALD);
+                                    ui.label(
+                                        egui::RichText::new("TF2 Assets Connected")
+                                            .strong()
+                                            .color(ACCENT_EMERALD),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(tf.to_string_lossy().as_ref())
+                                                .small()
+                                                .monospace()
+                                                .color(TEXT_MUTED),
+                                        )
+                                        .truncate(),
+                                    );
+                                } else {
+                                    ui.painter().circle_filled(dot_rect.center(), 4.0, ACCENT_AMBER);
+                                    ui.label(
+                                        egui::RichText::new("TF2 folder not detected")
+                                            .strong()
+                                            .color(ACCENT_AMBER),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new("Set it in Inspector -> TF2 Assets Directory")
+                                            .small()
+                                            .color(TEXT_MUTED),
+                                    );
+                                }
+                            });
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                if let Some(first) = gui.demo_entries.first() {
+                                    let open_btn = egui::Button::new(
+                                        egui::RichText::new(format!(
+                                            "Open Latest ({})",
+                                            first.map_name
+                                        ))
+                                        .strong()
+                                        .color(Color32::BLACK),
+                                    )
+                                    .fill(ACCENT_AMBER);
+                                    if ui.add(open_btn).clicked() {
+                                        actions.load_demo = Some(first.path.clone());
+                                    }
+                                }
+                                if !gui.demo_entries.is_empty() {
+                                    if gui.batch_scanning {
+                                        ui.add_enabled(
+                                            false,
+                                            egui::Button::new("Scanning folder for highlights..."),
+                                        );
+                                    } else if ui
+                                        .button("Scan All Demos for Highlights")
+                                        .clicked()
+                                    {
+                                        actions.start_batch_scan = true;
+                                    }
+                                }
+                            });
+                        });
+
+                    ui.add_space(18.0);
+
+                    // Recent Demos Quick-Pick Grid
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("RECENT DEMOS")
+                                .strong()
+                                .small()
+                                .color(TEXT_MUTED),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "({} found in {})",
+                                gui.demo_entries.len(),
+                                gui.browser_dir.to_string_lossy()
+                            ))
+                            .small()
+                            .color(TEXT_MUTED),
+                        );
+                    });
+                    ui.add_space(6.0);
+
+                    if gui.demo_entries.is_empty() {
+                        egui::Frame::new()
+                            .fill(BG_CARD)
+                            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(egui::Margin::same(18))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(
+                                    egui::RichText::new(
+                                        "No .dem files found in this folder yet.\nUse the Media Pool on the left to browse folders, or drag & drop any TF2 .dem file right onto this window.",
+                                    )
+                                    .color(TEXT_SECONDARY),
+                                );
+                            });
+                    } else {
+                        let card_gap = 10.0;
+                        let card_inner_w = ((max_w - card_gap) * 0.5 - 22.0).max(150.0);
+                        for pair in gui.demo_entries.iter().take(6).collect::<Vec<_>>().chunks(2) {
+                            ui.horizontal(|ui| {
+                                for (col_i, entry) in pair.iter().enumerate() {
+                                    if col_i > 0 {
+                                        ui.add_space(card_gap);
+                                    }
+                                    let resp = egui::Frame::new()
+                                        .fill(BG_CARD)
+                                        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                                        .corner_radius(CornerRadius::same(6))
+                                        .inner_margin(egui::Margin::same(10))
+                                        .show(ui, |ui| {
+                                            ui.vertical(|ui| {
+                                                ui.set_width(card_inner_w);
+                                                ui.horizontal(|ui| {
+                                                    ui.label(
+                                                        egui::RichText::new(&entry.map_name)
+                                                            .strong()
+                                                            .size(14.0)
+                                                            .color(TEXT_PRIMARY),
+                                                    );
+                                                    ui.with_layout(
+                                                        Layout::right_to_left(Align::Center),
+                                                        |ui| {
+                                                            ui.label(
+                                                                egui::RichText::new(fmt_mmss(
+                                                                    entry.duration_secs as f64,
+                                                                ))
+                                                                .monospace()
+                                                                .color(ACCENT_AMBER),
+                                                            );
+                                                        },
+                                                    );
+                                                });
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(&entry.file_name)
+                                                            .small()
+                                                            .color(TEXT_SECONDARY),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                                ui.add_space(3.0);
+                                                ui.horizontal(|ui| {
+                                                    let kind = if entry.is_stv { "STV" } else { "POV" };
+                                                    ui.label(
+                                                        egui::RichText::new(format!(
+                                                            "{kind} · {:.1} MB · {}",
+                                                            entry.size_mb(),
+                                                            format_unix_date(entry.modified_epoch)
+                                                        ))
+                                                        .font(FontId::proportional(10.5))
+                                                        .color(TEXT_MUTED),
+                                                    );
+                                                    if let Some(hl) = entry.scanned_highlights {
+                                                        ui.with_layout(
+                                                            Layout::right_to_left(Align::Center),
+                                                            |ui| {
+                                                                ui.label(
+                                                                    egui::RichText::new(format!(
+                                                                        "{hl} HL"
+                                                                    ))
+                                                                    .small()
+                                                                    .strong()
+                                                                    .color(Color32::from_rgb(
+                                                                        255, 214, 48,
+                                                                    )),
+                                                                );
+                                                            },
+                                                        );
+                                                    } else if !entry.has_map_bsp {
+                                                        ui.with_layout(
+                                                            Layout::right_to_left(Align::Center),
+                                                            |ui| {
+                                                                ui.label(
+                                                                    egui::RichText::new("no bsp")
+                                                                        .font(FontId::proportional(10.0))
+                                                                        .color(Color32::from_rgb(230, 128, 86)),
+                                                                );
+                                                            },
+                                                        );
+                                                    }
+                                                });
+                                            });
+                                        })
+                                        .response
+                                        .interact(Sense::click());
+
+                                    if resp.clicked() {
+                                        actions.load_demo = Some(entry.path.clone());
+                                    }
+                                }
+                            });
+                            ui.add_space(8.0);
+                        }
+                    }
+
+                    ui.add_space(10.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "Tip: Drag & drop any .dem file or folder onto this window · Shortcuts: Space Play/Pause · I/O Mark Cut · N/P Highlights · 1/2/3 Camera · H Fullscreen",
+                        )
+                        .small()
+                        .color(TEXT_MUTED),
+                    );
+                });
+            });
+        });
+}
+
+// =============================================================================
+// IN-MONITOR OVERLAYS & HELPERS
+// =============================================================================
+
+fn paint_killfeed_overlay(ui: &egui::Ui, monitor: Rect, tl: &DemoTimeline, cur_tick: i32) {
+    // Show kills from the last ~5.0 seconds up to cur_tick (max 5 rows)
+    let window_ticks = (5.0 / tl.tick_interval.max(0.005)) as i32;
+    let idx = tl.kills.partition_point(|k| k.tick <= cur_tick);
+    let start = idx.saturating_sub(5);
+    let recent: Vec<_> = tl.kills[start..idx]
+        .iter()
+        .filter(|k| cur_tick - k.tick <= window_ticks)
+        .collect();
+    if recent.is_empty() {
+        return;
+    }
+
+    let painter = ui.painter_at(monitor);
+    let mut y = monitor.top() + 10.0;
+    for k in recent {
+        let atk = sanitize_display_name(&k.attacker);
+        let vic = sanitize_display_name(&k.victim);
+        let text = format!("{atk}   [{}]   {vic}", k.weapon);
+        let galley = painter.layout_no_wrap(text, FontId::proportional(11.5), TEXT_PRIMARY);
+        let pad_x = 9.0;
+        let pad_y = 4.0;
+        let w = galley.size().x + pad_x * 2.0;
+        let h = galley.size().y + pad_y * 2.0;
+        let r = Rect::from_min_size(Pos2::new(monitor.right() - w - 10.0, y), Vec2::new(w, h));
+        painter.rect_filled(
+            r,
+            CornerRadius::same(4),
+            Color32::from_rgba_unmultiplied(12, 16, 23, 200),
+        );
+        painter.rect_stroke(
+            r,
+            CornerRadius::same(4),
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(70, 88, 114, 110)),
+            StrokeKind::Inside,
+        );
+        painter.galley(Pos2::new(r.left() + pad_x, r.top() + pad_y), galley, TEXT_PRIMARY);
+        y += h + 4.0;
+    }
+}
+
+fn panel_toggle_pill(ui: &mut egui::Ui, flag: &mut bool, label: &str, tip: &str) {
+    let fill = if *flag {
+        Color32::from_rgb(38, 49, 68)
+    } else {
+        Color32::from_rgb(22, 27, 37)
+    };
+    let stroke = if *flag {
+        Stroke::new(1.0, Color32::from_rgb(88, 122, 168))
+    } else {
+        Stroke::new(1.0, Color32::from_rgb(38, 46, 62))
+    };
+    let text_col = if *flag { TEXT_PRIMARY } else { TEXT_MUTED };
+    let btn = egui::Button::new(egui::RichText::new(label).small().color(text_col))
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(CornerRadius::same(4));
+    if ui.add(btn).on_hover_text(tip).clicked() {
+        *flag = !*flag;
+    }
+}
+
+/// Strip Unicode bidirectional override/isolate controls so troll Steam names
+/// cannot reverse killfeed weapon labels or UI text.
+fn sanitize_display_name(s: &str) -> String {
+    s.chars()
+        .filter(|&c| {
+            !matches!(
+                c,
+                '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{061C}'
+            )
+        })
+        .collect()
+}
+
+fn paint_badge_pill(ui: &egui::Ui, pos: Pos2, text: &str, bg: Color32, fg: Color32) {
+    let painter = ui.painter();
+    let galley = painter.layout_no_wrap(text.to_string(), FontId::proportional(11.5), fg);
+    let r = Rect::from_min_size(pos, galley.size() + Vec2::new(14.0, 6.0));
+    painter.rect_filled(r, CornerRadius::same(4), bg);
+    painter.galley(pos + Vec2::new(7.0, 3.0), galley, fg);
+}
+
+fn section_card(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new()
+        .fill(BG_CARD)
+        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+        .corner_radius(CornerRadius::same(5))
+        .inner_margin(egui::Margin::same(8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                egui::RichText::new(title)
+                    .font(FontId::proportional(10.5))
+                    .strong()
+                    .color(TEXT_MUTED),
+            );
+            ui.add_space(4.0);
+            add_contents(ui);
+        });
+}
+
+fn kv_row(ui: &mut egui::Ui, k: &str, v: &str) {
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(k).small().color(TEXT_MUTED));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(v)
+                        .small()
+                        .monospace()
+                        .color(TEXT_PRIMARY),
+                )
+                .truncate(),
+            );
+        });
+    });
 }
 
 fn highlight_color(kind: HighlightKind) -> Color32 {
@@ -602,9 +2465,16 @@ fn class_short(id: u8) -> &'static str {
     }
 }
 
-fn fmt_time(secs: f64) -> String {
+pub fn fmt_time(secs: f64) -> String {
     let total = secs.max(0.0);
     let mins = (total / 60.0).floor() as u32;
     let rem = total - (mins as f64) * 60.0;
     format!("{mins:02}:{rem:04.1}")
+}
+
+pub fn fmt_mmss(secs: f64) -> String {
+    let total = secs.max(0.0).round() as u64;
+    let mins = total / 60;
+    let rem = total % 60;
+    format!("{mins:02}:{rem:02}")
 }

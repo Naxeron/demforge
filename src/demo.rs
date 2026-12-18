@@ -141,9 +141,8 @@ fn read_fixed_cstr(bytes: &[u8]) -> String {
     String::from_utf8_lossy(&bytes[..end]).into_owned()
 }
 
-/// Parse the 1072-byte `HL2DEMO` header.
-pub fn parse_header(buf: &PaddedBuf) -> Result<DemoHeader, DemoError> {
-    let b = buf.as_bytes();
+/// Parse the 1072-byte `HL2DEMO` header from a raw byte slice.
+pub fn parse_header_bytes(b: &[u8]) -> Result<DemoHeader, DemoError> {
     if b.len() < DEMO_HEADER_LEN {
         return Err(DemoError::TooShort(b.len()));
     }
@@ -167,6 +166,20 @@ pub fn parse_header(buf: &PaddedBuf) -> Result<DemoHeader, DemoError> {
         playback_frames: read_le_i32(b, 1064),
         signon_length: read_le_i32(b, 1068),
     })
+}
+
+/// Parse the 1072-byte `HL2DEMO` header.
+pub fn parse_header(buf: &PaddedBuf) -> Result<DemoHeader, DemoError> {
+    parse_header_bytes(buf.as_bytes())
+}
+
+/// Ultra-fast header peek reading only the first 1072 bytes of a `.dem` file.
+pub fn peek_header_file(path: &std::path::Path) -> Result<DemoHeader, DemoError> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)?;
+    let mut raw = [0u8; DEMO_HEADER_LEN];
+    f.read_exact(&mut raw)?;
+    parse_header_bytes(&raw)
 }
 
 /// Zero-copy streaming iterator over outer `HL2DEMO` frames.

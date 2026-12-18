@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=DemForge Studio
+GenericName=TF2 Demo Editor
+Comment=Fast native Vulkan 1.3 Team Fortress 2 demo browser, 3D viewer, and highlight editor
+Icon=demforge
+Exec=__EXEC_PATH__ %f
+Terminal=false
+StartupNotify=false
+Categories=AudioVideo;Video;AudioVideoEditing;
+Keywords=tf2;demo;replay;video;editor;vulkan;moviemaking;
+MimeType=application/x-tf2-demo;

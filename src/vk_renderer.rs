@@ -885,6 +885,7 @@ impl VkRenderer {
 
     /// Capture the last rendered swapchain image into a raw RGBA8 buffer (width, height, bytes).
     /// Requires `VK_IMAGE_USAGE_TRANSFER_SRC_BIT` on swapchain images.
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_and_capture(
         &mut self,
         view_proj: Mat4,
@@ -892,6 +893,8 @@ impl VkRenderer {
         instances: &[EntityInstance],
         hud_verts: &[HudVertex],
         egui_data: Option<&EguiDrawData<'_>>,
+        viewport_rect: Option<[f32; 4]>,
+        render_scene: bool,
     ) -> Result<(u32, u32, Vec<u8>), String> {
         unsafe {
             let _ = self.device.device_wait_idle();
@@ -969,6 +972,8 @@ impl VkRenderer {
                 hud_count,
                 &egui_calls,
                 egui_screen,
+                viewport_rect,
+                render_scene,
                 Some(readback.buffer),
             );
             self.device.end_command_buffer(cmd).map_err(|e| e.to_string())?;
@@ -1026,6 +1031,8 @@ impl VkRenderer {
         hud_count: usize,
         egui_calls: &[EguiDrawCall],
         egui_screen: [f32; 2],
+        viewport_rect: Option<[f32; 4]>,
+        render_scene: bool,
         readback_dst: Option<vk::Buffer>,
     ) {
         unsafe {
@@ -1051,7 +1058,8 @@ impl VkRenderer {
                 .store_op(vk::AttachmentStoreOp::STORE)
                 .clear_value(vk::ClearValue {
                     color: vk::ClearColorValue {
-                        float32: [0.24, 0.36, 0.50, 1.0],
+                        // Crisp dark NLE workspace backdrop (~#0f1218 in sRGB)
+                        float32: [0.0055, 0.0072, 0.0108, 1.0],
                     },
                 })];
             let depth_att = vk::RenderingAttachmentInfo::default()
@@ -1076,87 +1084,164 @@ impl VkRenderer {
 
             self.device.cmd_begin_rendering(cmd, &render_info);
 
-            let viewport = [vk::Viewport {
-                x: 0.0,
-                y: 0.0,
-                width: self.swapchain_extent.width as f32,
-                height: self.swapchain_extent.height as f32,
-                min_depth: 0.0,
-                max_depth: 1.0,
-            }];
-            let scissor = [vk::Rect2D {
-                offset: vk::Offset2D { x: 0, y: 0 },
-                extent: self.swapchain_extent,
-            }];
-            self.device.cmd_set_viewport(cmd, 0, &viewport);
-            self.device.cmd_set_scissor(cmd, 0, &scissor);
+            let sw = self.swapchain_extent.width as i32;
+            let sh = self.swapchain_extent.height as i32;
 
-            let pc = PushConstants {
-                view_proj: view_proj.0,
-                cam_pos: [cam_pos[0], cam_pos[1], cam_pos[2], 1.0],
-            };
-            let pc_bytes = std::slice::from_raw_parts(
-                &pc as *const PushConstants as *const u8,
-                size_of::<PushConstants>(),
-            );
+            if render_scene {
+                let (vx, vy, vw, vh) = if let Some(r) = viewport_rect {
+                    let x0 = (r[0].round() as i32).clamp(0, sw);
+                    let y0 = (r[1].round() as i32).clamp(0, sh);
+                    let x1 = ((r[0] + r[2]).round() as i32).clamp(x0, sw);
+                    let y1 = ((r[1] + r[3]).round() as i32).clamp(y0, sh);
+                    (x0, y0, (x1 - x0) as u32, (y1 - y0) as u32)
+                } else {
+                    (0, 0, self.swapchain_extent.width, self.swapchain_extent.height)
+                };
 
-            if self.world_index_count > 0 {
-                self.device
-                    .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.world_pipeline);
-                self.device.cmd_bind_descriptor_sets(
-                    cmd,
-                    vk::PipelineBindPoint::GRAPHICS,
-                    self.world_pipe_layout,
-                    0,
-                    std::slice::from_ref(&self.desc_set),
-                    &[],
-                );
-                self.device.cmd_push_constants(
-                    cmd,
-                    self.world_pipe_layout,
-                    vk::ShaderStageFlags::VERTEX,
-                    0,
-                    pc_bytes,
-                );
-                self.device
-                    .cmd_bind_vertex_buffers(cmd, 0, &[self.world_vb.buffer], &[0]);
-                self.device
-                    .cmd_bind_index_buffer(cmd, self.world_ib.buffer, 0, vk::IndexType::UINT32);
-                self.device
-                    .cmd_draw_indexed(cmd, self.world_index_count, 1, 0, 0, 0);
-            }
+                if vw > 0 && vh > 0 {
+                    // Paint sky (or subtle studio backdrop if no BSP loaded) strictly inside the 3D monitor rect
+                    let sky_rgb = if self.world_index_count > 0 {
+                        [0.24, 0.36, 0.50, 1.0]
+                    } else {
+                        [0.014, 0.019, 0.028, 1.0]
+                    };
+                    let clear_att = [vk::ClearAttachment {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        color_attachment: 0,
+                        clear_value: vk::ClearValue {
+                            color: vk::ClearColorValue { float32: sky_rgb },
+                        },
+                    }];
+                    let clear_rect = [vk::ClearRect {
+                        rect: vk::Rect2D {
+                            offset: vk::Offset2D { x: vx, y: vy },
+                            extent: vk::Extent2D {
+                                width: vw,
+                                height: vh,
+                            },
+                        },
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    }];
+                    self.device
+                        .cmd_clear_attachments(cmd, &clear_att, &clear_rect);
 
-            if inst_count > 0 {
-                self.device
-                    .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.entity_pipeline);
-                self.device.cmd_push_constants(
-                    cmd,
-                    self.entity_pipe_layout,
-                    vk::ShaderStageFlags::VERTEX,
-                    0,
-                    pc_bytes,
-                );
-                self.device.cmd_bind_vertex_buffers(
-                    cmd,
-                    0,
-                    &[self.box_vb.buffer, frame.inst_buf.buffer],
-                    &[0, 0],
-                );
-                self.device
-                    .cmd_bind_index_buffer(cmd, self.box_ib.buffer, 0, vk::IndexType::UINT16);
-                self.device
-                    .cmd_draw_indexed(cmd, 36, inst_count as u32, 0, 0, 0);
-            }
+                    let viewport = [vk::Viewport {
+                        x: vx as f32,
+                        y: vy as f32,
+                        width: vw as f32,
+                        height: vh as f32,
+                        min_depth: 0.0,
+                        max_depth: 1.0,
+                    }];
+                    let scissor = [vk::Rect2D {
+                        offset: vk::Offset2D { x: vx, y: vy },
+                        extent: vk::Extent2D {
+                            width: vw,
+                            height: vh,
+                        },
+                    }];
+                    self.device.cmd_set_viewport(cmd, 0, &viewport);
+                    self.device.cmd_set_scissor(cmd, 0, &scissor);
 
-            if hud_count > 0 {
-                self.device
-                    .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.hud_pipeline);
-                self.device
-                    .cmd_bind_vertex_buffers(cmd, 0, &[frame.hud_buf.buffer], &[0]);
-                self.device.cmd_draw(cmd, hud_count as u32, 1, 0, 0);
+                    let pc = PushConstants {
+                        view_proj: view_proj.0,
+                        cam_pos: [cam_pos[0], cam_pos[1], cam_pos[2], 1.0],
+                    };
+                    let pc_bytes = std::slice::from_raw_parts(
+                        &pc as *const PushConstants as *const u8,
+                        size_of::<PushConstants>(),
+                    );
+
+                    if self.world_index_count > 0 {
+                        self.device.cmd_bind_pipeline(
+                            cmd,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            self.world_pipeline,
+                        );
+                        self.device.cmd_bind_descriptor_sets(
+                            cmd,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            self.world_pipe_layout,
+                            0,
+                            std::slice::from_ref(&self.desc_set),
+                            &[],
+                        );
+                        self.device.cmd_push_constants(
+                            cmd,
+                            self.world_pipe_layout,
+                            vk::ShaderStageFlags::VERTEX,
+                            0,
+                            pc_bytes,
+                        );
+                        self.device.cmd_bind_vertex_buffers(
+                            cmd,
+                            0,
+                            &[self.world_vb.buffer],
+                            &[0],
+                        );
+                        self.device.cmd_bind_index_buffer(
+                            cmd,
+                            self.world_ib.buffer,
+                            0,
+                            vk::IndexType::UINT32,
+                        );
+                        self.device
+                            .cmd_draw_indexed(cmd, self.world_index_count, 1, 0, 0, 0);
+                    }
+
+                    if inst_count > 0 {
+                        self.device.cmd_bind_pipeline(
+                            cmd,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            self.entity_pipeline,
+                        );
+                        self.device.cmd_push_constants(
+                            cmd,
+                            self.entity_pipe_layout,
+                            vk::ShaderStageFlags::VERTEX,
+                            0,
+                            pc_bytes,
+                        );
+                        self.device.cmd_bind_vertex_buffers(
+                            cmd,
+                            0,
+                            &[self.box_vb.buffer, frame.inst_buf.buffer],
+                            &[0, 0],
+                        );
+                        self.device.cmd_bind_index_buffer(
+                            cmd,
+                            self.box_ib.buffer,
+                            0,
+                            vk::IndexType::UINT16,
+                        );
+                        self.device
+                            .cmd_draw_indexed(cmd, 36, inst_count as u32, 0, 0, 0);
+                    }
+
+                    if hud_count > 0 {
+                        self.device.cmd_bind_pipeline(
+                            cmd,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            self.hud_pipeline,
+                        );
+                        self.device
+                            .cmd_bind_vertex_buffers(cmd, 0, &[frame.hud_buf.buffer], &[0]);
+                        self.device.cmd_draw(cmd, hud_count as u32, 1, 0, 0);
+                    }
+                }
             }
 
             if !egui_calls.is_empty() {
+                let full_vp = [vk::Viewport {
+                    x: 0.0,
+                    y: 0.0,
+                    width: self.swapchain_extent.width as f32,
+                    height: self.swapchain_extent.height as f32,
+                    min_depth: 0.0,
+                    max_depth: 1.0,
+                }];
+                self.device.cmd_set_viewport(cmd, 0, &full_vp);
                 self.device
                     .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.egui_pipeline);
                 let screen_bytes = std::slice::from_raw_parts(
@@ -1269,6 +1354,7 @@ impl VkRenderer {
     }
 
     /// Render a single frame (1 bindless world draw + 1 instanced entity draw + optional HUD/egui).
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_frame(
         &mut self,
         view_proj: Mat4,
@@ -1276,6 +1362,8 @@ impl VkRenderer {
         instances: &[EntityInstance],
         hud_verts: &[HudVertex],
         egui_data: Option<&EguiDrawData<'_>>,
+        viewport_rect: Option<[f32; 4]>,
+        render_scene: bool,
     ) -> Result<(), String> {
         unsafe {
             let fi = self.frame_idx;
@@ -1348,6 +1436,8 @@ impl VkRenderer {
                 hud_count,
                 &egui_calls,
                 egui_screen,
+                viewport_rect,
+                render_scene,
                 None,
             );
 

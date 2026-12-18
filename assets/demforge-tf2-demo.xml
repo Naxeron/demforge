@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-tf2-demo">
+    <comment>Team Fortress 2 / Source Engine Demo</comment>
+    <glob pattern="*.dem"/>
+    <magic priority="80">
+      <match value="HL2DEMO" type="string" offset="0"/>
+    </magic>
+    <icon name="demforge"/>
+  </mime-type>
+</mime-info>
