@@ -1,15 +1,16 @@
 //! Compact, flat-array random-access TF2 demo timeline for instant (<1 ms)
 //! forward/backward scrubbing and smooth high-refresh (360Hz+) sub-tick interpolation.
 
-use crate::analyzer::{analyze_buffer, AnalyzerConfig, ClipWindow, Highlight, ScanMode};
+use crate::analyzer::{AnalyzerConfig, ClipWindow, Highlight, HighlightTracker, ScanMode};
 use crate::bitreader::PaddedBuf;
 use crate::datatable::{ClassKind, DataTables};
 use crate::demo::{parse_header, DemoError, DemoFrame, DemoHeader, FrameIter};
-use crate::entity::EntityWorld;
+use crate::entity::{iter_u128_ones, EntityWorld};
 use crate::gameevent::{parse_player_death, parse_player_hurt, GameEventSchema, KnownEventKind};
 use crate::netmsg::{read_net_message_fast, NetMessage};
 use crate::stringtable::StringTableStore;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const EF_BONEMERGE: u16 = 0x0001;
 const EF_NODRAW: u16 = 0x0020;
@@ -204,6 +205,18 @@ pub struct SampledFrame {
     pub medibeams: Vec<MediBeamSnapshot>,
 }
 
+/// Pre-collected set of model indices & POV viewmodel sequences observed during `DemoTimeline::load`,
+/// eliminating multi-million-entry post-load scans in `ClassModelPack::load_for_demo`.
+#[derive(Debug, Clone, Default)]
+pub struct UsedDemoModels {
+    pub weapons: Vec<u16>,
+    pub wearables: Vec<u16>,
+    pub projs: Vec<(u16, i32)>,
+    pub props: Vec<(u16, i32)>,
+    pub vm_seqs_by_arm_mi: Vec<(u16, Vec<u16>)>,
+    pub pov_classes: [bool; 10],
+}
+
 pub struct DemoTimeline {
     pub header: DemoHeader,
     pub tick_interval: f32,
@@ -222,19 +235,49 @@ pub struct DemoTimeline {
     pub kills: Vec<KillMarker>,
     pub highlights: Vec<Highlight>,
     pub clips: Vec<ClipWindow>,
+    pub used_models: UsedDemoModels,
+}
+
+#[inline(always)]
+fn bit4096_test_and_set(bits: &mut [u64; 64], idx: u16) -> bool {
+    let i = idx as usize;
+    if i >= 4096 {
+        return false;
+    }
+    let w = &mut bits[i >> 6];
+    let m = 1u64 << (i & 63);
+    if (*w & m) != 0 {
+        false
+    } else {
+        *w |= m;
+        true
+    }
 }
 
 impl DemoTimeline {
-    /// Load and index a `.dem` file into a random-access in-memory timeline.
+    /// Load and index a `.dem` file into a random-access in-memory timeline in a single pass.
     pub fn load(path: &Path, pov_only_highlights: bool) -> Result<Self, DemoError> {
+        Self::load_with_models_hook(path, pov_only_highlights, |_, _| {})
+    }
+
+    /// Same as `DemoTimeline::load`, but invokes `on_models_ready(model_precache, used_models)`
+    /// immediately after the frame loop finishes — BEFORE highlight finalization and trajectory
+    /// smoothing — so callers can kick off `ClassModelPack::load_for_used_models` in parallel!
+    pub fn load_with_models_hook<F>(
+        path: &Path,
+        pov_only_highlights: bool,
+        on_models_ready: F,
+    ) -> Result<Self, DemoError>
+    where
+        F: FnOnce(Vec<String>, UsedDemoModels),
+    {
         let buf = PaddedBuf::from_file(path)?;
         let header = parse_header(&buf)?;
 
-        // Run highlight analyzer first on the same in-memory buffer (fast!)
         let mut cfg = AnalyzerConfig::default();
         cfg.mode = ScanMode::FullSpatial;
         cfg.pov_only = pov_only_highlights;
-        let report = analyze_buffer(path, &buf, &cfg)?;
+        let mut tracker = HighlightTracker::new(cfg);
 
         let mut iter = FrameIter::new(&buf);
         let mut schema = GameEventSchema::default();
@@ -251,13 +294,31 @@ impl DemoTimeline {
         let mut players_flat: Vec<PlayerSnapshot> = Vec::with_capacity(est_ticks * 16);
         let mut player_sim_ticks: Vec<i32> = Vec::with_capacity(est_ticks * 16);
         let mut projectiles_flat: Vec<ProjectileSnapshot> = Vec::with_capacity(est_ticks * 2);
-        let mut props_flat: Vec<DynamicPropSnapshot> = Vec::with_capacity(est_ticks * 8);
-        let mut wearables_flat: Vec<WearableSnapshot> = Vec::with_capacity(est_ticks * 16);
+        let mut props_flat: Vec<DynamicPropSnapshot> = Vec::with_capacity((est_ticks * 2).min(512_000));
+        let mut wearables_flat: Vec<WearableSnapshot> = Vec::with_capacity((est_ticks / 4).max(4096).min(256_000));
         let mut medibeams_flat: Vec<MediBeamSnapshot> = Vec::with_capacity(est_ticks);
         let mut explosions: Vec<ExplosionEvent> = Vec::with_capacity(256);
         let mut tracers: Vec<TracerEvent> = Vec::with_capacity(1024);
         let mut prev_projs: Vec<(u16, [f32; 3], u8, bool, u16)> = Vec::with_capacity(16);
-        let mut kills: Vec<KillMarker> = Vec::with_capacity(report.total_kills as usize);
+        let mut vanished_scratch: Vec<(u16, [f32; 3], u8, bool, u16)> = Vec::with_capacity(16);
+        let mut kills: Vec<KillMarker> = Vec::with_capacity(256);
+
+        // O(1) L1-resident deduplication of used model indices during snapshotting
+        let mut used_models = UsedDemoModels::default();
+        let mut weapon_seen = [0u64; 64];
+        let mut wearable_seen = [0u64; 64];
+        let mut proj_seen_s0 = [0u64; 64];
+        let mut proj_seen_s1 = [0u64; 64];
+        let mut prop_seen_s0 = [0u64; 64];
+        let mut prop_seen_s1 = [0u64; 64];
+        let mut prop_other_skins: Vec<(u16, i32)> = Vec::new();
+        let mut uber_by_owner = [0u8; 128];
+        let mut last_prop_slice: (u32, u16) = (0, 0);
+        let mut last_props_had_player_parent = false;
+        let mut last_wearable_slice: (u32, u16) = (0, 0);
+        let mut last_wearable_player_sig: (u128, u128, u128) = (0, 0, 0);
+        let mut has_wearable_slice = false;
+        let mut has_prop_slice = false;
 
         while let Some(frame) = iter.next_frame()? {
             match frame {
@@ -274,6 +335,10 @@ impl DemoTimeline {
                     mut payload,
                     ..
                 } => {
+                    if let Some(pov_eid) = pov_entity_id {
+                        let ang = cmd_info.active_view_angles();
+                        tracker.record_pov_aim(pov_eid, tick, ang[0], ang[1]);
+                    }
                     let mut saw_entities = false;
                     while let Some(msg) = read_net_message_fast(&mut payload)? {
                         match msg {
@@ -342,92 +407,120 @@ impl DemoTimeline {
                                         &st,
                                         &mut data,
                                     )?;
+                                    tracker.record_updated_players_aim(tick, pov_entity_id, &world);
                                     saw_entities = true;
                                 }
                             }
                             NetMessage::GameEvent { mut data } => {
                                 if let Some((desc, vals)) = schema.decode_event(&mut data, false)? {
-                                    if desc.kind == KnownEventKind::PlayerHurt {
-                                        let ev = parse_player_hurt(tick, desc, &vals);
-                                        if ev.attacker != 0 && ev.attacker != ev.userid && ev.damage > 0 {
-                                            if let (Some(ai), Some(vi)) = (
-                                                st.players_by_userid.get(&ev.attacker),
-                                                st.players_by_userid.get(&ev.userid),
-                                            ) {
-                                                let aeid = ai.entity_id as usize;
-                                                let veid = vi.entity_id as usize;
-                                                if let (Some(ap), Some(vp)) = (
-                                                    world.players.get(aeid),
-                                                    world.players.get(veid),
+                                    match desc.kind {
+                                        KnownEventKind::PlayerHurt => {
+                                            let ev = parse_player_hurt(tick, desc, &vals);
+                                            tracker.on_player_hurt(
+                                                ev.attacker,
+                                                ev.userid,
+                                                ev.damage,
+                                                &st,
+                                            );
+                                            if ev.attacker != 0 && ev.attacker != ev.userid && ev.damage > 0 {
+                                                if let (Some(ai), Some(vi)) = (
+                                                    st.players_by_userid.get(&ev.attacker),
+                                                    st.players_by_userid.get(&ev.userid),
                                                 ) {
-                                                    if ap.in_pvs
-                                                        && vp.in_pvs
-                                                        && ap.origin != [0.0; 3]
-                                                        && vp.origin != [0.0; 3]
-                                                    {
-                                                        let s_pos = [
-                                                            ap.origin[0],
-                                                            ap.origin[1],
-                                                            ap.origin[2] + ap.view_offset_z.clamp(32.0, 74.0) - 4.0,
-                                                        ];
-                                                        let e_pos = [
-                                                            vp.origin[0],
-                                                            vp.origin[1],
-                                                            vp.origin[2] + 44.0,
-                                                        ];
-                                                        let dsq = dist3_sq(s_pos, e_pos);
-                                                        if dsq > 24.0 * 24.0 && dsq < 4200.0 * 4200.0 {
-                                                            tracers.push(TracerEvent {
-                                                                tick,
-                                                                attacker_entity: aeid as u8,
-                                                                victim_entity: veid as u8,
-                                                                start_pos: s_pos,
-                                                                end_pos: e_pos,
-                                                                team: ap.team as u8,
-                                                                is_crit: ev.crit || ev.minicrit,
-                                                                damage: ev.damage,
-                                                            });
+                                                    let aeid = ai.entity_id as usize;
+                                                    let veid = vi.entity_id as usize;
+                                                    if let (Some(ap), Some(vp)) = (
+                                                        world.players.get(aeid),
+                                                        world.players.get(veid),
+                                                    ) {
+                                                        if ap.in_pvs
+                                                            && vp.in_pvs
+                                                            && ap.origin != [0.0; 3]
+                                                            && vp.origin != [0.0; 3]
+                                                        {
+                                                            let s_pos = [
+                                                                ap.origin[0],
+                                                                ap.origin[1],
+                                                                ap.origin[2] + ap.view_offset_z.clamp(32.0, 74.0) - 4.0,
+                                                            ];
+                                                            let e_pos = [
+                                                                vp.origin[0],
+                                                                vp.origin[1],
+                                                                vp.origin[2] + 44.0,
+                                                            ];
+                                                            let dsq = dist3_sq(s_pos, e_pos);
+                                                            if dsq > 24.0 * 24.0 && dsq < 4200.0 * 4200.0 {
+                                                                tracers.push(TracerEvent {
+                                                                    tick,
+                                                                    attacker_entity: aeid as u8,
+                                                                    victim_entity: veid as u8,
+                                                                    start_pos: s_pos,
+                                                                    end_pos: e_pos,
+                                                                    team: ap.team as u8,
+                                                                    is_crit: ev.crit || ev.minicrit,
+                                                                    damage: ev.damage,
+                                                                });
+                                                            }
                                                         }
                                                     }
                                                 }
                                             }
                                         }
-                                    } else if desc.kind == KnownEventKind::PlayerDeath {
-                                        let ev = parse_player_death(tick, desc, &vals);
-                                        if (ev.death_flags & 32) == 0 {
-                                            let atk_info = st.players_by_userid.get(&ev.attacker);
-                                            let vic_info = st.players_by_userid.get(&ev.userid);
-                                            let atk_eid = atk_info
-                                                .map(|p| p.entity_id as u8)
-                                                .unwrap_or(0);
-                                            let vic_eid = vic_info
-                                                .map(|p| p.entity_id as u8)
-                                                .unwrap_or(0);
-                                            let atk_team = world
-                                                .players
-                                                .get(atk_eid as usize)
-                                                .map(|p| p.team as u8)
-                                                .unwrap_or(0);
-                                            let vic_team = world
-                                                .players
-                                                .get(vic_eid as usize)
-                                                .map(|p| p.team as u8)
-                                                .unwrap_or(0);
-                                            kills.push(KillMarker {
-                                                tick,
-                                                attacker: atk_info
-                                                    .map(|p| p.name.clone())
-                                                    .unwrap_or_default(),
-                                                victim: vic_info
-                                                    .map(|p| p.name.clone())
-                                                    .unwrap_or_default(),
-                                                weapon: ev.weapon,
-                                                attacker_entity: atk_eid,
-                                                victim_entity: vic_eid,
-                                                attacker_team: atk_team,
-                                                victim_team: vic_team,
-                                            });
+                                        KnownEventKind::PlayerDeath => {
+                                            let ev = parse_player_death(tick, desc, &vals);
+                                            tracker.on_player_death(
+                                                &ev,
+                                                tick_interval,
+                                                pov_entity_id,
+                                                &st,
+                                                &world,
+                                            );
+                                            if (ev.death_flags & 32) == 0 {
+                                                let atk_info = st.players_by_userid.get(&ev.attacker);
+                                                let vic_info = st.players_by_userid.get(&ev.userid);
+                                                let atk_eid = atk_info
+                                                    .map(|p| p.entity_id as u8)
+                                                    .unwrap_or(0);
+                                                let vic_eid = vic_info
+                                                    .map(|p| p.entity_id as u8)
+                                                    .unwrap_or(0);
+                                                let atk_team = world
+                                                    .players
+                                                    .get(atk_eid as usize)
+                                                    .map(|p| p.team as u8)
+                                                    .unwrap_or(0);
+                                                let vic_team = world
+                                                    .players
+                                                    .get(vic_eid as usize)
+                                                    .map(|p| p.team as u8)
+                                                    .unwrap_or(0);
+                                                kills.push(KillMarker {
+                                                    tick,
+                                                    attacker: atk_info
+                                                        .map(|p| p.name.clone())
+                                                        .unwrap_or_default(),
+                                                    victim: vic_info
+                                                        .map(|p| p.name.clone())
+                                                        .unwrap_or_default(),
+                                                    weapon: ev.weapon,
+                                                    attacker_entity: atk_eid,
+                                                    victim_entity: vic_eid,
+                                                    attacker_team: atk_team,
+                                                    victim_team: vic_team,
+                                                });
+                                            }
                                         }
+                                        KnownEventKind::MedicDeath => {
+                                            tracker.on_medic_death(
+                                                tick,
+                                                desc,
+                                                &vals,
+                                                pov_entity_id,
+                                                &st,
+                                                &world,
+                                            );
+                                        }
+                                        _ => {}
                                     }
                                 }
                             }
@@ -446,9 +539,57 @@ impl DemoTimeline {
                             }
                         }
 
+                        // Precompute per-owner Ubercharge + Medibeams in ONE pass over active mediguns (0..4 items)!
+                        let has_mediguns = !world.active_mediguns.is_empty();
+                        let beam_start = medibeams_flat.len() as u32;
+                        if has_mediguns {
+                            for eid in world.active_mediguns.iter_ones() {
+                                if let Some(m) = world.mediguns[eid] {
+                                    let h = m.owner_entity as usize;
+                                    let pct = (m.charge_level * 100.0).clamp(0.0, 100.0) as u8;
+                                    if h >= 1 && h < 128 && pct > uber_by_owner[h] {
+                                        uber_by_owner[h] = pct;
+                                    }
+                                    let t = m.healing_target as usize;
+                                    if h >= 1
+                                        && h < world.players.len()
+                                        && t >= 1
+                                        && t < world.players.len()
+                                        && h != t
+                                        && world.players[h].in_pvs
+                                        && world.players[h].life_state == 0
+                                        && world.players[t].in_pvs
+                                        && world.players[t].life_state == 0
+                                    {
+                                        medibeams_flat.push(MediBeamSnapshot {
+                                            healer_entity: h as u8,
+                                            target_entity: t as u8,
+                                            team: world.players[h].team as u8,
+                                            uber_pct: pct,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        let beam_len = (medibeams_flat.len() as u32 - beam_start) as u16;
+
                         let player_start = players_flat.len() as u32;
-                        for (eid, p) in world.players.iter().enumerate().skip(1) {
-                            if !p.in_pvs || p.origin == [0.0; 3] {
+                        let mut cur_alive_mask = 0u128;
+                        let mut cur_team_lo = 0u128;
+                        let mut cur_team_hi = 0u128;
+                        for eid in iter_u128_ones(world.active_players & !1u128) {
+                            let p = &world.players[eid];
+                            if p.in_pvs && p.life_state == 0 {
+                                let bit = 1u128 << eid;
+                                cur_alive_mask |= bit;
+                                if (p.team & 1) != 0 {
+                                    cur_team_lo |= bit;
+                                }
+                                if (p.team & 2) != 0 {
+                                    cur_team_hi |= bit;
+                                }
+                            }
+                            if p.origin == [0.0; 3] {
                                 continue;
                             }
                             let is_pov = pov_entity_id == Some(eid as u16);
@@ -470,9 +611,16 @@ impl DemoTimeline {
                             } else {
                                 (p.eye_pitch, p.eye_yaw)
                             };
-                            let uber = (world.player_uber_charge(eid as u16) * 100.0)
-                                .clamp(0.0, 100.0) as u8;
+                            let uber = if has_mediguns { uber_by_owner[eid] } else { 0 };
                             let weapon_model_index = world.player_weapon_model_index(eid);
+                            if weapon_model_index != 0
+                                && bit4096_test_and_set(&mut weapon_seen, weapon_model_index)
+                            {
+                                used_models.weapons.push(weapon_model_index);
+                            }
+                            if is_pov && p.class_id >= 1 && p.class_id <= 9 {
+                                used_models.pov_classes[p.class_id as usize] = true;
+                            }
                             let clip1 = world.player_weapon_clip(eid);
                             players_flat.push(PlayerSnapshot {
                                 entity_id: eid as u8,
@@ -496,10 +644,21 @@ impl DemoTimeline {
                                 i32::MIN
                             });
                         }
+                        if has_mediguns {
+                            for eid in world.active_mediguns.iter_ones() {
+                                if let Some(m) = world.mediguns[eid] {
+                                    let h = m.owner_entity as usize;
+                                    if h < 128 {
+                                        uber_by_owner[h] = 0;
+                                    }
+                                }
+                            }
+                        }
                         let player_len = (players_flat.len() as u32 - player_start) as u16;
 
                         let proj_start = projectiles_flat.len() as u32;
-                        for (eid, pr) in world.projectiles.iter().enumerate() {
+                        for eid in world.active_projectiles.iter_ones() {
+                            let pr = &world.projectiles[eid];
                             if !pr.active || pr.origin == [0.0; 3] {
                                 continue;
                             }
@@ -512,6 +671,16 @@ impl DemoTimeline {
                                     .map(|p| p.team as u8)
                                     .unwrap_or(0)
                             };
+                            if pr.model_index != 0 {
+                                if bit4096_test_and_set(&mut proj_seen_s0, pr.model_index) {
+                                    used_models.projs.push((pr.model_index, 0));
+                                }
+                                if owner_team == 3
+                                    && bit4096_test_and_set(&mut proj_seen_s1, pr.model_index)
+                                {
+                                    used_models.projs.push((pr.model_index, 1));
+                                }
+                            }
                             projectiles_flat.push(ProjectileSnapshot {
                                 entity_id: eid as u16,
                                 model_index: pr.model_index,
@@ -524,102 +693,141 @@ impl DemoTimeline {
                         }
                         let proj_len = (projectiles_flat.len() as u32 - proj_start) as u16;
 
-                        let prop_start = props_flat.len() as u32;
-                        for (eid, dp) in world.dynamic_props.iter().enumerate() {
-                            if !dp.active
-                                || dp.model_index == 0
-                                || (dp.effects & (EF_NODRAW | EF_BONEMERGE)) != 0
-                            {
-                                continue;
-                            }
-                            let Some((w_orig, w_ang)) = world.resolve_dynamic_prop_world(eid) else {
-                                continue;
-                            };
-                            if w_orig == [0.0; 3] {
-                                continue;
-                            }
-                            props_flat.push(DynamicPropSnapshot {
-                                entity_id: eid as u16,
-                                model_index: dp.model_index,
-                                skin: dp.skin,
-                                body: dp.body,
-                                team: dp.team,
-                                scale: dp.scale,
-                                origin: w_orig,
-                                angles: w_ang,
-                            });
-                        }
-                        let prop_len = (props_flat.len() as u32 - prop_start) as u16;
-
-                        // Snapshot active player cosmetics & hats (`CTFWearable`)
-                        let wearable_start = wearables_flat.len() as u32;
-                        for wr in &world.wearables {
-                            if !wr.active
-                                || wr.model_index == 0
-                                || wr.disguise_wearable
-                                || (wr.effects & EF_NODRAW) != 0
-                            {
-                                continue;
-                            }
-                            let owner = if wr.owner_entity >= 1 && (wr.owner_entity as usize) < world.players.len() {
-                                wr.owner_entity as usize
-                            } else if wr.move_parent >= 1 && (wr.move_parent as usize) < world.players.len() {
-                                wr.move_parent as usize
+                        let (prop_start, prop_len) =
+                            if has_prop_slice && !world.props_dirty && !last_props_had_player_parent {
+                                last_prop_slice
                             } else {
-                                continue;
+                                let ps = props_flat.len() as u32;
+                                let mut had_player_parent = false;
+                                for eid in world.active_dynamic_props.iter_ones() {
+                                    let dp = &world.dynamic_props[eid];
+                                    if !dp.active
+                                        || dp.model_index == 0
+                                        || (dp.effects & (EF_NODRAW | EF_BONEMERGE)) != 0
+                                    {
+                                        continue;
+                                    }
+                                    // Check if move_parent chain touches any player slot (< 128)
+                                    let mut par = dp.move_parent as usize;
+                                    let mut d = 0;
+                                    while par > 0 && par < 2048 && d < 4 {
+                                        d += 1;
+                                        if par < world.players.len() {
+                                            had_player_parent = true;
+                                            break;
+                                        }
+                                        if world.dynamic_props[par].active {
+                                            par = world.dynamic_props[par].move_parent as usize;
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                    let Some((w_orig, w_ang)) =
+                                        world.resolve_dynamic_prop_world(eid)
+                                    else {
+                                        continue;
+                                    };
+                                    if w_orig == [0.0; 3] {
+                                        continue;
+                                    }
+                                    let mi = dp.model_index;
+                                    let sk = dp.skin as i32;
+                                    if sk == 0 {
+                                        if bit4096_test_and_set(&mut prop_seen_s0, mi) {
+                                            used_models.props.push((mi, 0));
+                                        }
+                                    } else if sk == 1 {
+                                        if bit4096_test_and_set(&mut prop_seen_s1, mi) {
+                                            used_models.props.push((mi, 1));
+                                        }
+                                    } else if !prop_other_skins.contains(&(mi, sk)) {
+                                        prop_other_skins.push((mi, sk));
+                                        used_models.props.push((mi, sk));
+                                    }
+                                    props_flat.push(DynamicPropSnapshot {
+                                        entity_id: eid as u16,
+                                        model_index: mi,
+                                        skin: dp.skin,
+                                        body: dp.body,
+                                        team: dp.team,
+                                        scale: dp.scale,
+                                        origin: w_orig,
+                                        angles: w_ang,
+                                    });
+                                }
+                                let pl = (props_flat.len() as u32 - ps) as u16;
+                                world.props_dirty = false;
+                                last_props_had_player_parent = had_player_parent;
+                                last_prop_slice = (ps, pl);
+                                has_prop_slice = true;
+                                (ps, pl)
                             };
-                            let pl = &world.players[owner];
-                            if !pl.in_pvs || pl.life_state != 0 {
-                                continue;
-                            }
-                            let team = if wr.team != 0 { wr.team } else { pl.team as u8 };
-                            wearables_flat.push(WearableSnapshot {
-                                owner_entity: owner as u8,
-                                team,
-                                skin: wr.skin,
-                                model_index: wr.model_index,
-                            });
-                        }
-                        let wearable_len = (wearables_flat.len() as u32 - wearable_start) as u16;
 
-                        // Snapshot active Medigun healing beams (`CWeaponMedigun::m_hHealingTarget`)
-                        let beam_start = medibeams_flat.len() as u32;
-                        for m in world.mediguns.iter().flatten() {
-                            let h = m.owner_entity as usize;
-                            let t = m.healing_target as usize;
-                            if h >= 1
-                                && h < world.players.len()
-                                && t >= 1
-                                && t < world.players.len()
-                                && h != t
-                                && world.players[h].in_pvs
-                                && world.players[h].life_state == 0
-                                && world.players[t].in_pvs
-                                && world.players[t].life_state == 0
-                            {
-                                medibeams_flat.push(MediBeamSnapshot {
-                                    healer_entity: h as u8,
-                                    target_entity: t as u8,
-                                    team: world.players[h].team as u8,
-                                    uber_pct: (m.charge_level * 100.0).clamp(0.0, 100.0) as u8,
+                        // Snapshot active player cosmetics & hats (`CTFWearable`) — O(1) reuse when unchanged!
+                        let cur_wearable_sig = (cur_alive_mask, cur_team_lo, cur_team_hi);
+                        let (wearable_start, wearable_len) = if has_wearable_slice
+                            && !world.wearables_dirty
+                            && cur_wearable_sig == last_wearable_player_sig
+                        {
+                            last_wearable_slice
+                        } else {
+                            let ws = wearables_flat.len() as u32;
+                            for eid in world.active_wearables.iter_ones() {
+                                let wr = &world.wearables[eid];
+                                if !wr.active
+                                    || wr.model_index == 0
+                                    || wr.disguise_wearable
+                                    || (wr.effects & EF_NODRAW) != 0
+                                {
+                                    continue;
+                                }
+                                let owner = if wr.owner_entity >= 1
+                                    && (wr.owner_entity as usize) < world.players.len()
+                                {
+                                    wr.owner_entity as usize
+                                } else if wr.move_parent >= 1
+                                    && (wr.move_parent as usize) < world.players.len()
+                                {
+                                    wr.move_parent as usize
+                                } else {
+                                    continue;
+                                };
+                                let pl = &world.players[owner];
+                                if !pl.in_pvs || pl.life_state != 0 {
+                                    continue;
+                                }
+                                let team = if wr.team != 0 { wr.team } else { pl.team as u8 };
+                                if bit4096_test_and_set(&mut wearable_seen, wr.model_index) {
+                                    used_models.wearables.push(wr.model_index);
+                                }
+                                wearables_flat.push(WearableSnapshot {
+                                    owner_entity: owner as u8,
+                                    team,
+                                    skin: wr.skin,
+                                    model_index: wr.model_index,
                                 });
                             }
-                        }
-                        let beam_len = (medibeams_flat.len() as u32 - beam_start) as u16;
+                            let wl = (wearables_flat.len() as u32 - ws) as u16;
+                            world.wearables_dirty = false;
+                            last_wearable_player_sig = cur_wearable_sig;
+                            last_wearable_slice = (ws, wl);
+                            has_wearable_slice = true;
+                            (ws, wl)
+                        };
 
                         // Detect projectile detonations (explosive projectile vanished from active set)
-                        {
+                        if !prev_projs.is_empty() || proj_len > 0 {
                             let cur_slice = &projectiles_flat
                                 [proj_start as usize..proj_start as usize + proj_len as usize];
-                            let mut vanished: Vec<(u16, [f32; 3], u8, bool, u16)> = Vec::new();
+                            vanished_scratch.clear();
                             for &(peid, ppos, pteam, pcrit, pmi) in &prev_projs {
                                 if !cur_slice.iter().any(|p| p.entity_id == peid) {
-                                    vanished.push((peid, ppos, pteam, pcrit, pmi));
+                                    vanished_scratch.push((peid, ppos, pteam, pcrit, pmi));
                                 }
                             }
                             // Guard against round-restart mass entity cleanup
-                            if !vanished.is_empty() && vanished.len() <= 4 {
-                                for (_, ppos, pteam, pcrit, pmi) in vanished {
+                            if !vanished_scratch.is_empty() && vanished_scratch.len() <= 4 {
+                                for &(_, ppos, pteam, pcrit, pmi) in &vanished_scratch {
                                     let mpath = st
                                         .model_precache
                                         .get(pmi as usize)
@@ -693,6 +901,28 @@ impl DemoTimeline {
                                 }
                             }
                         }
+                        if vm_snap.visible {
+                            if vm_snap.weapon_model_index != 0
+                                && bit4096_test_and_set(&mut weapon_seen, vm_snap.weapon_model_index)
+                            {
+                                used_models.weapons.push(vm_snap.weapon_model_index);
+                            }
+                            if vm_snap.arms_model_index != 0 {
+                                if let Some((_, seqs)) = used_models
+                                    .vm_seqs_by_arm_mi
+                                    .iter_mut()
+                                    .find(|(mi, _)| *mi == vm_snap.arms_model_index)
+                                {
+                                    if !seqs.contains(&vm_snap.sequence) {
+                                        seqs.push(vm_snap.sequence);
+                                    }
+                                } else {
+                                    used_models
+                                        .vm_seqs_by_arm_mi
+                                        .push((vm_snap.arms_model_index, vec![vm_snap.sequence]));
+                                }
+                            }
+                        }
 
                         if let Some(last) = ticks.last_mut() {
                             if last.tick == tick {
@@ -737,6 +967,12 @@ impl DemoTimeline {
                 _ => {}
             }
         }
+
+        // Notify callers of all referenced models right now so `ClassModelPack` can load in parallel
+        // with highlight finalization + `smooth_player_trajectories` (saving ~50 ms on large demos!).
+        on_models_ready(st.model_precache.clone(), used_models.clone());
+
+        let (_total_kills, _player_stats, highlights, clips) = tracker.finish(pov_entity_id, &st);
 
         let mut player_names = vec![String::new(); 128];
         for (eid, info) in &st.players_by_entity {
@@ -792,8 +1028,9 @@ impl DemoTimeline {
             explosions,
             tracers,
             kills,
-            highlights: report.highlights,
-            clips: report.clips,
+            highlights,
+            clips,
+            used_models,
         })
     }
 
@@ -1017,16 +1254,34 @@ fn shortest_angle_delta(from: f32, to: f32) -> f32 {
 }
 
 #[derive(Clone, Copy)]
-struct PlayerSampleRef {
-    flat_idx: usize,
+struct EntSample {
+    flat_idx: u32,
     demo_tick: i32,
     sim_tick: i32, // i32::MIN when unknown
+    flags: u8,
+    team: u8,
+    class_id: u8,
+    origin: [f32; 3],
+    vel: [f32; 3],
+    pitch: f32,
+    yaw: f32,
+}
+
+impl EntSample {
+    #[inline(always)]
+    fn is_alive(self) -> bool {
+        (self.flags & 1) != 0
+    }
+    #[inline(always)]
+    fn is_pov(self) -> bool {
+        (self.flags & 4) != 0
+    }
 }
 
 /// Resample non-POV player trajectories across genuine simulation-tick keyframes using
 /// shape-preserving monotonic cubic Hermite (Fritsch-Butland PCHIP) interpolation, then
-/// recompute smooth central-difference velocities so players neither stall-and-lurch on
-/// choked/low-updaterate updates nor inherit frozen `DT_LocalPlayerExclusive::m_vecVelocity`.
+/// recompute smooth central-difference velocities. Gathers per-entity contiguous slices
+/// and smooths all entities in parallel across CPU cores!
 fn smooth_player_trajectories(
     ticks: &[TimelineTick],
     players_flat: &mut [PlayerSnapshot],
@@ -1037,139 +1292,202 @@ fn smooth_player_trajectories(
         return;
     }
 
-    let mut per_ent: Vec<Vec<PlayerSampleRef>> = vec![Vec::new(); 128];
+    // Pass 1: count samples per player entity so every Vec allocates once with exact capacity
+    let mut counts = [0usize; 128];
     for tk in ticks {
         let start = tk.player_start as usize;
         let end = start + tk.player_len as usize;
         if end > players_flat.len() || end > player_sim_ticks.len() {
             continue;
         }
+        for ps in &players_flat[start..end] {
+            let eid = ps.entity_id as usize;
+            if eid >= 1 && eid < 128 {
+                counts[eid] += 1;
+            }
+        }
+    }
+
+    let mut per_ent: Vec<Vec<EntSample>> = (0..128)
+        .map(|eid| {
+            if counts[eid] > 0 {
+                Vec::with_capacity(counts[eid])
+            } else {
+                Vec::new()
+            }
+        })
+        .collect();
+
+    // Pass 2: gather into L1/L2-contiguous per-entity buffers
+    for tk in ticks {
+        let start = tk.player_start as usize;
+        let end = start + tk.player_len as usize;
+        if end > players_flat.len() || end > player_sim_ticks.len() {
+            continue;
+        }
+        let demo_tick = tk.tick;
         for idx in start..end {
-            let eid = players_flat[idx].entity_id as usize;
-            if eid >= 1 && eid < per_ent.len() {
-                per_ent[eid].push(PlayerSampleRef {
-                    flat_idx: idx,
-                    demo_tick: tk.tick,
+            let ps = players_flat[idx];
+            let eid = ps.entity_id as usize;
+            if eid >= 1 && eid < 128 {
+                per_ent[eid].push(EntSample {
+                    flat_idx: idx as u32,
+                    demo_tick,
                     sim_tick: player_sim_ticks[idx],
+                    flags: ps.flags,
+                    team: ps.team,
+                    class_id: ps.class_id,
+                    origin: ps.origin,
+                    vel: ps.vel,
+                    pitch: ps.pitch,
+                    yaw: ps.yaw,
                 });
             }
         }
     }
 
-    // Reusable scratch buffers to keep demo-load overhead tiny (<5 ms for full matches)
-    let mut shifts: Vec<i32> = Vec::with_capacity(256);
-    let mut kf_t: Vec<f64> = Vec::with_capacity(256);
-    let mut kf_x: Vec<f64> = Vec::with_capacity(256);
-    let mut kf_y: Vec<f64> = Vec::with_capacity(256);
-    let mut kf_z: Vec<f64> = Vec::with_capacity(256);
-    let mut kf_yaw: Vec<f64> = Vec::with_capacity(256);
-    let mut kf_pitch: Vec<f64> = Vec::with_capacity(256);
-    let mut m_x: Vec<f64> = Vec::with_capacity(256);
-    let mut m_y: Vec<f64> = Vec::with_capacity(256);
-    let mut m_z: Vec<f64> = Vec::with_capacity(256);
-    let mut m_yaw: Vec<f64> = Vec::with_capacity(256);
-    let mut m_pitch: Vec<f64> = Vec::with_capacity(256);
+    // Collect non-empty entity buffers for parallel smoothing
+    let mut active_ents: Vec<Vec<EntSample>> = per_ent
+        .into_iter()
+        .skip(1)
+        .filter(|v| !v.is_empty())
+        .collect();
 
-    for samples in per_ent.iter().skip(1) {
-        if samples.is_empty() {
-            continue;
+    let total_samples: usize = active_ents.iter().map(|v| v.len()).sum();
+    let threads = if total_samples >= 4096 && active_ents.len() >= 2 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(active_ents.len())
+            .min(16)
+    } else {
+        1
+    };
+
+    if threads <= 1 {
+        let mut scratch = SmoothScratch::default();
+        for samples in &mut active_ents {
+            smooth_entity_samples(samples, tick_interval, &mut scratch);
         }
-        let mut i = 0usize;
-        while i < samples.len() {
-            let p_start = players_flat[samples[i].flat_idx];
-            if !p_start.is_alive() {
-                i += 1;
-                continue;
+    } else {
+        let next_idx = AtomicUsize::new(0);
+        let ptrs: Vec<std::sync::Mutex<Vec<EntSample>>> =
+            active_ents.into_iter().map(std::sync::Mutex::new).collect();
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                let next_idx = &next_idx;
+                let ptrs = &ptrs;
+                s.spawn(move || {
+                    let mut scratch = SmoothScratch::default();
+                    loop {
+                        let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if i >= ptrs.len() {
+                            break;
+                        }
+                        let mut guard = ptrs[i].lock().unwrap();
+                        smooth_entity_samples(&mut guard, tick_interval, &mut scratch);
+                    }
+                });
             }
-            let seg_is_pov = p_start.is_pov();
-            let mut j = i + 1;
-            while j < samples.len() {
-                let prev_s = samples[j - 1];
-                let cur_s = samples[j];
-                let prev_p = players_flat[prev_s.flat_idx];
-                let cur_p = players_flat[cur_s.flat_idx];
-                if !cur_p.is_alive()
-                    || cur_p.is_pov() != seg_is_pov
-                    || cur_p.team != prev_p.team
-                    || cur_p.class_id != prev_p.class_id
-                {
-                    break;
-                }
-                let dt = cur_s.demo_tick - prev_s.demo_tick;
-                if dt <= 0 || dt > 16 {
-                    break;
-                }
-                if dist3_sq(prev_p.origin, cur_p.origin) > 192.0 * 192.0 {
-                    break;
-                }
-                j += 1;
-            }
+        });
+        active_ents = ptrs
+            .into_iter()
+            .map(|m| m.into_inner().unwrap())
+            .collect();
+    }
 
-            let seg = &samples[i..j];
-            if seg_is_pov {
-                // Local POV player already has exact `NoScale` origin, cmd_info angles, and live
-                // `DT_LocalPlayerExclusive` velocity; only back-fill vel if entirely zeroed.
-                if seg.len() >= 2
-                    && seg
-                        .iter()
-                        .all(|s| players_flat[s.flat_idx].vel == [0.0; 3])
-                {
-                    recompute_segment_velocities(seg, players_flat, tick_interval);
-                }
-            } else if seg.len() == 1 {
-                players_flat[seg[0].flat_idx].vel = [0.0; 3];
-            } else {
-                smooth_non_pov_segment(
-                    seg,
-                    players_flat,
-                    tick_interval,
-                    &mut shifts,
-                    &mut kf_t,
-                    &mut kf_x,
-                    &mut kf_y,
-                    &mut kf_z,
-                    &mut kf_yaw,
-                    &mut kf_pitch,
-                    &mut m_x,
-                    &mut m_y,
-                    &mut m_z,
-                    &mut m_yaw,
-                    &mut m_pitch,
-                );
-            }
-            i = j;
+    // Pass 4: scatter smoothed (origin, vel, pitch, yaw) back into `players_flat`
+    for samples in &active_ents {
+        for s in samples {
+            let ps = &mut players_flat[s.flat_idx as usize];
+            ps.origin = s.origin;
+            ps.vel = s.vel;
+            ps.pitch = s.pitch;
+            ps.yaw = s.yaw;
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn smooth_non_pov_segment(
-    seg: &[PlayerSampleRef],
-    players_flat: &mut [PlayerSnapshot],
+#[derive(Default)]
+struct SmoothScratch {
+    shifts: Vec<i32>,
+    kf_t: Vec<f64>,
+    kf_x: Vec<f64>,
+    kf_y: Vec<f64>,
+    kf_z: Vec<f64>,
+    kf_yaw: Vec<f64>,
+    kf_pitch: Vec<f64>,
+    m_x: Vec<f64>,
+    m_y: Vec<f64>,
+    m_z: Vec<f64>,
+    m_yaw: Vec<f64>,
+    m_pitch: Vec<f64>,
+}
+
+fn smooth_entity_samples(
+    samples: &mut [EntSample],
     tick_interval: f32,
-    shifts: &mut Vec<i32>,
-    kf_t: &mut Vec<f64>,
-    kf_x: &mut Vec<f64>,
-    kf_y: &mut Vec<f64>,
-    kf_z: &mut Vec<f64>,
-    kf_yaw: &mut Vec<f64>,
-    kf_pitch: &mut Vec<f64>,
-    m_x: &mut Vec<f64>,
-    m_y: &mut Vec<f64>,
-    m_z: &mut Vec<f64>,
-    m_yaw: &mut Vec<f64>,
-    m_pitch: &mut Vec<f64>,
+    sc: &mut SmoothScratch,
+) {
+    let mut i = 0usize;
+    while i < samples.len() {
+        let p_start = samples[i];
+        if !p_start.is_alive() {
+            i += 1;
+            continue;
+        }
+        let seg_is_pov = p_start.is_pov();
+        let mut j = i + 1;
+        while j < samples.len() {
+            let prev_s = samples[j - 1];
+            let cur_s = samples[j];
+            if !cur_s.is_alive()
+                || cur_s.is_pov() != seg_is_pov
+                || cur_s.team != prev_s.team
+                || cur_s.class_id != prev_s.class_id
+            {
+                break;
+            }
+            let dt = cur_s.demo_tick - prev_s.demo_tick;
+            if dt <= 0 || dt > 16 {
+                break;
+            }
+            if dist3_sq(prev_s.origin, cur_s.origin) > 192.0 * 192.0 {
+                break;
+            }
+            j += 1;
+        }
+
+        let seg = &mut samples[i..j];
+        if seg_is_pov {
+            if seg.len() >= 2 && seg.iter().all(|s| s.vel == [0.0; 3]) {
+                recompute_segment_velocities(seg, tick_interval);
+            }
+        } else if seg.len() == 1 {
+            seg[0].vel = [0.0; 3];
+        } else {
+            smooth_non_pov_segment(seg, tick_interval, sc);
+        }
+        i = j;
+    }
+}
+
+fn smooth_non_pov_segment(
+    seg: &mut [EntSample],
+    tick_interval: f32,
+    sc: &mut SmoothScratch,
 ) {
     // 1. Estimate the steady-state offset `sim_tick - demo_tick` from fresh simulation advances
-    shifts.clear();
+    sc.shifts.clear();
     for w in seg.windows(2) {
         if w[0].sim_tick != i32::MIN && w[1].sim_tick != i32::MIN && w[1].sim_tick > w[0].sim_tick {
-            shifts.push(w[1].sim_tick - w[1].demo_tick);
+            sc.shifts.push(w[1].sim_tick - w[1].demo_tick);
         }
     }
-    let seg_shift = if !shifts.is_empty() {
-        shifts.sort_unstable();
-        Some(shifts[shifts.len() / 2])
+    let seg_shift = if !sc.shifts.is_empty() {
+        let mid = sc.shifts.len() / 2;
+        sc.shifts.select_nth_unstable(mid);
+        Some(sc.shifts[mid])
     } else if seg[0].sim_tick != i32::MIN {
         Some(seg[0].sim_tick - seg[0].demo_tick)
     } else {
@@ -1177,45 +1495,43 @@ fn smooth_non_pov_segment(
     };
 
     // 2. Extract genuine simulation keyframes (skipping stalled duplicate ticks)
-    kf_t.clear();
-    kf_x.clear();
-    kf_y.clear();
-    kf_z.clear();
-    kf_yaw.clear();
-    kf_pitch.clear();
+    sc.kf_t.clear();
+    sc.kf_x.clear();
+    sc.kf_y.clear();
+    sc.kf_z.clear();
+    sc.kf_yaw.clear();
+    sc.kf_pitch.clear();
 
     let s0 = seg[0];
-    let p0 = players_flat[s0.flat_idx];
     let mut cur_shift = seg_shift.unwrap_or(0);
     let t0 = if seg_shift.is_some() && s0.sim_tick != i32::MIN {
         ((s0.sim_tick - cur_shift) as f64).clamp(s0.demo_tick as f64 - 8.0, s0.demo_tick as f64 + 8.0)
     } else {
         s0.demo_tick as f64
     };
-    kf_t.push(t0);
-    kf_x.push(p0.origin[0] as f64);
-    kf_y.push(p0.origin[1] as f64);
-    kf_z.push(p0.origin[2] as f64);
-    kf_yaw.push(p0.yaw as f64);
-    kf_pitch.push(p0.pitch as f64);
+    sc.kf_t.push(t0);
+    sc.kf_x.push(s0.origin[0] as f64);
+    sc.kf_y.push(s0.origin[1] as f64);
+    sc.kf_z.push(s0.origin[2] as f64);
+    sc.kf_yaw.push(s0.yaw as f64);
+    sc.kf_pitch.push(s0.pitch as f64);
 
     let mut last_sim = s0.sim_tick;
-    let mut last_orig = p0.origin;
-    let mut last_yaw = p0.yaw;
-    let mut last_pitch = p0.pitch;
-    let mut unwrapped_yaw = p0.yaw as f64;
+    let mut last_orig = s0.origin;
+    let mut last_yaw = s0.yaw;
+    let mut last_pitch = s0.pitch;
+    let mut unwrapped_yaw = s0.yaw as f64;
 
-    for &s in &seg[1..] {
-        let p = players_flat[s.flat_idx];
+    for s in &seg[1..] {
         let sim_valid = s.sim_tick != i32::MIN;
         let sim_advanced = sim_valid
             && (last_sim == i32::MIN || (s.sim_tick > last_sim && (s.sim_tick - last_sim) <= 16));
-        let state_changed = p.origin != last_orig || p.yaw != last_yaw || p.pitch != last_pitch;
+        let state_changed = s.origin != last_orig || s.yaw != last_yaw || s.pitch != last_pitch;
         if !sim_advanced && !state_changed {
             continue;
         }
 
-        let prev_t = *kf_t.last().unwrap();
+        let prev_t = *sc.kf_t.last().unwrap();
         let t_new = if sim_valid && last_sim != i32::MIN && s.sim_tick > last_sim && (s.sim_tick - last_sim) <= 16 {
             let dsim = (s.sim_tick - last_sim) as f64;
             let mut cand = (s.sim_tick - cur_shift) as f64;
@@ -1226,42 +1542,38 @@ fn smooth_non_pov_segment(
             if cand <= prev_t + 0.01 {
                 cand = (s.demo_tick as f64).max(prev_t + 0.25);
             }
-            // If there was a long idle silence (`cand - prev_t > dsim + 4`), hold the previous
-            // pose until `cand - dsim` so stationary players never drift before starting to move.
             if cand - prev_t > dsim + 4.0 {
                 let hold_t = (cand - dsim).max(prev_t + 0.5);
                 if hold_t < cand - 0.1 {
-                    kf_t.push(hold_t);
-                    kf_x.push(last_orig[0] as f64);
-                    kf_y.push(last_orig[1] as f64);
-                    kf_z.push(last_orig[2] as f64);
-                    kf_yaw.push(unwrapped_yaw);
-                    kf_pitch.push(last_pitch as f64);
+                    sc.kf_t.push(hold_t);
+                    sc.kf_x.push(last_orig[0] as f64);
+                    sc.kf_y.push(last_orig[1] as f64);
+                    sc.kf_z.push(last_orig[2] as f64);
+                    sc.kf_yaw.push(unwrapped_yaw);
+                    sc.kf_pitch.push(last_pitch as f64);
                 }
             }
             cand
         } else if state_changed {
             let cand = s.demo_tick as f64;
             if cand <= prev_t + 0.01 {
-                // Same timestamp: refine the last keyframe in place
-                let last_idx = kf_t.len() - 1;
-                unwrapped_yaw += shortest_angle_delta(last_yaw, p.yaw) as f64;
-                kf_x[last_idx] = p.origin[0] as f64;
-                kf_y[last_idx] = p.origin[1] as f64;
-                kf_z[last_idx] = p.origin[2] as f64;
-                kf_yaw[last_idx] = unwrapped_yaw;
-                kf_pitch[last_idx] = p.pitch as f64;
+                let last_idx = sc.kf_t.len() - 1;
+                unwrapped_yaw += shortest_angle_delta(last_yaw, s.yaw) as f64;
+                sc.kf_x[last_idx] = s.origin[0] as f64;
+                sc.kf_y[last_idx] = s.origin[1] as f64;
+                sc.kf_z[last_idx] = s.origin[2] as f64;
+                sc.kf_yaw[last_idx] = unwrapped_yaw;
+                sc.kf_pitch[last_idx] = s.pitch as f64;
                 if sim_valid {
                     last_sim = s.sim_tick;
                 }
-                last_orig = p.origin;
-                last_yaw = p.yaw;
-                last_pitch = p.pitch;
+                last_orig = s.origin;
+                last_yaw = s.yaw;
+                last_pitch = s.pitch;
                 continue;
             }
             cand
         } else {
-            // First valid `sim_tick` mid-segment with identical state
             if sim_valid {
                 last_sim = s.sim_tick;
                 cur_shift = s.sim_tick - s.demo_tick;
@@ -1269,50 +1581,50 @@ fn smooth_non_pov_segment(
             continue;
         };
 
-        unwrapped_yaw += shortest_angle_delta(last_yaw, p.yaw) as f64;
-        kf_t.push(t_new);
-        kf_x.push(p.origin[0] as f64);
-        kf_y.push(p.origin[1] as f64);
-        kf_z.push(p.origin[2] as f64);
-        kf_yaw.push(unwrapped_yaw);
-        kf_pitch.push(p.pitch as f64);
+        unwrapped_yaw += shortest_angle_delta(last_yaw, s.yaw) as f64;
+        sc.kf_t.push(t_new);
+        sc.kf_x.push(s.origin[0] as f64);
+        sc.kf_y.push(s.origin[1] as f64);
+        sc.kf_z.push(s.origin[2] as f64);
+        sc.kf_yaw.push(unwrapped_yaw);
+        sc.kf_pitch.push(s.pitch as f64);
 
         if sim_valid {
             last_sim = s.sim_tick;
         }
-        last_orig = p.origin;
-        last_yaw = p.yaw;
-        last_pitch = p.pitch;
+        last_orig = s.origin;
+        last_yaw = s.yaw;
+        last_pitch = s.pitch;
     }
 
     // 3. Resample every tick in the segment along the C¹ monotonic PCHIP curve
-    if kf_t.len() >= 2 {
-        compute_pchip_tangents(kf_t, kf_x, m_x);
-        compute_pchip_tangents(kf_t, kf_y, m_y);
-        compute_pchip_tangents(kf_t, kf_z, m_z);
-        compute_pchip_tangents(kf_t, kf_yaw, m_yaw);
-        compute_pchip_tangents(kf_t, kf_pitch, m_pitch);
+    if sc.kf_t.len() >= 2 {
+        compute_pchip_tangents(&sc.kf_t, &sc.kf_x, &mut sc.m_x);
+        compute_pchip_tangents(&sc.kf_t, &sc.kf_y, &mut sc.m_y);
+        compute_pchip_tangents(&sc.kf_t, &sc.kf_z, &mut sc.m_z);
+        compute_pchip_tangents(&sc.kf_t, &sc.kf_yaw, &mut sc.m_yaw);
+        compute_pchip_tangents(&sc.kf_t, &sc.kf_pitch, &mut sc.m_pitch);
 
-        let last_kf = kf_t.len() - 1;
+        let last_kf = sc.kf_t.len() - 1;
         let mut cur_span = 0usize;
-        for &s in seg {
+        for s in seg.iter_mut() {
             let t = s.demo_tick as f64;
-            let (ox, oy, oz, yaw_u, pitch) = if t <= kf_t[0] {
-                (kf_x[0], kf_y[0], kf_z[0], kf_yaw[0], kf_pitch[0])
-            } else if t >= kf_t[last_kf] {
+            let (ox, oy, oz, yaw_u, pitch) = if t <= sc.kf_t[0] {
+                (sc.kf_x[0], sc.kf_y[0], sc.kf_z[0], sc.kf_yaw[0], sc.kf_pitch[0])
+            } else if t >= sc.kf_t[last_kf] {
                 (
-                    kf_x[last_kf],
-                    kf_y[last_kf],
-                    kf_z[last_kf],
-                    kf_yaw[last_kf],
-                    kf_pitch[last_kf],
+                    sc.kf_x[last_kf],
+                    sc.kf_y[last_kf],
+                    sc.kf_z[last_kf],
+                    sc.kf_yaw[last_kf],
+                    sc.kf_pitch[last_kf],
                 )
             } else {
-                while cur_span + 1 < last_kf && kf_t[cur_span + 1] < t {
+                while cur_span + 1 < last_kf && sc.kf_t[cur_span + 1] < t {
                     cur_span += 1;
                 }
-                let h = kf_t[cur_span + 1] - kf_t[cur_span];
-                let u = ((t - kf_t[cur_span]) / h).clamp(0.0, 1.0);
+                let h = sc.kf_t[cur_span + 1] - sc.kf_t[cur_span];
+                let u = ((t - sc.kf_t[cur_span]) / h).clamp(0.0, 1.0);
                 let u2 = u * u;
                 let u3 = u2 * u;
                 let h00 = 2.0 * u3 - 3.0 * u2 + 1.0;
@@ -1326,33 +1638,28 @@ fn smooth_non_pov_segment(
                         + h11 * m[cur_span + 1]
                 };
                 (
-                    eval(kf_x, m_x),
-                    eval(kf_y, m_y),
-                    eval(kf_z, m_z),
-                    eval(kf_yaw, m_yaw),
-                    eval(kf_pitch, m_pitch),
+                    eval(&sc.kf_x, &sc.m_x),
+                    eval(&sc.kf_y, &sc.m_y),
+                    eval(&sc.kf_z, &sc.m_z),
+                    eval(&sc.kf_yaw, &sc.m_yaw),
+                    eval(&sc.kf_pitch, &sc.m_pitch),
                 )
             };
-            let ps = &mut players_flat[s.flat_idx];
-            ps.origin = [ox as f32, oy as f32, oz as f32];
-            ps.yaw = (yaw_u as f32).rem_euclid(360.0);
-            ps.pitch = (pitch as f32).clamp(-89.0, 89.0);
+            s.origin = [ox as f32, oy as f32, oz as f32];
+            s.yaw = (yaw_u as f32).rem_euclid(360.0);
+            s.pitch = (pitch as f32).clamp(-89.0, 89.0);
         }
     }
 
     // 4. Derive smooth central-difference velocity (~90ms window, matching C_BaseEntity::EstimateAbsVelocity)
-    recompute_segment_velocities(seg, players_flat, tick_interval);
+    recompute_segment_velocities(seg, tick_interval);
 }
 
-fn recompute_segment_velocities(
-    seg: &[PlayerSampleRef],
-    players_flat: &mut [PlayerSnapshot],
-    tick_interval: f32,
-) {
+fn recompute_segment_velocities(seg: &mut [EntSample], tick_interval: f32) {
     let n = seg.len();
     if n < 2 || tick_interval <= 0.0 {
-        for &s in seg {
-            players_flat[s.flat_idx].vel = [0.0; 3];
+        for s in seg {
+            s.vel = [0.0; 3];
         }
         return;
     }
@@ -1362,12 +1669,12 @@ fn recompute_segment_velocities(
         let hi = (k + HALF_WIN).min(n - 1);
         let dt_ticks = seg[hi].demo_tick - seg[lo].demo_tick;
         if dt_ticks <= 0 {
-            players_flat[seg[k].flat_idx].vel = [0.0; 3];
+            seg[k].vel = [0.0; 3];
             continue;
         }
         let inv_dt = 1.0 / (dt_ticks as f32 * tick_interval);
-        let p_lo = players_flat[seg[lo].flat_idx].origin;
-        let p_hi = players_flat[seg[hi].flat_idx].origin;
+        let p_lo = seg[lo].origin;
+        let p_hi = seg[hi].origin;
         let mut vx = (p_hi[0] - p_lo[0]) * inv_dt;
         let mut vy = (p_hi[1] - p_lo[1]) * inv_dt;
         let mut vz = (p_hi[2] - p_lo[2]) * inv_dt;
@@ -1378,7 +1685,7 @@ fn recompute_segment_velocities(
         if vz.abs() < 4.0 {
             vz = 0.0;
         }
-        players_flat[seg[k].flat_idx].vel = [vx, vy, vz];
+        seg[k].vel = [vx, vy, vz];
     }
 }
 

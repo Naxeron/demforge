@@ -13,6 +13,97 @@ pub const FL_ONGROUND: i32 = 1 << 0;
 pub const FL_DUCKING: i32 = 1 << 1;
 pub const FL_INWATER: i32 = 1 << 10;
 
+/// Compact 2-level bitset over `0..2048` edicts (260 bytes, L1-resident).
+/// `iter_ones()` yields active entity IDs in exact ascending order in O(popcount) time!
+#[derive(Debug, Clone, Copy)]
+pub struct BitSet2048 {
+    summary: u32,
+    words: [u64; MAX_EDICTS / 64],
+}
+
+impl Default for BitSet2048 {
+    fn default() -> Self {
+        Self {
+            summary: 0,
+            words: [0u64; MAX_EDICTS / 64],
+        }
+    }
+}
+
+impl BitSet2048 {
+    #[inline(always)]
+    pub fn insert(&mut self, idx: usize) {
+        let wi = idx >> 6;
+        self.words[wi] |= 1u64 << (idx & 63);
+        self.summary |= 1u32 << wi;
+    }
+
+    #[inline(always)]
+    pub fn remove(&mut self, idx: usize) {
+        let wi = idx >> 6;
+        let w = &mut self.words[wi];
+        *w &= !(1u64 << (idx & 63));
+        if *w == 0 {
+            self.summary &= !(1u32 << wi);
+        }
+    }
+
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.summary == 0
+    }
+
+    #[inline(always)]
+    pub fn iter_ones(&self) -> BitSet2048Iter<'_> {
+        BitSet2048Iter {
+            summary: self.summary,
+            cur_word: 0,
+            cur_base: 0,
+            words: &self.words,
+        }
+    }
+}
+
+pub struct BitSet2048Iter<'a> {
+    summary: u32,
+    cur_word: u64,
+    cur_base: usize,
+    words: &'a [u64; MAX_EDICTS / 64],
+}
+
+impl Iterator for BitSet2048Iter<'_> {
+    type Item = usize;
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<usize> {
+        if self.cur_word == 0 {
+            if self.summary == 0 {
+                return None;
+            }
+            let wi = self.summary.trailing_zeros() as usize;
+            self.summary &= self.summary - 1;
+            self.cur_word = self.words[wi];
+            self.cur_base = wi << 6;
+        }
+        let bit = self.cur_word.trailing_zeros() as usize;
+        self.cur_word &= self.cur_word - 1;
+        Some(self.cur_base | bit)
+    }
+}
+
+/// Iterator over set bits of a `u128` mask (ascending player entity IDs `0..128`).
+#[inline(always)]
+pub fn iter_u128_ones(mut mask: u128) -> impl Iterator<Item = usize> {
+    std::iter::from_fn(move || {
+        if mask == 0 {
+            return None;
+        }
+        let bit = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        Some(bit)
+    })
+}
+
 /// Live spatial/combat state tracked for each player entity (`1..=127`).
 #[derive(Debug, Clone, Copy)]
 pub struct PlayerEntityState {
@@ -290,6 +381,19 @@ pub struct EntityWorld {
     pub viewmodels: Vec<ViewModelState>,
     /// Active first-person viewmodel weapon attachments (`CTFWearableVM`, `0..MAX_EDICTS`).
     pub wearable_vms: Vec<WearableVmState>,
+    /// Compact active-entity bitsets so per-tick snapshotting runs in O(active) instead of O(2048)!
+    active_slots: BitSet2048,
+    pub active_players: u128,
+    pub active_mediguns: BitSet2048,
+    pub active_projectiles: BitSet2048,
+    pub active_dynamic_props: BitSet2048,
+    pub active_wearables: BitSet2048,
+    pub active_viewmodels: BitSet2048,
+    pub active_wearable_vms: BitSet2048,
+    /// Dirty flags set whenever any `DynamicProp` or `Wearable` entity changes in `apply_packet_entities`,
+    /// allowing `DemoTimeline::load` to reuse unchanged snapshot slices in O(1) without duplicating data!
+    pub props_dirty: bool,
+    pub wearables_dirty: bool,
     /// Double-buffered Source Engine per-entity static baselines (`baseline` 0|1, `update_baseline`).
     /// Without these, any entity re-entering PVS gets reset to class `instancebaseline`
     /// (which for `CTFPlayer` sets `m_lifeState=2`, `m_iTeamNum=0`, `m_iClass=0`).
@@ -322,6 +426,16 @@ impl EntityWorld {
             wearables: vec![WearableState::default(); MAX_EDICTS],
             viewmodels: vec![ViewModelState::default(); MAX_EDICTS],
             wearable_vms: vec![WearableVmState::default(); MAX_EDICTS],
+            active_slots: BitSet2048::default(),
+            active_players: 0,
+            active_mediguns: BitSet2048::default(),
+            active_projectiles: BitSet2048::default(),
+            active_dynamic_props: BitSet2048::default(),
+            active_wearables: BitSet2048::default(),
+            active_viewmodels: BitSet2048::default(),
+            active_wearable_vms: BitSet2048::default(),
+            props_dirty: true,
+            wearables_dirty: true,
             player_baselines: [vec![None; 128], vec![None; 128]],
             max_player_bl: 0,
             other_baselines: [vec![None; MAX_EDICTS], vec![None; MAX_EDICTS]],
@@ -405,7 +519,8 @@ impl EntityWorld {
     ) -> Option<(usize, &ViewModelState, u16)> {
         const EF_NODRAW: u16 = 0x0020;
         let mut best: Option<(usize, &ViewModelState)> = None;
-        for (eid, vm) in self.viewmodels.iter().enumerate() {
+        for eid in self.active_viewmodels.iter_ones() {
+            let vm = &self.viewmodels[eid];
             if !vm.active || vm.vm_index != 0 || (vm.effects & EF_NODRAW) != 0 {
                 continue;
             }
@@ -421,7 +536,8 @@ impl EntityWorld {
 
         // 1. Prefer live `CTFWearableVM` parented directly to this `CTFViewModel` (exact c_model weapon!)
         let mut weapon_mi = 0u16;
-        for wvm in &self.wearable_vms {
+        for eid in self.active_wearable_vms.iter_ones() {
+            let wvm = &self.wearable_vms[eid];
             if !wvm.active || wvm.model_index == 0 || (wvm.effects & EF_NODRAW) != 0 {
                 continue;
             }
@@ -466,11 +582,14 @@ impl EntityWorld {
     }
 
     /// Look up the highest medigun charge owned by a given player entity index.
+    #[inline]
     pub fn player_uber_charge(&self, player_entity: u16) -> f32 {
         let mut best = 0.0f32;
-        for m in self.mediguns.iter().flatten() {
-            if m.owner_entity == player_entity && m.charge_level > best {
-                best = m.charge_level;
+        for eid in self.active_mediguns.iter_ones() {
+            if let Some(m) = self.mediguns[eid] {
+                if m.owner_entity == player_entity && m.charge_level > best {
+                    best = m.charge_level;
+                }
             }
         }
         best
@@ -507,7 +626,8 @@ impl EntityWorld {
 
         // Non-delta full snapshot: entities omitted from this packet are no longer in PVS.
         if !is_delta {
-            for eid in 0..MAX_EDICTS {
+            let snap_slots = self.active_slots;
+            for eid in snap_slots.iter_ones() {
                 if self.slots[eid].active {
                     self.leave_or_delete(eid, false);
                 }
@@ -562,19 +682,29 @@ impl EntityWorld {
                         None
                     };
 
+                    if prev_slot.active && prev_slot.kind != class.kind {
+                        self.clear_kind_state(eid, prev_slot.kind);
+                    }
                     self.slots[eid] = EntitySlot {
                         active: true,
                         class_id,
                         serial,
                         kind: class.kind,
                     };
+                    self.active_slots.insert(eid);
+
+                    if class.kind == ClassKind::DynamicProp {
+                        self.props_dirty = true;
+                    } else if class.kind == ClassKind::Wearable {
+                        self.wearables_dirty = true;
+                    }
 
                     // Valve `CL_CopyNewEntity`: prefer the entity's static baseline in slot `baseline`
                     // when its class matches, otherwise fall back to class-wide `instancebaseline`!
                     if class.kind != ClassKind::Other {
                         if !self.restore_static_baseline(bl_idx, eid, class_id, class.kind, tick) {
                             self.init_tracked_entity(eid, class_id, class.kind, tick);
-                            if let Some(base_buf) = st.instance_baselines.get(&class_id) {
+                            if let Some(base_buf) = st.get_instance_baseline(class_id) {
                                 let mut br = base_buf.bit_reader();
                                 self.decode_prop_list(eid, class, tick, &mut br)?;
                             }
@@ -584,16 +714,18 @@ impl EntityWorld {
                                 self.players[eid].has_sim_tick = false;
                             }
                         }
+                        // Decode delta props on top of baseline
+                        self.decode_prop_list(eid, class, tick, r)?;
+                    } else {
+                        self.skip_prop_list(class, tick, r)?;
                     }
-
-                    // Decode delta props on top of baseline
-                    self.decode_prop_list(eid, class, tick, r)?;
 
                     // Keep derived airborne/animation/spawn baselines smooth across RTT-repeated
                     // EnterPVS frames, while resetting cleanly on genuine PVS re-entry.
                     if class.kind == ClassKind::Player && eid < self.players.len() {
                         let p = &mut self.players[eid];
                         p.in_pvs = true;
+                        self.active_players |= 1u128 << eid;
                         if was_in_pvs {
                             if let Some((air_t, lz, pz)) = prev_player_air {
                                 p.airborne_ticks = air_t;
@@ -644,7 +776,16 @@ impl EntityWorld {
                     let class = dt.get_class(slot.class_id).ok_or_else(|| {
                         DemoError::Protocol(format!("missing class {}", slot.class_id))
                     })?;
-                    self.decode_prop_list(eid, class, tick, r)?;
+                    if class.kind == ClassKind::DynamicProp {
+                        self.props_dirty = true;
+                    } else if class.kind == ClassKind::Wearable {
+                        self.wearables_dirty = true;
+                    }
+                    if class.kind == ClassKind::Other {
+                        self.skip_prop_list(class, tick, r)?;
+                    } else {
+                        self.decode_prop_list(eid, class, tick, r)?;
+                    }
                     self.entities_decoded += 1;
                 }
             } else {
@@ -670,8 +811,9 @@ impl EntityWorld {
         }
 
         // Update continuous airborne tick counters for active players in PVS
-        for p in &mut self.players {
-            if p.in_pvs && p.has_flags && p.life_state == 0 {
+        for eid in iter_u128_ones(self.active_players) {
+            let p = &mut self.players[eid];
+            if p.has_flags && p.life_state == 0 {
                 if p.is_airborne() {
                     if p.airborne_ticks == 0 {
                         p.launch_z = p.origin[2];
@@ -708,15 +850,61 @@ impl EntityWorld {
     }
 
     #[inline]
+    fn clear_kind_state(&mut self, eid: usize, kind: ClassKind) {
+        match kind {
+            ClassKind::Player => {
+                if eid < self.players.len() {
+                    self.players[eid].in_pvs = false;
+                    self.players[eid].airborne_ticks = 0;
+                    self.active_players &= !(1u128 << eid);
+                }
+            }
+            ClassKind::Medigun => {
+                self.mediguns[eid] = None;
+                self.weapons[eid].active = false;
+                self.active_mediguns.remove(eid);
+            }
+            ClassKind::Weapon => {
+                self.weapons[eid].active = false;
+            }
+            ClassKind::Projectile => {
+                self.projectiles[eid].active = false;
+                self.active_projectiles.remove(eid);
+            }
+            ClassKind::DynamicProp => {
+                self.dynamic_props[eid].active = false;
+                self.active_dynamic_props.remove(eid);
+                self.props_dirty = true;
+            }
+            ClassKind::Wearable => {
+                self.wearables[eid].active = false;
+                self.active_wearables.remove(eid);
+                self.wearables_dirty = true;
+            }
+            ClassKind::ViewModel => {
+                self.viewmodels[eid].active = false;
+                self.active_viewmodels.remove(eid);
+            }
+            ClassKind::WearableVm => {
+                self.wearable_vms[eid].active = false;
+                self.active_wearable_vms.remove(eid);
+            }
+            _ => {}
+        }
+    }
+
+    #[inline]
     fn mark_in_pvs(&mut self, eid: usize, kind: ClassKind) {
         match kind {
             ClassKind::Player => {
                 if eid < self.players.len() {
                     self.players[eid].in_pvs = true;
+                    self.active_players |= 1u128 << eid;
                 }
             }
             ClassKind::Medigun => {
                 self.mediguns[eid].get_or_insert_with(MedigunState::default);
+                self.active_mediguns.insert(eid);
                 self.weapons[eid].active = true;
             }
             ClassKind::Weapon => {
@@ -724,18 +912,23 @@ impl EntityWorld {
             }
             ClassKind::Projectile => {
                 self.projectiles[eid].active = true;
+                self.active_projectiles.insert(eid);
             }
             ClassKind::DynamicProp => {
                 self.dynamic_props[eid].active = true;
+                self.active_dynamic_props.insert(eid);
             }
             ClassKind::Wearable => {
                 self.wearables[eid].active = true;
+                self.active_wearables.insert(eid);
             }
             ClassKind::ViewModel => {
                 self.viewmodels[eid].active = true;
+                self.active_viewmodels.insert(eid);
             }
             ClassKind::WearableVm => {
                 self.wearable_vms[eid].active = true;
+                self.active_wearable_vms.insert(eid);
             }
             _ => {}
         }
@@ -758,6 +951,7 @@ impl EntityWorld {
                         st.in_pvs = true;
                         st.last_update_tick = tick;
                         self.players[eid] = st;
+                        self.active_players |= 1u128 << eid;
                         return true;
                     }
                 }
@@ -774,6 +968,7 @@ impl EntityWorld {
             (ClassKind::Medigun, OtherBaselinePayload::Medigun(m, mut w)) => {
                 w.active = true;
                 self.mediguns[eid] = Some(m);
+                self.active_mediguns.insert(eid);
                 self.weapons[eid] = w;
                 true
             }
@@ -787,27 +982,32 @@ impl EntityWorld {
                 pr.spawn_tick = tick;
                 pr.spawn_origin = [0.0; 3];
                 self.projectiles[eid] = pr;
+                self.active_projectiles.insert(eid);
                 true
             }
             (ClassKind::DynamicProp, OtherBaselinePayload::DynamicProp(mut dp)) => {
                 dp.active = true;
                 self.dynamic_props[eid] = dp;
+                self.active_dynamic_props.insert(eid);
                 true
             }
             (ClassKind::Wearable, OtherBaselinePayload::Wearable(mut wr)) => {
                 wr.active = true;
                 self.wearables[eid] = wr;
+                self.active_wearables.insert(eid);
                 true
             }
             (ClassKind::ViewModel, OtherBaselinePayload::ViewModel(mut vm)) => {
                 vm.active = true;
                 vm.seq_start_tick = tick;
                 self.viewmodels[eid] = vm;
+                self.active_viewmodels.insert(eid);
                 true
             }
             (ClassKind::WearableVm, OtherBaselinePayload::WearableVm(mut wvm)) => {
                 wvm.active = true;
                 self.wearable_vms[eid] = wvm;
+                self.active_wearable_vms.insert(eid);
                 true
             }
             _ => false,
@@ -859,10 +1059,12 @@ impl EntityWorld {
                         last_update_tick: tick,
                         ..PlayerEntityState::default()
                     };
+                    self.active_players |= 1u128 << eid;
                 }
             }
             ClassKind::Medigun => {
                 self.mediguns[eid] = Some(MedigunState::default());
+                self.active_mediguns.insert(eid);
                 self.weapons[eid] = WeaponState {
                     active: true,
                     world_model_index: 0,
@@ -892,18 +1094,21 @@ impl EntityWorld {
                     initial_vel: [0.0; 3],
                     critical: false,
                 };
+                self.active_projectiles.insert(eid);
             }
             ClassKind::DynamicProp => {
                 self.dynamic_props[eid] = DynamicPropState {
                     active: true,
                     ..DynamicPropState::default()
                 };
+                self.active_dynamic_props.insert(eid);
             }
             ClassKind::Wearable => {
                 self.wearables[eid] = WearableState {
                     active: true,
                     ..WearableState::default()
                 };
+                self.active_wearables.insert(eid);
             }
             ClassKind::ViewModel => {
                 self.viewmodels[eid] = ViewModelState {
@@ -911,12 +1116,14 @@ impl EntityWorld {
                     seq_start_tick: tick,
                     ..ViewModelState::default()
                 };
+                self.active_viewmodels.insert(eid);
             }
             ClassKind::WearableVm => {
                 self.wearable_vms[eid] = WearableVmState {
                     active: true,
                     ..WearableVmState::default()
                 };
+                self.active_wearable_vms.insert(eid);
             }
             _ => {}
         }
@@ -926,19 +1133,20 @@ impl EntityWorld {
         let kind = self.slots[eid].kind;
         if delete {
             self.slots[eid].active = false;
+            self.active_slots.remove(eid);
         }
         match kind {
             ClassKind::Player => {
                 if eid < self.players.len() {
                     self.players[eid].in_pvs = false;
-                    if delete {
-                        self.players[eid].airborne_ticks = 0;
-                    }
+                    self.players[eid].airborne_ticks = 0;
+                    self.active_players &= !(1u128 << eid);
                 }
             }
             ClassKind::Medigun => {
                 if delete {
                     self.mediguns[eid] = None;
+                    self.active_mediguns.remove(eid);
                     self.weapons[eid].active = false;
                 }
             }
@@ -949,23 +1157,59 @@ impl EntityWorld {
             }
             ClassKind::Projectile => {
                 self.projectiles[eid].active = false;
+                self.active_projectiles.remove(eid);
             }
             ClassKind::DynamicProp => {
                 self.dynamic_props[eid].active = false;
+                self.active_dynamic_props.remove(eid);
+                self.props_dirty = true;
             }
             ClassKind::Wearable => {
                 self.wearables[eid].active = false;
+                self.active_wearables.remove(eid);
+                self.wearables_dirty = true;
             }
             ClassKind::ViewModel => {
                 if delete {
                     self.viewmodels[eid].active = false;
+                    self.active_viewmodels.remove(eid);
                 }
             }
             ClassKind::WearableVm => {
                 self.wearable_vms[eid].active = false;
+                self.active_wearable_vms.remove(eid);
             }
             _ => {}
         }
+    }
+
+    /// Ultra-tight skip-only prop list loop for untracked `ClassKind::Other` entities.
+    #[inline]
+    fn skip_prop_list(
+        &mut self,
+        class: &CompiledClass,
+        tick: i32,
+        r: &mut BitReader<'_>,
+    ) -> Result<(), DemoError> {
+        let mut prop_idx: i32 = -1;
+        let fast = &class.fast_props;
+        let cold = &class.props;
+        let mut count = 0u64;
+
+        while let Some(diff) = r.read_prop_index_delta()? {
+            prop_idx += 1 + diff as i32;
+            let fp = *fast.get(prop_idx as usize).ok_or_else(|| {
+                DemoError::Protocol(format!(
+                    "prop index {prop_idx} out of bounds for {} ({} props) at tick {tick}",
+                    class.class_name,
+                    fast.len()
+                ))
+            })?;
+            count += 1;
+            fp.skip_or_need_decode(r, cold)?;
+        }
+        self.props_decoded += count;
+        Ok(())
     }
 
     /// Decode a Source 1 entity property delta list (`ReadFieldIndex` loop)
@@ -1067,6 +1311,9 @@ impl EntityWorld {
                 }
             }
             ClassKind::Medigun => {
+                if self.mediguns[eid].is_none() {
+                    self.active_mediguns.insert(eid);
+                }
                 let m = self.mediguns[eid].get_or_insert_with(MedigunState::default);
                 match (slot, val) {
                     (TrackSlot::ChargeLevel, DecodedValue::Float(c)) => m.charge_level = c,
@@ -1314,11 +1561,7 @@ fn entity_angle_matrix(angles_deg: [f32; 3]) -> [[f32; 3]; 3] {
 /// `0` = end of prop list, `1` + `ReadUBitVar()` = delta to next prop index.
 #[inline(always)]
 fn read_prop_index(r: &mut BitReader<'_>, last: i32) -> Result<Option<i32>, DemoError> {
-    if !r.read_bit()? {
-        return Ok(None);
-    }
-    let diff = r.read_ubitvar()?;
-    Ok(Some(last + 1 + diff as i32))
+    Ok(r.read_prop_index_delta()?.map(|diff| last + 1 + diff as i32))
 }
 
 /// Exact Valve `RecvProxy_SimulationTime` + `GetNetworkBase(tick, entity)`.

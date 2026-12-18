@@ -1,12 +1,212 @@
 //! From-scratch Valve VPK (v1/v2) reader, embedded BSP pakfile (ZIP) reader,
 //! loose `tf/` + `tf/download/` filesystem overlay, and DX9 VMT material resolver.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 const VPK_SIGNATURE: u32 = 0x55aa_1234;
+
+// =============================================================================
+// FAST THREAD-SAFE LZMA1 DECOMPRESSOR (native liblzma with lzma-rs fallback)
+// =============================================================================
+
+#[cfg(has_system_lzma)]
+mod sys_lzma {
+    use std::cell::RefCell;
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct LzmaStream {
+        next_in: *const u8,
+        avail_in: usize,
+        total_in: u64,
+        next_out: *mut u8,
+        avail_out: usize,
+        total_out: u64,
+        allocator: *const c_void,
+        internal: *mut c_void,
+        reserved_ptr1: *mut c_void,
+        reserved_ptr2: *mut c_void,
+        reserved_ptr3: *mut c_void,
+        reserved_ptr4: *mut c_void,
+        seek_pos: u64,
+        reserved_int2: u64,
+        reserved_int3: usize,
+        reserved_int4: usize,
+        reserved_enum1: u32,
+        reserved_enum2: u32,
+    }
+
+    const _: () = assert!(std::mem::size_of::<LzmaStream>() == 136);
+
+    const LZMA_OK: u32 = 0;
+    const LZMA_STREAM_END: u32 = 1;
+    const LZMA_RUN: u32 = 0;
+    const LZMA_FINISH: u32 = 3;
+
+    unsafe extern "C" {
+        fn lzma_alone_decoder(strm: *mut LzmaStream, memlimit: u64) -> u32;
+        fn lzma_code(strm: *mut LzmaStream, action: u32) -> u32;
+        fn lzma_end(strm: *mut LzmaStream);
+    }
+
+    struct ReusableStream {
+        strm: LzmaStream,
+    }
+
+    impl ReusableStream {
+        fn new() -> Self {
+            Self {
+                strm: LzmaStream {
+                    next_in: std::ptr::null(),
+                    avail_in: 0,
+                    total_in: 0,
+                    next_out: std::ptr::null_mut(),
+                    avail_out: 0,
+                    total_out: 0,
+                    allocator: std::ptr::null(),
+                    internal: std::ptr::null_mut(),
+                    reserved_ptr1: std::ptr::null_mut(),
+                    reserved_ptr2: std::ptr::null_mut(),
+                    reserved_ptr3: std::ptr::null_mut(),
+                    reserved_ptr4: std::ptr::null_mut(),
+                    seek_pos: 0,
+                    reserved_int2: 0,
+                    reserved_int3: 0,
+                    reserved_int4: 0,
+                    reserved_enum1: 0,
+                    reserved_enum2: 0,
+                },
+            }
+        }
+    }
+
+    impl Drop for ReusableStream {
+        fn drop(&mut self) {
+            unsafe {
+                lzma_end(&mut self.strm);
+            }
+        }
+    }
+
+    thread_local! {
+        static TL_STREAM: RefCell<ReusableStream> = RefCell::new(ReusableStream::new());
+    }
+
+    pub fn decompress_lzma1_native(
+        props: &[u8; 5],
+        uncomp_size: u64,
+        compressed: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        if uncomp_size == 0 {
+            return Ok(Vec::new());
+        }
+        // Clamp dictionary size to uncompressed size (>= 4 KiB) so Valve's 16 MiB dict_size
+        // header on tiny .vhv/.vmt files doesn't allocate/page-fault 16 MiB per stream!
+        let mut hdr = [0u8; 13];
+        hdr[0] = props[0];
+        let orig_dict = u32::from_le_bytes([props[1], props[2], props[3], props[4]]);
+        let clamped_dict = if uncomp_size != u64::MAX {
+            orig_dict
+                .min(uncomp_size.max(4096).min(u32::MAX as u64) as u32)
+                .max(4096)
+        } else {
+            orig_dict.max(4096)
+        };
+        hdr[1..5].copy_from_slice(&clamped_dict.to_le_bytes());
+        hdr[5..13].copy_from_slice(&uncomp_size.to_le_bytes());
+
+        TL_STREAM.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            let strm = &mut guard.strm;
+            unsafe {
+                let rc = lzma_alone_decoder(strm, u64::MAX);
+                if rc != LZMA_OK {
+                    return Err(format!("lzma_alone_decoder init failed ({rc})"));
+                }
+
+                let cap = uncomp_size.min(512 * 1024 * 1024) as usize;
+                let mut out: Vec<u8> = Vec::with_capacity(cap);
+
+                // Phase 1: feed 13-byte header without copying `compressed`.
+                strm.next_in = hdr.as_ptr();
+                strm.avail_in = hdr.len();
+                strm.next_out = out.as_mut_ptr();
+                strm.avail_out = cap;
+                let rc = lzma_code(strm, LZMA_RUN);
+                if rc != LZMA_OK && rc != LZMA_STREAM_END {
+                    return Err(format!("lzma_code header failed ({rc})"));
+                }
+
+                // Phase 2: stream directly from `compressed` into `out`'s spare capacity.
+                strm.next_in = compressed.as_ptr();
+                strm.avail_in = compressed.len();
+                let rc = lzma_code(strm, LZMA_FINISH);
+                let written = strm.total_out as usize;
+                if (rc == LZMA_STREAM_END || (rc == LZMA_OK && written == cap)) && written <= cap {
+                    out.set_len(written);
+                    return Ok(out);
+                }
+                Err(format!(
+                    "lzma_code failed (rc={rc}, written={written}, expected={cap})"
+                ))
+            }
+        })
+    }
+}
+
+/// Decompress a raw LZMA1 stream given its 5-byte properties and exact uncompressed size.
+/// Uses native system `liblzma` with thread-local decoder reuse when available, falling back
+/// to pure-Rust `lzma-rs`.
+pub fn decompress_lzma1(
+    props: &[u8; 5],
+    uncomp_size: u64,
+    compressed: &[u8],
+) -> Result<Vec<u8>, String> {
+    if uncomp_size == 0 {
+        return Ok(Vec::new());
+    }
+    #[cfg(has_system_lzma)]
+    {
+        if let Ok(out) = sys_lzma::decompress_lzma1_native(props, uncomp_size, compressed) {
+            return Ok(out);
+        }
+    }
+    let mut std_lzma = Vec::with_capacity(13 + compressed.len());
+    std_lzma.extend_from_slice(props);
+    std_lzma.extend_from_slice(&uncomp_size.to_le_bytes());
+    std_lzma.extend_from_slice(compressed);
+    let mut out = Vec::with_capacity(uncomp_size.min(512 * 1024 * 1024) as usize);
+    let mut cur = std::io::Cursor::new(&std_lzma);
+    lzma_rs::lzma_decompress(&mut cur, &mut out)
+        .map_err(|e| format!("LZMA decompress failed: {e}"))?;
+    Ok(out)
+}
+
+#[inline]
+fn normalize_path_cow(path: &str) -> Cow<'_, str> {
+    if !path.starts_with('/') && !path.bytes().any(|b| b == b'\\' || b.is_ascii_uppercase()) {
+        Cow::Borrowed(path)
+    } else {
+        let mut s = String::with_capacity(path.len());
+        let mut leading = true;
+        for b in path.bytes() {
+            let c = if b == b'\\' { b'/' } else { b.to_ascii_lowercase() };
+            if leading && c == b'/' {
+                continue;
+            }
+            leading = false;
+            s.push(c as char);
+        }
+        Cow::Owned(s)
+    }
+}
 
 #[derive(Debug, Clone)]
 struct VpkEntry {
@@ -21,6 +221,44 @@ pub struct VpkArchive {
     prefix: PathBuf,
     data_section_offset: u64,
     entries: HashMap<String, VpkEntry>,
+    dir_file: OnceLock<Option<File>>,
+    archive_files: Vec<OnceLock<Option<File>>>,
+}
+
+#[inline]
+fn read_cstr_bytes<'a>(buf: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
+    let start = *pos;
+    let rel = buf[start..].iter().position(|&b| b == 0)?;
+    *pos = start + rel + 1;
+    Some(&buf[start..start + rel])
+}
+
+#[inline]
+fn is_kept_vpk_ext(ext: &[u8]) -> bool {
+    ext.eq_ignore_ascii_case(b"vmt")
+        || ext.eq_ignore_ascii_case(b"vtf")
+        || ext.eq_ignore_ascii_case(b"mdl")
+        || ext.eq_ignore_ascii_case(b"vvd")
+        || ext.eq_ignore_ascii_case(b"vtx")
+        || ext.eq_ignore_ascii_case(b"raw")
+        || ext.eq_ignore_ascii_case(b"txt")
+        || ext.eq_ignore_ascii_case(b"res")
+        || ext.eq_ignore_ascii_case(b"vdf")
+        || ext.eq_ignore_ascii_case(b"vbsp")
+}
+
+#[inline]
+fn push_ascii_lower_bytes(dst: &mut String, src: &[u8]) {
+    if let Ok(s) = std::str::from_utf8(src) {
+        for ch in s.chars() {
+            dst.push(ch.to_ascii_lowercase());
+        }
+    } else {
+        let s = String::from_utf8_lossy(src);
+        for ch in s.chars() {
+            dst.push(ch.to_ascii_lowercase());
+        }
+    }
 }
 
 impl VpkArchive {
@@ -60,42 +298,28 @@ impl VpkArchive {
         }
 
         let mut entries = HashMap::with_capacity(24576);
+        let mut max_archive_idx: usize = 0;
         let mut pos = header_size;
         let tree_end = header_size + tree_size;
 
-        let read_cstr = |buf: &[u8], p: &mut usize| -> Option<String> {
-            let start = *p;
-            let rel = buf[start..].iter().position(|&b| b == 0)?;
-            *p = start + rel + 1;
-            Some(String::from_utf8_lossy(&buf[start..start + rel]).into_owned())
-        };
-
         while pos < tree_end {
-            let Some(ext) = read_cstr(&data, &mut pos) else {
+            let Some(ext) = read_cstr_bytes(&data, &mut pos) else {
                 break;
             };
             if ext.is_empty() {
                 break;
             }
-            let keep_ext = ext.eq_ignore_ascii_case("vmt")
-                || ext.eq_ignore_ascii_case("vtf")
-                || ext.eq_ignore_ascii_case("mdl")
-                || ext.eq_ignore_ascii_case("vvd")
-                || ext.eq_ignore_ascii_case("vtx")
-                || ext.eq_ignore_ascii_case("raw")
-                || ext.eq_ignore_ascii_case("txt")
-                || ext.eq_ignore_ascii_case("res")
-                || ext.eq_ignore_ascii_case("vdf")
-                || ext.eq_ignore_ascii_case("vbsp");
+            let keep_ext = is_kept_vpk_ext(ext);
             loop {
-                let Some(dir) = read_cstr(&data, &mut pos) else {
+                let Some(dir) = read_cstr_bytes(&data, &mut pos) else {
                     break;
                 };
                 if dir.is_empty() {
                     break;
                 }
+                let is_root_dir = dir == b" ";
                 loop {
-                    let Some(name) = read_cstr(&data, &mut pos) else {
+                    let Some(name) = read_cstr_bytes(&data, &mut pos) else {
                         break;
                     };
                     if name.is_empty() {
@@ -104,7 +328,6 @@ impl VpkArchive {
                     if pos + 18 > tree_end {
                         break;
                     }
-                    let _crc = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
                     let preload_bytes =
                         u16::from_le_bytes(data[pos + 4..pos + 6].try_into().unwrap()) as usize;
                     let archive_index =
@@ -113,7 +336,6 @@ impl VpkArchive {
                         u32::from_le_bytes(data[pos + 8..pos + 12].try_into().unwrap());
                     let entry_length =
                         u32::from_le_bytes(data[pos + 12..pos + 16].try_into().unwrap());
-                    let _term = u16::from_le_bytes(data[pos + 16..pos + 18].try_into().unwrap());
                     pos += 18;
                     if pos + preload_bytes > tree_end {
                         break;
@@ -126,11 +348,23 @@ impl VpkArchive {
                     pos += preload_bytes;
 
                     if keep_ext {
-                        let full = if dir == " " {
-                            format!("{name}.{ext}").to_ascii_lowercase()
+                        if archive_index != 0x7fff && (archive_index as usize) + 1 > max_archive_idx
+                        {
+                            max_archive_idx = (archive_index as usize) + 1;
+                        }
+                        let cap = if is_root_dir {
+                            name.len() + 1 + ext.len()
                         } else {
-                            format!("{dir}/{name}.{ext}").to_ascii_lowercase()
+                            dir.len() + 1 + name.len() + 1 + ext.len()
                         };
+                        let mut full = String::with_capacity(cap);
+                        if !is_root_dir {
+                            push_ascii_lower_bytes(&mut full, dir);
+                            full.push('/');
+                        }
+                        push_ascii_lower_bytes(&mut full, name);
+                        full.push('.');
+                        push_ascii_lower_bytes(&mut full, ext);
                         entries.insert(
                             full,
                             VpkEntry {
@@ -151,12 +385,33 @@ impl VpkArchive {
             .unwrap_or(&dir_str)
             .to_string();
 
+        let mut archive_files = Vec::with_capacity(max_archive_idx.min(512));
+        for _ in 0..max_archive_idx.min(512) {
+            archive_files.push(OnceLock::new());
+        }
+
         Ok(Self {
             dir_path: dir_path.to_path_buf(),
             prefix: PathBuf::from(prefix_str),
             data_section_offset: (header_size + tree_size) as u64,
             entries,
+            dir_file: OnceLock::new(),
+            archive_files,
         })
+    }
+
+    #[inline]
+    fn read_at_file(f: &File, seek_off: u64, dst: &mut [u8]) -> Option<()> {
+        #[cfg(unix)]
+        {
+            f.read_exact_at(dst, seek_off).ok()
+        }
+        #[cfg(not(unix))]
+        {
+            let mut cloned = f.try_clone().ok()?;
+            cloned.seek(SeekFrom::Start(seek_off)).ok()?;
+            cloned.read_exact(dst).ok()
+        }
     }
 
     pub fn read_file(&self, normalized_path: &str) -> Option<Vec<u8>> {
@@ -164,26 +419,40 @@ impl VpkArchive {
         let mut out = Vec::with_capacity(e.preload.len() + e.entry_length as usize);
         out.extend_from_slice(&e.preload);
         if e.entry_length > 0 {
-            let (archive_path, seek_off) = if e.archive_index == 0x7fff {
-                (
-                    self.dir_path.clone(),
-                    self.data_section_offset + e.entry_offset as u64,
-                )
-            } else {
-                (
-                    PathBuf::from(format!(
-                        "{}_{:03}.vpk",
-                        self.prefix.to_string_lossy(),
-                        e.archive_index
-                    )),
-                    e.entry_offset as u64,
-                )
-            };
-            let mut f = File::open(archive_path).ok()?;
-            f.seek(SeekFrom::Start(seek_off)).ok()?;
             let start = out.len();
             out.resize(start + e.entry_length as usize, 0);
-            f.read_exact(&mut out[start..]).ok()?;
+            if e.archive_index == 0x7fff {
+                let f = self
+                    .dir_file
+                    .get_or_init(|| File::open(&self.dir_path).ok())
+                    .as_ref()?;
+                Self::read_at_file(
+                    f,
+                    self.data_section_offset + e.entry_offset as u64,
+                    &mut out[start..],
+                )?;
+            } else if let Some(slot) = self.archive_files.get(e.archive_index as usize) {
+                let f = slot
+                    .get_or_init(|| {
+                        let p = PathBuf::from(format!(
+                            "{}_{:03}.vpk",
+                            self.prefix.to_string_lossy(),
+                            e.archive_index
+                        ));
+                        File::open(p).ok()
+                    })
+                    .as_ref()?;
+                Self::read_at_file(f, e.entry_offset as u64, &mut out[start..])?;
+            } else {
+                let p = PathBuf::from(format!(
+                    "{}_{:03}.vpk",
+                    self.prefix.to_string_lossy(),
+                    e.archive_index
+                ));
+                let mut f = File::open(p).ok()?;
+                f.seek(SeekFrom::Start(e.entry_offset as u64)).ok()?;
+                f.read_exact(&mut out[start..]).ok()?;
+            }
         }
         Some(out)
     }
@@ -198,17 +467,32 @@ struct ZipEntry {
 }
 
 /// Read-only index over a BSP's embedded `LUMP_PAKFILE` (standard ZIP archive).
+/// Supports zero-copy slicing over an `Arc<Vec<u8>>` BSP buffer!
 pub struct ZipPak {
-    data: Vec<u8>,
+    backing: Arc<Vec<u8>>,
+    base: usize,
+    len: usize,
     entries: HashMap<String, ZipEntry>,
 }
 
 impl ZipPak {
     pub fn from_bytes(data: Vec<u8>) -> Self {
+        let len = data.len();
+        Self::from_arc_slice(Arc::new(data), 0, len)
+    }
+
+    pub fn from_arc_slice(backing: Arc<Vec<u8>>, base: usize, len: usize) -> Self {
+        let end_bound = base.saturating_add(len).min(backing.len());
+        let data = &backing[base.min(end_bound)..end_bound];
         let mut entries = HashMap::new();
-        if let Some(eocd) = find_eocd(&data) {
-            let cd_size = u32::from_le_bytes(data[eocd + 12..eocd + 16].try_into().unwrap()) as usize;
-            let cd_off = u32::from_le_bytes(data[eocd + 16..eocd + 20].try_into().unwrap()) as usize;
+        if let Some(eocd) = find_eocd(data) {
+            let total_entries =
+                u16::from_le_bytes(data[eocd + 10..eocd + 12].try_into().unwrap()) as usize;
+            entries.reserve(total_entries);
+            let cd_size =
+                u32::from_le_bytes(data[eocd + 12..eocd + 16].try_into().unwrap()) as usize;
+            let cd_off =
+                u32::from_le_bytes(data[eocd + 16..eocd + 20].try_into().unwrap()) as usize;
             let mut pos = cd_off;
             let end = (cd_off + cd_size).min(data.len());
             while pos + 46 <= end && &data[pos..pos + 4] == b"PK\x01\x02" {
@@ -227,20 +511,37 @@ impl ZipPak {
                     u32::from_le_bytes(data[pos + 42..pos + 46].try_into().unwrap()) as usize;
                 let name_start = pos + 46;
                 let name_end = (name_start + name_len).min(end);
-                let name = String::from_utf8_lossy(&data[name_start..name_end])
-                    .replace('\\', "/")
-                    .trim_start_matches('/')
-                    .to_ascii_lowercase();
-                if name.ends_with(".vmt")
-                    || name.ends_with(".vtf")
-                    || name.ends_with(".mdl")
-                    || name.ends_with(".vvd")
-                    || name.ends_with(".vtx")
-                    || name.ends_with(".raw")
-                    || name.ends_with(".txt")
-                    || name.ends_with(".vbsp")
-                    || name.ends_with(".vhv")
-                {
+                let raw_name = &data[name_start..name_end];
+                if has_kept_zip_ext(raw_name) {
+                    let mut name = String::with_capacity(raw_name.len());
+                    let mut leading = true;
+                    if let Ok(s) = std::str::from_utf8(raw_name) {
+                        for ch in s.chars() {
+                            let c = if ch == '\\' {
+                                '/'
+                            } else {
+                                ch.to_ascii_lowercase()
+                            };
+                            if leading && c == '/' {
+                                continue;
+                            }
+                            leading = false;
+                            name.push(c);
+                        }
+                    } else {
+                        for ch in String::from_utf8_lossy(raw_name).chars() {
+                            let c = if ch == '\\' {
+                                '/'
+                            } else {
+                                ch.to_ascii_lowercase()
+                            };
+                            if leading && c == '/' {
+                                continue;
+                            }
+                            leading = false;
+                            name.push(c);
+                        }
+                    }
                     entries.insert(
                         name,
                         ZipEntry {
@@ -254,7 +555,37 @@ impl ZipPak {
                 pos = name_end + extra_len + comment_len;
             }
         }
-        Self { data, entries }
+        Self {
+            backing,
+            base: base.min(end_bound),
+            len: end_bound.saturating_sub(base.min(end_bound)),
+            entries,
+        }
+    }
+
+    /// Read ONLY `LUMP_PAKFILE` (lump 40) from a `.bsp` file without reading the rest of the map!
+    pub fn open_from_bsp(bsp_path: &Path) -> Option<Arc<Self>> {
+        let mut f = File::open(bsp_path).ok()?;
+        let mut hdr = [0u8; 1036];
+        f.read_exact(&mut hdr).ok()?;
+        if &hdr[0..4] != b"VBSP" {
+            return None;
+        }
+        let base = 8 + 40 * 16;
+        let ofs = u32::from_le_bytes(hdr[base..base + 4].try_into().ok()?) as u64;
+        let len = u32::from_le_bytes(hdr[base + 4..base + 8].try_into().ok()?) as usize;
+        if len == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; len];
+        f.seek(SeekFrom::Start(ofs)).ok()?;
+        f.read_exact(&mut buf).ok()?;
+        Some(Arc::new(Self::from_bytes(buf)))
+    }
+
+    #[inline]
+    fn data(&self) -> &[u8] {
+        &self.backing[self.base..self.base + self.len]
     }
 
     pub fn entry_names(&self) -> impl Iterator<Item = &str> {
@@ -262,19 +593,20 @@ impl ZipPak {
     }
 
     pub fn read_file(&self, normalized_path: &str) -> Option<Vec<u8>> {
+        let data = self.data();
         let e = self.entries.get(normalized_path)?;
         let lh = e.local_header_off;
-        if lh + 30 > self.data.len() || &self.data[lh..lh + 4] != b"PK\x03\x04" {
+        if lh + 30 > data.len() || &data[lh..lh + 4] != b"PK\x03\x04" {
             return None;
         }
-        let name_len = u16::from_le_bytes(self.data[lh + 26..lh + 28].try_into().ok()?) as usize;
-        let extra_len = u16::from_le_bytes(self.data[lh + 28..lh + 30].try_into().ok()?) as usize;
+        let name_len = u16::from_le_bytes(data[lh + 26..lh + 28].try_into().ok()?) as usize;
+        let extra_len = u16::from_le_bytes(data[lh + 28..lh + 30].try_into().ok()?) as usize;
         let start = lh + 30 + name_len + extra_len;
         let end = start + e.comp_size;
-        if end > self.data.len() {
+        if end > data.len() {
             return None;
         }
-        let slice = &self.data[start..end];
+        let slice = &data[start..end];
         match e.method {
             0 => Some(slice.to_vec()),
             8 => miniz_oxide::inflate::decompress_to_vec_with_limit(
@@ -292,18 +624,29 @@ impl ZipPak {
                 if props_len != 5 || slice.len() < 4 + props_len {
                     return None;
                 }
-                let mut std_lzma = Vec::with_capacity(13 + (slice.len() - 9));
-                std_lzma.extend_from_slice(&slice[4..9]);
-                std_lzma.extend_from_slice(&(e.uncomp_size as u64).to_le_bytes());
-                std_lzma.extend_from_slice(&slice[9..]);
-                let mut out = Vec::with_capacity(e.uncomp_size);
-                let mut cur = std::io::Cursor::new(&std_lzma);
-                lzma_rs::lzma_decompress(&mut cur, &mut out).ok()?;
-                Some(out)
+                let props: [u8; 5] = slice[4..9].try_into().ok()?;
+                decompress_lzma1(&props, e.uncomp_size as u64, &slice[9..]).ok()
             }
             _ => None,
         }
     }
+}
+
+#[inline]
+fn has_kept_zip_ext(name: &[u8]) -> bool {
+    let Some(dot) = name.iter().rposition(|&b| b == b'.') else {
+        return false;
+    };
+    let ext = &name[dot + 1..];
+    ext.eq_ignore_ascii_case(b"vmt")
+        || ext.eq_ignore_ascii_case(b"vtf")
+        || ext.eq_ignore_ascii_case(b"mdl")
+        || ext.eq_ignore_ascii_case(b"vvd")
+        || ext.eq_ignore_ascii_case(b"vtx")
+        || ext.eq_ignore_ascii_case(b"raw")
+        || ext.eq_ignore_ascii_case(b"txt")
+        || ext.eq_ignore_ascii_case(b"vbsp")
+        || ext.eq_ignore_ascii_case(b"vhv")
 }
 
 fn find_eocd(data: &[u8]) -> Option<usize> {
@@ -324,14 +667,82 @@ fn find_eocd(data: &[u8]) -> Option<usize> {
     None
 }
 
+/// Shared immutable TF2/HL2 VPK index + loose roots cached once per `tf_dir` for the process.
+pub struct VpkBundle {
+    pub vpks: Vec<VpkArchive>,
+    pub loose_roots: Vec<PathBuf>,
+}
+
+impl VpkBundle {
+    fn open(tf_dir: &Path) -> Self {
+        let mut paths = Vec::with_capacity(4);
+        for name in ["tf2_textures_dir.vpk", "tf2_misc_dir.vpk"] {
+            let p = tf_dir.join(name);
+            if p.is_file() {
+                paths.push(p);
+            }
+        }
+        if let Some(parent) = tf_dir.parent() {
+            for name in ["hl2/hl2_textures_dir.vpk", "hl2/hl2_misc_dir.vpk"] {
+                let p = parent.join(name);
+                if p.is_file() {
+                    paths.push(p);
+                }
+            }
+        }
+
+        // Parse all 4 VPK directory trees in parallel (~5 ms instead of ~30 ms)!
+        let vpks: Vec<VpkArchive> = if paths.len() > 1 {
+            std::thread::scope(|s| {
+                let handles: Vec<_> = paths
+                    .iter()
+                    .map(|p| s.spawn(move || VpkArchive::open(p).ok()))
+                    .collect();
+                handles
+                    .into_iter()
+                    .filter_map(|h| h.join().ok().flatten())
+                    .collect()
+            })
+        } else {
+            paths
+                .iter()
+                .filter_map(|p| VpkArchive::open(p).ok())
+                .collect()
+        };
+
+        let mut loose_roots = Vec::new();
+        if tf_dir.is_dir() {
+            loose_roots.push(tf_dir.to_path_buf());
+        }
+        let dl = tf_dir.join("download");
+        if dl.is_dir() {
+            loose_roots.push(dl);
+        }
+        Self { vpks, loose_roots }
+    }
+}
+
+/// Return the process-cached `Arc<VpkBundle>` for `tf_dir` (opens VPK directories once in parallel).
+pub fn shared_tf2_vpks(tf_dir: &Path) -> Arc<VpkBundle> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<VpkBundle>>>> = OnceLock::new();
+    let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = tf_dir.to_path_buf();
+    if let Some(existing) = map.lock().unwrap().get(&key) {
+        return Arc::clone(existing);
+    }
+    let opened = Arc::new(VpkBundle::open(tf_dir));
+    let mut guard = map.lock().unwrap();
+    Arc::clone(guard.entry(key).or_insert(opened))
+}
+
 /// Combined vanilla TF2 asset filesystem:
 /// 1. Embedded BSP `LUMP_PAKFILE` (map-local cubemaps, custom textures, models, LUTs)
 /// 2. Stock TF2 & HL2 VPKs (`tf2_textures`, `tf2_misc`, `hl2_textures`, `hl2_misc`)
 /// 3. Loose files under `tf/` and `tf/download/` (community map assets, fonts, scripts)
+#[derive(Clone)]
 pub struct AssetStore {
-    pub pak: Option<ZipPak>,
-    pub vpks: Vec<VpkArchive>,
-    pub loose_roots: Vec<PathBuf>,
+    pub pak: Option<Arc<ZipPak>>,
+    pub base: Arc<VpkBundle>,
 }
 
 /// Parsed metadata from a Valve Material (`.vmt`) file (DX9 high-settings semantics).
@@ -387,56 +798,37 @@ pub struct VmtInfo {
 
 impl AssetStore {
     pub fn open_tf2(tf_dir: &Path, bsp_pak: Option<Vec<u8>>) -> Self {
-        let mut vpks = Vec::new();
-        // Stock vanilla TF2 VPKs (matches vanilla gameinfo.txt order without tf/custom FPS-pack overrides)
-        for name in ["tf2_textures_dir.vpk", "tf2_misc_dir.vpk"] {
-            let p = tf_dir.join(name);
-            if let Ok(vpk) = VpkArchive::open(&p) {
-                vpks.push(vpk);
-            }
-        }
-        // Sibling HL2 shared VPKs
-        if let Some(parent) = tf_dir.parent() {
-            for name in ["hl2/hl2_textures_dir.vpk", "hl2/hl2_misc_dir.vpk"] {
-                let p = parent.join(name);
-                if let Ok(vpk) = VpkArchive::open(&p) {
-                    vpks.push(vpk);
-                }
-            }
-        }
-        let mut loose_roots = Vec::new();
-        if tf_dir.is_dir() {
-            loose_roots.push(tf_dir.to_path_buf());
-        }
-        let dl = tf_dir.join("download");
-        if dl.is_dir() {
-            loose_roots.push(dl);
-        }
-        let pak = bsp_pak.map(ZipPak::from_bytes);
+        let pak = bsp_pak.map(|b| Arc::new(ZipPak::from_bytes(b)));
+        Self::with_shared_pak(tf_dir, pak)
+    }
+
+    pub fn with_shared_pak(tf_dir: &Path, pak: Option<Arc<ZipPak>>) -> Self {
         Self {
             pak,
-            vpks,
-            loose_roots,
+            base: shared_tf2_vpks(tf_dir),
         }
     }
 
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.base.vpks.is_empty() && self.pak.is_none()
+    }
+
     pub fn read_file(&self, path: &str) -> Option<Vec<u8>> {
-        let norm = path
-            .replace('\\', "/")
-            .trim_start_matches('/')
-            .to_ascii_lowercase();
+        let norm = normalize_path_cow(path);
+        let key = norm.as_ref();
         if let Some(pak) = &self.pak {
-            if let Some(bytes) = pak.read_file(&norm) {
+            if let Some(bytes) = pak.read_file(key) {
                 return Some(bytes);
             }
         }
-        for vpk in &self.vpks {
-            if let Some(bytes) = vpk.read_file(&norm) {
+        for vpk in &self.base.vpks {
+            if let Some(bytes) = vpk.read_file(key) {
                 return Some(bytes);
             }
         }
-        for root in &self.loose_roots {
-            let p = root.join(&norm);
+        for root in &self.base.loose_roots {
+            let p = root.join(key);
             if p.is_file() {
                 if let Ok(bytes) = std::fs::read(&p) {
                     return Some(bytes);
@@ -482,19 +874,17 @@ impl AssetStore {
     }
 
     pub fn has_file(&self, path: &str) -> bool {
-        let norm = path
-            .replace('\\', "/")
-            .trim_start_matches('/')
-            .to_ascii_lowercase();
+        let norm = normalize_path_cow(path);
+        let key = norm.as_ref();
         if let Some(pak) = &self.pak {
-            if pak.entries.contains_key(&norm) {
+            if pak.entries.contains_key(key) {
                 return true;
             }
         }
-        if self.vpks.iter().any(|v| v.entries.contains_key(&norm)) {
+        if self.base.vpks.iter().any(|v| v.entries.contains_key(key)) {
             return true;
         }
-        self.loose_roots.iter().any(|r| r.join(&norm).is_file())
+        self.base.loose_roots.iter().any(|r| r.join(key).is_file())
     }
 
     /// Resolve a BSP material name into its `$basetexture` `.vtf` bytes.

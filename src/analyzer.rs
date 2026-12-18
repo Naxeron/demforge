@@ -4,7 +4,7 @@
 use crate::bitreader::PaddedBuf;
 use crate::datatable::DataTables;
 use crate::demo::{parse_header, DemoError, DemoFrame, DemoHeader, FrameIter};
-use crate::entity::EntityWorld;
+use crate::entity::{iter_u128_ones, EntityWorld};
 use crate::gameevent::{
     parse_player_death, parse_player_hurt, EventDescriptor, EventValue, GameEventSchema,
     KnownEventKind, PlayerDeathEvent,
@@ -172,6 +172,146 @@ struct PendingStreak {
     kills: Vec<(i32, String, String)>, // (tick, victim_name, weapon)
 }
 
+/// Stateful single-pass highlight detector shared by `analyze_buffer` and `DemoTimeline::load`.
+pub(crate) struct HighlightTracker {
+    cfg: AnalyzerConfig,
+    filter_lower: Option<String>,
+    total_kills: u32,
+    stats_by_uid: HashMap<u16, PlayerStats>,
+    highlights: Vec<Highlight>,
+    active_streaks: HashMap<u16, PendingStreak>,
+    aim_history: Vec<VecDeque<AimSample>>,
+}
+
+impl HighlightTracker {
+    pub(crate) fn new(cfg: AnalyzerConfig) -> Self {
+        let filter_lower = cfg.player_filter.as_ref().map(|s| s.to_lowercase());
+        Self {
+            cfg,
+            filter_lower,
+            total_kills: 0,
+            stats_by_uid: HashMap::new(),
+            highlights: Vec::new(),
+            active_streaks: HashMap::new(),
+            aim_history: vec![VecDeque::with_capacity(16); 128],
+        }
+    }
+
+    #[inline]
+    pub(crate) fn record_pov_aim(&mut self, pov_eid: u16, tick: i32, pitch: f32, yaw: f32) {
+        let idx = pov_eid as usize;
+        if idx < self.aim_history.len() {
+            push_aim_sample(&mut self.aim_history[idx], tick, pitch, yaw);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn record_updated_players_aim(
+        &mut self,
+        tick: i32,
+        pov_entity_id: Option<u16>,
+        world: &EntityWorld,
+    ) {
+        for eid in iter_u128_ones(world.active_players & !1u128) {
+            let p = &world.players[eid];
+            if p.last_update_tick == tick && Some(eid as u16) != pov_entity_id {
+                push_aim_sample(&mut self.aim_history[eid], tick, p.eye_pitch, p.eye_yaw);
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn on_player_death(
+        &mut self,
+        ev: &PlayerDeathEvent,
+        tick_interval: f32,
+        pov_entity_id: Option<u16>,
+        st: &StringTableStore,
+        world: &EntityWorld,
+    ) {
+        self.total_kills += 1;
+        process_death(
+            ev,
+            tick_interval,
+            pov_entity_id,
+            &self.filter_lower,
+            &self.cfg,
+            st,
+            world,
+            &self.aim_history,
+            &mut self.stats_by_uid,
+            &mut self.active_streaks,
+            &mut self.highlights,
+        );
+    }
+
+    #[inline]
+    pub(crate) fn on_player_hurt(
+        &mut self,
+        attacker: u16,
+        userid: u16,
+        damage: i16,
+        st: &StringTableStore,
+    ) {
+        if attacker != 0 && attacker != userid && damage > 0 {
+            let entry = ensure_player_stat(&mut self.stats_by_uid, st, attacker);
+            entry.damage += damage as u64;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn on_medic_death(
+        &mut self,
+        tick: i32,
+        desc: &EventDescriptor,
+        vals: &[EventValue],
+        pov_entity_id: Option<u16>,
+        st: &StringTableStore,
+        world: &EntityWorld,
+    ) {
+        process_medic_death_event(
+            tick,
+            desc,
+            vals,
+            pov_entity_id,
+            &self.filter_lower,
+            &self.cfg,
+            st,
+            world,
+            &mut self.stats_by_uid,
+            &mut self.highlights,
+        );
+    }
+
+    pub(crate) fn finish(
+        mut self,
+        pov_entity_id: Option<u16>,
+        st: &StringTableStore,
+    ) -> (u32, Vec<PlayerStats>, Vec<Highlight>, Vec<ClipWindow>) {
+        for (attacker_uid, streak) in self.active_streaks {
+            flush_streak(
+                attacker_uid,
+                &streak,
+                pov_entity_id,
+                &self.filter_lower,
+                &self.cfg,
+                st,
+                &mut self.highlights,
+            );
+        }
+        self.highlights
+            .sort_by_key(|h| (h.peak_tick, std::cmp::Reverse(h.score)));
+        let clips = build_clip_windows(
+            &self.highlights,
+            self.cfg.clip_pad_before,
+            self.cfg.clip_pad_after,
+        );
+        let mut players: Vec<PlayerStats> = self.stats_by_uid.into_values().collect();
+        players.sort_by(|a, b| b.kills.cmp(&a.kills).then_with(|| a.deaths.cmp(&b.deaths)));
+        (self.total_kills, players, self.highlights, clips)
+    }
+}
+
 /// Analyze a single `.dem` file end-to-end.
 pub fn analyze_file(path: &Path, cfg: &AnalyzerConfig) -> Result<DemoReport, DemoError> {
     let buf = PaddedBuf::from_file(path)?;
@@ -198,16 +338,9 @@ pub fn analyze_buffer(
     let mut pov_entity_id: Option<u16> = None;
 
     let mut total_net_msgs = 0u64;
-    let mut total_kills = 0u32;
-
-    let mut stats_by_uid: HashMap<u16, PlayerStats> = HashMap::new();
-    let mut highlights: Vec<Highlight> = Vec::new();
-    let mut active_streaks: HashMap<u16, PendingStreak> = HashMap::new();
-    // Recent aim angles per player entity_id (up to 16 ticks = ~240ms) for flick detection
-    let mut aim_history: Vec<VecDeque<AimSample>> = vec![VecDeque::with_capacity(16); 128];
+    let mut tracker = HighlightTracker::new(cfg.clone());
 
     let full_spatial = cfg.mode == ScanMode::FullSpatial;
-    let filter_lower = cfg.player_filter.as_ref().map(|s| s.to_lowercase());
 
     while let Some(frame) = iter.next_frame()? {
         match frame {
@@ -229,10 +362,7 @@ pub fn analyze_buffer(
                 if full_spatial {
                     if let Some(pov_eid) = pov_entity_id {
                         let ang = cmd_info.active_view_angles();
-                        let idx = pov_eid as usize;
-                        if idx < aim_history.len() {
-                            push_aim_sample(&mut aim_history[idx], tick, ang[0], ang[1]);
-                        }
+                        tracker.record_pov_aim(pov_eid, tick, ang[0], ang[1]);
                     }
                 }
 
@@ -302,17 +432,7 @@ pub fn analyze_buffer(
                                     &st,
                                     &mut data,
                                 )?;
-                                // Snapshot non-local player aim angles into ring buffers
-                                for (eid, p) in world.players.iter().enumerate().skip(1) {
-                                    if p.in_pvs && p.last_update_tick == tick && Some(eid as u16) != pov_entity_id {
-                                        push_aim_sample(
-                                            &mut aim_history[eid],
-                                            tick,
-                                            p.eye_pitch,
-                                            p.eye_yaw,
-                                        );
-                                    }
-                                }
+                                tracker.record_updated_players_aim(tick, pov_entity_id, &world);
                             }
                         }
                         NetMessage::GameEvent { mut data } => {
@@ -320,40 +440,31 @@ pub fn analyze_buffer(
                                 match desc.kind {
                                     KnownEventKind::PlayerDeath => {
                                         let ev = parse_player_death(tick, desc, &vals);
-                                        total_kills += 1;
-                                        process_death(
+                                        tracker.on_player_death(
                                             &ev,
                                             tick_interval,
                                             pov_entity_id,
-                                            &filter_lower,
-                                            cfg,
                                             &st,
                                             &world,
-                                            &aim_history,
-                                            &mut stats_by_uid,
-                                            &mut active_streaks,
-                                            &mut highlights,
                                         );
                                     }
                                     KnownEventKind::PlayerHurt => {
                                         let ev = parse_player_hurt(tick, desc, &vals);
-                                        if ev.attacker != 0 && ev.attacker != ev.userid && ev.damage > 0 {
-                                            let entry = ensure_player_stat(&mut stats_by_uid, &st, ev.attacker);
-                                            entry.damage += ev.damage as u64;
-                                        }
+                                        tracker.on_player_hurt(
+                                            ev.attacker,
+                                            ev.userid,
+                                            ev.damage,
+                                            &st,
+                                        );
                                     }
                                     KnownEventKind::MedicDeath => {
-                                        process_medic_death_event(
+                                        tracker.on_medic_death(
                                             tick,
                                             desc,
                                             &vals,
                                             pov_entity_id,
-                                            &filter_lower,
-                                            cfg,
                                             &st,
                                             &world,
-                                            &mut stats_by_uid,
-                                            &mut highlights,
                                         );
                                     }
                                     _ => {}
@@ -368,26 +479,7 @@ pub fn analyze_buffer(
         }
     }
 
-    // Flush any remaining open killstreaks at end of demo
-    for (attacker_uid, streak) in active_streaks {
-        flush_streak(
-            attacker_uid,
-            &streak,
-            pov_entity_id,
-            &filter_lower,
-            cfg,
-            &st,
-            &mut highlights,
-        );
-    }
-
-    // Sort highlights chronologically and merge overlapping ones into clean clip windows
-    highlights.sort_by_key(|h| (h.peak_tick, std::cmp::Reverse(h.score)));
-    let clips = build_clip_windows(&highlights, cfg.clip_pad_before, cfg.clip_pad_after);
-
-    // Ensure every player from `userinfo` appears in stats if they got kills/deaths
-    let mut players: Vec<PlayerStats> = stats_by_uid.into_values().collect();
-    players.sort_by(|a, b| b.kills.cmp(&a.kills).then_with(|| a.deaths.cmp(&b.deaths)));
+    let (total_kills, players, highlights, clips) = tracker.finish(pov_entity_id, &st);
 
     let pov_player_name = pov_entity_id
         .and_then(|eid| st.players_by_entity.get(&eid))

@@ -7,7 +7,8 @@ use demforge::browser::{
     auto_detect_tf_dir, default_demo_dir, locate_map_bsp, scan_demo_dir, sort_demos, DemoSort,
     SequenceClip,
 };
-use demforge::bsp::{angle_matrix, load_bsp, BspWorld};
+use demforge::bsp::{angle_matrix, load_bsp_with_pak_hook, BspWorld};
+use demforge::demo::peek_header_file;
 use demforge::export::{render_json, render_sequence_json, render_sequence_vdm, render_vdm};
 use demforge::gui::{
     build_ui, configure_style, CameraMode, GuiState, LeftTab, LoadedMapStats, RightTab, SPEEDS,
@@ -15,7 +16,8 @@ use demforge::gui::{
 use demforge::hud_assets::Tf2HudAssets;
 use demforge::math::{cross3, len3, source_angles_forward, source_angles_right, Mat4};
 use demforge::models::ClassModelPack;
-use demforge::timeline::{DemoTimeline, SampledFrame};
+use demforge::timeline::{DemoTimeline, SampledFrame, UsedDemoModels};
+use demforge::vpk::ZipPak;
 use demforge::vk_renderer::{
     DynamicLight, EguiDrawData, EntityInstance, FxVertex, HudVertex, ModelDraw, Sky3dView,
     SkyCamBasis, SubmodelDraw, VkRenderer, MAX_BONE_MATRICES, MAX_DYNAMIC_LIGHTS,
@@ -134,10 +136,156 @@ fn parse_cli() -> CliOpts {
     }
 }
 
+struct LoadedDemoBundle {
+    timeline: Result<DemoTimeline, String>,
+    bsp: Option<(String, Result<BspWorld, String>)>,
+    pak: Option<Arc<ZipPak>>,
+    models: Option<ClassModelPack>,
+}
+
+/// Load a demo timeline, its BSP world (when not already resident), and its dynamic model pack
+/// with full pipeline parallelism:
+/// - Peeks the 1072-byte `HL2DEMO` header (~0.05 ms) to learn `map_name` immediately
+/// - Runs `DemoTimeline::load`, `load_bsp_with_pak_hook`, and `ClassModelPack::preload_base_models`
+///   simultaneously across CPU cores
+/// - Hands the parsed `Arc<ZipPak>` to `ClassModelPack::load_for_demo_with_pak` as soon as BSP
+///   Stage 1 finishes (~25 ms), overlapping demo model loading with `LUMP_LIGHTING_HDR` LZMA!
+fn load_demo_bundle_parallel(
+    demo_path: &Path,
+    pov_only: bool,
+    tf_dir: Option<&Path>,
+    map_override: Option<&Path>,
+    cur_loaded_map: &str,
+    cur_loaded_pak: Option<Arc<ZipPak>>,
+) -> LoadedDemoBundle {
+    let peeked_map = peek_header_file(demo_path).ok().map(|h| h.map_name);
+
+    if let Some(ref map_name) = peeked_map {
+        let same_map = !cur_loaded_map.is_empty() && map_name.as_str() == cur_loaded_map;
+        if same_map {
+            let (models_tx, models_rx) = mpsc::channel::<(Vec<String>, UsedDemoModels)>();
+            let cur_pak_ref = cur_loaded_pak.clone();
+            let (tl_res, models) = std::thread::scope(|s| {
+                let h_base = tf_dir.map(|tf| s.spawn(move || ClassModelPack::preload_base_models(tf)));
+                let h_mods = tf_dir.map(|tf| {
+                    let pak_c = cur_pak_ref.clone();
+                    s.spawn(move || {
+                        let (precache, used) = models_rx.recv().ok()?;
+                        Some(ClassModelPack::load_for_used_models(tf, pak_c, &precache, &used))
+                    })
+                });
+                let mut tx_opt = Some(models_tx);
+                let tl = DemoTimeline::load_with_models_hook(demo_path, pov_only, |p, u| {
+                    if let Some(tx) = tx_opt.take() {
+                        let _ = tx.send((p, u));
+                    }
+                })
+                .map_err(|e| e.to_string());
+                drop(tx_opt);
+                if let Some(h) = h_base {
+                    let _ = h.join();
+                }
+                let mods = h_mods.and_then(|h| h.join().ok().flatten());
+                (tl, mods)
+            });
+            return LoadedDemoBundle {
+                timeline: tl_res,
+                bsp: None,
+                pak: cur_loaded_pak,
+                models,
+            };
+        }
+
+        let bsp_path = map_override
+            .map(Path::to_path_buf)
+            .or_else(|| tf_dir.and_then(|tf| locate_map_bsp(tf, map_name)));
+        if let (Some(bp), Some(tf)) = (bsp_path.as_deref().filter(|p| p.exists()), tf_dir) {
+            let (pak_tx, pak_rx) = mpsc::channel::<Option<Arc<ZipPak>>>();
+            let (models_tx, models_rx) = mpsc::channel::<(Vec<String>, UsedDemoModels)>();
+            let (tl_res, bsp_and_pak, models) = std::thread::scope(|s| {
+                let h_base = s.spawn(move || ClassModelPack::preload_base_models(tf));
+                let h_bsp = s.spawn(move || {
+                    let mut tx_opt = Some(pak_tx);
+                    let res = load_bsp_with_pak_hook(bp, tf, |pak| {
+                        if let Some(tx) = tx_opt.take() {
+                            let _ = tx.send(pak);
+                        }
+                    });
+                    if let Some(tx) = tx_opt.take() {
+                        let _ = tx.send(None);
+                    }
+                    res
+                });
+                let h_mods = s.spawn(move || {
+                    let (precache, used) = models_rx.recv().ok()?;
+                    let early_pak = pak_rx.recv().ok().flatten();
+                    Some(ClassModelPack::load_for_used_models(
+                        tf, early_pak, &precache, &used,
+                    ))
+                });
+
+                let mut mtx = Some(models_tx);
+                let tl_res = DemoTimeline::load_with_models_hook(demo_path, pov_only, |p, u| {
+                    if let Some(tx) = mtx.take() {
+                        let _ = tx.send((p, u));
+                    }
+                })
+                .map_err(|e| e.to_string());
+                drop(mtx);
+
+                let _ = h_base.join();
+                let models = h_mods.join().ok().flatten();
+                let bsp_res = h_bsp
+                    .join()
+                    .unwrap_or_else(|_| Err("BSP loader thread panicked".into()));
+                (tl_res, bsp_res, models)
+            });
+
+            let (bsp_out, final_pak) = match bsp_and_pak {
+                Ok((world, pak)) => (Some((map_name.clone(), Ok(world))), pak),
+                Err(e) => (Some((map_name.clone(), Err(e))), None),
+            };
+            return LoadedDemoBundle {
+                timeline: tl_res,
+                bsp: bsp_out,
+                pak: final_pak,
+                models,
+            };
+        }
+    }
+
+    // Fallback when BSP is missing or header peek failed
+    let tl_res = DemoTimeline::load(demo_path, pov_only).map_err(|e| e.to_string());
+    match &tl_res {
+        Ok(tl) => {
+            let map_name = tl.header.map_name.clone();
+            let bsp_out = if !cur_loaded_map.is_empty() && map_name == cur_loaded_map {
+                None
+            } else {
+                Some((map_name, Err("BSP file not found".into())))
+            };
+            let models = tf_dir.map(|tf| ClassModelPack::load_for_demo_with_pak(tf, None, Some(tl)));
+            LoadedDemoBundle {
+                timeline: tl_res,
+                bsp: bsp_out,
+                pak: None,
+                models,
+            }
+        }
+        Err(_) => LoadedDemoBundle {
+            timeline: tl_res,
+            bsp: None,
+            pak: None,
+            models: None,
+        },
+    }
+}
+
 struct AsyncLoadResult {
     path: PathBuf,
     timeline: Result<DemoTimeline, String>,
     bsp: Option<(String, Result<BspWorld, String>)>,
+    pak: Option<Arc<ZipPak>>,
     models: Option<ClassModelPack>,
     elapsed_ms: f64,
     jump_to_tick: Option<i32>,
@@ -151,6 +299,7 @@ struct BatchScanResult {
 struct ViewerApp {
     map_override: Option<PathBuf>,
     loaded_map_name: String,
+    loaded_map_pak: Option<Arc<ZipPak>>,
     timeline: Option<DemoTimeline>,
     initial_bsp: Option<BspWorld>,
     initial_class_models: Option<ClassModelPack>,
@@ -221,6 +370,7 @@ impl ViewerApp {
         initial_timeline: Option<DemoTimeline>,
         initial_bsp: BspWorld,
         initial_has_bsp: bool,
+        initial_pak: Option<Arc<ZipPak>>,
         initial_class_models: Option<ClassModelPack>,
         opts: &CliOpts,
     ) -> Self {
@@ -371,6 +521,7 @@ impl ViewerApp {
         let mut app = Self {
             map_override: opts.map_override.clone(),
             loaded_map_name,
+            loaded_map_pak: initial_pak,
             timeline: initial_timeline,
             initial_bsp: Some(initial_bsp),
             initial_class_models,
@@ -422,8 +573,9 @@ impl ViewerApp {
             bench_frame_ms: Vec::with_capacity(opts.bench_frames.unwrap_or(0) as usize),
         };
 
-        // Load all 9 TF2 class models + rocket on a background thread if not preloaded synchronously
-        if app.initial_class_models.is_none() {
+        // Only preload standalone base 9 classes when launching directly into the empty Media Pool;
+        // when opening a demo, `request_load_demo` loads base + demo models together in one pass!
+        if app.initial_class_models.is_none() && opts.demo_path.is_none() {
             if let Some(tf) = app.gui.tf_dir.clone() {
                 app.spawn_class_model_loader(tf);
             }
@@ -482,6 +634,7 @@ impl ViewerApp {
 
         let pov_only = self.gui.pov_highlights_only;
         let cur_loaded_map = self.loaded_map_name.clone();
+        let cur_loaded_pak = self.loaded_map_pak.clone();
         let tf_dir = self.gui.tf_dir.clone();
         let map_override = self.map_override.clone();
 
@@ -490,38 +643,20 @@ impl ViewerApp {
 
         std::thread::spawn(move || {
             let t0 = Instant::now();
-            let tl_res = DemoTimeline::load(&path, pov_only).map_err(|e| e.to_string());
-            let (bsp_res, models) = match &tl_res {
-                Ok(tl) => {
-                    let map_name = tl.header.map_name.clone();
-                    let bsp_path = map_override.or_else(|| {
-                        tf_dir
-                            .as_ref()
-                            .and_then(|tf| locate_map_bsp(tf, &map_name))
-                    });
-                    let bsp_out = if map_name == cur_loaded_map && !cur_loaded_map.is_empty() {
-                        None // already resident on GPU!
-                    } else {
-                        match (&bsp_path, tf_dir.as_ref()) {
-                            (Some(bp), Some(tf)) if bp.exists() => {
-                                Some((map_name, load_bsp(bp, tf)))
-                            }
-                            _ => Some((map_name, Err("BSP file not found".into()))),
-                        }
-                    };
-                    let mods = tf_dir.as_deref().map(|tf| {
-                        let bp_ref = bsp_path.as_deref().filter(|p| p.exists());
-                        ClassModelPack::load_for_demo(tf, bp_ref, Some(tl))
-                    });
-                    (bsp_out, mods)
-                }
-                Err(_) => (None, None),
-            };
+            let bundle = load_demo_bundle_parallel(
+                &path,
+                pov_only,
+                tf_dir.as_deref(),
+                map_override.as_deref(),
+                &cur_loaded_map,
+                cur_loaded_pak,
+            );
             let _ = tx.send(AsyncLoadResult {
                 path,
-                timeline: tl_res,
-                bsp: bsp_res,
-                models,
+                timeline: bundle.timeline,
+                bsp: bundle.bsp,
+                pak: bundle.pak,
+                models: bundle.models,
                 elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
                 jump_to_tick,
             });
@@ -545,6 +680,7 @@ impl ViewerApp {
                                         self.gui.set_toast(format!("Vulkan upload error: {e}"));
                                     } else {
                                         self.loaded_map_name = new_map.clone();
+                                        self.loaded_map_pak = res.pak.clone();
                                         self.gui.map_stats = LoadedMapStats {
                                             map_name: new_map,
                                             has_bsp: true,
@@ -562,6 +698,7 @@ impl ViewerApp {
                                     let _ = r.replace_world(&BspWorld::empty());
                                 }
                                 self.loaded_map_name.clear();
+                                self.loaded_map_pak = None;
                                 self.gui.map_stats = LoadedMapStats {
                                     map_name: new_map,
                                     has_bsp: false,
@@ -2250,12 +2387,10 @@ impl ApplicationHandler for ViewerApp {
             None,
         );
         let bsp = self.initial_bsp.take().unwrap_or_else(BspWorld::empty);
-        let mut renderer =
-            VkRenderer::new(&window, &bsp, self.vsync).expect("init Vulkan 1.3 renderer");
-        if let Some(pack) = self.initial_class_models.take() {
-            if let Err(e) = renderer.upload_class_models(&pack) {
-                eprintln!("class model upload error: {e}");
-            }
+        let init_pack = self.initial_class_models.take();
+        let renderer = VkRenderer::new(&window, &bsp, init_pack.as_ref(), self.vsync)
+            .expect("init Vulkan 1.3 renderer");
+        if let Some(pack) = init_pack {
             self.model_pack = pack;
         }
         self.egui_state = Some(egui_state);
@@ -2551,11 +2686,27 @@ fn main() {
     let sync_preload =
         opts.demo_path.is_some() && (opts.screenshot.is_some() || opts.bench_frames.is_some());
 
-    let (initial_tl, initial_bsp, initial_has_bsp, initial_class_models) = if sync_preload {
+    let (initial_tl, initial_bsp, initial_has_bsp, initial_pak, initial_class_models) = if sync_preload {
         let demo_path = opts.demo_path.as_ref().unwrap();
         let t0 = Instant::now();
-        let tl = DemoTimeline::load(demo_path, opts.pov_highlights_only)
-            .expect("failed to load demo");
+        let bundle = load_demo_bundle_parallel(
+            demo_path,
+            opts.pov_highlights_only,
+            opts.tf_dir.as_deref(),
+            opts.map_override.as_deref(),
+            "",
+            None,
+        );
+        let tl = bundle.timeline.expect("failed to load demo");
+        let (bsp, has_bsp) = match bundle.bsp {
+            Some((_, Ok(w))) => (w, true),
+            Some((_, Err(e))) => {
+                eprintln!("Warning: BSP load failed ({e}), continuing without map geometry");
+                (BspWorld::empty(), false)
+            }
+            None => (BspWorld::empty(), false),
+        };
+        let class_models = bundle.models;
         println!(
             "Loaded demo '{}' ({} ticks, {} highlights) in {:.1} ms",
             tl.header.map_name,
@@ -2563,26 +2714,6 @@ fn main() {
             tl.highlights.len(),
             t0.elapsed().as_secs_f64() * 1e3
         );
-
-        let bsp_path = opts.map_override.clone().or_else(|| {
-            opts.tf_dir
-                .as_ref()
-                .and_then(|tf| locate_map_bsp(tf, &tl.header.map_name))
-        });
-        let (bsp, has_bsp) = match (&bsp_path, opts.tf_dir.as_ref()) {
-            (Some(bp), Some(tf)) if bp.exists() => match load_bsp(bp, tf) {
-                Ok(w) => (w, true),
-                Err(e) => {
-                    eprintln!("Warning: BSP load failed ({e}), continuing without map geometry");
-                    (BspWorld::empty(), false)
-                }
-            },
-            _ => (BspWorld::empty(), false),
-        };
-        let class_models = opts.tf_dir.as_deref().map(|tf| {
-            let bp_ref = bsp_path.as_deref().filter(|p| p.exists());
-            ClassModelPack::load_for_demo(tf, bp_ref, Some(&tl))
-        });
         let dyn_mod_count = class_models
             .as_ref()
             .map(|m| m.loaded_dynamic_models)
@@ -2614,9 +2745,9 @@ fn main() {
             tl.tracers.len(),
             bsp.env.has_skybox
         );
-        (Some(tl), bsp, has_bsp, class_models)
+        (Some(tl), bsp, has_bsp, bundle.pak, class_models)
     } else {
-        (None, BspWorld::empty(), false, None)
+        (None, BspWorld::empty(), false, None, None)
     };
 
     let event_loop = EventLoop::new().expect("create event loop");
@@ -2625,6 +2756,7 @@ fn main() {
         initial_tl,
         initial_bsp,
         initial_has_bsp,
+        initial_pak,
         initial_class_models,
         &opts,
     );

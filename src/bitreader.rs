@@ -262,6 +262,18 @@ impl<'a> BitReader<'a> {
     /// Low 2 bits select width: 0->4 bits, 1->8 bits, 2->12 bits, 3->32 bits.
     #[inline(always)]
     pub fn read_ubitvar(&mut self) -> Result<u32, BitError> {
+        if self.bit_pos + 34 <= self.end_bit {
+            let byte_idx = self.bit_pos >> 3;
+            let bit_off = self.bit_pos & 7;
+            // SAFETY: `bit_pos + 34 <= end_bit <= logical_len * 8`, 16-byte tail padding holds >= 8 bytes.
+            let word = unsafe { (self.base.add(byte_idx) as *const u64).read_unaligned().to_le() }
+                >> bit_off;
+            let enc = (word & 3) as usize;
+            const WIDTHS: [usize; 4] = [4, 8, 12, 32];
+            const MASKS: [u64; 4] = [0xF, 0xFF, 0xFFF, 0xFFFF_FFFF];
+            self.bit_pos += 2 + WIDTHS[enc];
+            return Ok(((word >> 2) & MASKS[enc]) as u32);
+        }
         let six = self.read_u32(6)?;
         let encoding = six & 3;
         if encoding == 0 {
@@ -275,6 +287,31 @@ impl<'a> BitReader<'a> {
             _ => 32,
         };
         self.read_u32(bits)
+    }
+
+    /// Combined Source Engine `CDeltaBitsReader::ReadNextPropIndex`:
+    /// Reads 1-bit `has_more` + `UBitVar` delta from a single unaligned `u64` load on the hot path.
+    #[inline(always)]
+    pub fn read_prop_index_delta(&mut self) -> Result<Option<u32>, BitError> {
+        if self.bit_pos + 35 <= self.end_bit {
+            let byte_idx = self.bit_pos >> 3;
+            let bit_off = self.bit_pos & 7;
+            let word = unsafe { (self.base.add(byte_idx) as *const u64).read_unaligned().to_le() }
+                >> bit_off;
+            if (word & 1) == 0 {
+                self.bit_pos += 1;
+                return Ok(None);
+            }
+            let enc = ((word >> 1) & 3) as usize;
+            const WIDTHS: [usize; 4] = [4, 8, 12, 32];
+            const MASKS: [u64; 4] = [0xF, 0xFF, 0xFFF, 0xFFFF_FFFF];
+            self.bit_pos += 3 + WIDTHS[enc];
+            return Ok(Some(((word >> 3) & MASKS[enc]) as u32));
+        }
+        if !self.read_bit()? {
+            return Ok(None);
+        }
+        Ok(Some(self.read_ubitvar()?))
     }
 
     /// Source Engine `bf_read::ReadVarInt32` (unsigned LEB128, up to 5 bytes).
@@ -324,6 +361,40 @@ impl<'a> BitReader<'a> {
         };
         let val = int_val as f32 + frac_val as f32 * COORD_RESOLUTION;
         Ok(if sign { -val } else { val })
+    }
+
+    /// Fast skip for `ReadBitCoord` with zero float math.
+    #[inline(always)]
+    pub fn skip_bit_coord(&mut self) -> Result<(), BitError> {
+        let flags = self.read_u32(2)?;
+        if flags != 0 {
+            let skip = 1
+                + if (flags & 1) != 0 { 14 } else { 0 }
+                + if (flags & 2) != 0 { 5 } else { 0 };
+            self.skip_bits(skip)?;
+        }
+        Ok(())
+    }
+
+    /// Fast skip for `ReadBitCoordMP` with zero float math.
+    #[inline(always)]
+    pub fn skip_bit_coord_mp(&mut self, integral: bool, low_precision: bool) -> Result<(), BitError> {
+        let flags = self.read_u32(2)?;
+        let in_bounds = (flags & 1) != 0;
+        let has_int = (flags & 2) != 0;
+        if integral {
+            if has_int {
+                self.skip_bits(1 + if in_bounds { 11 } else { 14 })?;
+            }
+            return Ok(());
+        }
+        let int_bits = if has_int {
+            if in_bounds { 11 } else { 14 }
+        } else {
+            0
+        };
+        let frac_bits = if low_precision { 3 } else { 5 };
+        self.skip_bits(1 + int_bits + frac_bits)
     }
 
     /// Source Engine `bf_read::ReadBitCoordMP` (from `src/tier1/bitbuf.cpp`).

@@ -13,14 +13,15 @@
 //!   with baked VRAD 6-sided leaf ambient cube lighting (`LUMP_LEAF_AMBIENT_LIGHTING_HDR`)
 
 use crate::mdl::{load_mdl, ParsedMdl};
-use crate::vpk::{AssetStore, VmtInfo};
+use crate::vpk::{decompress_lzma1, shared_tf2_vpks, AssetStore, VmtInfo, ZipPak};
 use crate::vtf::{
     decode_vtf, decode_vtf_cubemap, decode_vtf_linear, decode_vtf_rgbs_hdr, f32_to_f16,
     DecodedCubemap, DecodedVtf, GpuTexFormat,
 };
 use std::collections::HashMap;
-use std::io::Cursor;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 const LUMP_ENTITIES: usize = 0;
 const LUMP_PLANES: usize = 1;
@@ -365,11 +366,22 @@ impl BspTree {
         is_nocull: bool,
         lm_scale: f32,
     ) -> [f32; 3] {
-        if self.world_lights.is_empty() {
+        self.eval_world_lights_from_slice(&self.world_lights, pos, n, is_nocull, lm_scale)
+    }
+
+    fn eval_world_lights_from_slice(
+        &self,
+        lights: &[WorldLight],
+        pos: [f32; 3],
+        n: [f32; 3],
+        is_nocull: bool,
+        lm_scale: f32,
+    ) -> [f32; 3] {
+        if lights.is_empty() {
             return [0.0; 3];
         }
         let mut acc = [0.0f32; 3];
-        for wl in &self.world_lights {
+        for wl in lights {
             let dx = wl.origin[0] - pos[0];
             let dy = wl.origin[1] - pos[1];
             let dz = wl.origin[2] - pos[2];
@@ -797,21 +809,26 @@ impl AmbientCube {
 }
 
 /// Simple shelf-packer for baked VRAD linear HDR lightmap patches (`R16G16B16A16_SFLOAT`) with 1px clamped borders.
+/// Grows backing memory lazily in 512-row slabs so maps only touch the rows they actually pack!
 struct LightmapAtlas {
     width: u32,
-    height: u32,
+    max_height: u32,
+    alloc_height: u32,
     pixels: Vec<u16>,
-    scale: f32, // 1.0 for HDR lightmaps, 2.0 for SDR-only lightmaps
+    def_f16: u16,
+    one_f16: u16,
+    exp_lut: [f32; 256],
     cur_x: u32,
     cur_y: u32,
     row_h: u32,
 }
 
 impl LightmapAtlas {
-    fn new(width: u32, height: u32, scale: f32) -> Self {
+    fn new(width: u32, max_height: u32, scale: f32) -> Self {
         let def_f16 = f32_to_f16(0.55);
         let one_f16 = f32_to_f16(1.0);
-        let mut pixels = vec![def_f16; (width * height * 4) as usize];
+        let init_h = 512.min(max_height);
+        let mut pixels = vec![def_f16; (width * init_h * 4) as usize];
         // Neutral fallback 4x4 texel block at (0..4, 0..4)
         let fb = f32_to_f16(0.75);
         for y in 0..4 {
@@ -823,15 +840,33 @@ impl LightmapAtlas {
                 pixels[idx + 3] = one_f16;
             }
         }
+        let mut exp_lut = [0.0f32; 256];
+        for b in 0..256usize {
+            exp_lut[b] = (2.0f32.powi((b as u8 as i8) as i32) / 255.0) * scale;
+        }
         Self {
             width,
-            height,
+            max_height,
+            alloc_height: init_h,
             pixels,
-            scale,
+            def_f16,
+            one_f16,
+            exp_lut,
             cur_x: 6,
             cur_y: 0,
             row_h: 6,
         }
+    }
+
+    #[inline(always)]
+    fn decode_texel(&self, b: &[u8]) -> [u16; 4] {
+        let sc = self.exp_lut[b[3] as usize];
+        [
+            f32_to_f16((b[0] as f32 * sc).min(32.0)),
+            f32_to_f16((b[1] as f32 * sc).min(32.0)),
+            f32_to_f16((b[2] as f32 * sc).min(32.0)),
+            self.one_f16,
+        ]
     }
 
     fn pack_patch(
@@ -845,7 +880,9 @@ impl LightmapAtlas {
             return None;
         }
         let start = lightofs as usize;
-        let needed = (lw as usize) * (lh as usize) * 4;
+        let lw_u = lw as usize;
+        let lh_u = lh as usize;
+        let needed = lw_u * lh_u * 4;
         if start + needed > lighting.len() {
             return None;
         }
@@ -857,7 +894,7 @@ impl LightmapAtlas {
             self.cur_y += self.row_h;
             self.row_h = 0;
         }
-        if self.cur_y + ph > self.height {
+        if self.cur_y + ph > self.max_height {
             return None;
         }
         let ox = self.cur_x;
@@ -865,32 +902,48 @@ impl LightmapAtlas {
         self.cur_x += pw;
         self.row_h = self.row_h.max(ph);
 
-        let sc = self.scale;
-        let one_f16 = f32_to_f16(1.0);
-        let sample = |lx: i32, ly: i32| -> [u16; 4] {
-            let cx = lx.clamp(0, lw as i32 - 1) as usize;
-            let cy = ly.clamp(0, lh as i32 - 1) as usize;
-            let off = start + (cy * lw as usize + cx) * 4;
-            let rgb = decode_rgbexp32(&lighting[off..off + 4]);
-            [
-                f32_to_f16((rgb[0] * sc).clamp(0.0, 32.0)),
-                f32_to_f16((rgb[1] * sc).clamp(0.0, 32.0)),
-                f32_to_f16((rgb[2] * sc).clamp(0.0, 32.0)),
-                one_f16,
-            ]
-        };
-
-        for py in 0..ph {
-            let ly = py as i32 - 1;
-            for px in 0..pw {
-                let lx = px as i32 - 1;
-                let dst = (((oy + py) * self.width + (ox + px)) * 4) as usize;
-                self.pixels[dst..dst + 4].copy_from_slice(&sample(lx, ly));
-            }
+        let needed_h = oy + ph;
+        if needed_h > self.alloc_height {
+            let new_h = ((needed_h + 511) & !511).min(self.max_height);
+            self.pixels
+                .resize((self.width * new_h * 4) as usize, self.def_f16);
+            self.alloc_height = new_h;
         }
 
+        let w_stride = (self.width * 4) as usize;
+        let ox_u = ox as usize;
+        let oy_u = oy as usize;
+
+        // Decode interior `lw x lh` rows directly with left/right 1px clamped borders
+        for ly in 0..lh_u {
+            let src_row = start + ly * lw_u * 4;
+            let dst_row = (oy_u + ly + 1) * w_stride + ox_u * 4;
+            let first = self.decode_texel(&lighting[src_row..src_row + 4]);
+            self.pixels[dst_row..dst_row + 4].copy_from_slice(&first);
+            self.pixels[dst_row + 4..dst_row + 8].copy_from_slice(&first);
+            for lx in 1..lw_u {
+                let s = src_row + lx * 4;
+                let px = self.decode_texel(&lighting[s..s + 4]);
+                let d = dst_row + (lx + 1) * 4;
+                self.pixels[d..d + 4].copy_from_slice(&px);
+            }
+            let last_src = dst_row + lw_u * 4;
+            let last_dst = dst_row + (lw_u + 1) * 4;
+            self.pixels.copy_within(last_src..last_src + 4, last_dst);
+        }
+        // Copy top and bottom 1px clamped border rows directly from first & last interior rows
+        let row_elems = (pw as usize) * 4;
+        let top_src = (oy_u + 1) * w_stride + ox_u * 4;
+        let top_dst = oy_u * w_stride + ox_u * 4;
+        self.pixels
+            .copy_within(top_src..top_src + row_elems, top_dst);
+        let bot_src = (oy_u + lh_u) * w_stride + ox_u * 4;
+        let bot_dst = (oy_u + lh_u + 1) * w_stride + ox_u * 4;
+        self.pixels
+            .copy_within(bot_src..bot_src + row_elems, bot_dst);
+
         let inv_w = 1.0 / self.width as f32;
-        let inv_h = 1.0 / self.height as f32;
+        let inv_h = 1.0 / self.max_height as f32;
         Some((
             (ox + 1) as f32 * inv_w,
             (oy + 1) as f32 * inv_h,
@@ -901,68 +954,535 @@ impl LightmapAtlas {
 
     /// Trim unused trailing rows (rounded to 64px) and return `(final_height, v_uv_scale)`.
     fn trim_unused_rows(&mut self) -> (u32, f32) {
-        let used = ((self.cur_y + self.row_h + 63) & !63).clamp(64, self.height);
-        let v_scale = self.height as f32 / used as f32;
-        self.pixels.truncate((self.width * used * 4) as usize);
-        self.height = used;
+        let used = ((self.cur_y + self.row_h + 63) & !63).clamp(64, self.max_height);
+        let v_scale = self.max_height as f32 / used as f32;
+        let target_len = (self.width * used * 4) as usize;
+        if target_len > self.pixels.len() {
+            self.pixels.resize(target_len, self.def_f16);
+        } else {
+            self.pixels.truncate(target_len);
+        }
+        self.alloc_height = used;
         (used, v_scale)
     }
+}
+
+fn bsp_worker_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 16)
+}
+
+#[inline]
+fn is_skip_tool_tex(lower: &str) -> bool {
+    lower.starts_with("tools/")
+        || lower.contains("toolsnodraw")
+        || lower.contains("toolsskybox")
+        || lower.contains("toolsclip")
+        || lower.contains("toolsplayerclip")
+        || lower.contains("toolsinvisible")
+        || lower.contains("toolstrigger")
+        || lower.contains("toolsareaportal")
+        || lower.contains("toolsoccluder")
+        || lower.contains("toolsblockbullets")
+        || lower.contains("toolsblack")
+        || lower.contains("toolsfog")
+}
+
+struct SprpInstance {
+    prop_idx: usize,
+    origin: [f32; 3],
+    angles: [f32; 3],
+    prop_type: usize,
+    first_leaf: usize,
+    p_leaf_cnt: usize,
+    skin: i32,
+    lighting_origin: Option<[f32; 3]>,
+    uniform_scale: f32,
+}
+
+struct ParsedSprp {
+    dict_names: Vec<String>,
+    prop_leaves: Vec<u16>,
+    instances: Vec<SprpInstance>,
+    used_prop_types: Vec<usize>,
+    used_type_skins: Vec<(usize, i32)>,
+}
+
+fn parse_sprp_header(raw: &[u8], sprp_version: u16) -> Option<ParsedSprp> {
+    if raw.len() < 12 {
+        return None;
+    }
+    let mut pos = 0usize;
+    let dict_count = i32_le(raw, pos).max(0) as usize;
+    pos += 4;
+    if pos + dict_count * 128 > raw.len() {
+        return None;
+    }
+    let mut dict_names: Vec<String> = Vec::with_capacity(dict_count);
+    for i in 0..dict_count {
+        let slice = &raw[pos + i * 128..pos + (i + 1) * 128];
+        let end = slice.iter().position(|&b| b == 0).unwrap_or(128);
+        dict_names.push(String::from_utf8_lossy(&slice[..end]).into_owned());
+    }
+    pos += dict_count * 128;
+
+    if pos + 4 > raw.len() {
+        return None;
+    }
+    let leaf_count = i32_le(raw, pos).max(0) as usize;
+    pos += 4;
+    if pos + leaf_count * 2 > raw.len() {
+        return None;
+    }
+    let mut prop_leaves: Vec<u16> = Vec::with_capacity(leaf_count);
+    for i in 0..leaf_count {
+        prop_leaves.push(u16_le(raw, pos + i * 2));
+    }
+    pos += leaf_count * 2;
+
+    if pos + 4 > raw.len() {
+        return None;
+    }
+    let prop_count = i32_le(raw, pos).max(0) as usize;
+    pos += 4;
+    if prop_count == 0 || pos >= raw.len() {
+        return None;
+    }
+    let rem = raw.len() - pos;
+    let stride = rem / prop_count;
+    if stride < 56 {
+        return None;
+    }
+
+    let mut instances = Vec::with_capacity(prop_count);
+    let mut pt_seen = vec![false; dict_count];
+    let mut used_prop_types = Vec::with_capacity(dict_count);
+    let mut type_skin_seen: HashMap<(usize, i32), ()> = HashMap::with_capacity(dict_count * 2);
+    let mut used_type_skins = Vec::with_capacity(dict_count * 2);
+
+    for i in 0..prop_count {
+        let o = pos + i * stride;
+        if o + 36 > raw.len() {
+            break;
+        }
+        let origin = [f32_le(raw, o), f32_le(raw, o + 4), f32_le(raw, o + 8)];
+        let angles = [f32_le(raw, o + 12), f32_le(raw, o + 16), f32_le(raw, o + 20)];
+        let prop_type = u16_le(raw, o + 24) as usize;
+        if prop_type >= dict_count {
+            continue;
+        }
+        let first_leaf = u16_le(raw, o + 26) as usize;
+        let p_leaf_cnt = u16_le(raw, o + 28) as usize;
+        let flags_u8 = raw.get(o + 31).copied().unwrap_or(0);
+        let skin = i32_le(raw, o + 32);
+        let flags_v10 = if sprp_version >= 9 && stride >= 68 {
+            i32_le(raw, o + 64) as u32
+        } else {
+            flags_u8 as u32
+        };
+        let use_lighting_origin = ((flags_u8 as u32 | flags_v10) & 0x02) != 0 && stride >= 56;
+        let lighting_origin = if use_lighting_origin {
+            let lo = [f32_le(raw, o + 44), f32_le(raw, o + 48), f32_le(raw, o + 52)];
+            if lo[0].is_finite() && lo[1].is_finite() && lo[2].is_finite() {
+                Some(lo)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let uniform_scale = if sprp_version >= 11 && stride >= 76 {
+            let sc = f32_le(raw, o + 72);
+            if sc.is_finite() && sc > 0.05 && sc < 20.0 {
+                sc
+            } else {
+                1.0
+            }
+        } else {
+            1.0
+        };
+
+        if !pt_seen[prop_type] {
+            pt_seen[prop_type] = true;
+            used_prop_types.push(prop_type);
+        }
+        if type_skin_seen.insert((prop_type, skin), ()).is_none() {
+            used_type_skins.push((prop_type, skin));
+        }
+        instances.push(SprpInstance {
+            prop_idx: i,
+            origin,
+            angles,
+            prop_type,
+            first_leaf,
+            p_leaf_cnt,
+            skin,
+            lighting_origin,
+            uniform_scale,
+        });
+    }
+
+    Some(ParsedSprp {
+        dict_names,
+        prop_leaves,
+        instances,
+        used_prop_types,
+        used_type_skins,
+    })
 }
 
 /// Load a TF2 `.bsp` map with PVS stage separation, 16x 3D skybox, overlays, translucent/water pass,
 /// dynamic submodels, displacements, and static props.
 pub fn load_bsp(bsp_path: &Path, tf_dir: &Path) -> Result<BspWorld, String> {
-    let file = std::fs::read(bsp_path).map_err(|e| format!("read {}: {e}", bsp_path.display()))?;
-    if file.len() < 1036 || &file[0..4] != b"VBSP" {
-        return Err(format!("{} is not a VBSP file", bsp_path.display()));
-    }
-    let version = i32::from_le_bytes(file[4..8].try_into().unwrap());
-    if !(19..=21).contains(&version) {
-        return Err(format!("unsupported VBSP version {version}"));
-    }
+    load_bsp_with_pak(bsp_path, tf_dir).map(|(w, _)| w)
+}
 
-    let mut lumps = [LumpDir { ofs: 0, len: 0 }; 64];
-    for i in 0..64 {
-        let base = 8 + i * 16;
-        lumps[i] = LumpDir {
-            ofs: u32::from_le_bytes(file[base..base + 4].try_into().unwrap()) as usize,
-            len: u32::from_le_bytes(file[base + 4..base + 8].try_into().unwrap()) as usize,
-        };
-    }
+/// Load a TF2 `.bsp` map and also return its zero-copy parsed embedded `Arc<ZipPak>` so
+/// `ClassModelPack::load_for_demo_with_pak` can reuse it without re-reading the BSP from disk!
+pub fn load_bsp_with_pak(
+    bsp_path: &Path,
+    tf_dir: &Path,
+) -> Result<(BspWorld, Option<Arc<ZipPak>>), String> {
+    load_bsp_with_pak_hook(bsp_path, tf_dir, |_| {})
+}
 
-    let read_lump = |idx: usize| -> Result<Vec<u8>, String> {
-        let l = lumps[idx];
-        if l.len == 0 {
-            return Ok(Vec::new());
+/// Same as `load_bsp_with_pak`, but invokes `on_pak_ready` as soon as the BSP's embedded
+/// `ZipPak` index finishes (~15 ms in), allowing callers to kick off model loading while
+/// lightmap LZMA decompression and geometry baking are still running in parallel!
+pub fn load_bsp_with_pak_hook<F>(
+    bsp_path: &Path,
+    tf_dir: &Path,
+    on_pak_ready: F,
+) -> Result<(BspWorld, Option<Arc<ZipPak>>), String>
+where
+    F: FnOnce(Option<Arc<ZipPak>>),
+{
+    // Peek the 1036-byte VBSP header FIRST (~0.01 ms!) so we can immediately launch
+    // `LUMP_LIGHTING(_HDR)` LZMA decompression on a background thread WHILE reading the rest
+    // of the 100+ MB BSP file (hiding 25–55 ms of disk/page-cache read time behind LZMA)!
+    let (hdr_lumps, file_len) = {
+        use std::io::Read;
+        let mut f = std::fs::File::open(bsp_path)
+            .map_err(|e| format!("open {}: {e}", bsp_path.display()))?;
+        let flen = f
+            .metadata()
+            .map_err(|e| format!("stat {}: {e}", bsp_path.display()))?
+            .len() as usize;
+        if flen < 1036 {
+            return Err(format!("{} is not a VBSP file", bsp_path.display()));
         }
-        if l.ofs + l.len > file.len() {
-            return Err(format!("lump {idx} out of bounds"));
+        let mut hdr = [0u8; 1036];
+        f.read_exact(&mut hdr)
+            .map_err(|e| format!("read header {}: {e}", bsp_path.display()))?;
+        if &hdr[0..4] != b"VBSP" {
+            return Err(format!("{} is not a VBSP file", bsp_path.display()));
         }
-        let raw = &file[l.ofs..l.ofs + l.len];
-        if raw.len() >= 17 && &raw[0..4] == b"LZMA" {
-            decompress_valve_lzma(raw)
-        } else {
-            Ok(raw.to_vec())
+        let version = i32::from_le_bytes(hdr[4..8].try_into().unwrap());
+        if !(19..=21).contains(&version) {
+            return Err(format!("unsupported VBSP version {version}"));
         }
+        let mut lumps = [LumpDir { ofs: 0, len: 0 }; 64];
+        for i in 0..64 {
+            let base = 8 + i * 16;
+            lumps[i] = LumpDir {
+                ofs: u32::from_le_bytes(hdr[base..base + 4].try_into().unwrap()) as usize,
+                len: u32::from_le_bytes(hdr[base + 4..base + 8].try_into().unwrap()) as usize,
+            };
+        }
+        (lumps, flen)
+    };
+    let lumps = hdr_lumps;
+
+    // Determine HDR vs SDR lump choices upfront so `LUMP_LIGHTING(_HDR)` starts AT t=0!
+    let is_hdr_lighting = lumps[LUMP_FACES_HDR].len > 0 && lumps[LUMP_LIGHTING_HDR].len > 0;
+    let faces_lump = if is_hdr_lighting { LUMP_FACES_HDR } else { LUMP_FACES };
+    let lighting_lump = if is_hdr_lighting { LUMP_LIGHTING_HDR } else { LUMP_LIGHTING };
+    let wl_lump = if lumps[LUMP_WORLDLIGHTS_HDR].len >= 88 {
+        Some(LUMP_WORLDLIGHTS_HDR)
+    } else if lumps[LUMP_WORLDLIGHTS].len >= 88 {
+        Some(LUMP_WORLDLIGHTS)
+    } else {
+        None
+    };
+    let (la_idx_lump, la_lit_lump) = if lumps[LUMP_LEAF_AMBIENT_INDEX_HDR].len > 0
+        && lumps[LUMP_LEAF_AMBIENT_LIGHTING_HDR].len > 0
+    {
+        (LUMP_LEAF_AMBIENT_INDEX_HDR, LUMP_LEAF_AMBIENT_LIGHTING_HDR)
+    } else {
+        (LUMP_LEAF_AMBIENT_INDEX, LUMP_LEAF_AMBIENT_LIGHTING)
     };
 
-    // Mount embedded pakfile + TF2 VPKs
-    let pak_bytes = {
-        let l = lumps[LUMP_PAKFILE];
+    // Launch `LUMP_LIGHTING(_HDR)` read + LZMA decompression IMMEDIATELY on a dedicated thread!
+    let lighting_dir = lumps[lighting_lump];
+    let lighting_handle = if lighting_dir.len > 0 {
+        if lighting_dir.ofs + lighting_dir.len > file_len {
+            return Err(format!("lump {lighting_lump} out of bounds"));
+        }
+        let bsp_bg = bsp_path.to_path_buf();
+        let ofs = lighting_dir.ofs as u64;
+        let len = lighting_dir.len;
+        Some(std::thread::spawn(move || -> Result<Vec<u8>, String> {
+            use std::io::{Read, Seek, SeekFrom};
+            let mut f = std::fs::File::open(&bsp_bg)
+                .map_err(|e| format!("open {} for lighting: {e}", bsp_bg.display()))?;
+            f.seek(SeekFrom::Start(ofs))
+                .map_err(|e| format!("seek lighting lump: {e}"))?;
+            let mut raw = vec![0u8; len];
+            f.read_exact(&mut raw)
+                .map_err(|e| format!("read lighting lump: {e}"))?;
+            if raw.len() >= 17 && &raw[0..4] == b"LZMA" {
+                decompress_valve_lzma(&raw)
+            } else {
+                Ok(raw)
+            }
+        }))
+    } else {
+        None
+    };
+
+    let file = Arc::new(
+        std::fs::read(bsp_path).map_err(|e| format!("read {}: {e}", bsp_path.display()))?,
+    );
+
+    // Locate `sprp` inside `LUMP_GAME_LUMP` header (tiny uncompressed table) so it also decompresses in Stage 1!
+    let mut sprp_loc: Option<(usize, usize, bool, u16)> = None;
+    {
+        let gl_dir = lumps[LUMP_GAME_LUMP];
+        if gl_dir.len >= 4 && gl_dir.ofs + gl_dir.len <= file.len() {
+            let gl = &file[gl_dir.ofs..gl_dir.ofs + gl_dir.len];
+            let gl_count = i32_le(gl, 0).max(0) as usize;
+            for i in 0..gl_count {
+                let off = 4 + i * 16;
+                if off + 16 > gl.len() {
+                    break;
+                }
+                let id = &gl[off..off + 4];
+                if id == b"prps" || id == b"sprp" {
+                    let flags = u16_le(gl, off + 4);
+                    let ver = u16_le(gl, off + 6);
+                    let fofs = i32_le(gl, off + 8).max(0) as usize;
+                    let flen = i32_le(gl, off + 12).max(0) as usize;
+                    if flen > 0 && fofs + flen <= file.len() {
+                        sprp_loc = Some((fofs, flen, (flags & 1) != 0, ver));
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    // =========================================================================
+    // STAGE 1: Decompress fast BSP lumps + sprp + index ZipPak + VpkBundle IN PARALLEL!
+    // =========================================================================
+    let n_threads = bsp_worker_threads();
+
+    enum Stage1Job {
+        Lump { slot: usize, ofs: usize, len: usize, required: bool },
+        Sprp { ofs: usize, len: usize, allow_lzma: bool },
+        Pak { ofs: usize, len: usize },
+        Vpks,
+    }
+
+    // Fixed slot IDs for decompressed lumps (SL_LIGHTING runs asynchronously above)
+    const SL_ENTITIES: usize = 0;
+    const SL_PLANES: usize = 1;
+    const SL_VERTEXES: usize = 2;
+    const SL_EDGES: usize = 3;
+    const SL_SURFEDGES: usize = 4;
+    const SL_TEXINFO: usize = 5;
+    const SL_TEXDATA: usize = 6;
+    const SL_STR_DATA: usize = 7;
+    const SL_STR_TABLE: usize = 8;
+    const SL_FACES: usize = 9;
+    const SL_MODELS: usize = 10;
+    const SL_NODES: usize = 11;
+    const SL_LEAFS: usize = 12;
+    const SL_LEAFFACES: usize = 13;
+    const SL_VIS: usize = 14;
+    const SL_WORLDLIGHTS: usize = 15;
+    const SL_DISPINFO: usize = 16;
+    const SL_DISPVERTS: usize = 17;
+    const SL_LA_IDX: usize = 18;
+    const SL_LA_LIT: usize = 19;
+    const SL_CUBEMAPS: usize = 20;
+    const SL_OVERLAYS: usize = 21;
+    const NUM_LUMP_SLOTS: usize = 22;
+
+    let lump_specs: [(usize, usize, bool); 21] = [
+        (SL_ENTITIES, LUMP_ENTITIES, false),
+        (SL_PLANES, LUMP_PLANES, true),
+        (SL_VERTEXES, LUMP_VERTEXES, true),
+        (SL_EDGES, LUMP_EDGES, true),
+        (SL_SURFEDGES, LUMP_SURFEDGES, true),
+        (SL_TEXINFO, LUMP_TEXINFO, true),
+        (SL_TEXDATA, LUMP_TEXDATA, true),
+        (SL_STR_DATA, LUMP_TEXDATA_STRING_DATA, true),
+        (SL_STR_TABLE, LUMP_TEXDATA_STRING_TABLE, true),
+        (SL_FACES, faces_lump, true),
+        (SL_MODELS, LUMP_MODELS, true),
+        (SL_NODES, LUMP_NODES, false),
+        (SL_LEAFS, LUMP_LEAFS, false),
+        (SL_LEAFFACES, LUMP_LEAFFACES, false),
+        (SL_VIS, LUMP_VISIBILITY, false),
+        (SL_DISPINFO, LUMP_DISPINFO, true),
+        (SL_DISPVERTS, LUMP_DISP_VERTS, true),
+        (SL_LA_IDX, la_idx_lump, false),
+        (SL_LA_LIT, la_lit_lump, false),
+        (SL_CUBEMAPS, LUMP_CUBEMAPS, false),
+        (SL_OVERLAYS, LUMP_OVERLAYS, false),
+    ];
+
+    // Sort jobs by estimated cost descending (LPT) so largest lumps start first!
+    let mut s1_jobs: Vec<(usize, Stage1Job)> = Vec::with_capacity(25);
+    for (slot, lump_idx, required) in lump_specs {
+        let l = lumps[lump_idx];
+        if l.len > 0 {
+            if l.ofs + l.len > file.len() {
+                if required {
+                    return Err(format!("lump {lump_idx} out of bounds"));
+                }
+                continue;
+            }
+            s1_jobs.push((
+                l.len,
+                Stage1Job::Lump {
+                    slot,
+                    ofs: l.ofs,
+                    len: l.len,
+                    required,
+                },
+            ));
+        }
+    }
+    if let Some(wl_idx) = wl_lump {
+        let l = lumps[wl_idx];
         if l.len > 0 && l.ofs + l.len <= file.len() {
-            Some(file[l.ofs..l.ofs + l.len].to_vec())
-        } else {
-            None
+            s1_jobs.push((
+                l.len,
+                Stage1Job::Lump {
+                    slot: SL_WORLDLIGHTS,
+                    ofs: l.ofs,
+                    len: l.len,
+                    required: false,
+                },
+            ));
+        }
+    }
+    if let Some((ofs, len, allow_lzma, _)) = sprp_loc {
+        s1_jobs.push((len, Stage1Job::Sprp { ofs, len, allow_lzma }));
+    }
+    let pak_lump = lumps[LUMP_PAKFILE];
+    if pak_lump.len > 0 && pak_lump.ofs + pak_lump.len <= file.len() {
+        // Give Pak high priority so it finishes alongside LUMP_LIGHTING_HDR
+        s1_jobs.push((
+            pak_lump.len,
+            Stage1Job::Pak {
+                ofs: pak_lump.ofs,
+                len: pak_lump.len,
+            },
+        ));
+    }
+    s1_jobs.push((usize::MAX / 2, Stage1Job::Vpks));
+    s1_jobs.sort_by(|a, b| b.0.cmp(&a.0));
+
+    let lump_out: Vec<Mutex<Option<Result<Vec<u8>, String>>>> =
+        (0..NUM_LUMP_SLOTS).map(|_| Mutex::new(None)).collect();
+    let sprp_out: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+    let pak_out: Mutex<Option<Arc<ZipPak>>> = Mutex::new(None);
+    let next_s1 = AtomicUsize::new(0);
+
+    std::thread::scope(|s| {
+        let file_ref = &file;
+        let jobs_ref = &s1_jobs;
+        let lump_out_ref = &lump_out;
+        let sprp_out_ref = &sprp_out;
+        let pak_out_ref = &pak_out;
+        let next_ref = &next_s1;
+        let workers = n_threads.min(jobs_ref.len()).max(1);
+        for _ in 0..workers {
+            s.spawn(move || loop {
+                let ji = next_ref.fetch_add(1, Ordering::Relaxed);
+                if ji >= jobs_ref.len() {
+                    break;
+                }
+                match jobs_ref[ji].1 {
+                    Stage1Job::Lump { slot, ofs, len, required } => {
+                        let raw = &file_ref[ofs..ofs + len];
+                        let res = if raw.len() >= 17 && &raw[0..4] == b"LZMA" {
+                            decompress_valve_lzma(raw)
+                        } else {
+                            Ok(raw.to_vec())
+                        };
+                        let final_res = if required {
+                            res
+                        } else {
+                            Ok(res.unwrap_or_default())
+                        };
+                        *lump_out_ref[slot].lock().unwrap() = Some(final_res);
+                    }
+                    Stage1Job::Sprp { ofs, len, allow_lzma } => {
+                        let raw = &file_ref[ofs..ofs + len];
+                        let res = if allow_lzma && raw.len() >= 17 && &raw[0..4] == b"LZMA" {
+                            decompress_valve_lzma(raw).ok()
+                        } else {
+                            Some(raw.to_vec())
+                        };
+                        *sprp_out_ref.lock().unwrap() = res;
+                    }
+                    Stage1Job::Pak { ofs, len } => {
+                        let p = Arc::new(ZipPak::from_arc_slice(Arc::clone(file_ref), ofs, len));
+                        *pak_out_ref.lock().unwrap() = Some(p);
+                    }
+                    Stage1Job::Vpks => {
+                        let _ = shared_tf2_vpks(tf_dir);
+                    }
+                }
+            });
+        }
+    });
+
+    let take_lump = |slot: usize| -> Result<Vec<u8>, String> {
+        match lump_out[slot].lock().unwrap().take() {
+            Some(Ok(v)) => Ok(v),
+            Some(Err(e)) => Err(e),
+            None => Ok(Vec::new()),
         }
     };
-    let assets = AssetStore::open_tf2(tf_dir, pak_bytes);
 
-    // Parse LUMP_ENTITIES for skybox, sky_camera, sun/ambient, fog, and static brush entities
-    let ents_raw = read_lump(LUMP_ENTITIES).unwrap_or_default();
+    let pak = pak_out.into_inner().unwrap();
+    on_pak_ready(pak.clone());
+    let assets = AssetStore::with_shared_pak(tf_dir, pak.clone());
+    let sprp_raw_opt = sprp_out.into_inner().unwrap();
+    let sprp_version = sprp_loc.map(|x| x.3).unwrap_or(0);
+
+    let ents_raw = take_lump(SL_ENTITIES)?;
+    let planes_raw = take_lump(SL_PLANES)?;
+    let verts_raw = take_lump(SL_VERTEXES)?;
+    let edges_raw = take_lump(SL_EDGES)?;
+    let surfedges_raw = take_lump(SL_SURFEDGES)?;
+    let texinfo_raw = take_lump(SL_TEXINFO)?;
+    let texdata_raw = take_lump(SL_TEXDATA)?;
+    let str_data = take_lump(SL_STR_DATA)?;
+    let str_table_raw = take_lump(SL_STR_TABLE)?;
+    let faces_raw = take_lump(SL_FACES)?;
+    let models_raw = take_lump(SL_MODELS)?;
+    let nodes_raw = take_lump(SL_NODES)?;
+    let leaves_raw = take_lump(SL_LEAFS)?;
+    let leaffaces_raw = take_lump(SL_LEAFFACES)?;
+    let vis_raw = take_lump(SL_VIS)?;
+    let worldlights_raw = take_lump(SL_WORLDLIGHTS)?;
+    let disp_raw = take_lump(SL_DISPINFO)?;
+    let disp_verts_raw = take_lump(SL_DISPVERTS)?;
+    let la_idx_raw = take_lump(SL_LA_IDX)?;
+    let la_lit_raw = take_lump(SL_LA_LIT)?;
+    let cubemaps_raw = take_lump(SL_CUBEMAPS)?;
+    let overlays_raw = take_lump(SL_OVERLAYS)?;
+
+    // Parse compact binary lump arrays
     let mut parsed_ents = parse_entities(&ents_raw);
 
-    // Parse core geometry lumps
-    let planes_raw = read_lump(LUMP_PLANES)?;
     let planes: Vec<Plane> = planes_raw
         .chunks_exact(20)
         .map(|c| Plane {
@@ -971,25 +1491,21 @@ pub fn load_bsp(bsp_path: &Path, tf_dir: &Path) -> Result<BspWorld, String> {
         })
         .collect();
 
-    let verts_raw = read_lump(LUMP_VERTEXES)?;
     let verts: Vec<[f32; 3]> = verts_raw
         .chunks_exact(12)
         .map(|c| [f32_le(c, 0), f32_le(c, 4), f32_le(c, 8)])
         .collect();
 
-    let edges_raw = read_lump(LUMP_EDGES)?;
     let edges: Vec<[u16; 2]> = edges_raw
         .chunks_exact(4)
         .map(|c| [u16_le(c, 0), u16_le(c, 2)])
         .collect();
 
-    let surfedges_raw = read_lump(LUMP_SURFEDGES)?;
     let surfedges: Vec<i32> = surfedges_raw
         .chunks_exact(4)
         .map(|c| i32_le(c, 0))
         .collect();
 
-    let texinfo_raw = read_lump(LUMP_TEXINFO)?;
     let texinfos: Vec<TexInfo> = texinfo_raw
         .chunks_exact(72)
         .map(|c| TexInfo {
@@ -1006,7 +1522,6 @@ pub fn load_bsp(bsp_path: &Path, tf_dir: &Path) -> Result<BspWorld, String> {
         })
         .collect();
 
-    let texdata_raw = read_lump(LUMP_TEXDATA)?;
     let texdatas: Vec<TexData> = texdata_raw
         .chunks_exact(32)
         .map(|c| TexData {
@@ -1017,8 +1532,6 @@ pub fn load_bsp(bsp_path: &Path, tf_dir: &Path) -> Result<BspWorld, String> {
         })
         .collect();
 
-    let str_data = read_lump(LUMP_TEXDATA_STRING_DATA)?;
-    let str_table_raw = read_lump(LUMP_TEXDATA_STRING_TABLE)?;
     let str_table: Vec<usize> = str_table_raw
         .chunks_exact(4)
         .map(|c| i32_le(c, 0).max(0) as usize)
@@ -1038,14 +1551,6 @@ pub fn load_bsp(bsp_path: &Path, tf_dir: &Path) -> Result<BspWorld, String> {
         String::from_utf8_lossy(&str_data[off..off + end]).into_owned()
     };
 
-    // Prefer HDR faces + lighting when present
-    let (faces_raw, lighting_raw, is_hdr_lighting) =
-        if lumps[LUMP_FACES_HDR].len > 0 && lumps[LUMP_LIGHTING_HDR].len > 0 {
-            (read_lump(LUMP_FACES_HDR)?, read_lump(LUMP_LIGHTING_HDR)?, true)
-        } else {
-            (read_lump(LUMP_FACES)?, read_lump(LUMP_LIGHTING)?, false)
-        };
-
     let faces: Vec<Face> = faces_raw
         .chunks_exact(56)
         .map(|c| Face {
@@ -1061,7 +1566,6 @@ pub fn load_bsp(bsp_path: &Path, tf_dir: &Path) -> Result<BspWorld, String> {
         })
         .collect();
 
-    let models_raw = read_lump(LUMP_MODELS)?;
     let bsp_models: Vec<BspModel> = models_raw
         .chunks_exact(48)
         .map(|c| BspModel {
@@ -1077,26 +1581,6 @@ pub fn load_bsp(bsp_path: &Path, tf_dir: &Path) -> Result<BspWorld, String> {
         .map(|m| m.first_face..(m.first_face + m.num_faces).min(faces.len()))
         .unwrap_or(0..faces.len());
 
-    // Build BSP tree + PVS connected-component stages + 3D skybox partitioning!
-    let nodes_raw = read_lump(LUMP_NODES).unwrap_or_default();
-    let leaves_raw = read_lump(LUMP_LEAFS).unwrap_or_default();
-    let leaffaces_raw = read_lump(LUMP_LEAFFACES).unwrap_or_default();
-    let vis_raw = read_lump(LUMP_VISIBILITY).unwrap_or_default();
-
-    let (mut bsp_tree, num_stages, face_stage, primary_sky_camera) = build_pvs_stages(
-        &planes,
-        &nodes_raw,
-        &leaves_raw,
-        &leaffaces_raw,
-        &vis_raw,
-        faces.len(),
-        &parsed_ents.sky_cameras,
-    );
-    // Load static point/spot/surface world lights (`LUMP_WORLDLIGHTS_HDR` / `LUMP_WORLDLIGHTS`)
-    bsp_tree.world_lights = load_world_lights(&read_lump, &lumps);
-
-    // Parse displacements (`ddispinfo_t` = 176B, `CDispVert` = 20B including blend alpha!)
-    let disp_raw = read_lump(LUMP_DISPINFO)?;
     let dispinfos: Vec<DispInfo> = disp_raw
         .chunks_exact(176)
         .map(|c| DispInfo {
@@ -1107,7 +1591,6 @@ pub fn load_bsp(bsp_path: &Path, tf_dir: &Path) -> Result<BspWorld, String> {
         })
         .collect();
 
-    let disp_verts_raw = read_lump(LUMP_DISP_VERTS)?;
     let disp_verts: Vec<DispVert> = disp_verts_raw
         .chunks_exact(20)
         .map(|c| DispVert {
@@ -1117,8 +1600,261 @@ pub fn load_bsp(bsp_path: &Path, tf_dir: &Path) -> Result<BspWorld, String> {
         })
         .collect();
 
-    // Parse VRAD leaf ambient light cubes for authentic indoor/outdoor static prop & overlay lighting!
-    let leaf_ambient = load_leaf_ambient_cubes(&read_lump, &lumps);
+    let parsed_sprp = sprp_raw_opt
+        .as_deref()
+        .and_then(|r| parse_sprp_header(r, sprp_version));
+
+    // Pre-collect all referenced non-tool `texdata` indices across brushes, disps, and overlays!
+    let mut td_needed = vec![false; texdatas.len()];
+    let mut mark_face_td = |face: Face, require_no_disp: bool| {
+        if (require_no_disp && face.dispinfo >= 0) || face.numedges < 3 {
+            return;
+        }
+        let Some(ti) = texinfos.get(face.texinfo as usize) else {
+            return;
+        };
+        if (ti.flags & (SKY_SURF_MASK | SKIP_SURF_MASK)) != 0 {
+            return;
+        }
+        if ti.texdata >= 0 && (ti.texdata as usize) < td_needed.len() {
+            td_needed[ti.texdata as usize] = true;
+        }
+    };
+    for fi in world_face_range.clone() {
+        mark_face_td(faces[fi], true);
+    }
+    for ent in &parsed_ents.brush_entities {
+        if let Some(bm) = bsp_models.get(ent.model_idx) {
+            let end = (bm.first_face + bm.num_faces).min(faces.len());
+            for fi in bm.first_face..end {
+                mark_face_td(faces[fi], true);
+            }
+        }
+    }
+    for bm in bsp_models.iter().skip(1) {
+        let end = (bm.first_face + bm.num_faces).min(faces.len());
+        for fi in bm.first_face..end {
+            mark_face_td(faces[fi], true);
+        }
+    }
+    for disp in &dispinfos {
+        if (2..=4).contains(&disp.power) {
+            if let Some(&face) = faces.get(disp.map_face as usize) {
+                if face.numedges == 4 {
+                    mark_face_td(face, false);
+                }
+            }
+        }
+    }
+    for chunk in overlays_raw.chunks_exact(352) {
+        let n_texinfo = i16_le(chunk, 4);
+        if let Some(ti) = texinfos.get(n_texinfo as usize) {
+            if ti.texdata >= 0 && (ti.texdata as usize) < td_needed.len() {
+                td_needed[ti.texdata as usize] = true;
+            }
+        }
+    }
+
+    // Build deduplicated list of unique world material names to resolve in parallel
+    let mut td_names: Vec<(usize, String, String)> = Vec::with_capacity(texdatas.len());
+    let mut td_is_skip = vec![false; texdatas.len()];
+    let mut unique_world_mats: Vec<(String, String)> = Vec::with_capacity(512);
+    let mut world_mat_idx_by_lower: HashMap<String, usize> = HashMap::with_capacity(512);
+    let mut td_to_mat_idx: Vec<Option<usize>> = vec![None; texdatas.len()];
+    for (td_idx, &needed) in td_needed.iter().enumerate() {
+        if !needed {
+            continue;
+        }
+        let name = tex_name(&texdatas[td_idx]);
+        let lower = name.to_ascii_lowercase();
+        if is_skip_tool_tex(&lower) {
+            td_is_skip[td_idx] = true;
+            continue;
+        }
+        let mid = *world_mat_idx_by_lower.entry(lower.clone()).or_insert_with(|| {
+            let id = unique_world_mats.len();
+            unique_world_mats.push((name.clone(), lower.clone()));
+            id
+        });
+        td_to_mat_idx[td_idx] = Some(mid);
+        td_names.push((td_idx, name, lower));
+    }
+    let _ = td_names;
+
+    // =========================================================================
+    // STAGE 2: Parallel PVS + WorldLights + LeafAmbient + Cubemaps + World VMTs + Prop MDLs!
+    // =========================================================================
+    let map_stem = bsp_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    // Prepare cubemap probe targets upfront so every cubemap decodes in parallel
+    let (cube_map_dirs, cube_targets) = prepare_cubemap_targets(&assets, &map_stem, &cubemaps_raw);
+
+    let prop_dict_len = parsed_sprp.as_ref().map(|s| s.dict_names.len()).unwrap_or(0);
+    let used_prop_types: &[usize] = parsed_sprp
+        .as_ref()
+        .map(|s| s.used_prop_types.as_slice())
+        .unwrap_or(&[]);
+
+    let world_vmts_out: Vec<Mutex<Option<VmtInfo>>> =
+        (0..unique_world_mats.len()).map(|_| Mutex::new(None)).collect();
+    let prop_mdls_out: Vec<Mutex<Option<ParsedMdl>>> =
+        (0..prop_dict_len).map(|_| Mutex::new(None)).collect();
+    let cube_decoded_out: Vec<Mutex<Option<DecodedCubemap>>> =
+        (0..cube_targets.len()).map(|_| Mutex::new(None)).collect();
+    let pvs_out: Mutex<Option<(BspTree, usize, Vec<i16>, Option<SkyCameraInfo>)>> = Mutex::new(None);
+    let wl_out: Mutex<Vec<WorldLight>> = Mutex::new(Vec::new());
+    let la_out: Mutex<Vec<Option<AmbientCube>>> = Mutex::new(Vec::new());
+    let lut_out: Mutex<Option<(Vec<u8>, f32)>> = Mutex::new(None);
+
+    enum Stage2Job {
+        Pvs,
+        WorldLights,
+        LeafAmbient,
+        ColorLut,
+        PropMdl(usize),
+        Cubemap(usize),
+        WorldVmt(usize),
+    }
+
+    let mut s2_jobs: Vec<Stage2Job> =
+        Vec::with_capacity(4 + used_prop_types.len() + cube_targets.len() + unique_world_mats.len());
+    s2_jobs.push(Stage2Job::Pvs);
+    s2_jobs.push(Stage2Job::LeafAmbient);
+    s2_jobs.push(Stage2Job::WorldLights);
+    if parsed_ents.color_lut_file.is_some() {
+        s2_jobs.push(Stage2Job::ColorLut);
+    }
+    for &pt in used_prop_types {
+        s2_jobs.push(Stage2Job::PropMdl(pt));
+    }
+    for ci in 0..cube_targets.len() {
+        s2_jobs.push(Stage2Job::Cubemap(ci));
+    }
+    for mi in 0..unique_world_mats.len() {
+        s2_jobs.push(Stage2Job::WorldVmt(mi));
+    }
+
+    let next_s2 = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        let jobs = &s2_jobs;
+        let next = &next_s2;
+        let assets_ref = &assets;
+        let planes_ref = &planes;
+        let nodes_ref = &nodes_raw;
+        let leaves_ref = &leaves_raw;
+        let leaffaces_ref = &leaffaces_raw;
+        let vis_ref = &vis_raw;
+        let sky_cams_ref = &parsed_ents.sky_cameras;
+        let wl_raw_ref = &worldlights_raw;
+        let la_idx_ref = &la_idx_raw;
+        let la_lit_ref = &la_lit_raw;
+        let lut_cfg_ref = &parsed_ents.color_lut_file;
+        let sprp_ref = &parsed_sprp;
+        let cube_dirs_ref = &cube_map_dirs;
+        let cube_targets_ref = &cube_targets;
+        let world_mats_ref = &unique_world_mats;
+        let pvs_o = &pvs_out;
+        let wl_o = &wl_out;
+        let la_o = &la_out;
+        let lut_o = &lut_out;
+        let mdls_o = &prop_mdls_out;
+        let cubes_o = &cube_decoded_out;
+        let vmts_o = &world_vmts_out;
+        let faces_len = faces.len();
+
+        let workers = n_threads.min(jobs.len()).max(1);
+        for _ in 0..workers {
+            s.spawn(move || loop {
+                let ji = next.fetch_add(1, Ordering::Relaxed);
+                if ji >= jobs.len() {
+                    break;
+                }
+                match jobs[ji] {
+                    Stage2Job::Pvs => {
+                        let res = build_pvs_stages(
+                            planes_ref,
+                            nodes_ref,
+                            leaves_ref,
+                            leaffaces_ref,
+                            vis_ref,
+                            faces_len,
+                            sky_cams_ref,
+                        );
+                        *pvs_o.lock().unwrap() = Some(res);
+                    }
+                    Stage2Job::WorldLights => {
+                        *wl_o.lock().unwrap() = parse_world_lights_raw(wl_raw_ref);
+                    }
+                    Stage2Job::LeafAmbient => {
+                        *la_o.lock().unwrap() = parse_leaf_ambient_raw(la_idx_ref, la_lit_ref);
+                    }
+                    Stage2Job::ColorLut => {
+                        if let Some((path, weight)) = lut_cfg_ref.as_ref() {
+                            if let Some(raw) = assets_ref.read_file(path) {
+                                if raw.len() == 32 * 32 * 32 * 3 {
+                                    let mut rgba = Vec::with_capacity(32 * 32 * 32 * 4);
+                                    for rgb in raw.chunks_exact(3) {
+                                        rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+                                    }
+                                    *lut_o.lock().unwrap() = Some((rgba, *weight));
+                                }
+                            }
+                        }
+                    }
+                    Stage2Job::PropMdl(pt) => {
+                        if let Some(sprp) = sprp_ref.as_ref() {
+                            if let Some(parsed) = load_mdl(assets_ref, &sprp.dict_names[pt]) {
+                                *mdls_o[pt].lock().unwrap() = Some(parsed);
+                            }
+                        }
+                    }
+                    Stage2Job::Cubemap(ci) => {
+                        let fname = &cube_targets_ref[ci].0;
+                        if let Some(cm) = load_one_cubemap(assets_ref, cube_dirs_ref, fname) {
+                            *cubes_o[ci].lock().unwrap() = Some(cm);
+                        }
+                    }
+                    Stage2Job::WorldVmt(mi) => {
+                        let vmt = assets_ref.resolve_vmt(&world_mats_ref[mi].0);
+                        *vmts_o[mi].lock().unwrap() = Some(vmt);
+                    }
+                }
+            });
+        }
+    });
+
+    let (mut bsp_tree, num_stages, face_stage, primary_sky_camera) =
+        pvs_out.into_inner().unwrap().unwrap();
+    bsp_tree.world_lights = wl_out.into_inner().unwrap();
+    let leaf_ambient = la_out.into_inner().unwrap();
+    let color_lut_rgba = lut_out.into_inner().unwrap().map(|(rgba, weight)| {
+        parsed_ents.env.color_lut_weight = weight;
+        rgba
+    });
+    let mdl_cache: Vec<Option<ParsedMdl>> = prop_mdls_out
+        .into_iter()
+        .map(|m| m.into_inner().unwrap())
+        .collect();
+    let world_vmts: Vec<VmtInfo> = world_vmts_out
+        .into_iter()
+        .map(|m| m.into_inner().unwrap().unwrap_or_default())
+        .collect();
+    let (cubemaps, cubemap_probes, has_real_cubemaps) = assemble_cubemaps(
+        &cube_targets,
+        cube_decoded_out
+            .into_iter()
+            .map(|m| m.into_inner().unwrap())
+            .collect(),
+    );
+    parsed_ents.env.has_cubemaps = has_real_cubemaps;
+
+    // =========================================================================
+    // STAGE 3: Resolve Prop Materials + Decode ALL World & Prop VTFs IN PARALLEL!
+    // =========================================================================
 
     // Deduplicated bindless texture pool (slot 0 = 4x4 white fallback)
     let mut textures: Vec<DecodedVtf> = vec![DecodedVtf::solid_rgba8(
@@ -1127,11 +1863,9 @@ pub fn load_bsp(bsp_path: &Path, tf_dir: &Path) -> Result<BspWorld, String> {
         vec![255u8; 4 * 4 * 4],
         true,
     )];
-    let mut vtf_cache: HashMap<String, u32> = HashMap::with_capacity(512);
-    let mut vmt_cache: HashMap<String, VmtInfo> = HashMap::with_capacity(512);
-    let mut missing_textures: Vec<String> = Vec::new();
+    let mut vtf_cache: HashMap<String, u32> = HashMap::with_capacity(1024);
 
-    // Load 6-face TF2 skybox (`rt, bk, lf, ft, up, dn`) into bindless pool
+    // Load 6-face TF2 skybox & 6 stock FX sprites first (tiny, preserves skybox/FX slot order)
     if !parsed_ents.skyname.is_empty() {
         load_skybox_faces(
             &assets,
@@ -1141,95 +1875,279 @@ pub fn load_bsp(bsp_path: &Path, tf_dir: &Path) -> Result<BspWorld, String> {
             &mut parsed_ents.env,
         );
     }
-
-    // Load stock TF2 FX sprites into bindless pool for authentic combat particles & beams!
     load_fx_sprites(&assets, &mut textures, &mut vtf_cache, &mut parsed_ents.env);
 
-    // Load baked BSP `env_cubemap` HDR/SDR cubemaps from LUMP_CUBEMAPS + pakfile!
-    let cubemaps_raw = read_lump(LUMP_CUBEMAPS).unwrap_or_default();
-    let map_stem = bsp_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let (cubemaps, cubemap_probes, has_real_cubemaps) =
-        load_bsp_cubemaps(&assets, &map_stem, &cubemaps_raw);
-    parsed_ents.env.has_cubemaps = has_real_cubemaps;
+    // Build `vmt_cache` map from resolved world VMTs so shared prop materials hit it directly
+    let mut vmt_cache: HashMap<String, VmtInfo> =
+        HashMap::with_capacity(unique_world_mats.len() + 512);
+    for (i, (_, lower)) in unique_world_mats.iter().enumerate() {
+        vmt_cache.insert(lower.clone(), world_vmts[i].clone());
+    }
 
-    // Load optional map `color_correction` 32x32x32 `.raw` 3D LUT!
-    let color_lut_rgba = parsed_ents.color_lut_file.as_ref().and_then(|(path, weight)| {
-        let raw = assets.read_file(path)?;
-        if raw.len() == 32 * 32 * 32 * 3 {
-            let mut rgba = Vec::with_capacity(32 * 32 * 32 * 4);
-            for rgb in raw.chunks_exact(3) {
-                rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+    // Collect all unique static prop `(prop_type, skin, material_slot)` keys & resolve their mat paths
+    let mut prop_mat_keys: Vec<(usize, i32, usize)> = Vec::new();
+    let mut prop_mat_seen: HashMap<(usize, i32, usize), ()> = HashMap::with_capacity(1024);
+    if let Some(sprp) = &parsed_sprp {
+        for &(pt, skin) in &sprp.used_type_skins {
+            if let Some(ref parsed) = mdl_cache[pt] {
+                for sub in &parsed.submeshes {
+                    let key = (pt, skin, sub.material_slot);
+                    if prop_mat_seen.insert(key, ()).is_none() {
+                        prop_mat_keys.push(key);
+                    }
+                }
             }
-            parsed_ents.env.color_lut_weight = *weight;
-            Some(rgba)
+        }
+    }
+
+    // Resolve static prop material paths in parallel (fast HashMap `has_file` probes)
+    let prop_mat_paths_out: Vec<Mutex<Option<String>>> =
+        (0..prop_mat_keys.len()).map(|_| Mutex::new(None)).collect();
+    if !prop_mat_keys.is_empty() {
+        let next_pm = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            let keys = &prop_mat_keys;
+            let mdls = &mdl_cache;
+            let assets_ref = &assets;
+            let out = &prop_mat_paths_out;
+            let next = &next_pm;
+            let workers = n_threads.min(keys.len()).max(1);
+            for _ in 0..workers {
+                s.spawn(move || loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= keys.len() {
+                        break;
+                    }
+                    let (pt, skin, mslot) = keys[i];
+                    if let Some(ref parsed) = mdls[pt] {
+                        *out[i].lock().unwrap() = parsed.resolve_material(assets_ref, skin, mslot);
+                    }
+                });
+            }
+        });
+    }
+    let prop_mat_paths: Vec<Option<String>> = prop_mat_paths_out
+        .into_iter()
+        .map(|m| m.into_inner().unwrap())
+        .collect();
+
+    // Collect unique prop VMT paths not yet in `vmt_cache` and resolve them in parallel
+    let mut extra_prop_vmt_paths: Vec<String> = Vec::new();
+    let mut extra_vmt_seen: HashMap<String, ()> = HashMap::new();
+    for mp in prop_mat_paths.iter().flatten() {
+        if !vmt_cache.contains_key(mp) && extra_vmt_seen.insert(mp.clone(), ()).is_none() {
+            extra_prop_vmt_paths.push(mp.clone());
+        }
+    }
+    if !extra_prop_vmt_paths.is_empty() {
+        let extra_out: Vec<Mutex<Option<VmtInfo>>> =
+            (0..extra_prop_vmt_paths.len()).map(|_| Mutex::new(None)).collect();
+        let next_ev = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            let paths = &extra_prop_vmt_paths;
+            let assets_ref = &assets;
+            let out = &extra_out;
+            let next = &next_ev;
+            let workers = n_threads.min(paths.len()).max(1);
+            for _ in 0..workers {
+                s.spawn(move || loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= paths.len() {
+                        break;
+                    }
+                    *out[i].lock().unwrap() = Some(assets_ref.resolve_vmt(&paths[i]));
+                });
+            }
+        });
+        for (p, v) in extra_prop_vmt_paths.into_iter().zip(extra_out.into_iter()) {
+            vmt_cache.insert(p, v.into_inner().unwrap().unwrap_or_default());
+        }
+    }
+
+    // Collect ALL unique `(vtf_path, linear)` decode jobs across world AND static props!
+    let mut vtf_jobs: Vec<(String, bool, String)> = Vec::with_capacity(1024);
+    let mut vtf_queued: HashMap<String, ()> = HashMap::with_capacity(1024);
+    let mut queue_vtf = |path: &str, linear: bool| {
+        let key = if linear {
+            format!("L:{path}")
         } else {
-            None
-        }
-    });
-
-    let mut texdata_to_slot: HashMap<i32, ResolvedTex> = HashMap::new();
-
-    let mut resolve_texdata = |td_idx: i32| -> ResolvedTex {
-        if let Some(&cached) = texdata_to_slot.get(&td_idx) {
-            return cached;
-        }
-        let Some(td) = texdatas.get(td_idx as usize) else {
-            return ResolvedTex {
-                slot: 0,
-                slot2: 0,
-                tint: [0.7, 0.7, 0.7],
-                alpha: 1.0,
-                flags: 0,
-                bucket: BucketKind::Opaque,
-                skip: false,
-            };
+            path.to_string()
         };
-        let name = tex_name(td);
-        let lower = name.to_ascii_lowercase();
-        let skip = lower.starts_with("tools/")
-            || lower.contains("toolsnodraw")
-            || lower.contains("toolsskybox")
-            || lower.contains("toolsclip")
-            || lower.contains("toolsplayerclip")
-            || lower.contains("toolsinvisible")
-            || lower.contains("toolstrigger")
-            || lower.contains("toolsareaportal")
-            || lower.contains("toolsoccluder")
-            || lower.contains("toolsblockbullets")
-            || lower.contains("toolsblack")
-            || lower.contains("toolsfog");
-        if skip {
-            let entry = ResolvedTex {
-                slot: 0,
-                slot2: 0,
-                tint: [1.0, 1.0, 1.0],
-                alpha: 1.0,
-                flags: 0,
-                bucket: BucketKind::Opaque,
-                skip: true,
-            };
-            texdata_to_slot.insert(td_idx, entry);
-            return entry;
+        if vtf_cache.contains_key(&key) {
+            return;
         }
+        if vtf_queued.insert(key.clone(), ()).is_none() {
+            vtf_jobs.push((path.to_string(), linear, key));
+        }
+    };
 
-        let vmt = vmt_cache
-            .entry(lower.clone())
-            .or_insert_with(|| assets.resolve_vmt(&name))
-            .clone();
+    for vmt in &world_vmts {
+        let has_albedo = vmt
+            .basetexture
+            .as_deref()
+            .map(|p| assets.has_file(p))
+            .unwrap_or(false);
+        if let Some(p) = vmt.basetexture.as_deref() {
+            if has_albedo {
+                queue_vtf(p, false);
+            }
+        }
+        if has_albedo && !vmt.is_water {
+            if let Some(p) = vmt.bumpmap.as_deref() {
+                if assets.has_file(p) {
+                    queue_vtf(p, true);
+                }
+            }
+        }
+        let has_albedo2 = vmt
+            .basetexture2
+            .as_deref()
+            .map(|p| assets.has_file(p))
+            .unwrap_or(false);
+        if let Some(p) = vmt.basetexture2.as_deref() {
+            if has_albedo2 {
+                queue_vtf(p, false);
+            }
+        }
+        let has_blend = has_albedo2
+            && vmt
+                .blendmodulatetexture
+                .as_deref()
+                .map(|p| assets.has_file(p))
+                .unwrap_or(false);
+        if has_blend {
+            if let Some(p) = vmt.blendmodulatetexture.as_deref() {
+                queue_vtf(p, true);
+            }
+        } else if has_albedo && !vmt.is_water && vmt.detail_blend_factor > 0.02 {
+            if let Some(p) = vmt.detail.as_deref() {
+                if assets.has_file(p) {
+                    queue_vtf(p, true);
+                }
+            }
+        }
+    }
 
+    for mp in prop_mat_paths.iter().flatten() {
+        if let Some(vmt) = vmt_cache.get(mp) {
+            let has_albedo = vmt
+                .basetexture
+                .as_deref()
+                .map(|p| assets.has_file(p))
+                .unwrap_or(false);
+            if let Some(p) = vmt.basetexture.as_deref() {
+                if has_albedo {
+                    queue_vtf(p, false);
+                }
+            }
+            if has_albedo {
+                if let Some(p) = vmt.bumpmap.as_deref() {
+                    if assets.has_file(p) {
+                        queue_vtf(p, true);
+                    }
+                }
+                if vmt.detail_blend_factor > 0.02 {
+                    if let Some(p) = vmt.detail.as_deref() {
+                        if assets.has_file(p) {
+                            queue_vtf(p, true);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Decode ALL world + prop VTFs in parallel across all CPU cores!
+    let vtf_decoded_out: Vec<Mutex<Option<DecodedVtf>>> =
+        (0..vtf_jobs.len()).map(|_| Mutex::new(None)).collect();
+    if !vtf_jobs.is_empty() {
+        let next_vtf = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            let jobs = &vtf_jobs;
+            let assets_ref = &assets;
+            let out = &vtf_decoded_out;
+            let next = &next_vtf;
+            let workers = n_threads.min(jobs.len()).max(1);
+            for _ in 0..workers {
+                s.spawn(move || loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= jobs.len() {
+                        break;
+                    }
+                    let (ref path, linear, _) = jobs[i];
+                    if let Some(bytes) = assets_ref.read_file(path) {
+                        let dec = if linear {
+                            decode_vtf_linear(&bytes)
+                        } else {
+                            decode_vtf(&bytes)
+                        };
+                        if let Some(d) = dec {
+                            *out[i].lock().unwrap() = Some(d);
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    for ((_, _, key), slot_opt) in vtf_jobs.into_iter().zip(vtf_decoded_out.into_iter()) {
+        if textures.len() >= MAX_WORLD_TEXTURES {
+            break;
+        }
+        if let Some(dec) = slot_opt.into_inner().unwrap() {
+            let slot = textures.len() as u32;
+            textures.push(dec);
+            vtf_cache.insert(key, slot);
+        }
+    }
+
+    let lookup_vtf = |path: &str, linear: bool| -> Option<u32> {
+        if linear {
+            vtf_cache.get(&format!("L:{path}")).copied()
+        } else {
+            vtf_cache.get(path).copied()
+        }
+    };
+
+    // Build flat O(1) `texdata_resolved` table
+    let mut missing_textures: Vec<String> = Vec::new();
+    let default_rt = ResolvedTex {
+        slot: 0,
+        slot2: 0,
+        tint: [0.7, 0.7, 0.7],
+        alpha: 1.0,
+        flags: 0,
+        bucket: BucketKind::Opaque,
+        skip: false,
+    };
+    let skip_rt = ResolvedTex {
+        slot: 0,
+        slot2: 0,
+        tint: [1.0, 1.0, 1.0],
+        alpha: 1.0,
+        flags: 0,
+        bucket: BucketKind::Opaque,
+        skip: true,
+    };
+    let mut texdata_resolved: Vec<ResolvedTex> = vec![default_rt; texdatas.len()];
+    for (td_idx, td) in texdatas.iter().enumerate() {
+        if td_is_skip[td_idx] {
+            texdata_resolved[td_idx] = skip_rt;
+            continue;
+        }
+        let Some(mid) = td_to_mat_idx[td_idx] else {
+            continue;
+        };
+        let vmt = &world_vmts[mid];
         let albedo_slot = vmt
             .basetexture
             .as_deref()
-            .and_then(|p| load_vtf_cached(&assets, p, &mut textures, &mut vtf_cache))
+            .and_then(|p| lookup_vtf(p, false))
             .unwrap_or(0);
         let bump_slot = if albedo_slot != 0 && !vmt.is_water {
             vmt.bumpmap
                 .as_deref()
-                .and_then(|p| load_vtf_linear_cached(&assets, p, &mut textures, &mut vtf_cache))
+                .and_then(|p| lookup_vtf(p, true))
                 .unwrap_or(0)
         } else {
             0
@@ -1238,27 +2156,28 @@ pub fn load_bsp(bsp_path: &Path, tf_dir: &Path) -> Result<BspWorld, String> {
         let albedo2_slot = vmt
             .basetexture2
             .as_deref()
-            .and_then(|p| load_vtf_cached(&assets, p, &mut textures, &mut vtf_cache))
+            .and_then(|p| lookup_vtf(p, false))
             .unwrap_or(0);
-        // On 2-texture displacements, prefer Valve `$blendmodulatetexture` (R=range, G=midpoint)
-        // for crisp painterly grass/dirt/rock borders; otherwise pack `$detail` grain!
         let blend_mod_slot = if albedo2_slot != 0 {
             vmt.blendmodulatetexture
                 .as_deref()
-                .and_then(|p| load_vtf_linear_cached(&assets, p, &mut textures, &mut vtf_cache))
+                .and_then(|p| lookup_vtf(p, true))
                 .unwrap_or(0)
         } else {
             0
         };
-        let detail_slot =
-            if blend_mod_slot == 0 && albedo_slot != 0 && !vmt.is_water && vmt.detail_blend_factor > 0.02 {
-                vmt.detail
-                    .as_deref()
-                    .and_then(|p| load_vtf_linear_cached(&assets, p, &mut textures, &mut vtf_cache))
-                    .unwrap_or(0)
-            } else {
-                0
-            };
+        let detail_slot = if blend_mod_slot == 0
+            && albedo_slot != 0
+            && !vmt.is_water
+            && vmt.detail_blend_factor > 0.02
+        {
+            vmt.detail
+                .as_deref()
+                .and_then(|p| lookup_vtf(p, true))
+                .unwrap_or(0)
+        } else {
+            0
+        };
         let slot2 = if blend_mod_slot != 0 {
             (albedo2_slot & 0xFFFF) | ((blend_mod_slot & 0xFFFF) << 16)
         } else {
@@ -1266,7 +2185,7 @@ pub fn load_bsp(bsp_path: &Path, tf_dir: &Path) -> Result<BspWorld, String> {
         };
 
         if albedo_slot == 0 && !vmt.is_water && !vmt.is_refract {
-            missing_textures.push(name);
+            missing_textures.push(unique_world_mats[mid].0.clone());
         }
 
         let refl = [
@@ -1352,7 +2271,7 @@ pub fn load_bsp(bsp_path: &Path, tf_dir: &Path) -> Result<BspWorld, String> {
             BucketKind::Opaque
         };
 
-        let entry = ResolvedTex {
+        texdata_resolved[td_idx] = ResolvedTex {
             slot,
             slot2,
             tint,
@@ -1361,14 +2280,151 @@ pub fn load_bsp(bsp_path: &Path, tf_dir: &Path) -> Result<BspWorld, String> {
             bucket,
             skip: false,
         };
-        texdata_to_slot.insert(td_idx, entry);
-        entry
-    };
+    }
+
+    // Build static prop `skin_mat_cache` from pre-decoded VTFs
+    let mut prop_mat_map: HashMap<(usize, i32, usize), PropMatResolved> =
+        HashMap::with_capacity(prop_mat_keys.len());
+    for (key, mat_path_opt) in prop_mat_keys.into_iter().zip(prop_mat_paths.into_iter()) {
+        let pm = if let Some(mat_path) = mat_path_opt {
+            if let Some(vmt) = vmt_cache.get(&mat_path) {
+                let albedo_slot = vmt
+                    .basetexture
+                    .as_deref()
+                    .and_then(|p| lookup_vtf(p, false))
+                    .unwrap_or(0);
+                let bump_slot = if albedo_slot != 0 {
+                    vmt.bumpmap
+                        .as_deref()
+                        .and_then(|p| lookup_vtf(p, true))
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                let detail_slot = if albedo_slot != 0 && vmt.detail_blend_factor > 0.02 {
+                    vmt.detail
+                        .as_deref()
+                        .and_then(|p| lookup_vtf(p, true))
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                let slot = (albedo_slot & 0xFFFF) | ((bump_slot & 0xFFFF) << 16);
+                let detail_pack = pack_detail_hi16(detail_slot, vmt.detail_scale);
+                let mut flags = WORLD_FLAG_IS_PROP;
+                if vmt.alphatest {
+                    flags |= WORLD_FLAG_ALPHATEST;
+                }
+                if vmt.nocull {
+                    flags |= WORLD_FLAG_NOCULL;
+                }
+                if vmt.selfillum {
+                    flags |= WORLD_FLAG_SELFILLUM;
+                }
+                if vmt.unlit {
+                    flags |= WORLD_FLAG_UNLIT;
+                }
+                if vmt.translucent || vmt.additive {
+                    flags |= WORLD_FLAG_TRANSLUCENT;
+                }
+                if vmt.additive {
+                    flags |= WORLD_FLAG_ADDITIVE;
+                }
+                if vmt.phong {
+                    flags |= WORLD_FLAG_PHONG;
+                }
+                if vmt.envmap {
+                    flags |= WORLD_FLAG_ENVMAP;
+                }
+                if vmt.ssbump {
+                    flags |= WORLD_FLAG_SSBUMP;
+                }
+                if detail_slot != 0 {
+                    if vmt.detail_blend_factor < 0.70 {
+                        flags |= WORLD_FLAG_DETAIL_SOFT;
+                    }
+                    if vmt.detail_blend_mode == 1 {
+                        flags |= WORLD_FLAG_DETAIL_ADDITIVE;
+                    }
+                }
+                let bucket = if vmt.translucent || vmt.additive {
+                    BucketKind::Translucent
+                } else if vmt.nocull {
+                    BucketKind::NoCull
+                } else {
+                    BucketKind::Opaque
+                };
+                PropMatResolved {
+                    slot,
+                    detail_pack,
+                    tint: vmt.color_tint,
+                    alpha: vmt.alpha,
+                    flags,
+                    bucket,
+                }
+            } else {
+                PropMatResolved {
+                    slot: 0,
+                    detail_pack: 0,
+                    tint: [0.75, 0.75, 0.75],
+                    alpha: 1.0,
+                    flags: WORLD_FLAG_IS_PROP,
+                    bucket: BucketKind::Opaque,
+                }
+            }
+        } else {
+            PropMatResolved {
+                slot: 0,
+                detail_pack: 0,
+                tint: [0.75, 0.75, 0.75],
+                alpha: 1.0,
+                flags: WORLD_FLAG_IS_PROP,
+                bucket: BucketKind::Opaque,
+            }
+        };
+        prop_mat_map.insert(key, pm);
+    }
 
     // Source Engine applies `cOverbright = 2.0` to linear VRAD HDR lightmaps (and 4.0 to SDR-only lightmaps).
     let lm_scale = if is_hdr_lighting { 2.0 } else { 3.5 };
+
+    // Bake static props IN PARALLEL right now — BEFORE joining `lighting_handle`!
+    // Static props only use `.vhv` + `leaf_ambient` + `world_lights` (never `LUMP_LIGHTING_HDR`),
+    // so baking them here completely overlaps with `LUMP_LIGHTING_HDR`'s background LZMA thread!
+    let prop_chunks = if let Some(ref sprp) = parsed_sprp {
+        bake_static_props_chunks(
+            sprp,
+            &mdl_cache,
+            &prop_mat_map,
+            &assets,
+            &bsp_tree,
+            &leaf_ambient,
+            &parsed_ents.env,
+            is_hdr_lighting,
+            lm_scale,
+            num_stages.max(1),
+            n_threads,
+        )
+    } else {
+        Vec::new()
+    };
+
+    // Now join the background `LUMP_LIGHTING(_HDR)` decompression right before brushes need it!
+    let lighting_raw = match lighting_handle {
+        Some(h) => h.join().map_err(|_| "lighting thread panicked".to_string())??,
+        None => Vec::new(),
+    };
+
+    let mut resolve_texdata = |td_idx: i32| -> ResolvedTex {
+        texdata_resolved
+            .get(td_idx as usize)
+            .copied()
+            .unwrap_or(default_rt)
+    };
+
+    let total_prop_verts: usize = prop_chunks.iter().map(|c| c.vertices.len()).sum();
     let mut atlas = LightmapAtlas::new(4096, 4096, lm_scale);
-    let mut vertices: Vec<WorldVertex> = Vec::with_capacity(faces.len() * 6);
+    let mut vertices: Vec<WorldVertex> = Vec::with_capacity(faces.len() * 6 + total_prop_verts);
     let mut sky_vertices: Vec<[f32; 3]> = Vec::with_capacity(2048);
     let mut stage_buckets: Vec<StageIndexBuckets> =
         (0..num_stages.max(1)).map(|_| StageIndexBuckets::default()).collect();
@@ -1500,7 +2556,7 @@ pub fn load_bsp(bsp_path: &Path, tf_dir: &Path) -> Result<BspWorld, String> {
                     (dot4(local_pos, ti.lm_vecs[1]) - face.lm_mins[1] as f32 + 0.5) / lh as f32;
                 [u0 + lu.clamp(0.0, 1.0) * us, v0 + lv.clamp(0.0, 1.0) * vs]
             } else {
-                [2.0 / atlas.width as f32, 2.0 / atlas.height as f32]
+                [2.0 / atlas.width as f32, 2.0 / atlas.max_height as f32]
             };
 
             let pos = if let Some(m) = rot {
@@ -1743,7 +2799,7 @@ pub fn load_bsp(bsp_path: &Path, tf_dir: &Path) -> Result<BspWorld, String> {
                         v0 + ((0.5 + v_frac * (lh - 1) as f32) / lh as f32) * vs,
                     ]
                 } else {
-                    [2.0 / atlas.width as f32, 2.0 / atlas.height as f32]
+                    [2.0 / atlas.width as f32, 2.0 / atlas.max_height as f32]
                 };
             }
         }
@@ -1826,7 +2882,6 @@ pub fn load_bsp(bsp_path: &Path, tf_dir: &Path) -> Result<BspWorld, String> {
     }
 
     // 4. Map Overlays (`LUMP_OVERLAYS`: arrows, point signs, RED/BLU logos, road markings, grime!)
-    let overlays_raw = read_lump(LUMP_OVERLAYS).unwrap_or_default();
     let overlay_count = bake_overlays(
         &overlays_raw,
         &texinfos,
@@ -1845,28 +2900,52 @@ pub fn load_bsp(bsp_path: &Path, tf_dir: &Path) -> Result<BspWorld, String> {
         &mut sky3d_buckets,
     );
 
-    // 5. Static Props (`LUMP_GAME_LUMP` `sprp`) partitioned cleanly into stages & 3D skybox!
-    drop(resolve_texdata);
-    let static_props = bake_static_props(
-        &file,
-        lumps[LUMP_GAME_LUMP],
-        &assets,
-        &bsp_tree,
-        &leaf_ambient,
-        &parsed_ents.env,
-        is_hdr_lighting,
-        lm_scale,
-        &mut textures,
-        &mut vtf_cache,
-        &mut vmt_cache,
-        &mut vertices,
-        &mut stage_buckets,
-        &mut sky3d_buckets,
-    );
+    // Trim unused trailing rows of the HDR lightmap atlas and rescale V coordinates on brush/disp/overlay
+    // vertices BEFORE merging static props (static props have lm_uv = [0, 0] and ignore lightmaps)!
+    let (final_lm_h, lm_v_scale) = atlas.trim_unused_rows();
+    if (lm_v_scale - 1.0).abs() > 1e-6 {
+        for v in &mut vertices {
+            v.lm_uv[1] *= lm_v_scale;
+        }
+    }
+
+    // 5. Append pre-baked Static Prop vertices directly into `vertices` and record per-chunk vertex offsets,
+    //    then pack BOTH brush/disp and static-prop indices directly into `indices` in a single pass
+    //    (ZERO intermediate copying into `stage_buckets` and ZERO reallocations!).
+    let mut prop_v_offs: Vec<u32> = Vec::with_capacity(prop_chunks.len());
+    let mut static_props = 0usize;
+    vertices.reserve(total_prop_verts);
+    for ch in &prop_chunks {
+        prop_v_offs.push(vertices.len() as u32);
+        vertices.extend_from_slice(&ch.vertices);
+        static_props += ch.baked_count;
+    }
+
+    let mut total_indices = 0usize;
+    let mut total_sky_indices = 0usize;
+    for b in &stage_buckets {
+        total_indices += b.opaque.len() + b.nocull.len() + b.overlays.len() + b.translucent.len();
+        total_sky_indices += b.sky_geom.len();
+    }
+    total_indices += sky3d_buckets.opaque.len()
+        + sky3d_buckets.nocull.len()
+        + sky3d_buckets.overlays.len()
+        + sky3d_buckets.translucent.len();
+    for (op, nc, tr) in &submodel_buckets {
+        total_indices += op.len() + nc.len() + tr.len();
+    }
+    for ch in &prop_chunks {
+        for sb in &ch.stage_buckets {
+            total_indices += sb.opaque.len() + sb.nocull.len() + sb.translucent.len();
+        }
+        total_indices += ch.sky3d_buckets.opaque.len()
+            + ch.sky3d_buckets.nocull.len()
+            + ch.sky3d_buckets.translucent.len();
+    }
 
     // 6. Pack all per-stage, sky3d, and submodel index lists into contiguous GPU index buffers!
-    let mut indices: Vec<u32> = Vec::with_capacity(vertices.len() * 2);
-    let mut sky_indices: Vec<u32> = Vec::with_capacity(sky_vertices.len() * 2);
+    let mut indices: Vec<u32> = Vec::with_capacity(total_indices);
+    let mut sky_indices: Vec<u32> = Vec::with_capacity(total_sky_indices);
 
     let push_slice = |dst: &mut Vec<u32>, src: &[u32]| -> IndexRange {
         let first_index = dst.len() as u32;
@@ -1876,23 +2955,95 @@ pub fn load_bsp(bsp_path: &Path, tf_dir: &Path) -> Result<BspWorld, String> {
             index_count: src.len() as u32,
         }
     };
+    let push_with_props = |dst: &mut Vec<u32>,
+                           brush_src: &[u32],
+                           chunks: &[PropBakeChunk],
+                           v_offs: &[u32],
+                           pick: fn(&PropBakeChunk) -> &[u32]|
+     -> IndexRange {
+        let first_index = dst.len() as u32;
+        dst.extend_from_slice(brush_src);
+        for (ch, &off) in chunks.iter().zip(v_offs.iter()) {
+            let src = pick(ch);
+            dst.extend(src.iter().map(|&idx| idx + off));
+        }
+        IndexRange {
+            first_index,
+            index_count: (dst.len() as u32) - first_index,
+        }
+    };
 
     let mut stages = Vec::with_capacity(stage_buckets.len());
-    for b in &stage_buckets {
+    for (si, b) in stage_buckets.iter().enumerate() {
+        let first_op = indices.len() as u32;
+        indices.extend_from_slice(&b.opaque);
+        for (ch, &off) in prop_chunks.iter().zip(prop_v_offs.iter()) {
+            indices.extend(ch.stage_buckets[si].opaque.iter().map(|&idx| idx + off));
+        }
+        let opaque = IndexRange {
+            first_index: first_op,
+            index_count: (indices.len() as u32) - first_op,
+        };
+
+        let first_nc = indices.len() as u32;
+        indices.extend_from_slice(&b.nocull);
+        for (ch, &off) in prop_chunks.iter().zip(prop_v_offs.iter()) {
+            indices.extend(ch.stage_buckets[si].nocull.iter().map(|&idx| idx + off));
+        }
+        let nocull = IndexRange {
+            first_index: first_nc,
+            index_count: (indices.len() as u32) - first_nc,
+        };
+
+        let overlays = push_slice(&mut indices, &b.overlays);
+
+        let first_tr = indices.len() as u32;
+        indices.extend_from_slice(&b.translucent);
+        for (ch, &off) in prop_chunks.iter().zip(prop_v_offs.iter()) {
+            indices.extend(
+                ch.stage_buckets[si]
+                    .translucent
+                    .iter()
+                    .map(|&idx| idx + off),
+            );
+        }
+        let translucent = IndexRange {
+            first_index: first_tr,
+            index_count: (indices.len() as u32) - first_tr,
+        };
+
         stages.push(StageRanges {
-            opaque: push_slice(&mut indices, &b.opaque),
-            nocull: push_slice(&mut indices, &b.nocull),
-            overlays: push_slice(&mut indices, &b.overlays),
-            translucent: push_slice(&mut indices, &b.translucent),
+            opaque,
+            nocull,
+            overlays,
+            translucent,
             sky_geom: push_slice(&mut sky_indices, &b.sky_geom),
         });
     }
 
     let sky3d = StageRanges {
-        opaque: push_slice(&mut indices, &sky3d_buckets.opaque),
-        nocull: push_slice(&mut indices, &sky3d_buckets.nocull),
+        opaque: push_with_props(
+            &mut indices,
+            &sky3d_buckets.opaque,
+            &prop_chunks,
+            &prop_v_offs,
+            |c| &c.sky3d_buckets.opaque,
+        ),
+        nocull: push_with_props(
+            &mut indices,
+            &sky3d_buckets.nocull,
+            &prop_chunks,
+            &prop_v_offs,
+            |c| &c.sky3d_buckets.nocull,
+        ),
         overlays: push_slice(&mut indices, &sky3d_buckets.overlays),
-        translucent: push_slice(&mut indices, &sky3d_buckets.translucent),
+        translucent: push_with_props(
+            &mut indices,
+            &sky3d_buckets.translucent,
+            &prop_chunks,
+            &prop_v_offs,
+            |c| &c.sky3d_buckets.translucent,
+        ),
         sky_geom: IndexRange::default(),
     };
 
@@ -1905,43 +3056,38 @@ pub fn load_bsp(bsp_path: &Path, tf_dir: &Path) -> Result<BspWorld, String> {
         });
     }
 
-    // Trim unused trailing rows of the HDR lightmap atlas and rescale V coordinates cleanly!
-    let (_final_lm_h, lm_v_scale) = atlas.trim_unused_rows();
-    if (lm_v_scale - 1.0).abs() > 1e-6 {
-        for v in &mut vertices {
-            v.lm_uv[1] *= lm_v_scale;
-        }
-    }
-
     // Attach baked VRAD leaf ambient cubes & cubemap probes to `bsp_tree` for runtime entity/viewmodel lighting!
     bsp_tree.leaf_ambient = leaf_ambient;
     bsp_tree.cubemap_probes = cubemap_probes;
 
-    Ok(BspWorld {
-        vertices,
-        indices,
-        sky_vertices,
-        sky_indices,
-        stages,
-        sky3d,
-        sky_camera: primary_sky_camera,
-        submodels,
-        bsp_tree,
-        textures,
-        cubemaps,
-        lightmap_width: atlas.width,
-        lightmap_height: atlas.height,
-        lightmap_rgba16f: atlas.pixels,
-        color_lut_rgba,
-        env: parsed_ents.env,
-        bounds_min,
-        bounds_max,
-        brush_faces,
-        disp_faces,
-        static_props,
-        overlay_count,
-        missing_textures,
-    })
+    Ok((
+        BspWorld {
+            vertices,
+            indices,
+            sky_vertices,
+            sky_indices,
+            stages,
+            sky3d,
+            sky_camera: primary_sky_camera,
+            submodels,
+            bsp_tree,
+            textures,
+            cubemaps,
+            lightmap_width: atlas.width,
+            lightmap_height: final_lm_h,
+            lightmap_rgba16f: atlas.pixels,
+            color_lut_rgba,
+            env: parsed_ents.env,
+            bounds_min,
+            bounds_max,
+            brush_faces,
+            disp_faces,
+            static_props,
+            overlay_count,
+            missing_textures,
+        },
+        pak,
+    ))
 }
 
 // =============================================================================
@@ -2456,456 +3602,402 @@ struct PropMatResolved {
     bucket: BucketKind,
 }
 
+struct PropBakeChunk {
+    vertices: Vec<WorldVertex>,
+    stage_buckets: Vec<StageIndexBuckets>,
+    sky3d_buckets: StageIndexBuckets,
+    baked_count: usize,
+}
+
 #[allow(clippy::too_many_arguments)]
-fn bake_static_props(
-    bsp_file: &[u8],
-    gl_dir: LumpDir,
+fn bake_static_props_chunks(
+    sprp: &ParsedSprp,
+    mdl_cache: &[Option<ParsedMdl>],
+    prop_mat_map: &HashMap<(usize, i32, usize), PropMatResolved>,
     assets: &AssetStore,
     bsp_tree: &BspTree,
     leaf_ambient: &[Option<AmbientCube>],
     env: &BspEnvironment,
     is_hdr_lighting: bool,
     lm_scale: f32,
-    textures: &mut Vec<DecodedVtf>,
-    vtf_cache: &mut HashMap<String, u32>,
-    vmt_cache: &mut HashMap<String, VmtInfo>,
-    vertices: &mut Vec<WorldVertex>,
-    stage_buckets: &mut [StageIndexBuckets],
-    sky3d_buckets: &mut StageIndexBuckets,
-) -> usize {
-    if gl_dir.len < 4 || gl_dir.ofs + gl_dir.len > bsp_file.len() {
-        return 0;
-    }
-    let gl = &bsp_file[gl_dir.ofs..gl_dir.ofs + gl_dir.len];
-    let gl_count = i32_le(gl, 0).max(0) as usize;
-
-    let mut sprp_bytes: Option<Vec<u8>> = None;
-    let mut sprp_version = 0u16;
-    for i in 0..gl_count {
-        let off = 4 + i * 16;
-        if off + 16 > gl.len() {
-            break;
-        }
-        let id = &gl[off..off + 4];
-        if id == b"prps" || id == b"sprp" {
-            let flags = u16_le(gl, off + 4);
-            sprp_version = u16_le(gl, off + 6);
-            let fofs = i32_le(gl, off + 8).max(0) as usize;
-            let flen = i32_le(gl, off + 12).max(0) as usize;
-            if fofs + flen <= bsp_file.len() && flen > 0 {
-                let raw = &bsp_file[fofs..fofs + flen];
-                sprp_bytes = if (flags & 1) != 0 && raw.len() >= 17 && &raw[0..4] == b"LZMA" {
-                    decompress_valve_lzma(raw).ok()
-                } else {
-                    Some(raw.to_vec())
-                };
-            }
-            break;
-        }
+    num_stages: usize,
+    n_threads: usize,
+) -> Vec<PropBakeChunk> {
+    let prop_count = sprp.instances.len();
+    if prop_count == 0 {
+        return Vec::new();
     }
 
-    let Some(raw) = sprp_bytes else {
-        return 0;
+    // Precompute exact 256-entry gamma LUT for VRAD BGRA8 `.vhv` vertex colors!
+    let mut vhv_lut = [0.0f32; 256];
+    for c in 0..256usize {
+        let v = c as f32 / 255.0;
+        vhv_lut[c] = ((v * 2.0).powf(2.2) * lm_scale).clamp(0.008, 6.5);
+    }
+
+    // Precompute per-model local bounding radius for fast O(1) `world_lights` sphere culling
+    let mdl_radii: Vec<f32> = mdl_cache
+        .iter()
+        .map(|opt| {
+            opt.as_ref()
+                .map(|m| {
+                    let mut r2 = 0.0f32;
+                    for v in &m.vertices {
+                        let d2 = v.pos[0] * v.pos[0] + v.pos[1] * v.pos[1] + v.pos[2] * v.pos[2];
+                        if d2 > r2 {
+                            r2 = d2;
+                        }
+                    }
+                    r2.sqrt() + 16.0
+                })
+                .unwrap_or(64.0)
+        })
+        .collect();
+
+    let num_stages = num_stages.max(1);
+    let chunk_size = 48usize;
+    let num_chunks = prop_count.div_ceil(chunk_size);
+    let chunk_out: Vec<Mutex<Option<PropBakeChunk>>> =
+        (0..num_chunks).map(|_| Mutex::new(None)).collect();
+    let next_chunk = AtomicUsize::new(0);
+    let default_pm = PropMatResolved {
+        slot: 0,
+        detail_pack: 0,
+        tint: [0.75, 0.75, 0.75],
+        alpha: 1.0,
+        flags: WORLD_FLAG_IS_PROP,
+        bucket: BucketKind::Opaque,
     };
-    if raw.len() < 12 {
-        return 0;
-    }
 
-    // 1. Model dictionary (N * 128B null-terminated strings)
-    let mut pos = 0usize;
-    let dict_count = i32_le(&raw, pos).max(0) as usize;
-    pos += 4;
-    if pos + dict_count * 128 > raw.len() {
-        return 0;
-    }
-    let mut dict_names: Vec<String> = Vec::with_capacity(dict_count);
-    for i in 0..dict_count {
-        let slice = &raw[pos + i * 128..pos + (i + 1) * 128];
-        let end = slice.iter().position(|&b| b == 0).unwrap_or(128);
-        dict_names.push(String::from_utf8_lossy(&slice[..end]).into_owned());
-    }
-    pos += dict_count * 128;
+    std::thread::scope(|s| {
+        let workers = n_threads.min(num_chunks).max(1);
+        let chunk_out_ref = &chunk_out;
+        let next_ref = &next_chunk;
+        let vhv_lut_ref = &vhv_lut;
+        let mdl_radii_ref = &mdl_radii;
+        for _ in 0..workers {
+            s.spawn(move || {
+                // Thread-local reusable scratch buffers (ZERO per-prop HashMaps or Vec allocs!)
+                let mut remap_stamp: Vec<u32> = Vec::with_capacity(2048);
+                let mut remap_val: Vec<u32> = Vec::with_capacity(2048);
+                let mut cur_remap_stamp: u32 = 0;
+                let mut vhv_stamp: Vec<u32> = Vec::with_capacity(2048);
+                let mut vhv_rgb: Vec<[f32; 3]> = Vec::with_capacity(2048);
+                let mut cur_vhv_stamp: u32 = 0;
+                let mut lod0_meshes_scratch: Vec<(usize, usize)> = Vec::with_capacity(16);
+                let mut nearby_lights: Vec<WorldLight> = Vec::with_capacity(32);
 
-    // 2. Leaf index table (M * u16)
-    if pos + 4 > raw.len() {
-        return 0;
-    }
-    let leaf_count = i32_le(&raw, pos).max(0) as usize;
-    pos += 4;
-    if pos + leaf_count * 2 > raw.len() {
-        return 0;
-    }
-    let mut prop_leaves: Vec<u16> = Vec::with_capacity(leaf_count);
-    for i in 0..leaf_count {
-        prop_leaves.push(u16_le(&raw, pos + i * 2));
-    }
-    pos += leaf_count * 2;
+                loop {
+                    let ci = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if ci >= num_chunks {
+                        break;
+                    }
+                    let start = ci * chunk_size;
+                    let end = (start + chunk_size).min(prop_count);
 
-    // 3. Prop instances
-    if pos + 4 > raw.len() {
-        return 0;
-    }
-    let prop_count = i32_le(&raw, pos).max(0) as usize;
-    pos += 4;
-    if prop_count == 0 || pos >= raw.len() {
-        return 0;
-    }
-    let rem = raw.len() - pos;
-    let stride = rem / prop_count;
-    if stride < 56 {
-        return 0;
-    }
+                    let mut local_verts: Vec<WorldVertex> =
+                        Vec::with_capacity((end - start) * 512);
+                    let mut local_stages: Vec<StageIndexBuckets> =
+                        (0..num_stages).map(|_| StageIndexBuckets::default()).collect();
+                    let mut local_sky3d = StageIndexBuckets::default();
+                    let mut local_baked = 0usize;
 
-    let mut mdl_cache: Vec<Option<ParsedMdl>> = vec![None; dict_count];
-    let mut mdl_loaded: Vec<bool> = vec![false; dict_count];
-    let mut skin_mat_cache: HashMap<(usize, i32, usize), PropMatResolved> =
-        HashMap::with_capacity(1024);
-
-    let mut baked_count = 0usize;
-
-    for i in 0..prop_count {
-        let o = pos + i * stride;
-        if o + 36 > raw.len() {
-            break;
-        }
-        let origin = [f32_le(&raw, o), f32_le(&raw, o + 4), f32_le(&raw, o + 8)];
-        let angles = [
-            f32_le(&raw, o + 12),
-            f32_le(&raw, o + 16),
-            f32_le(&raw, o + 20),
-        ];
-        let prop_type = u16_le(&raw, o + 24) as usize;
-        let first_leaf = u16_le(&raw, o + 26) as usize;
-        let p_leaf_cnt = u16_le(&raw, o + 28) as usize;
-        let flags_u8 = raw.get(o + 31).copied().unwrap_or(0);
-        let skin = i32_le(&raw, o + 32);
-        let flags_v10 = if sprp_version >= 9 && stride >= 68 {
-            i32_le(&raw, o + 64) as u32
-        } else {
-            flags_u8 as u32
-        };
-        let use_lighting_origin = ((flags_u8 as u32 | flags_v10) & 0x02) != 0 && stride >= 56;
-        let lighting_origin = if use_lighting_origin {
-            let lo = [f32_le(&raw, o + 44), f32_le(&raw, o + 48), f32_le(&raw, o + 52)];
-            if lo[0].is_finite() && lo[1].is_finite() && lo[2].is_finite() {
-                Some(lo)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        let uniform_scale = if sprp_version >= 11 && stride >= 76 {
-            let sc = f32_le(&raw, o + 72);
-            if sc.is_finite() && sc > 0.05 && sc < 20.0 {
-                sc
-            } else {
-                1.0
-            }
-        } else {
-            1.0
-        };
-
-        if prop_type >= dict_count {
-            continue;
-        }
-        if !mdl_loaded[prop_type] {
-            mdl_loaded[prop_type] = true;
-            mdl_cache[prop_type] = load_mdl(assets, &dict_names[prop_type]);
-        }
-        let Some(ref parsed) = mdl_cache[prop_type] else {
-            continue;
-        };
-
-        // Pick PVS stage AND baked VRAD leaf ambient cube from the prop's BSP leaves (or mapper LightingOrigin!)
-        let mut cube: Option<AmbientCube> = lighting_origin.and_then(|lo| {
-            let l_idx = bsp_tree.point_leaf(lo)?;
-            leaf_ambient.get(l_idx).copied().flatten()
-        });
-        let mut prop_stage = STAGE_INVALID;
-        for li in 0..p_leaf_cnt.min(16) {
-            if let Some(&leaf_id) = prop_leaves.get(first_leaf + li) {
-                let l_idx = leaf_id as usize;
-                if prop_stage == STAGE_INVALID {
-                    if let Some(&st) = bsp_tree.leaf_stage.get(l_idx) {
-                        if st != STAGE_INVALID {
-                            prop_stage = st;
+                    for inst in &sprp.instances[start..end] {
+                        let Some(ref parsed) = mdl_cache[inst.prop_type] else {
+                            continue;
+                        };
+                        let v_cnt = parsed.vertices.len();
+                        if remap_stamp.len() < v_cnt {
+                            remap_stamp.resize(v_cnt, 0);
+                            remap_val.resize(v_cnt, 0);
                         }
-                    }
-                }
-                if cube.is_none() {
-                    if let Some(Some(c)) = leaf_ambient.get(l_idx) {
-                        cube = Some(*c);
-                    }
-                }
-                if prop_stage != STAGE_INVALID && cube.is_some() {
-                    break;
-                }
-            }
-        }
-        if prop_stage == STAGE_INVALID {
-            prop_stage = bsp_tree.raw_stage_for_pos(origin);
-        }
-        if prop_stage == STAGE_INVALID {
-            prop_stage = 0;
-        }
 
-        let rot = angle_matrix(angles);
-
-        // Load exact VRAD baked per-vertex static prop lighting (`sp_hdr_<i>.vhv` / `sp_<i>.vhv`)
-        // from BSP pakfile when available (captures exact streetlamp cones, shadows, and skybox color!).
-        let vhv_colors = load_static_prop_vhv(assets, i, parsed, is_hdr_lighting, lm_scale);
-
-        for sub in &parsed.submeshes {
-            let mat_key = (prop_type, skin, sub.material_slot);
-            let pm = *skin_mat_cache.entry(mat_key).or_insert_with(|| {
-                if let Some(mat_path) = parsed.resolve_material(assets, skin, sub.material_slot) {
-                    let vmt = vmt_cache
-                        .entry(mat_path.clone())
-                        .or_insert_with(|| assets.resolve_vmt(&mat_path))
-                        .clone();
-                    let albedo_slot = vmt
-                        .basetexture
-                        .as_deref()
-                        .and_then(|p| load_vtf_cached(assets, p, textures, vtf_cache))
-                        .unwrap_or(0);
-                    let bump_slot = if albedo_slot != 0 {
-                        vmt.bumpmap
-                            .as_deref()
-                            .and_then(|p| load_vtf_linear_cached(assets, p, textures, vtf_cache))
-                            .unwrap_or(0)
-                    } else {
-                        0
-                    };
-                    let detail_slot = if albedo_slot != 0 && vmt.detail_blend_factor > 0.02 {
-                        vmt.detail
-                            .as_deref()
-                            .and_then(|p| load_vtf_linear_cached(assets, p, textures, vtf_cache))
-                            .unwrap_or(0)
-                    } else {
-                        0
-                    };
-                    let slot = (albedo_slot & 0xFFFF) | ((bump_slot & 0xFFFF) << 16);
-                    let detail_pack = pack_detail_hi16(detail_slot, vmt.detail_scale);
-                    let mut flags = WORLD_FLAG_IS_PROP;
-                    if vmt.alphatest {
-                        flags |= WORLD_FLAG_ALPHATEST;
-                    }
-                    if vmt.nocull {
-                        flags |= WORLD_FLAG_NOCULL;
-                    }
-                    if vmt.selfillum {
-                        flags |= WORLD_FLAG_SELFILLUM;
-                    }
-                    if vmt.unlit {
-                        flags |= WORLD_FLAG_UNLIT;
-                    }
-                    if vmt.translucent || vmt.additive {
-                        flags |= WORLD_FLAG_TRANSLUCENT;
-                    }
-                    if vmt.additive {
-                        flags |= WORLD_FLAG_ADDITIVE;
-                    }
-                    if vmt.phong {
-                        flags |= WORLD_FLAG_PHONG;
-                    }
-                    if vmt.envmap {
-                        flags |= WORLD_FLAG_ENVMAP;
-                    }
-                    if vmt.ssbump {
-                        flags |= WORLD_FLAG_SSBUMP;
-                    }
-                    if detail_slot != 0 {
-                        if vmt.detail_blend_factor < 0.70 {
-                            flags |= WORLD_FLAG_DETAIL_SOFT;
+                        // Pick PVS stage AND baked VRAD leaf ambient cube from the prop's BSP leaves
+                        let mut cube: Option<AmbientCube> = inst.lighting_origin.and_then(|lo| {
+                            let l_idx = bsp_tree.point_leaf(lo)?;
+                            leaf_ambient.get(l_idx).copied().flatten()
+                        });
+                        let mut prop_stage = STAGE_INVALID;
+                        for li in 0..inst.p_leaf_cnt.min(16) {
+                            if let Some(&leaf_id) = sprp.prop_leaves.get(inst.first_leaf + li) {
+                                let l_idx = leaf_id as usize;
+                                if prop_stage == STAGE_INVALID {
+                                    if let Some(&st) = bsp_tree.leaf_stage.get(l_idx) {
+                                        if st != STAGE_INVALID {
+                                            prop_stage = st;
+                                        }
+                                    }
+                                }
+                                if cube.is_none() {
+                                    if let Some(Some(c)) = leaf_ambient.get(l_idx) {
+                                        cube = Some(*c);
+                                    }
+                                }
+                                if prop_stage != STAGE_INVALID && cube.is_some() {
+                                    break;
+                                }
+                            }
                         }
-                        if vmt.detail_blend_mode == 1 {
-                            flags |= WORLD_FLAG_DETAIL_ADDITIVE;
+                        if prop_stage == STAGE_INVALID {
+                            prop_stage = bsp_tree.raw_stage_for_pos(inst.origin);
                         }
+                        if prop_stage == STAGE_INVALID {
+                            prop_stage = 0;
+                        }
+
+                        let rot = angle_matrix(inst.angles);
+
+                        // Decode exact VRAD baked per-vertex lighting (`.vhv`) into thread-local stamp buffer!
+                        cur_vhv_stamp = cur_vhv_stamp.wrapping_add(1);
+                        if cur_vhv_stamp == 0 {
+                            vhv_stamp.fill(0);
+                            cur_vhv_stamp = 1;
+                        }
+                        let has_vhv = load_static_prop_vhv_into(
+                            assets,
+                            inst.prop_idx,
+                            parsed,
+                            is_hdr_lighting,
+                            vhv_lut_ref,
+                            cur_vhv_stamp,
+                            &mut vhv_stamp,
+                            &mut vhv_rgb,
+                            &mut lod0_meshes_scratch,
+                        );
+                        let mut nearby_ready = false;
+                        let prop_radius = mdl_radii_ref[inst.prop_type] * inst.uniform_scale;
+
+                        for sub in &parsed.submeshes {
+                            let pm = prop_mat_map
+                                .get(&(inst.prop_type, inst.skin, sub.material_slot))
+                                .copied()
+                                .unwrap_or(default_pm);
+
+                            let alpha16 = (pm.alpha.clamp(0.0, 1.0) * 65535.0).round() as u32;
+                            let blend_flags = pm.flags | (alpha16 & 0xffff);
+                            let is_nocull = (pm.flags & WORLD_FLAG_NOCULL) != 0;
+                            let is_unlit = (pm.flags & WORLD_FLAG_UNLIT) != 0;
+                            let unlit_color = if is_unlit {
+                                [
+                                    pm.tint[0].clamp(0.0, 2.0).powf(2.2),
+                                    pm.tint[1].clamp(0.0, 2.0).powf(2.2),
+                                    pm.tint[2].clamp(0.0, 2.0).powf(2.2),
+                                ]
+                            } else {
+                                [0.0; 3]
+                            };
+
+                            let dst = if prop_stage == STAGE_SKY3D {
+                                local_sky3d.bucket_mut(pm.bucket)
+                            } else {
+                                local_stages[(prop_stage as usize).min(num_stages - 1)]
+                                    .bucket_mut(pm.bucket)
+                            };
+
+                            cur_remap_stamp = cur_remap_stamp.wrapping_add(1);
+                            if cur_remap_stamp == 0 {
+                                remap_stamp.fill(0);
+                                cur_remap_stamp = 1;
+                            }
+                            let base_v = local_verts.len() as u32;
+                            dst.reserve(sub.indices.len());
+
+                            for &src_idx in &sub.indices {
+                                let si = src_idx as usize;
+                                let dst_idx = if remap_stamp[si] == cur_remap_stamp {
+                                    remap_val[si]
+                                } else {
+                                    let mv = parsed.vertices[si];
+                                    let rp = mul_mat3(rot, mv.pos);
+                                    let wpos = [
+                                        rp[0] * inst.uniform_scale + inst.origin[0],
+                                        rp[1] * inst.uniform_scale + inst.origin[1],
+                                        rp[2] * inst.uniform_scale + inst.origin[2],
+                                    ];
+                                    let wn = norm3(mul_mat3(rot, mv.normal));
+
+                                    let color = if is_unlit {
+                                        unlit_color
+                                    } else {
+                                        let vhv_hit = has_vhv
+                                            && si < vhv_stamp.len()
+                                            && vhv_stamp[si] == cur_vhv_stamp;
+                                        let baked = if vhv_hit {
+                                            vhv_rgb[si]
+                                        } else {
+                                            if !nearby_ready {
+                                                nearby_ready = true;
+                                                nearby_lights.clear();
+                                                for wl in &bsp_tree.world_lights {
+                                                    let dx = wl.origin[0] - inst.origin[0];
+                                                    let dy = wl.origin[1] - inst.origin[1];
+                                                    let dz = wl.origin[2] - inst.origin[2];
+                                                    let r = (if wl.radius > 1.0 {
+                                                        wl.radius
+                                                    } else {
+                                                        1400.0
+                                                    }) + prop_radius;
+                                                    if dx * dx + dy * dy + dz * dz <= r * r {
+                                                        nearby_lights.push(*wl);
+                                                    }
+                                                }
+                                            }
+                                            let wl_c = bsp_tree.eval_world_lights_from_slice(
+                                                &nearby_lights,
+                                                wpos,
+                                                wn,
+                                                is_nocull,
+                                                lm_scale,
+                                            );
+                                            if has_vhv {
+                                                if let Some(c) = cube {
+                                                    let base_c = c.eval_mapped(wn);
+                                                    [
+                                                        (base_c[0] + wl_c[0]).min(8.0),
+                                                        (base_c[1] + wl_c[1]).min(8.0),
+                                                        (base_c[2] + wl_c[2]).min(8.0),
+                                                    ]
+                                                } else {
+                                                    [
+                                                        (env.ambient_color[0] * 0.55 + wl_c[0])
+                                                            .min(8.0),
+                                                        (env.ambient_color[1] * 0.55 + wl_c[1])
+                                                            .min(8.0),
+                                                        (env.ambient_color[2] * 0.55 + wl_c[2])
+                                                            .min(8.0),
+                                                    ]
+                                                }
+                                            } else if let Some(c) = cube {
+                                                let base_c = if is_nocull {
+                                                    let l_pos = c.eval_mapped(wn);
+                                                    let l_neg =
+                                                        c.eval_mapped([-wn[0], -wn[1], -wn[2]]);
+                                                    [
+                                                        l_pos[0].max(l_neg[0] * 0.85),
+                                                        l_pos[1].max(l_neg[1] * 0.85),
+                                                        l_pos[2].max(l_neg[2] * 0.85),
+                                                    ]
+                                                } else {
+                                                    c.eval_mapped(wn)
+                                                };
+                                                [
+                                                    (base_c[0] + wl_c[0]).min(8.0),
+                                                    (base_c[1] + wl_c[1]).min(8.0),
+                                                    (base_c[2] + wl_c[2]).min(8.0),
+                                                ]
+                                            } else {
+                                                let ndl = if is_nocull {
+                                                    dot3(wn, env.sun_dir).abs()
+                                                } else {
+                                                    dot3(wn, env.sun_dir)
+                                                };
+                                                let hl = (ndl * 0.5 + 0.5).powi(2);
+                                                [
+                                                    (env.ambient_color[0] * 0.65
+                                                        + env.sun_color[0] * hl * 0.65
+                                                        + wl_c[0])
+                                                        .min(8.0),
+                                                    (env.ambient_color[1] * 0.65
+                                                        + env.sun_color[1] * hl * 0.65
+                                                        + wl_c[1])
+                                                        .min(8.0),
+                                                    (env.ambient_color[2] * 0.65
+                                                        + env.sun_color[2] * hl * 0.65
+                                                        + wl_c[2])
+                                                        .min(8.0),
+                                                ]
+                                            }
+                                        };
+                                        [
+                                            baked[0] * pm.tint[0],
+                                            baked[1] * pm.tint[1],
+                                            baked[2] * pm.tint[2],
+                                        ]
+                                    };
+
+                                    let id = (local_verts.len() as u32) - base_v;
+                                    local_verts.push(WorldVertex {
+                                        pos: wpos,
+                                        normal: wn,
+                                        uv: mv.uv,
+                                        lm_uv: [0.0, 0.0],
+                                        color,
+                                        tex_id: pm.slot,
+                                        tex_id2: pm.detail_pack,
+                                        blend_flags,
+                                    });
+                                    remap_stamp[si] = cur_remap_stamp;
+                                    remap_val[si] = id;
+                                    id
+                                };
+                                dst.push(base_v + dst_idx);
+                            }
+                        }
+                        local_baked += 1;
                     }
-                    let bucket = if vmt.translucent || vmt.additive {
-                        BucketKind::Translucent
-                    } else if vmt.nocull {
-                        BucketKind::NoCull
-                    } else {
-                        BucketKind::Opaque
-                    };
-                    PropMatResolved {
-                        slot,
-                        detail_pack,
-                        tint: vmt.color_tint,
-                        alpha: vmt.alpha,
-                        flags,
-                        bucket,
-                    }
-                } else {
-                    PropMatResolved {
-                        slot: 0,
-                        detail_pack: 0,
-                        tint: [0.75, 0.75, 0.75],
-                        alpha: 1.0,
-                        flags: WORLD_FLAG_IS_PROP,
-                        bucket: BucketKind::Opaque,
-                    }
+
+                    *chunk_out_ref[ci].lock().unwrap() = Some(PropBakeChunk {
+                        vertices: local_verts,
+                        stage_buckets: local_stages,
+                        sky3d_buckets: local_sky3d,
+                        baked_count: local_baked,
+                    });
                 }
             });
-
-            let alpha16 = (pm.alpha.clamp(0.0, 1.0) * 65535.0).round() as u32;
-            let blend_flags = pm.flags | (alpha16 & 0xffff);
-            let is_nocull = (pm.flags & WORLD_FLAG_NOCULL) != 0;
-
-            let dst = if prop_stage == STAGE_SKY3D {
-                sky3d_buckets.bucket_mut(pm.bucket)
-            } else {
-                stage_buckets[(prop_stage as usize).min(stage_buckets.len() - 1)]
-                    .bucket_mut(pm.bucket)
-            };
-
-            let base_v = vertices.len() as u32;
-            let mut remap: HashMap<u32, u32> = HashMap::with_capacity(sub.indices.len() / 2);
-
-            for &src_idx in &sub.indices {
-                let dst_idx = *remap.entry(src_idx).or_insert_with(|| {
-                    let mv = parsed.vertices[src_idx as usize];
-                    let rp = mul_mat3(rot, mv.pos);
-                    let wpos = [
-                        rp[0] * uniform_scale + origin[0],
-                        rp[1] * uniform_scale + origin[1],
-                        rp[2] * uniform_scale + origin[2],
-                    ];
-                    let wn = norm3(mul_mat3(rot, mv.normal));
-
-                    // Prefer exact VRAD per-vertex baked static prop lighting (`.vhv`),
-                    // falling back to 6-sided VRAD leaf ambient cube + local worldlights!
-                    let baked = if let Some(ref vc) = vhv_colors {
-                        if let Some(&Some(c_vhv)) = vc.get(src_idx as usize) {
-                            c_vhv
-                        } else if let Some(c) = cube {
-                            let base_c = c.eval_mapped(wn);
-                            let wl_c = bsp_tree.eval_world_lights_normal(wpos, wn, is_nocull, lm_scale);
-                            [
-                                (base_c[0] + wl_c[0]).min(8.0),
-                                (base_c[1] + wl_c[1]).min(8.0),
-                                (base_c[2] + wl_c[2]).min(8.0),
-                            ]
-                        } else {
-                            let wl_c = bsp_tree.eval_world_lights_normal(wpos, wn, is_nocull, lm_scale);
-                            [
-                                (env.ambient_color[0] * 0.55 + wl_c[0]).min(8.0),
-                                (env.ambient_color[1] * 0.55 + wl_c[1]).min(8.0),
-                                (env.ambient_color[2] * 0.55 + wl_c[2]).min(8.0),
-                            ]
-                        }
-                    } else if let Some(c) = cube {
-                        let base_c = if is_nocull {
-                            let l_pos = c.eval_mapped(wn);
-                            let l_neg = c.eval_mapped([-wn[0], -wn[1], -wn[2]]);
-                            [
-                                l_pos[0].max(l_neg[0] * 0.85),
-                                l_pos[1].max(l_neg[1] * 0.85),
-                                l_pos[2].max(l_neg[2] * 0.85),
-                            ]
-                        } else {
-                            c.eval_mapped(wn)
-                        };
-                        let wl_c = bsp_tree.eval_world_lights_normal(wpos, wn, is_nocull, lm_scale);
-                        [
-                            (base_c[0] + wl_c[0]).min(8.0),
-                            (base_c[1] + wl_c[1]).min(8.0),
-                            (base_c[2] + wl_c[2]).min(8.0),
-                        ]
-                    } else {
-                        let ndl = if is_nocull {
-                            dot3(wn, env.sun_dir).abs()
-                        } else {
-                            dot3(wn, env.sun_dir)
-                        };
-                        let hl = (ndl * 0.5 + 0.5).powi(2);
-                        let wl_c = bsp_tree.eval_world_lights_normal(wpos, wn, is_nocull, lm_scale);
-                        [
-                            (env.ambient_color[0] * 0.65 + env.sun_color[0] * hl * 0.65 + wl_c[0]).min(8.0),
-                            (env.ambient_color[1] * 0.65 + env.sun_color[1] * hl * 0.65 + wl_c[1]).min(8.0),
-                            (env.ambient_color[2] * 0.65 + env.sun_color[2] * hl * 0.65 + wl_c[2]).min(8.0),
-                        ]
-                    };
-
-                    let color = if (pm.flags & WORLD_FLAG_UNLIT) != 0 {
-                        // Source `UnlitGeneric` static props (e.g. 3D skybox forest cards) use `$color`/`$color2`
-                        // in sRGB space without VRAD world lighting!
-                        [
-                            pm.tint[0].clamp(0.0, 2.0).powf(2.2),
-                            pm.tint[1].clamp(0.0, 2.0).powf(2.2),
-                            pm.tint[2].clamp(0.0, 2.0).powf(2.2),
-                        ]
-                    } else {
-                        [
-                            baked[0] * pm.tint[0],
-                            baked[1] * pm.tint[1],
-                            baked[2] * pm.tint[2],
-                        ]
-                    };
-
-                    let id = (vertices.len() as u32) - base_v;
-                    vertices.push(WorldVertex {
-                        pos: wpos,
-                        normal: wn,
-                        uv: mv.uv,
-                        lm_uv: [0.0, 0.0],
-                        color,
-                        tex_id: pm.slot,
-                        tex_id2: pm.detail_pack,
-                        blend_flags,
-                    });
-                    id
-                });
-                dst.push(base_v + dst_idx);
-            }
         }
-        baked_count += 1;
-    }
+    });
 
-    baked_count
+    // Collect baked chunks in exact deterministic order!
+    chunk_out
+        .into_iter()
+        .filter_map(|m| m.into_inner().unwrap())
+        .collect()
 }
 
-/// Decode VRAD baked per-vertex static prop lighting (`sp_hdr_<i>.vhv` / `sp_<i>.vhv`) from BSP pakfile.
-/// Follows `public/materialsystem/hardwareverts.h` and `materialsystem/stdshaders/common_vs_fxc.h`:
-/// each vertex stores BGRA8 `LinearToVertexLight`, decoded as `pow((c / 255.0) * 2.0, 2.2) * lm_scale`.
-fn load_static_prop_vhv(
+/// Decode VRAD baked per-vertex static prop lighting (`sp_hdr_<i>.vhv` / `sp_<i>.vhv`) from BSP pakfile
+/// directly into reusable thread-local stamp buffers using a precomputed 256-entry gamma LUT!
+#[allow(clippy::too_many_arguments)]
+fn load_static_prop_vhv_into(
     assets: &AssetStore,
     prop_idx: usize,
     parsed: &ParsedMdl,
     is_hdr: bool,
-    lm_scale: f32,
-) -> Option<Vec<Option<[f32; 3]>>> {
+    vhv_lut: &[f32; 256],
+    stamp: u32,
+    out_stamp: &mut Vec<u32>,
+    out_rgb: &mut Vec<[f32; 3]>,
+    lod0_meshes: &mut Vec<(usize, usize)>,
+) -> bool {
     if parsed.lod0_sg_vvd_indices.is_empty() {
-        return None;
+        return false;
     }
-    let pak = assets.pak.as_ref()?;
-    let bytes = if is_hdr {
+    let Some(pak) = assets.pak.as_ref() else {
+        return false;
+    };
+    let Some(bytes) = (if is_hdr {
         pak.read_file(&format!("sp_hdr_{prop_idx}.vhv"))
-            .or_else(|| pak.read_file(&format!("sp_{prop_idx}.vhv")))?
+            .or_else(|| pak.read_file(&format!("sp_{prop_idx}.vhv")))
     } else {
         pak.read_file(&format!("sp_{prop_idx}.vhv"))
-            .or_else(|| pak.read_file(&format!("sp_hdr_{prop_idx}.vhv")))?
+            .or_else(|| pak.read_file(&format!("sp_hdr_{prop_idx}.vhv")))
+    }) else {
+        return false;
     };
-    // HardwareVerts::FileHeader_t = 40 bytes
     if bytes.len() < 40 {
-        return None;
+        return false;
     }
     let version = i32_le(&bytes, 0);
     let checksum = i32_le(&bytes, 4) as u32;
     let vertex_size = i32_le(&bytes, 12) as u32;
     let num_meshes = i32_le(&bytes, 20).max(0) as usize;
     if version != 2 || vertex_size != 4 || checksum != parsed.checksum {
-        return None;
+        return false;
     }
     if 40 + num_meshes * 28 > bytes.len() {
-        return None;
+        return false;
     }
 
-    // Collect LOD-0 meshes from HardwareVerts::MeshHeader_t (28 bytes each)
-    let mut lod0_meshes: Vec<(usize, usize)> = Vec::new();
+    lod0_meshes.clear();
     for m in 0..num_meshes {
         let mo = 40 + m * 28;
         let lod = i32_le(&bytes, mo) as u32;
@@ -2916,49 +4008,42 @@ fn load_static_prop_vhv(
         }
     }
     if lod0_meshes.len() != parsed.lod0_sg_vvd_indices.len() {
-        return None;
+        return false;
     }
-    // Verify vertex counts match every strip group before applying
     for ((m_verts, _), sg_vvd) in lod0_meshes.iter().zip(parsed.lod0_sg_vvd_indices.iter()) {
         if *m_verts != sg_vvd.len() {
-            return None;
+            return false;
         }
     }
 
-    let mut out = vec![None; parsed.vertices.len()];
-    for ((m_verts, m_ofs), sg_vvd) in lod0_meshes.iter().zip(parsed.lod0_sg_vvd_indices.iter()) {
-        for v in 0..*m_verts {
+    let n = parsed.vertices.len();
+    if out_stamp.len() < n {
+        out_stamp.resize(n, 0);
+        out_rgb.resize(n, [0.0; 3]);
+    }
+    for (&(m_verts, m_ofs), sg_vvd) in lod0_meshes.iter().zip(parsed.lod0_sg_vvd_indices.iter()) {
+        for v in 0..m_verts {
             let vvd_idx = sg_vvd[v] as usize;
-            if vvd_idx >= out.len() {
+            if vvd_idx >= n {
                 continue;
             }
             let off = m_ofs + v * 4;
             // VRAD writes BGRA8 (`vradstaticprops.cpp:1585`)
-            let b = bytes[off] as f32 / 255.0;
-            let g = bytes[off + 1] as f32 / 255.0;
-            let r = bytes[off + 2] as f32 / 255.0;
-            // Exact Valve `common_vs_fxc.h` `GammaToLinear(col * cOverbright)` * map lightmap scale
-            let lr = ((r * 2.0).powf(2.2) * lm_scale).clamp(0.008, 6.5);
-            let lg = ((g * 2.0).powf(2.2) * lm_scale).clamp(0.008, 6.5);
-            let lb = ((b * 2.0).powf(2.2) * lm_scale).clamp(0.008, 6.5);
-            out[vvd_idx] = Some([lr, lg, lb]);
+            let lb = vhv_lut[bytes[off] as usize];
+            let lg = vhv_lut[bytes[off + 1] as usize];
+            let lr = vhv_lut[bytes[off + 2] as usize];
+            out_stamp[vvd_idx] = stamp;
+            out_rgb[vvd_idx] = [lr, lg, lb];
         }
     }
-    Some(out)
+    true
 }
 
 /// Parse static point, spotlight, and surface lamps from `LUMP_WORLDLIGHTS_HDR` (fallback `LUMP_WORLDLIGHTS`).
-fn load_world_lights<F>(read_lump: &F, lumps: &[LumpDir; 64]) -> Vec<WorldLight>
-where
-    F: Fn(usize) -> Result<Vec<u8>, String>,
-{
-    let raw = if lumps[LUMP_WORLDLIGHTS_HDR].len >= 88 {
-        read_lump(LUMP_WORLDLIGHTS_HDR).unwrap_or_default()
-    } else if lumps[LUMP_WORLDLIGHTS].len >= 88 {
-        read_lump(LUMP_WORLDLIGHTS).unwrap_or_default()
-    } else {
+fn parse_world_lights_raw(raw: &[u8]) -> Vec<WorldLight> {
+    if raw.len() < 88 {
         return Vec::new();
-    };
+    }
     let mut lights = Vec::with_capacity(raw.len() / 88);
     for c in raw.chunks_exact(88) {
         let ltype = i32_le(c, 40);
@@ -2987,23 +4072,7 @@ where
     lights
 }
 
-fn load_leaf_ambient_cubes<F>(read_lump: &F, lumps: &[LumpDir; 64]) -> Vec<Option<AmbientCube>>
-where
-    F: Fn(usize) -> Result<Vec<u8>, String>,
-{
-    let (idx_raw, lit_raw) = if lumps[LUMP_LEAF_AMBIENT_INDEX_HDR].len > 0
-        && lumps[LUMP_LEAF_AMBIENT_LIGHTING_HDR].len > 0
-    {
-        (
-            read_lump(LUMP_LEAF_AMBIENT_INDEX_HDR).unwrap_or_default(),
-            read_lump(LUMP_LEAF_AMBIENT_LIGHTING_HDR).unwrap_or_default(),
-        )
-    } else {
-        (
-            read_lump(LUMP_LEAF_AMBIENT_INDEX).unwrap_or_default(),
-            read_lump(LUMP_LEAF_AMBIENT_LIGHTING).unwrap_or_default(),
-        )
-    };
+fn parse_leaf_ambient_raw(idx_raw: &[u8], lit_raw: &[u8]) -> Vec<Option<AmbientCube>> {
     if idx_raw.is_empty() || lit_raw.is_empty() {
         return Vec::new();
     }
@@ -3022,8 +4091,6 @@ where
         for s in 0..n {
             let base = (first + s) * 28;
             for face in 0..6 {
-                // Exact Valve `ColorRGBExp32ToVector` (`modelloader.cpp:6120`):
-                // Leaf ambient cubes encode `r * 2^exp` (255x larger than TexLightToLinear)!
                 let rgb = decode_rgbexp32_cube(&lit_raw[base + face * 4..base + face * 4 + 4]);
                 for k in 0..3 {
                     accum[face][k] += rgb[k];
@@ -3420,12 +4487,11 @@ fn fallback_cubemap() -> DecodedCubemap {
     }
 }
 
-fn load_bsp_cubemaps(
+fn prepare_cubemap_targets(
     assets: &AssetStore,
     map_stem: &str,
     cubemaps_raw: &[u8],
-) -> (Vec<DecodedCubemap>, Vec<CubemapProbe>, bool) {
-    // Discover internal `materials/maps/<dir>/` prefix from pakfile (handles renamed BSPs too!)
+) -> (Vec<String>, Vec<(String, Option<[f32; 3]>)>) {
     let mut map_dirs: Vec<String> = Vec::new();
     if !map_stem.is_empty() {
         map_dirs.push(format!("materials/maps/{map_stem}/"));
@@ -3447,37 +4513,13 @@ fn load_bsp_cubemaps(
         }
     }
 
-    let load_cube_name = |fname_no_ext: &str| -> Option<DecodedCubemap> {
-        for pref in &map_dirs {
-            for ext in [".hdr.vtf", ".vtf"] {
-                let p = format!("{pref}{fname_no_ext}{ext}");
-                if let Some(bytes) = assets.read_file(&p) {
-                    if let Some(cm) = decode_vtf_cubemap(&bytes) {
-                        return Some(cm);
-                    }
-                }
-            }
-        }
-        None
-    };
+    let mut targets: Vec<(String, Option<[f32; 3]>)> = Vec::with_capacity(MAX_CUBEMAPS);
+    targets.push(("cubemapdefault".to_string(), None));
 
-    let mut cubemaps: Vec<DecodedCubemap> = Vec::new();
-    let mut probes: Vec<CubemapProbe> = Vec::new();
-    let mut default_loaded = false;
-
-    if let Some(def_cm) = load_cube_name("cubemapdefault") {
-        cubemaps.push(def_cm);
-        default_loaded = true;
-    } else {
-        cubemaps.push(fallback_cubemap());
-    }
-
-    // Parse `dcubemapsample_t` (origin: [i32; 3], size: i32 = 16 bytes)
     let raw_probes: Vec<[i32; 3]> = cubemaps_raw
         .chunks_exact(16)
         .map(|c| [i32_le(c, 0), i32_le(c, 4), i32_le(c, 8)])
         .collect();
-
     if !raw_probes.is_empty() {
         let max_slots = MAX_CUBEMAPS - 1;
         let step = if raw_probes.len() > max_slots {
@@ -3486,22 +4528,63 @@ fn load_bsp_cubemaps(
             1.0
         };
         let mut cursor = 0.0f32;
-        while (cursor as usize) < raw_probes.len() && cubemaps.len() < MAX_CUBEMAPS {
+        while (cursor as usize) < raw_probes.len() && targets.len() < MAX_CUBEMAPS {
             let o = raw_probes[cursor as usize];
-            let fname = format!("c{}_{}_{}", o[0], o[1], o[2]);
-            if let Some(cm) = load_cube_name(&fname) {
-                let slot = cubemaps.len() as u32;
-                if !default_loaded {
-                    cubemaps[0] = cm.clone();
-                    default_loaded = true;
-                }
-                cubemaps.push(cm);
-                probes.push(CubemapProbe {
-                    pos: [o[0] as f32, o[1] as f32, o[2] as f32],
-                    slot,
-                });
-            }
+            targets.push((
+                format!("c{}_{}_{}", o[0], o[1], o[2]),
+                Some([o[0] as f32, o[1] as f32, o[2] as f32]),
+            ));
             cursor += step;
+        }
+    }
+    (map_dirs, targets)
+}
+
+fn load_one_cubemap(
+    assets: &AssetStore,
+    map_dirs: &[String],
+    fname_no_ext: &str,
+) -> Option<DecodedCubemap> {
+    for pref in map_dirs {
+        for ext in [".hdr.vtf", ".vtf"] {
+            let p = format!("{pref}{fname_no_ext}{ext}");
+            if let Some(bytes) = assets.read_file(&p) {
+                if let Some(cm) = decode_vtf_cubemap(&bytes) {
+                    return Some(cm);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn assemble_cubemaps(
+    targets: &[(String, Option<[f32; 3]>)],
+    mut decoded: Vec<Option<DecodedCubemap>>,
+) -> (Vec<DecodedCubemap>, Vec<CubemapProbe>, bool) {
+    let mut cubemaps: Vec<DecodedCubemap> = Vec::with_capacity(MAX_CUBEMAPS);
+    let mut probes: Vec<CubemapProbe> = Vec::with_capacity(MAX_CUBEMAPS);
+    let mut default_loaded = false;
+
+    if let Some(Some(def_cm)) = decoded.get_mut(0).map(Option::take) {
+        cubemaps.push(def_cm);
+        default_loaded = true;
+    } else {
+        cubemaps.push(fallback_cubemap());
+    }
+
+    for (i, (_, pos_opt)) in targets.iter().enumerate().skip(1) {
+        if cubemaps.len() >= MAX_CUBEMAPS {
+            break;
+        }
+        if let (Some(pos), Some(cm)) = (pos_opt, decoded[i].take()) {
+            let slot = cubemaps.len() as u32;
+            if !default_loaded {
+                cubemaps[0] = cm.clone();
+                default_loaded = true;
+            }
+            cubemaps.push(cm);
+            probes.push(CubemapProbe { pos: *pos, slot });
         }
     }
 
@@ -3526,27 +4609,6 @@ fn load_vtf_cached(
     let slot = textures.len() as u32;
     textures.push(decoded);
     vtf_cache.insert(vtf_path.to_string(), slot);
-    Some(slot)
-}
-
-fn load_vtf_linear_cached(
-    assets: &AssetStore,
-    vtf_path: &str,
-    textures: &mut Vec<DecodedVtf>,
-    vtf_cache: &mut HashMap<String, u32>,
-) -> Option<u32> {
-    let key = format!("L:{vtf_path}");
-    if let Some(&slot) = vtf_cache.get(&key) {
-        return Some(slot);
-    }
-    if textures.len() >= MAX_WORLD_TEXTURES {
-        return None;
-    }
-    let bytes = assets.read_file(vtf_path)?;
-    let decoded = decode_vtf_linear(&bytes)?;
-    let slot = textures.len() as u32;
-    textures.push(decoded);
-    vtf_cache.insert(key, slot);
     Some(slot)
 }
 
@@ -3575,12 +4637,6 @@ fn mul_mat3(m: [[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
         m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
         m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
     ]
-}
-
-#[inline]
-fn decode_rgbexp32(b: &[u8]) -> [f32; 3] {
-    let scale = 2.0f32.powi(b[3] as i8 as i32) / 255.0;
-    [b[0] as f32 * scale, b[1] as f32 * scale, b[2] as f32 * scale]
 }
 
 /// Exact Valve `ColorRGBExp32ToVector` (`mathlib/color_conversion.cpp:454`) used for `LUMP_LEAF_AMBIENT_LIGHTING*`.
@@ -3627,16 +4683,9 @@ fn decompress_valve_lzma(raw: &[u8]) -> Result<Vec<u8>, String> {
     let actual_size = u32::from_le_bytes(raw[4..8].try_into().unwrap()) as u64;
     let lzma_size = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
     let payload_end = (17 + lzma_size).min(raw.len());
-    let mut std_lzma = Vec::with_capacity(13 + (payload_end - 17));
-    std_lzma.extend_from_slice(&raw[12..17]);
-    std_lzma.extend_from_slice(&actual_size.to_le_bytes());
-    std_lzma.extend_from_slice(&raw[17..payload_end]);
-
-    let mut out = Vec::with_capacity(actual_size as usize);
-    let mut cursor = Cursor::new(&std_lzma);
-    lzma_rs::lzma_decompress(&mut cursor, &mut out)
-        .map_err(|e| format!("LZMA BSP lump decompress failed: {e}"))?;
-    Ok(out)
+    let props: [u8; 5] = raw[12..17].try_into().unwrap();
+    decompress_lzma1(&props, actual_size, &raw[17..payload_end])
+        .map_err(|e| format!("LZMA BSP lump decompress failed: {e}"))
 }
 
 #[inline]

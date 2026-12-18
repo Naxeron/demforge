@@ -14,7 +14,7 @@ use crate::bsp::{
 };
 use crate::math::Mat4;
 use crate::models::{ClassModelPack, GpuModelMaterial, MeshSlice, ModelVertex, MAX_CHAR_TEXTURES};
-use crate::vtf::{DecodedVtf, GpuTexFormat};
+use crate::vtf::GpuTexFormat;
 use ash::vk;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use std::collections::HashMap;
@@ -407,6 +407,7 @@ pub struct VkRenderer {
     world_textures: Vec<GpuImage>,
     world_cubemaps: Vec<GpuImage>,
     color_lut_img: GpuImage,
+    world_image_slabs: Vec<vk::DeviceMemory>,
 
     desc_layout: vk::DescriptorSetLayout,
     desc_pool: vk::DescriptorPool,
@@ -433,6 +434,7 @@ pub struct VkRenderer {
     char_ib: GpuBuffer,
     char_mat_buf: GpuBuffer,
     char_textures: Vec<GpuImage>,
+    char_image_slabs: Vec<vk::DeviceMemory>,
     char_desc_layout: vk::DescriptorSetLayout,
     char_desc_pool: vk::DescriptorPool,
     char_desc_sets: Vec<vk::DescriptorSet>,
@@ -450,7 +452,12 @@ pub struct VkRenderer {
 }
 
 impl VkRenderer {
-    pub fn new(window: &Window, bsp: &BspWorld, vsync: bool) -> Result<Self, String> {
+    pub fn new(
+        window: &Window,
+        bsp: &BspWorld,
+        initial_models: Option<&ClassModelPack>,
+        vsync: bool,
+    ) -> Result<Self, String> {
         unsafe {
             let entry = ash::Entry::load().map_err(|e| format!("load libvulkan: {e}"))?;
             let display_handle = window.display_handle().map_err(|e| e.to_string())?.as_raw();
@@ -672,40 +679,9 @@ impl VkRenderer {
                 });
             }
 
-            // Upload BSP geometry + unit cube + lightmap atlas + all bindless textures in ONE batched transfer!
+            // Upload ALL static world buffers + unit cube + lightmap + 3D LUT + bindless textures
+            // + cubemaps + initial class/demo models in ONE slab-allocated, single-submit transfer!
             let (box_verts, box_indices) = build_unit_box();
-            let world_vb = upload_static_buffer(
-                &device,
-                &mem_props,
-                cmd_pool,
-                queue,
-                as_bytes(&bsp.vertices),
-                vk::BufferUsageFlags::VERTEX_BUFFER,
-            )?;
-            let world_ib = upload_static_buffer(
-                &device,
-                &mem_props,
-                cmd_pool,
-                queue,
-                as_bytes(&bsp.indices),
-                vk::BufferUsageFlags::INDEX_BUFFER,
-            )?;
-            let sky_vb = upload_static_buffer(
-                &device,
-                &mem_props,
-                cmd_pool,
-                queue,
-                as_bytes(&bsp.sky_vertices),
-                vk::BufferUsageFlags::VERTEX_BUFFER,
-            )?;
-            let sky_ib = upload_static_buffer(
-                &device,
-                &mem_props,
-                cmd_pool,
-                queue,
-                as_bytes(&bsp.sky_indices),
-                vk::BufferUsageFlags::INDEX_BUFFER,
-            )?;
             let scene_ubo = create_buffer(
                 &device,
                 &mem_props,
@@ -714,25 +690,36 @@ impl VkRenderer {
                 vk::MemoryPropertyFlags::DEVICE_LOCAL,
                 false,
             )?;
-            let box_vb = upload_static_buffer(
+            let fallback_empty_pack;
+            let init_pack: &ClassModelPack = match initial_models {
+                Some(p) if p.has_models() => p,
+                _ => {
+                    fallback_empty_pack = ClassModelPack::empty();
+                    &fallback_empty_pack
+                }
+            };
+            let init_mats_len = init_pack.materials.len().max(1);
+            let uploaded = upload_world_and_models_batched(
                 &device,
                 &mem_props,
                 cmd_pool,
                 queue,
-                as_bytes(&box_verts),
-                vk::BufferUsageFlags::VERTEX_BUFFER,
+                bsp,
+                Some((&box_verts, &box_indices)),
+                Some(init_pack),
             )?;
-            let box_ib = upload_static_buffer(
-                &device,
-                &mem_props,
-                cmd_pool,
-                queue,
-                as_bytes(&box_indices),
-                vk::BufferUsageFlags::INDEX_BUFFER,
-            )?;
-
-            let (lightmap_img, world_textures, world_cubemaps, color_lut_img) =
-                upload_all_textures(&device, &mem_props, cmd_pool, queue, bsp)?;
+            let world_vb = uploaded.world_vb;
+            let world_ib = uploaded.world_ib;
+            let sky_vb = uploaded.sky_vb;
+            let sky_ib = uploaded.sky_ib;
+            let (box_vb, box_ib) = uploaded.box_bufs.unwrap();
+            let lightmap_img = uploaded.lightmap_img;
+            let world_textures = uploaded.world_textures;
+            let world_cubemaps = uploaded.world_cubemaps;
+            let color_lut_img = uploaded.color_lut_img;
+            let world_image_slabs = uploaded.world_image_slabs;
+            let (char_vb, char_ib, char_mat_buf, char_textures, char_image_slabs) =
+                uploaded.models.unwrap();
 
             // Samplers (full mipmap chain LOD_CLAMP_NONE + 16x anisotropic filtering for high-settings TF2!)
             let aniso = phys_features.sampler_anisotropy == vk::TRUE;
@@ -933,39 +920,7 @@ impl VkRenderer {
                 device.update_descriptor_sets(&writes, &[]);
             }
 
-            // Dynamic TF2 class/weapon/prop/building model resources (Set 1: binding 0 = textures, binding 1 = bone SSBO, binding 2 = material SSBO)
-            let empty_pack = ClassModelPack::empty();
-            let char_vb = upload_static_buffer(
-                &device,
-                &mem_props,
-                cmd_pool,
-                queue,
-                as_bytes(&empty_pack.vertices),
-                vk::BufferUsageFlags::VERTEX_BUFFER,
-            )?;
-            let char_ib = upload_static_buffer(
-                &device,
-                &mem_props,
-                cmd_pool,
-                queue,
-                as_bytes(&empty_pack.indices),
-                vk::BufferUsageFlags::INDEX_BUFFER,
-            )?;
-            let char_mat_buf = upload_static_buffer(
-                &device,
-                &mem_props,
-                cmd_pool,
-                queue,
-                as_bytes(&empty_pack.materials),
-                vk::BufferUsageFlags::STORAGE_BUFFER,
-            )?;
-            let char_textures = upload_texture_list(
-                &device,
-                &mem_props,
-                cmd_pool,
-                queue,
-                &empty_pack.textures,
-            )?;
+            // Dynamic TF2 class/weapon/prop/building model descriptors (Set 1: binding 0 = textures, binding 1 = bone SSBO, binding 2 = material SSBO)
             let char_bindings = [
                 vk::DescriptorSetLayoutBinding::default()
                     .binding(0)
@@ -1033,7 +988,7 @@ impl VkRenderer {
             let char_mat_info = [vk::DescriptorBufferInfo::default()
                 .buffer(char_mat_buf.buffer)
                 .offset(0)
-                .range((empty_pack.materials.len().max(1) * size_of::<GpuModelMaterial>()) as u64)];
+                .range((init_mats_len * size_of::<GpuModelMaterial>()) as u64)];
             for (fi, &cds) in char_desc_sets.iter().enumerate() {
                 let bone_info = [vk::DescriptorBufferInfo::default()
                     .buffer(frames[fi].bone_buf.buffer)
@@ -1227,6 +1182,7 @@ impl VkRenderer {
                 world_textures,
                 world_cubemaps,
                 color_lut_img,
+                world_image_slabs,
                 desc_layout,
                 desc_pool,
                 desc_set,
@@ -1249,13 +1205,14 @@ impl VkRenderer {
                 char_ib,
                 char_mat_buf,
                 char_textures,
+                char_image_slabs,
                 char_desc_layout,
                 char_desc_pool,
                 char_desc_sets,
                 model_pipe_layout,
                 model_pipeline,
-                class_meshes: [[MeshSlice::default(); 2]; 10],
-                rocket_mesh: MeshSlice::default(),
+                class_meshes: init_pack.class_meshes,
+                rocket_mesh: init_pack.rocket_mesh,
                 egui_desc_layout,
                 egui_desc_pool,
                 egui_pipe_layout,
@@ -1364,44 +1321,23 @@ impl VkRenderer {
                 destroy_image(&self.device, t);
             }
             self.char_textures.clear();
+            for mem in self.char_image_slabs.drain(..) {
+                self.device.free_memory(mem, None);
+            }
 
-            self.char_vb = upload_static_buffer(
+            let mats_len = pack.materials.len().max(1);
+            let (vb, ib, mat_buf, textures, slabs) = upload_models_batched(
                 &self.device,
                 &self.mem_props,
                 self.cmd_pool,
                 self.queue,
-                as_bytes(&pack.vertices),
-                vk::BufferUsageFlags::VERTEX_BUFFER,
+                pack,
             )?;
-            self.char_ib = upload_static_buffer(
-                &self.device,
-                &self.mem_props,
-                self.cmd_pool,
-                self.queue,
-                as_bytes(&pack.indices),
-                vk::BufferUsageFlags::INDEX_BUFFER,
-            )?;
-            let default_mat = GpuModelMaterial::default();
-            let mats_slice = if pack.materials.is_empty() {
-                std::slice::from_ref(&default_mat)
-            } else {
-                &pack.materials
-            };
-            self.char_mat_buf = upload_static_buffer(
-                &self.device,
-                &self.mem_props,
-                self.cmd_pool,
-                self.queue,
-                as_bytes(mats_slice),
-                vk::BufferUsageFlags::STORAGE_BUFFER,
-            )?;
-            self.char_textures = upload_texture_list(
-                &self.device,
-                &self.mem_props,
-                self.cmd_pool,
-                self.queue,
-                &pack.textures,
-            )?;
+            self.char_vb = vb;
+            self.char_ib = ib;
+            self.char_mat_buf = mat_buf;
+            self.char_textures = textures;
+            self.char_image_slabs = slabs;
             let infos: Vec<vk::DescriptorImageInfo> = self
                 .char_textures
                 .iter()
@@ -1414,7 +1350,7 @@ impl VkRenderer {
             let mat_info = [vk::DescriptorBufferInfo::default()
                 .buffer(self.char_mat_buf.buffer)
                 .offset(0)
-                .range((mats_slice.len() * size_of::<GpuModelMaterial>()) as u64)];
+                .range((mats_len * size_of::<GpuModelMaterial>()) as u64)];
             for &cds in &self.char_desc_sets {
                 self.device.update_descriptor_sets(
                     &[
@@ -1478,40 +1414,24 @@ impl VkRenderer {
                 destroy_image(&self.device, cm);
             }
             self.world_cubemaps.clear();
+            for mem in self.world_image_slabs.drain(..) {
+                self.device.free_memory(mem, None);
+            }
 
-            self.world_vb = upload_static_buffer(
+            let uploaded = upload_world_and_models_batched(
                 &self.device,
                 &self.mem_props,
                 self.cmd_pool,
                 self.queue,
-                as_bytes(&bsp.vertices),
-                vk::BufferUsageFlags::VERTEX_BUFFER,
+                bsp,
+                None,
+                None,
             )?;
-            self.world_ib = upload_static_buffer(
-                &self.device,
-                &self.mem_props,
-                self.cmd_pool,
-                self.queue,
-                as_bytes(&bsp.indices),
-                vk::BufferUsageFlags::INDEX_BUFFER,
-            )?;
+            self.world_vb = uploaded.world_vb;
+            self.world_ib = uploaded.world_ib;
             self.world_index_count = bsp.indices.len() as u32;
-            self.sky_vb = upload_static_buffer(
-                &self.device,
-                &self.mem_props,
-                self.cmd_pool,
-                self.queue,
-                as_bytes(&bsp.sky_vertices),
-                vk::BufferUsageFlags::VERTEX_BUFFER,
-            )?;
-            self.sky_ib = upload_static_buffer(
-                &self.device,
-                &self.mem_props,
-                self.cmd_pool,
-                self.queue,
-                as_bytes(&bsp.sky_indices),
-                vk::BufferUsageFlags::INDEX_BUFFER,
-            )?;
+            self.sky_vb = uploaded.sky_vb;
+            self.sky_ib = uploaded.sky_ib;
             self.sky_index_count = bsp.sky_indices.len() as u32;
             self.stages = bsp.stages.clone();
             self.sky3d = bsp.sky3d;
@@ -1520,13 +1440,11 @@ impl VkRenderer {
             self.bsp_tree = bsp.bsp_tree.clone();
             self.last_stage = 0;
             self.bsp_env = bsp.env;
-
-            let (lm, texs, cubes, lut_img) =
-                upload_all_textures(&self.device, &self.mem_props, self.cmd_pool, self.queue, bsp)?;
-            self.lightmap_img = lm;
-            self.world_textures = texs;
-            self.world_cubemaps = cubes;
-            self.color_lut_img = lut_img;
+            self.lightmap_img = uploaded.lightmap_img;
+            self.world_textures = uploaded.world_textures;
+            self.world_cubemaps = uploaded.world_cubemaps;
+            self.color_lut_img = uploaded.color_lut_img;
+            self.world_image_slabs = uploaded.world_image_slabs;
 
             let lm_info = [vk::DescriptorImageInfo::default()
                 .sampler(self.lm_sampler)
@@ -3481,6 +3399,9 @@ impl Drop for VkRenderer {
             for t in &self.char_textures {
                 destroy_image(&self.device, t);
             }
+            for &mem in &self.char_image_slabs {
+                self.device.free_memory(mem, None);
+            }
             destroy_buffer(&self.device, &self.char_vb);
             destroy_buffer(&self.device, &self.char_ib);
             destroy_buffer(&self.device, &self.char_mat_buf);
@@ -3495,6 +3416,9 @@ impl Drop for VkRenderer {
             }
             for cm in &self.world_cubemaps {
                 destroy_image(&self.device, cm);
+            }
+            for &mem in &self.world_image_slabs {
+                self.device.free_memory(mem, None);
             }
             destroy_buffer(&self.device, &self.world_vb);
             destroy_buffer(&self.device, &self.world_ib);
@@ -3943,15 +3867,425 @@ fn identity_lut3d_rgba() -> Vec<u8> {
     out
 }
 
-unsafe fn upload_all_textures(
+const IMAGE_SLAB_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB max per GPU image slab
+
+struct UploadedWorldBatch {
+    world_vb: GpuBuffer,
+    world_ib: GpuBuffer,
+    sky_vb: GpuBuffer,
+    sky_ib: GpuBuffer,
+    box_bufs: Option<(GpuBuffer, GpuBuffer)>,
+    lightmap_img: GpuImage,
+    world_textures: Vec<GpuImage>,
+    world_cubemaps: Vec<GpuImage>,
+    color_lut_img: GpuImage,
+    world_image_slabs: Vec<vk::DeviceMemory>,
+    models: Option<(GpuBuffer, GpuBuffer, GpuBuffer, Vec<GpuImage>, Vec<vk::DeviceMemory>)>,
+}
+
+unsafe fn create_unbound_image_2d(
+    device: &ash::Device,
+    width: u32,
+    height: u32,
+    mip_levels: u32,
+    format: vk::Format,
+) -> Result<(vk::Image, vk::ImageViewCreateInfo<'static>), String> {
+    unsafe {
+        let mips = mip_levels.max(1);
+        let img = device
+            .create_image(
+                &vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(format)
+                    .extent(vk::Extent3D {
+                        width,
+                        height,
+                        depth: 1,
+                    })
+                    .mip_levels(mips)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED)
+                    .initial_layout(vk::ImageLayout::UNDEFINED),
+                None,
+            )
+            .map_err(|e| format!("create_image {width}x{height} mips={mips} {format:?}: {e}"))?;
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(img)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(format)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: mips,
+                base_array_layer: 0,
+                layer_count: 1,
+            });
+        Ok((img, view_info))
+    }
+}
+
+unsafe fn create_unbound_cubemap(
+    device: &ash::Device,
+    size: u32,
+    mip_levels: u32,
+    format: vk::Format,
+) -> Result<(vk::Image, vk::ImageViewCreateInfo<'static>), String> {
+    unsafe {
+        let mips = mip_levels.max(1);
+        let img = device
+            .create_image(
+                &vk::ImageCreateInfo::default()
+                    .flags(vk::ImageCreateFlags::CUBE_COMPATIBLE)
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(format)
+                    .extent(vk::Extent3D {
+                        width: size,
+                        height: size,
+                        depth: 1,
+                    })
+                    .mip_levels(mips)
+                    .array_layers(6)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED)
+                    .initial_layout(vk::ImageLayout::UNDEFINED),
+                None,
+            )
+            .map_err(|e| format!("create_cubemap {size} mips={mips} {format:?}: {e}"))?;
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(img)
+            .view_type(vk::ImageViewType::CUBE)
+            .format(format)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: mips,
+                base_array_layer: 0,
+                layer_count: 6,
+            });
+        Ok((img, view_info))
+    }
+}
+
+unsafe fn create_unbound_lut3d(
+    device: &ash::Device,
+    dim: u32,
+) -> Result<(vk::Image, vk::ImageViewCreateInfo<'static>), String> {
+    unsafe {
+        let format = vk::Format::R8G8B8A8_UNORM;
+        let img = device
+            .create_image(
+                &vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_3D)
+                    .format(format)
+                    .extent(vk::Extent3D {
+                        width: dim,
+                        height: dim,
+                        depth: dim,
+                    })
+                    .mip_levels(1)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED)
+                    .initial_layout(vk::ImageLayout::UNDEFINED),
+                None,
+            )
+            .map_err(|e| format!("create_lut3d: {e}"))?;
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(img)
+            .view_type(vk::ImageViewType::TYPE_3D)
+            .format(format)
+            .subresource_range(color_subresource());
+        Ok((img, view_info))
+    }
+}
+
+/// Sub-allocate and bind a batch of optimal-tiling `vk::Image`s into tight 64 MiB `DEVICE_LOCAL`
+/// memory slabs, collapsing hundreds of `vkAllocateMemory` kernel ioctls down to ~1–4!
+unsafe fn bind_images_in_slabs(
+    device: &ash::Device,
+    mem_props: &vk::PhysicalDeviceMemoryProperties,
+    pending: Vec<(vk::Image, vk::ImageViewCreateInfo<'static>)>,
+) -> Result<(Vec<GpuImage>, Vec<vk::DeviceMemory>), String> {
+    unsafe {
+        if pending.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        struct SlabPlan {
+            mem_type: u32,
+            size: u64,
+            bindings: Vec<(usize, u64)>, // (pending_idx, offset)
+        }
+
+        let mut plans: Vec<SlabPlan> = Vec::new();
+        let mut active_by_type: HashMap<u32, usize> = HashMap::new();
+
+        for (idx, &(img, _)) in pending.iter().enumerate() {
+            let req = device.get_image_memory_requirements(img);
+            let mem_type = find_mem_type(
+                mem_props,
+                req.memory_type_bits,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            )?;
+            let align = req.alignment.max(1);
+            let plan_idx = if let Some(&pi) = active_by_type.get(&mem_type) {
+                let aligned = (plans[pi].size + align - 1) & !(align - 1);
+                if aligned + req.size <= IMAGE_SLAB_BYTES || plans[pi].size == 0 {
+                    pi
+                } else {
+                    let npi = plans.len();
+                    plans.push(SlabPlan {
+                        mem_type,
+                        size: 0,
+                        bindings: Vec::new(),
+                    });
+                    active_by_type.insert(mem_type, npi);
+                    npi
+                }
+            } else {
+                let npi = plans.len();
+                plans.push(SlabPlan {
+                    mem_type,
+                    size: 0,
+                    bindings: Vec::new(),
+                });
+                active_by_type.insert(mem_type, npi);
+                npi
+            };
+            let p = &mut plans[plan_idx];
+            let off = (p.size + align - 1) & !(align - 1);
+            p.bindings.push((idx, off));
+            p.size = off + req.size;
+        }
+
+        let mut slabs: Vec<vk::DeviceMemory> = Vec::with_capacity(plans.len());
+        let mut bound_views: Vec<Option<GpuImage>> = (0..pending.len()).map(|_| None).collect();
+
+        for plan in plans {
+            let memory = device
+                .allocate_memory(
+                    &vk::MemoryAllocateInfo::default()
+                        .allocation_size(plan.size.max(16))
+                        .memory_type_index(plan.mem_type),
+                    None,
+                )
+                .map_err(|e| format!("alloc image slab ({} bytes): {e}", plan.size))?;
+            slabs.push(memory);
+            for (idx, off) in plan.bindings {
+                let (img, ref view_info) = pending[idx];
+                device
+                    .bind_image_memory(img, memory, off)
+                    .map_err(|e| format!("bind_image_memory: {e}"))?;
+                let view = device
+                    .create_image_view(view_info, None)
+                    .map_err(|e| format!("image view: {e}"))?;
+                bound_views[idx] = Some(GpuImage {
+                    image: img,
+                    memory: vk::DeviceMemory::null(), // owned by slab!
+                    view,
+                });
+            }
+        }
+
+        let imgs = bound_views
+            .into_iter()
+            .map(|o| o.unwrap())
+            .collect();
+        Ok((imgs, slabs))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct StageCopy {
+    src: usize,
+    dst_off: usize,
+    len: usize,
+}
+
+#[inline]
+fn enqueue_stage_copy(copies: &mut Vec<StageCopy>, data: &[u8], dst_off: u64) {
+    const CHUNK: usize = 4 * 1024 * 1024; // split giant >4 MiB buffers across worker threads
+    let mut rem = data.len();
+    let mut pos = 0usize;
+    let base_src = data.as_ptr() as usize;
+    let base_dst = dst_off as usize;
+    while rem > 0 {
+        let take = rem.min(CHUNK);
+        copies.push(StageCopy {
+            src: base_src + pos,
+            dst_off: base_dst + pos,
+            len: take,
+        });
+        pos += take;
+        rem -= take;
+    }
+}
+
+/// Copy disjoint source slices into `staging_mapped` in parallel across up to 8 CPU threads!
+/// SAFETY: All `StageCopy` destination ranges `[dst_off, dst_off + len)` must be strictly disjoint
+/// and within the mapped staging buffer, and all `src` slices must remain live for the duration.
+unsafe fn parallel_stage_copy(staging_mapped: *mut u8, copies: &[StageCopy], total_bytes: u64) {
+    if copies.is_empty() {
+        return;
+    }
+    let dst_base = staging_mapped as usize;
+    // Small staging (< 4 MiB): single-threaded avoids thread spawn overhead
+    if total_bytes < 4 * 1024 * 1024 || copies.len() <= 1 {
+        unsafe {
+            for c in copies {
+                std::ptr::copy_nonoverlapping(
+                    c.src as *const u8,
+                    (dst_base + c.dst_off) as *mut u8,
+                    c.len,
+                );
+            }
+        }
+        return;
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(2, 8)
+        .min(copies.len());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        let next_ref = &next;
+        for _ in 0..workers {
+            s.spawn(move || loop {
+                let i = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if i >= copies.len() {
+                    break;
+                }
+                let c = copies[i];
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        c.src as *const u8,
+                        (dst_base + c.dst_off) as *mut u8,
+                        c.len,
+                    );
+                }
+            });
+        }
+    });
+}
+
+/// Allocate a `TRANSFER_SRC` staging buffer. On GPUs with large Resizable BAR (>= 2 GiB
+/// `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT` VRAM heap with >= 4x headroom), allocates
+/// directly in ReBAR VRAM so CPU writes stream directly over PCIe and the subsequent GPU
+/// linear->optimal copy runs at full GDDR6 internal bandwidth (~640 GB/s) instead of crossing
+/// PCIe twice! Falls back cleanly to standard `HOST_VISIBLE | HOST_COHERENT` GTT otherwise.
+unsafe fn create_staging_buffer(
+    device: &ash::Device,
+    mem_props: &vk::PhysicalDeviceMemoryProperties,
+    size: u64,
+) -> Result<(GpuBuffer, bool), String> {
+    unsafe {
+        let size = size.max(256);
+        let buffer = device
+            .create_buffer(
+                &vk::BufferCreateInfo::default()
+                    .size(size)
+                    .usage(vk::BufferUsageFlags::TRANSFER_SRC)
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                None,
+            )
+            .map_err(|e| format!("create_staging_buffer: {e}"))?;
+        let req = device.get_buffer_memory_requirements(buffer);
+        let rebar_flags = vk::MemoryPropertyFlags::DEVICE_LOCAL
+            | vk::MemoryPropertyFlags::HOST_VISIBLE
+            | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let rebar_min_heap = (req.size.saturating_mul(4)).max(2 * 1024 * 1024 * 1024);
+        let mut chosen: Option<(u32, bool)> = None;
+        for i in 0..mem_props.memory_type_count {
+            if (req.memory_type_bits & (1 << i)) != 0 {
+                let mt = mem_props.memory_types[i as usize];
+                let heap_sz = mem_props.memory_heaps[mt.heap_index as usize].size;
+                if mt.property_flags.contains(rebar_flags) && heap_sz >= rebar_min_heap {
+                    chosen = Some((i, true));
+                    break;
+                }
+            }
+        }
+        let (mem_type, used_rebar) = match chosen {
+            Some(c) => c,
+            None => (
+                find_mem_type_sized(
+                    mem_props,
+                    req.memory_type_bits,
+                    vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                    req.size,
+                )?,
+                false,
+            ),
+        };
+        let memory = match device.allocate_memory(
+            &vk::MemoryAllocateInfo::default()
+                .allocation_size(req.size)
+                .memory_type_index(mem_type),
+            None,
+        ) {
+            Ok(m) => m,
+            Err(_) if used_rebar => {
+                // Fallback to system GTT if ReBAR VRAM is fragmented/full
+                let gtt_type = find_mem_type_sized(
+                    mem_props,
+                    req.memory_type_bits,
+                    vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                    req.size,
+                )?;
+                device
+                    .allocate_memory(
+                        &vk::MemoryAllocateInfo::default()
+                            .allocation_size(req.size)
+                            .memory_type_index(gtt_type),
+                        None,
+                    )
+                    .map_err(|e| format!("alloc staging fallback: {e}"))?
+            }
+            Err(e) => {
+                device.destroy_buffer(buffer, None);
+                return Err(format!("alloc staging: {e}"));
+            }
+        };
+        device
+            .bind_buffer_memory(buffer, memory, 0)
+            .map_err(|e| e.to_string())?;
+        let mapped = device
+            .map_memory(memory, 0, size, vk::MemoryMapFlags::empty())
+            .map_err(|e| format!("map staging: {e}"))? as *mut u8;
+        Ok((
+            GpuBuffer {
+                buffer,
+                memory,
+                mapped,
+            },
+            used_rebar,
+        ))
+    }
+}
+
+/// Upload world static buffers + lightmap + 3D LUT + bindless world textures + cubemaps
+/// (and optionally the unit box + initial class/demo models!) in ONE staging buffer + ONE `one_shot`!
+#[allow(clippy::too_many_arguments)]
+unsafe fn upload_world_and_models_batched(
     device: &ash::Device,
     mem_props: &vk::PhysicalDeviceMemoryProperties,
     cmd_pool: vk::CommandPool,
     queue: vk::Queue,
     bsp: &BspWorld,
-) -> Result<(GpuImage, Vec<GpuImage>, Vec<GpuImage>, GpuImage), String> {
+    box_geom: Option<(&[BoxVertex], &[u16])>,
+    initial_models: Option<&ClassModelPack>,
+) -> Result<UploadedWorldBatch, String> {
     unsafe {
-        let align16 = |v: u64| (v + 15) & !15;
+        let align64 = |v: u64| (v + 63) & !63;
+
+        let world_v_bytes = as_bytes(&bsp.vertices);
+        let world_i_bytes = as_bytes(&bsp.indices);
+        let sky_v_bytes = as_bytes(&bsp.sky_vertices);
+        let sky_i_bytes = as_bytes(&bsp.sky_indices);
         let lm_bytes = as_bytes(&bsp.lightmap_rgba16f);
         let fallback_lut;
         let lut_bytes: &[u8] = if let Some(ref lut) = bsp.color_lut_rgba {
@@ -3960,66 +4294,174 @@ unsafe fn upload_all_textures(
             fallback_lut = identity_lut3d_rgba();
             &fallback_lut
         };
+        let default_mat = GpuModelMaterial::default();
 
-        let mut total_staging = align16(lm_bytes.len() as u64) + align16(lut_bytes.len() as u64);
+        // Compute exact total staging size across ALL buffers + ALL images
+        let mut total_staging: u64 = align64(world_v_bytes.len() as u64)
+            + align64(world_i_bytes.len() as u64)
+            + align64(sky_v_bytes.len() as u64)
+            + align64(sky_i_bytes.len() as u64)
+            + align64(lm_bytes.len() as u64)
+            + align64(lut_bytes.len() as u64);
+        if let Some((bv, bi)) = box_geom {
+            total_staging += align64(as_bytes(bv).len() as u64) + align64(as_bytes(bi).len() as u64);
+        }
         for t in &bsp.textures {
-            total_staging += align16(t.data.len() as u64);
+            total_staging += align64(t.data.len() as u64);
         }
         for cm in &bsp.cubemaps {
-            total_staging += align16(cm.data.len() as u64);
+            total_staging += align64(cm.data.len() as u64);
+        }
+        if let Some(pack) = initial_models {
+            let mats = if pack.materials.is_empty() {
+                std::slice::from_ref(&default_mat)
+            } else {
+                &pack.materials
+            };
+            total_staging += align64(as_bytes(&pack.vertices).len() as u64)
+                + align64(as_bytes(&pack.indices).len() as u64)
+                + align64(as_bytes(mats).len() as u64);
+            for t in &pack.textures {
+                total_staging += align64(t.data.len() as u64);
+            }
         }
 
-        let staging = create_buffer(
-            device,
-            mem_props,
-            total_staging.max(256),
-            vk::BufferUsageFlags::TRANSFER_SRC,
-            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-            true,
-        )?;
+        let (staging, _) = create_staging_buffer(device, mem_props, total_staging)?;
 
         let mut offset = 0u64;
+        let mut buf_copies: Vec<(vk::Buffer, vk::BufferCopy)> = Vec::with_capacity(10);
+        let mut stage_copies: Vec<StageCopy> =
+            Vec::with_capacity(16 + bsp.textures.len() + bsp.cubemaps.len() + initial_models.map(|p| p.textures.len()).unwrap_or(0));
+        let stage_buf = |offset: &mut u64,
+                         buf_copies: &mut Vec<(vk::Buffer, vk::BufferCopy)>,
+                         stage_copies: &mut Vec<StageCopy>,
+                         data: &[u8],
+                         usage: vk::BufferUsageFlags|
+         -> Result<GpuBuffer, String> {
+            let dst = create_buffer(
+                device,
+                mem_props,
+                data.len().max(16) as u64,
+                usage | vk::BufferUsageFlags::TRANSFER_DST,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                false,
+            )?;
+            if !data.is_empty() {
+                enqueue_stage_copy(stage_copies, data, *offset);
+                buf_copies.push((
+                    dst.buffer,
+                    vk::BufferCopy {
+                        src_offset: *offset,
+                        dst_offset: 0,
+                        size: data.len() as u64,
+                    },
+                ));
+                *offset += align64(data.len() as u64);
+            }
+            Ok(dst)
+        };
 
-        // 1. Stage linear HDR `R16G16B16A16_SFLOAT` lightmap atlas
-        let lm_off = offset;
-        std::ptr::copy_nonoverlapping(
-            lm_bytes.as_ptr(),
-            staging.mapped.add(lm_off as usize),
-            lm_bytes.len(),
-        );
-        offset += align16(lm_bytes.len() as u64);
-        let lm_img = create_sampled_image_mips(
+        // 1. Create & plan staging for all static world buffers
+        let world_vb = stage_buf(&mut offset, &mut buf_copies, &mut stage_copies, world_v_bytes, vk::BufferUsageFlags::VERTEX_BUFFER)?;
+        let world_ib = stage_buf(&mut offset, &mut buf_copies, &mut stage_copies, world_i_bytes, vk::BufferUsageFlags::INDEX_BUFFER)?;
+        let sky_vb = stage_buf(&mut offset, &mut buf_copies, &mut stage_copies, sky_v_bytes, vk::BufferUsageFlags::VERTEX_BUFFER)?;
+        let sky_ib = stage_buf(&mut offset, &mut buf_copies, &mut stage_copies, sky_i_bytes, vk::BufferUsageFlags::INDEX_BUFFER)?;
+        let box_bufs = if let Some((bv, bi)) = box_geom {
+            let bvb = stage_buf(&mut offset, &mut buf_copies, &mut stage_copies, as_bytes(bv), vk::BufferUsageFlags::VERTEX_BUFFER)?;
+            let bib = stage_buf(&mut offset, &mut buf_copies, &mut stage_copies, as_bytes(bi), vk::BufferUsageFlags::INDEX_BUFFER)?;
+            Some((bvb, bib))
+        } else {
+            None
+        };
+
+        // 2. Create all unbound world images and bind into tight 64 MiB slabs!
+        let mut world_pending = Vec::with_capacity(2 + bsp.textures.len() + bsp.cubemaps.len());
+        world_pending.push(create_unbound_image_2d(
             device,
-            mem_props,
             bsp.lightmap_width,
             bsp.lightmap_height,
             1,
             vk::Format::R16G16B16A16_SFLOAT,
-        )?;
-
-        // 2. Stage 32x32x32 3D Color Correction LUT
-        let lut_off = offset;
-        std::ptr::copy_nonoverlapping(
-            lut_bytes.as_ptr(),
-            staging.mapped.add(lut_off as usize),
-            lut_bytes.len(),
-        );
-        offset += align16(lut_bytes.len() as u64);
-        let lut_img = create_lut3d_image(device, mem_props, 32)?;
-
-        // 3. Stage all bindless 2D world textures with full pre-baked VTF mipmap chains!
-        let mut tex_imgs = Vec::with_capacity(bsp.textures.len());
-        let mut tex_copies: Vec<(vk::Image, u32, Vec<vk::BufferImageCopy>)> =
-            Vec::with_capacity(bsp.textures.len());
+        )?);
+        world_pending.push(create_unbound_lut3d(device, 32)?);
         for t in &bsp.textures {
             let vk_fmt = gpu_tex_vk_format(t.format);
             let mip_cnt = (t.mips.len() as u32).max(1);
-            let img = create_sampled_image_mips(device, mem_props, t.width, t.height, mip_cnt, vk_fmt)?;
-            std::ptr::copy_nonoverlapping(
-                t.data.as_ptr(),
-                staging.mapped.add(offset as usize),
-                t.data.len(),
+            world_pending.push(create_unbound_image_2d(
+                device, t.width, t.height, mip_cnt, vk_fmt,
+            )?);
+        }
+        for cm in &bsp.cubemaps {
+            let vk_fmt = gpu_tex_vk_format(cm.format);
+            let mip_cnt = (cm.mips.len() as u32).max(1);
+            world_pending.push(create_unbound_cubemap(device, cm.size, mip_cnt, vk_fmt)?);
+        }
+        let (mut all_world_imgs, world_image_slabs) =
+            bind_images_in_slabs(device, mem_props, world_pending)?;
+        let mut w_drain = all_world_imgs.drain(..);
+        let lightmap_img = w_drain.next().unwrap();
+        let color_lut_img = w_drain.next().unwrap();
+        let world_textures: Vec<GpuImage> = w_drain.by_ref().take(bsp.textures.len()).collect();
+        let world_cubemaps: Vec<GpuImage> = w_drain.collect();
+
+        // Stage world image pixel payloads & build copy descriptors
+        let mut img_copies: Vec<(vk::Image, u32, u32, Vec<vk::BufferImageCopy>)> =
+            Vec::with_capacity(
+                2 + world_textures.len()
+                    + world_cubemaps.len()
+                    + initial_models.map(|p| p.textures.len()).unwrap_or(0),
             );
+
+        // Lightmap
+        if !lm_bytes.is_empty() {
+            enqueue_stage_copy(&mut stage_copies, lm_bytes, offset);
+            img_copies.push((
+                lightmap_img.image,
+                1,
+                1,
+                vec![vk::BufferImageCopy::default()
+                    .buffer_offset(offset)
+                    .image_subresource(vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    })
+                    .image_extent(vk::Extent3D {
+                        width: bsp.lightmap_width,
+                        height: bsp.lightmap_height,
+                        depth: 1,
+                    })],
+            ));
+            offset += align64(lm_bytes.len() as u64);
+        }
+
+        // 3D Color LUT
+        enqueue_stage_copy(&mut stage_copies, lut_bytes, offset);
+        img_copies.push((
+            color_lut_img.image,
+            1,
+            1,
+            vec![vk::BufferImageCopy::default()
+                .buffer_offset(offset)
+                .image_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .image_extent(vk::Extent3D {
+                    width: 32,
+                    height: 32,
+                    depth: 32,
+                })],
+        ));
+        offset += align64(lut_bytes.len() as u64);
+
+        // 2D World Textures
+        for (t, img) in bsp.textures.iter().zip(world_textures.iter()) {
+            let mip_cnt = (t.mips.len() as u32).max(1);
+            enqueue_stage_copy(&mut stage_copies, &t.data, offset);
             let regions: Vec<vk::BufferImageCopy> = t
                 .mips
                 .iter()
@@ -4040,24 +4482,14 @@ unsafe fn upload_all_textures(
                         })
                 })
                 .collect();
-            tex_copies.push((img.image, mip_cnt, regions));
-            offset += align16(t.data.len() as u64);
-            tex_imgs.push(img);
+            img_copies.push((img.image, mip_cnt, 1, regions));
+            offset += align64(t.data.len() as u64);
         }
 
-        // 4. Stage all baked BSP `env_cubemap` 6-face cubemaps with full mipmap chains!
-        let mut cube_imgs = Vec::with_capacity(bsp.cubemaps.len());
-        let mut cube_copies: Vec<(vk::Image, u32, Vec<vk::BufferImageCopy>)> =
-            Vec::with_capacity(bsp.cubemaps.len());
-        for cm in &bsp.cubemaps {
-            let vk_fmt = gpu_tex_vk_format(cm.format);
+        // 6-Face Cubemaps
+        for (cm, img) in bsp.cubemaps.iter().zip(world_cubemaps.iter()) {
             let mip_cnt = (cm.mips.len() as u32).max(1);
-            let img = create_cubemap_image(device, mem_props, cm.size, mip_cnt, vk_fmt)?;
-            std::ptr::copy_nonoverlapping(
-                cm.data.as_ptr(),
-                staging.mapped.add(offset as usize),
-                cm.data.len(),
-            );
+            enqueue_stage_copy(&mut stage_copies, &cm.data, offset);
             let regions: Vec<vk::BufferImageCopy> = cm
                 .mips
                 .iter()
@@ -4078,113 +4510,92 @@ unsafe fn upload_all_textures(
                         })
                 })
                 .collect();
-            cube_copies.push((img.image, mip_cnt, regions));
-            offset += align16(cm.data.len() as u64);
-            cube_imgs.push(img);
+            img_copies.push((img.image, mip_cnt, 6, regions));
+            offset += align64(cm.data.len() as u64);
         }
 
-        // Record ONE single batched transfer command buffer for lightmap + LUT + textures + cubemaps!
+        // 3. Optionally stage initial class/demo models in the EXACT same staging buffer & submit!
+        let models = if let Some(pack) = initial_models {
+            let mats_slice = if pack.materials.is_empty() {
+                std::slice::from_ref(&default_mat)
+            } else {
+                &pack.materials
+            };
+            let char_vb = stage_buf(&mut offset, &mut buf_copies, &mut stage_copies, as_bytes(&pack.vertices), vk::BufferUsageFlags::VERTEX_BUFFER)?;
+            let char_ib = stage_buf(&mut offset, &mut buf_copies, &mut stage_copies, as_bytes(&pack.indices), vk::BufferUsageFlags::INDEX_BUFFER)?;
+            let char_mat_buf = stage_buf(&mut offset, &mut buf_copies, &mut stage_copies, as_bytes(mats_slice), vk::BufferUsageFlags::STORAGE_BUFFER)?;
+
+            let mut char_pending = Vec::with_capacity(pack.textures.len());
+            for t in &pack.textures {
+                let vk_fmt = gpu_tex_vk_format(t.format);
+                let mip_cnt = (t.mips.len() as u32).max(1);
+                char_pending.push(create_unbound_image_2d(
+                    device, t.width, t.height, mip_cnt, vk_fmt,
+                )?);
+            }
+            let (char_textures, char_image_slabs) =
+                bind_images_in_slabs(device, mem_props, char_pending)?;
+            for (t, img) in pack.textures.iter().zip(char_textures.iter()) {
+                let mip_cnt = (t.mips.len() as u32).max(1);
+                enqueue_stage_copy(&mut stage_copies, &t.data, offset);
+                let regions: Vec<vk::BufferImageCopy> = t
+                    .mips
+                    .iter()
+                    .enumerate()
+                    .map(|(lvl, m)| {
+                        vk::BufferImageCopy::default()
+                            .buffer_offset(offset + m.offset as u64)
+                            .image_subresource(vk::ImageSubresourceLayers {
+                                aspect_mask: vk::ImageAspectFlags::COLOR,
+                                mip_level: lvl as u32,
+                                base_array_layer: 0,
+                                layer_count: 1,
+                            })
+                            .image_extent(vk::Extent3D {
+                                width: m.width,
+                                height: m.height,
+                                depth: 1,
+                            })
+                    })
+                    .collect();
+                img_copies.push((img.image, mip_cnt, 1, regions));
+                offset += align64(t.data.len() as u64);
+            }
+            Some((char_vb, char_ib, char_mat_buf, char_textures, char_image_slabs))
+        } else {
+            None
+        };
+
+        parallel_stage_copy(staging.mapped, &stage_copies, total_staging);
+
+        // 4. ONE single `one_shot` transfer command buffer for EVERYTHING!
         one_shot(device, cmd_pool, queue, |cmd| {
-            let mut to_dst = Vec::with_capacity(2 + tex_copies.len() + cube_copies.len());
-            to_dst.push(image_barrier_range(
-                lm_img.image,
-                vk::ImageLayout::UNDEFINED,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                vk::PipelineStageFlags2::TOP_OF_PIPE,
-                vk::AccessFlags2::NONE,
-                vk::PipelineStageFlags2::COPY,
-                vk::AccessFlags2::TRANSFER_WRITE,
-                1,
-                1,
-            ));
-            to_dst.push(image_barrier_range(
-                lut_img.image,
-                vk::ImageLayout::UNDEFINED,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                vk::PipelineStageFlags2::TOP_OF_PIPE,
-                vk::AccessFlags2::NONE,
-                vk::PipelineStageFlags2::COPY,
-                vk::AccessFlags2::TRANSFER_WRITE,
-                1,
-                1,
-            ));
-            for &(img, mips, _) in &tex_copies {
-                to_dst.push(image_barrier_range(
-                    img,
-                    vk::ImageLayout::UNDEFINED,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    vk::PipelineStageFlags2::TOP_OF_PIPE,
-                    vk::AccessFlags2::NONE,
-                    vk::PipelineStageFlags2::COPY,
-                    vk::AccessFlags2::TRANSFER_WRITE,
-                    mips,
-                    1,
-                ));
+            for &(dst_buf, reg) in &buf_copies {
+                device.cmd_copy_buffer(cmd, staging.buffer, dst_buf, std::slice::from_ref(&reg));
             }
-            for &(img, mips, _) in &cube_copies {
-                to_dst.push(image_barrier_range(
-                    img,
-                    vk::ImageLayout::UNDEFINED,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    vk::PipelineStageFlags2::TOP_OF_PIPE,
-                    vk::AccessFlags2::NONE,
-                    vk::PipelineStageFlags2::COPY,
-                    vk::AccessFlags2::TRANSFER_WRITE,
-                    mips,
-                    6,
-                ));
+            let to_dst: Vec<_> = img_copies
+                .iter()
+                .map(|&(img, mips, layers, _)| {
+                    image_barrier_range(
+                        img,
+                        vk::ImageLayout::UNDEFINED,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        vk::PipelineStageFlags2::TOP_OF_PIPE,
+                        vk::AccessFlags2::NONE,
+                        vk::PipelineStageFlags2::COPY,
+                        vk::AccessFlags2::TRANSFER_WRITE,
+                        mips,
+                        layers,
+                    )
+                })
+                .collect();
+            if !to_dst.is_empty() {
+                device.cmd_pipeline_barrier2(
+                    cmd,
+                    &vk::DependencyInfo::default().image_memory_barriers(&to_dst),
+                );
             }
-            device.cmd_pipeline_barrier2(
-                cmd,
-                &vk::DependencyInfo::default().image_memory_barriers(&to_dst),
-            );
-
-            // Copy lightmap
-            let lm_reg = [vk::BufferImageCopy::default()
-                .buffer_offset(lm_off)
-                .image_subresource(vk::ImageSubresourceLayers {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    mip_level: 0,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                })
-                .image_extent(vk::Extent3D {
-                    width: bsp.lightmap_width,
-                    height: bsp.lightmap_height,
-                    depth: 1,
-                })];
-            device.cmd_copy_buffer_to_image(
-                cmd,
-                staging.buffer,
-                lm_img.image,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &lm_reg,
-            );
-
-            // Copy 3D color LUT
-            let lut_reg = [vk::BufferImageCopy::default()
-                .buffer_offset(lut_off)
-                .image_subresource(vk::ImageSubresourceLayers {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    mip_level: 0,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                })
-                .image_extent(vk::Extent3D {
-                    width: 32,
-                    height: 32,
-                    depth: 32,
-                })];
-            device.cmd_copy_buffer_to_image(
-                cmd,
-                staging.buffer,
-                lut_img.image,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &lut_reg,
-            );
-
-            // Copy all 2D world textures (full mip chains)
-            for (img, _, regs) in &tex_copies {
+            for (img, _, _, regs) in &img_copies {
                 device.cmd_copy_buffer_to_image(
                     cmd,
                     staging.buffer,
@@ -4193,75 +4604,215 @@ unsafe fn upload_all_textures(
                     regs,
                 );
             }
-
-            // Copy all baked BSP cubemaps (6 faces x full mip chains)
-            for (img, _, regs) in &cube_copies {
-                device.cmd_copy_buffer_to_image(
+            let to_read: Vec<_> = img_copies
+                .iter()
+                .map(|&(img, mips, layers, _)| {
+                    image_barrier_range(
+                        img,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        vk::PipelineStageFlags2::COPY,
+                        vk::AccessFlags2::TRANSFER_WRITE,
+                        vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                        vk::AccessFlags2::SHADER_SAMPLED_READ,
+                        mips,
+                        layers,
+                    )
+                })
+                .collect();
+            if !to_read.is_empty() {
+                device.cmd_pipeline_barrier2(
                     cmd,
-                    staging.buffer,
-                    *img,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    regs,
+                    &vk::DependencyInfo::default().image_memory_barriers(&to_read),
                 );
             }
-
-            let mut to_read = Vec::with_capacity(2 + tex_copies.len() + cube_copies.len());
-            to_read.push(image_barrier_range(
-                lm_img.image,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                vk::PipelineStageFlags2::COPY,
-                vk::AccessFlags2::TRANSFER_WRITE,
-                vk::PipelineStageFlags2::FRAGMENT_SHADER,
-                vk::AccessFlags2::SHADER_SAMPLED_READ,
-                1,
-                1,
-            ));
-            to_read.push(image_barrier_range(
-                lut_img.image,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                vk::PipelineStageFlags2::COPY,
-                vk::AccessFlags2::TRANSFER_WRITE,
-                vk::PipelineStageFlags2::FRAGMENT_SHADER,
-                vk::AccessFlags2::SHADER_SAMPLED_READ,
-                1,
-                1,
-            ));
-            for &(img, mips, _) in &tex_copies {
-                to_read.push(image_barrier_range(
-                    img,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                    vk::PipelineStageFlags2::COPY,
-                    vk::AccessFlags2::TRANSFER_WRITE,
-                    vk::PipelineStageFlags2::FRAGMENT_SHADER,
-                    vk::AccessFlags2::SHADER_SAMPLED_READ,
-                    mips,
-                    1,
-                ));
-            }
-            for &(img, mips, _) in &cube_copies {
-                to_read.push(image_barrier_range(
-                    img,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                    vk::PipelineStageFlags2::COPY,
-                    vk::AccessFlags2::TRANSFER_WRITE,
-                    vk::PipelineStageFlags2::FRAGMENT_SHADER,
-                    vk::AccessFlags2::SHADER_SAMPLED_READ,
-                    mips,
-                    6,
-                ));
-            }
-            device.cmd_pipeline_barrier2(
-                cmd,
-                &vk::DependencyInfo::default().image_memory_barriers(&to_read),
-            );
         })?;
 
         destroy_buffer(device, &staging);
-        Ok((lm_img, tex_imgs, cube_imgs, lut_img))
+        Ok(UploadedWorldBatch {
+            world_vb,
+            world_ib,
+            sky_vb,
+            sky_ib,
+            box_bufs,
+            lightmap_img,
+            world_textures,
+            world_cubemaps,
+            color_lut_img,
+            world_image_slabs,
+            models,
+        })
+    }
+}
+
+/// Upload `ClassModelPack` static buffers + all textures in ONE staging buffer, tight 64 MiB slabs,
+/// and ONE `one_shot` transfer submission!
+unsafe fn upload_models_batched(
+    device: &ash::Device,
+    mem_props: &vk::PhysicalDeviceMemoryProperties,
+    cmd_pool: vk::CommandPool,
+    queue: vk::Queue,
+    pack: &ClassModelPack,
+) -> Result<(GpuBuffer, GpuBuffer, GpuBuffer, Vec<GpuImage>, Vec<vk::DeviceMemory>), String> {
+    unsafe {
+        let align64 = |v: u64| (v + 63) & !63;
+        let default_mat = GpuModelMaterial::default();
+        let mats_slice = if pack.materials.is_empty() {
+            std::slice::from_ref(&default_mat)
+        } else {
+            &pack.materials
+        };
+        let vb_bytes = as_bytes(&pack.vertices);
+        let ib_bytes = as_bytes(&pack.indices);
+        let mat_bytes = as_bytes(mats_slice);
+
+        let mut total_staging = align64(vb_bytes.len() as u64)
+            + align64(ib_bytes.len() as u64)
+            + align64(mat_bytes.len() as u64);
+        for t in &pack.textures {
+            total_staging += align64(t.data.len() as u64);
+        }
+
+        let (staging, _) = create_staging_buffer(device, mem_props, total_staging)?;
+
+        let mut offset = 0u64;
+        let mut buf_copies: Vec<(vk::Buffer, vk::BufferCopy)> = Vec::with_capacity(3);
+        let mut stage_copies: Vec<StageCopy> = Vec::with_capacity(8 + pack.textures.len());
+        let stage_buf = |offset: &mut u64,
+                         buf_copies: &mut Vec<(vk::Buffer, vk::BufferCopy)>,
+                         stage_copies: &mut Vec<StageCopy>,
+                         data: &[u8],
+                         usage: vk::BufferUsageFlags|
+         -> Result<GpuBuffer, String> {
+            let dst = create_buffer(
+                device,
+                mem_props,
+                data.len().max(16) as u64,
+                usage | vk::BufferUsageFlags::TRANSFER_DST,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                false,
+            )?;
+            if !data.is_empty() {
+                enqueue_stage_copy(stage_copies, data, *offset);
+                buf_copies.push((
+                    dst.buffer,
+                    vk::BufferCopy {
+                        src_offset: *offset,
+                        dst_offset: 0,
+                        size: data.len() as u64,
+                    },
+                ));
+                *offset += align64(data.len() as u64);
+            }
+            Ok(dst)
+        };
+
+        let char_vb = stage_buf(&mut offset, &mut buf_copies, &mut stage_copies, vb_bytes, vk::BufferUsageFlags::VERTEX_BUFFER)?;
+        let char_ib = stage_buf(&mut offset, &mut buf_copies, &mut stage_copies, ib_bytes, vk::BufferUsageFlags::INDEX_BUFFER)?;
+        let char_mat_buf = stage_buf(&mut offset, &mut buf_copies, &mut stage_copies, mat_bytes, vk::BufferUsageFlags::STORAGE_BUFFER)?;
+
+        let mut pending = Vec::with_capacity(pack.textures.len());
+        for t in &pack.textures {
+            let vk_fmt = gpu_tex_vk_format(t.format);
+            let mip_cnt = (t.mips.len() as u32).max(1);
+            pending.push(create_unbound_image_2d(
+                device, t.width, t.height, mip_cnt, vk_fmt,
+            )?);
+        }
+        let (imgs, slabs) = bind_images_in_slabs(device, mem_props, pending)?;
+
+        let mut copies: Vec<(vk::Image, u32, Vec<vk::BufferImageCopy>)> =
+            Vec::with_capacity(pack.textures.len());
+        for (t, img) in pack.textures.iter().zip(imgs.iter()) {
+            let mip_cnt = (t.mips.len() as u32).max(1);
+            enqueue_stage_copy(&mut stage_copies, &t.data, offset);
+            let regions: Vec<vk::BufferImageCopy> = t
+                .mips
+                .iter()
+                .enumerate()
+                .map(|(lvl, m)| {
+                    vk::BufferImageCopy::default()
+                        .buffer_offset(offset + m.offset as u64)
+                        .image_subresource(vk::ImageSubresourceLayers {
+                            aspect_mask: vk::ImageAspectFlags::COLOR,
+                            mip_level: lvl as u32,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        })
+                        .image_extent(vk::Extent3D {
+                            width: m.width,
+                            height: m.height,
+                            depth: 1,
+                        })
+                })
+                .collect();
+            copies.push((img.image, mip_cnt, regions));
+            offset += align64(t.data.len() as u64);
+        }
+
+        parallel_stage_copy(staging.mapped, &stage_copies, total_staging);
+
+        one_shot(device, cmd_pool, queue, |cmd| {
+            for &(dst_buf, reg) in &buf_copies {
+                device.cmd_copy_buffer(cmd, staging.buffer, dst_buf, std::slice::from_ref(&reg));
+            }
+            let to_dst: Vec<_> = copies
+                .iter()
+                .map(|&(img, mips, _)| {
+                    image_barrier_range(
+                        img,
+                        vk::ImageLayout::UNDEFINED,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        vk::PipelineStageFlags2::TOP_OF_PIPE,
+                        vk::AccessFlags2::NONE,
+                        vk::PipelineStageFlags2::COPY,
+                        vk::AccessFlags2::TRANSFER_WRITE,
+                        mips,
+                        1,
+                    )
+                })
+                .collect();
+            if !to_dst.is_empty() {
+                device.cmd_pipeline_barrier2(
+                    cmd,
+                    &vk::DependencyInfo::default().image_memory_barriers(&to_dst),
+                );
+            }
+            for (img, _, regs) in &copies {
+                device.cmd_copy_buffer_to_image(
+                    cmd,
+                    staging.buffer,
+                    *img,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    regs,
+                );
+            }
+            let to_read: Vec<_> = copies
+                .iter()
+                .map(|&(img, mips, _)| {
+                    image_barrier_range(
+                        img,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        vk::PipelineStageFlags2::COPY,
+                        vk::AccessFlags2::TRANSFER_WRITE,
+                        vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                        vk::AccessFlags2::SHADER_SAMPLED_READ,
+                        mips,
+                        1,
+                    )
+                })
+                .collect();
+            if !to_read.is_empty() {
+                device.cmd_pipeline_barrier2(
+                    cmd,
+                    &vk::DependencyInfo::default().image_memory_barriers(&to_read),
+                );
+            }
+        })?;
+
+        destroy_buffer(device, &staging);
+        Ok((char_vb, char_ib, char_mat_buf, imgs, slabs))
     }
 }
 
@@ -4337,237 +4888,6 @@ unsafe fn create_sampled_image_mips(
             memory,
             view,
         })
-    }
-}
-
-unsafe fn create_cubemap_image(
-    device: &ash::Device,
-    mem_props: &vk::PhysicalDeviceMemoryProperties,
-    size: u32,
-    mip_levels: u32,
-    format: vk::Format,
-) -> Result<GpuImage, String> {
-    unsafe {
-        let mips = mip_levels.max(1);
-        let img = device
-            .create_image(
-                &vk::ImageCreateInfo::default()
-                    .flags(vk::ImageCreateFlags::CUBE_COMPATIBLE)
-                    .image_type(vk::ImageType::TYPE_2D)
-                    .format(format)
-                    .extent(vk::Extent3D {
-                        width: size,
-                        height: size,
-                        depth: 1,
-                    })
-                    .mip_levels(mips)
-                    .array_layers(6)
-                    .samples(vk::SampleCountFlags::TYPE_1)
-                    .tiling(vk::ImageTiling::OPTIMAL)
-                    .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED)
-                    .initial_layout(vk::ImageLayout::UNDEFINED),
-                None,
-            )
-            .map_err(|e| format!("create_cubemap {size} mips={mips} {format:?}: {e}"))?;
-        let req = device.get_image_memory_requirements(img);
-        let mem_type =
-            find_mem_type(mem_props, req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
-        let memory = device
-            .allocate_memory(
-                &vk::MemoryAllocateInfo::default()
-                    .allocation_size(req.size)
-                    .memory_type_index(mem_type),
-                None,
-            )
-            .map_err(|e| format!("alloc cubemap mem: {e}"))?;
-        device.bind_image_memory(img, memory, 0).map_err(|e| e.to_string())?;
-        let view = device
-            .create_image_view(
-                &vk::ImageViewCreateInfo::default()
-                    .image(img)
-                    .view_type(vk::ImageViewType::CUBE)
-                    .format(format)
-                    .subresource_range(vk::ImageSubresourceRange {
-                        aspect_mask: vk::ImageAspectFlags::COLOR,
-                        base_mip_level: 0,
-                        level_count: mips,
-                        base_array_layer: 0,
-                        layer_count: 6,
-                    }),
-                None,
-            )
-            .map_err(|e| format!("cubemap view: {e}"))?;
-        Ok(GpuImage {
-            image: img,
-            memory,
-            view,
-        })
-    }
-}
-
-unsafe fn create_lut3d_image(
-    device: &ash::Device,
-    mem_props: &vk::PhysicalDeviceMemoryProperties,
-    dim: u32,
-) -> Result<GpuImage, String> {
-    unsafe {
-        let format = vk::Format::R8G8B8A8_UNORM;
-        let img = device
-            .create_image(
-                &vk::ImageCreateInfo::default()
-                    .image_type(vk::ImageType::TYPE_3D)
-                    .format(format)
-                    .extent(vk::Extent3D {
-                        width: dim,
-                        height: dim,
-                        depth: dim,
-                    })
-                    .mip_levels(1)
-                    .array_layers(1)
-                    .samples(vk::SampleCountFlags::TYPE_1)
-                    .tiling(vk::ImageTiling::OPTIMAL)
-                    .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED)
-                    .initial_layout(vk::ImageLayout::UNDEFINED),
-                None,
-            )
-            .map_err(|e| format!("create_lut3d: {e}"))?;
-        let req = device.get_image_memory_requirements(img);
-        let mem_type =
-            find_mem_type(mem_props, req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
-        let memory = device
-            .allocate_memory(
-                &vk::MemoryAllocateInfo::default()
-                    .allocation_size(req.size)
-                    .memory_type_index(mem_type),
-                None,
-            )
-            .map_err(|e| format!("alloc lut3d mem: {e}"))?;
-        device.bind_image_memory(img, memory, 0).map_err(|e| e.to_string())?;
-        let view = device
-            .create_image_view(
-                &vk::ImageViewCreateInfo::default()
-                    .image(img)
-                    .view_type(vk::ImageViewType::TYPE_3D)
-                    .format(format)
-                    .subresource_range(color_subresource()),
-                None,
-            )
-            .map_err(|e| format!("lut3d view: {e}"))?;
-        Ok(GpuImage {
-            image: img,
-            memory,
-            view,
-        })
-    }
-}
-
-unsafe fn upload_texture_list(
-    device: &ash::Device,
-    mem_props: &vk::PhysicalDeviceMemoryProperties,
-    cmd_pool: vk::CommandPool,
-    queue: vk::Queue,
-    textures: &[DecodedVtf],
-) -> Result<Vec<GpuImage>, String> {
-    unsafe {
-        let align16 = |v: u64| (v + 15) & !15;
-        let mut total_staging = 0u64;
-        for t in textures {
-            total_staging += align16(t.data.len() as u64);
-        }
-        let staging = create_buffer(
-            device,
-            mem_props,
-            total_staging.max(256),
-            vk::BufferUsageFlags::TRANSFER_SRC,
-            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-            true,
-        )?;
-        let mut offset = 0u64;
-        let mut imgs = Vec::with_capacity(textures.len());
-        let mut copies: Vec<(vk::Image, u32, Vec<vk::BufferImageCopy>)> =
-            Vec::with_capacity(textures.len());
-        for t in textures {
-            let vk_fmt = gpu_tex_vk_format(t.format);
-            let mip_cnt = (t.mips.len() as u32).max(1);
-            let img = create_sampled_image_mips(device, mem_props, t.width, t.height, mip_cnt, vk_fmt)?;
-            std::ptr::copy_nonoverlapping(t.data.as_ptr(), staging.mapped.add(offset as usize), t.data.len());
-            let regions: Vec<vk::BufferImageCopy> = t
-                .mips
-                .iter()
-                .enumerate()
-                .map(|(lvl, m)| {
-                    vk::BufferImageCopy::default()
-                        .buffer_offset(offset + m.offset as u64)
-                        .image_subresource(vk::ImageSubresourceLayers {
-                            aspect_mask: vk::ImageAspectFlags::COLOR,
-                            mip_level: lvl as u32,
-                            base_array_layer: 0,
-                            layer_count: 1,
-                        })
-                        .image_extent(vk::Extent3D {
-                            width: m.width,
-                            height: m.height,
-                            depth: 1,
-                        })
-                })
-                .collect();
-            copies.push((img.image, mip_cnt, regions));
-            offset += align16(t.data.len() as u64);
-            imgs.push(img);
-        }
-        one_shot(device, cmd_pool, queue, |cmd| {
-            let to_dst: Vec<_> = copies
-                .iter()
-                .map(|&(img, mips, _)| {
-                    image_barrier_range(
-                        img,
-                        vk::ImageLayout::UNDEFINED,
-                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                        vk::PipelineStageFlags2::TOP_OF_PIPE,
-                        vk::AccessFlags2::NONE,
-                        vk::PipelineStageFlags2::COPY,
-                        vk::AccessFlags2::TRANSFER_WRITE,
-                        mips,
-                        1,
-                    )
-                })
-                .collect();
-            device.cmd_pipeline_barrier2(
-                cmd,
-                &vk::DependencyInfo::default().image_memory_barriers(&to_dst),
-            );
-            for (img, _, regs) in &copies {
-                device.cmd_copy_buffer_to_image(
-                    cmd,
-                    staging.buffer,
-                    *img,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    regs,
-                );
-            }
-            let to_read: Vec<_> = copies
-                .iter()
-                .map(|&(img, mips, _)| {
-                    image_barrier_range(
-                        img,
-                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                        vk::PipelineStageFlags2::COPY,
-                        vk::AccessFlags2::TRANSFER_WRITE,
-                        vk::PipelineStageFlags2::FRAGMENT_SHADER,
-                        vk::AccessFlags2::SHADER_SAMPLED_READ,
-                        mips,
-                        1,
-                    )
-                })
-                .collect();
-            device.cmd_pipeline_barrier2(
-                cmd,
-                &vk::DependencyInfo::default().image_memory_barriers(&to_read),
-            );
-        })?;
-        destroy_buffer(device, &staging);
-        Ok(imgs)
     }
 }
 
@@ -5495,7 +5815,7 @@ unsafe fn create_buffer(
             )
             .map_err(|e| format!("create_buffer: {e}"))?;
         let req = device.get_buffer_memory_requirements(buffer);
-        let mem_type = find_mem_type(mem_props, req.memory_type_bits, props)?;
+        let mem_type = find_mem_type_sized(mem_props, req.memory_type_bits, props, req.size)?;
         let memory = device
             .allocate_memory(
                 &vk::MemoryAllocateInfo::default()
@@ -5517,48 +5837,6 @@ unsafe fn create_buffer(
             memory,
             mapped,
         })
-    }
-}
-
-unsafe fn upload_static_buffer(
-    device: &ash::Device,
-    mem_props: &vk::PhysicalDeviceMemoryProperties,
-    cmd_pool: vk::CommandPool,
-    queue: vk::Queue,
-    data: &[u8],
-    usage: vk::BufferUsageFlags,
-) -> Result<GpuBuffer, String> {
-    unsafe {
-        let size = data.len().max(16) as u64;
-        let staging = create_buffer(
-            device,
-            mem_props,
-            size,
-            vk::BufferUsageFlags::TRANSFER_SRC,
-            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-            true,
-        )?;
-        if !data.is_empty() {
-            std::ptr::copy_nonoverlapping(data.as_ptr(), staging.mapped, data.len());
-        }
-        let dst = create_buffer(
-            device,
-            mem_props,
-            size,
-            usage | vk::BufferUsageFlags::TRANSFER_DST,
-            vk::MemoryPropertyFlags::DEVICE_LOCAL,
-            false,
-        )?;
-        one_shot(device, cmd_pool, queue, |cmd| {
-            let reg = [vk::BufferCopy {
-                src_offset: 0,
-                dst_offset: 0,
-                size,
-            }];
-            device.cmd_copy_buffer(cmd, staging.buffer, dst.buffer, &reg);
-        })?;
-        destroy_buffer(device, &staging);
-        Ok(dst)
     }
 }
 
@@ -5615,7 +5893,9 @@ unsafe fn destroy_image(device: &ash::Device, i: &GpuImage) {
     unsafe {
         device.destroy_image_view(i.view, None);
         device.destroy_image(i.image, None);
-        device.free_memory(i.memory, None);
+        if i.memory != vk::DeviceMemory::null() {
+            device.free_memory(i.memory, None);
+        }
     }
 }
 
@@ -5624,16 +5904,31 @@ fn find_mem_type(
     type_bits: u32,
     required: vk::MemoryPropertyFlags,
 ) -> Result<u32, String> {
+    find_mem_type_sized(mem_props, type_bits, required, 0)
+}
+
+fn find_mem_type_sized(
+    mem_props: &vk::PhysicalDeviceMemoryProperties,
+    type_bits: u32,
+    required: vk::MemoryPropertyFlags,
+    min_heap_size: u64,
+) -> Result<u32, String> {
+    let mut fallback: Option<u32> = None;
     for i in 0..mem_props.memory_type_count {
-        if (type_bits & (1 << i)) != 0
-            && mem_props.memory_types[i as usize]
-                .property_flags
-                .contains(required)
-        {
-            return Ok(i);
+        if (type_bits & (1 << i)) != 0 {
+            let mt = mem_props.memory_types[i as usize];
+            if mt.property_flags.contains(required) {
+                let heap_sz = mem_props.memory_heaps[mt.heap_index as usize].size;
+                if heap_sz >= min_heap_size {
+                    return Ok(i);
+                }
+                if fallback.is_none() {
+                    fallback = Some(i);
+                }
+            }
         }
     }
-    Err(format!("no Vulkan memory type matching {required:?}"))
+    fallback.ok_or_else(|| format!("no Vulkan memory type matching {required:?}"))
 }
 
 fn color_subresource() -> vk::ImageSubresourceRange {

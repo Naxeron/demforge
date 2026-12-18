@@ -217,15 +217,11 @@ impl FloatDecoder {
             FloatDecoder::NoScale => r.skip_bits(32)?,
             FloatDecoder::Normal => r.skip_bits(12)?,
             FloatDecoder::Scaled { bits, .. } => r.skip_bits(bits as usize)?,
-            FloatDecoder::Coord => {
-                let _ = r.read_bit_coord()?;
-            }
+            FloatDecoder::Coord => r.skip_bit_coord()?,
             FloatDecoder::CoordMp {
                 integral,
                 low_precision,
-            } => {
-                let _ = r.read_bit_coord_mp(integral, low_precision)?;
-            }
+            } => r.skip_bit_coord_mp(integral, low_precision)?,
         }
         Ok(())
     }
@@ -514,53 +510,45 @@ impl FastProp {
                 let len = r.read_u32(9)? as usize;
                 r.skip_bits(len * 8)?;
             }
-            Self::K_COORD => {
-                let _ = r.read_bit_coord()?;
-            }
-            Self::K_COORD_MP => {
-                let _ = r.read_bit_coord_mp(false, false)?;
-            }
-            Self::K_COORD_MP_LOW => {
-                let _ = r.read_bit_coord_mp(false, true)?;
-            }
-            Self::K_COORD_MP_INT => {
-                let _ = r.read_bit_coord_mp(true, false)?;
-            }
+            Self::K_COORD => r.skip_bit_coord()?,
+            Self::K_COORD_MP => r.skip_bit_coord_mp(false, false)?,
+            Self::K_COORD_MP_LOW => r.skip_bit_coord_mp(false, true)?,
+            Self::K_COORD_MP_INT => r.skip_bit_coord_mp(true, false)?,
             Self::K_VEC_COORD => {
-                let _ = r.read_bit_coord()?;
-                let _ = r.read_bit_coord()?;
-                let _ = r.read_bit_coord()?;
+                r.skip_bit_coord()?;
+                r.skip_bit_coord()?;
+                r.skip_bit_coord()?;
             }
             Self::K_VEC_COORD_MP => {
-                let _ = r.read_bit_coord_mp(false, false)?;
-                let _ = r.read_bit_coord_mp(false, false)?;
-                let _ = r.read_bit_coord_mp(false, false)?;
+                r.skip_bit_coord_mp(false, false)?;
+                r.skip_bit_coord_mp(false, false)?;
+                r.skip_bit_coord_mp(false, false)?;
             }
             Self::K_VEC_COORD_MP_LOW => {
-                let _ = r.read_bit_coord_mp(false, true)?;
-                let _ = r.read_bit_coord_mp(false, true)?;
-                let _ = r.read_bit_coord_mp(false, true)?;
+                r.skip_bit_coord_mp(false, true)?;
+                r.skip_bit_coord_mp(false, true)?;
+                r.skip_bit_coord_mp(false, true)?;
             }
             Self::K_VEC_COORD_MP_INT => {
-                let _ = r.read_bit_coord_mp(true, false)?;
-                let _ = r.read_bit_coord_mp(true, false)?;
-                let _ = r.read_bit_coord_mp(true, false)?;
+                r.skip_bit_coord_mp(true, false)?;
+                r.skip_bit_coord_mp(true, false)?;
+                r.skip_bit_coord_mp(true, false)?;
             }
             Self::K_VECXY_COORD => {
-                let _ = r.read_bit_coord()?;
-                let _ = r.read_bit_coord()?;
+                r.skip_bit_coord()?;
+                r.skip_bit_coord()?;
             }
             Self::K_VECXY_COORD_MP => {
-                let _ = r.read_bit_coord_mp(false, false)?;
-                let _ = r.read_bit_coord_mp(false, false)?;
+                r.skip_bit_coord_mp(false, false)?;
+                r.skip_bit_coord_mp(false, false)?;
             }
             Self::K_VECXY_COORD_MP_LOW => {
-                let _ = r.read_bit_coord_mp(false, true)?;
-                let _ = r.read_bit_coord_mp(false, true)?;
+                r.skip_bit_coord_mp(false, true)?;
+                r.skip_bit_coord_mp(false, true)?;
             }
             Self::K_VECXY_COORD_MP_INT => {
-                let _ = r.read_bit_coord_mp(true, false)?;
-                let _ = r.read_bit_coord_mp(true, false)?;
+                r.skip_bit_coord_mp(true, false)?;
+                r.skip_bit_coord_mp(true, false)?;
             }
             _ => {
                 cold_props[(self.0 & Self::PAYLOAD_MASK) as usize]

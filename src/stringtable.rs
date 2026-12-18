@@ -37,13 +37,29 @@ pub struct StringTableStore {
     pub players_by_userid: HashMap<u16, PlayerInfo>,
     /// `userinfo` indexed by 1-based entity index (`1..=101`) -> `PlayerInfo`.
     pub players_by_entity: HashMap<u16, PlayerInfo>,
-    /// `instancebaseline` raw packed entity bitstreams keyed by `class_id`.
-    pub instance_baselines: HashMap<u16, PaddedBuf>,
+    /// `instancebaseline` raw packed entity bitstreams indexed directly by `class_id`.
+    pub instance_baselines: Vec<Option<PaddedBuf>>,
     /// `modelprecache` model paths indexed by `m_nModelIndex` (`.mdl` or `*N` BSP submodels).
     pub model_precache: Vec<String>,
 }
 
 impl StringTableStore {
+    #[inline]
+    pub fn set_instance_baseline(&mut self, class_id: u16, buf: PaddedBuf) {
+        let idx = class_id as usize;
+        if idx >= self.instance_baselines.len() {
+            self.instance_baselines.resize_with(idx + 1, || None);
+        }
+        self.instance_baselines[idx] = Some(buf);
+    }
+
+    #[inline]
+    pub fn get_instance_baseline(&self, class_id: u16) -> Option<&PaddedBuf> {
+        self.instance_baselines
+            .get(class_id as usize)
+            .and_then(|o| o.as_ref())
+    }
+
     /// Parse an outer `dem_stringtables` container frame (which stores a flat
     /// snapshot of all active string tables at demo start).
     pub fn parse_demo_stringtables(&mut self, r: &mut BitReader<'_>) -> Result<(), DemoError> {
@@ -85,8 +101,7 @@ impl StringTableStore {
                     self.ingest_userinfo(slot, &data);
                 } else if is_baseline && !data.is_empty() {
                     if let Ok(class_id) = key.parse::<u16>() {
-                        self.instance_baselines
-                            .insert(class_id, PaddedBuf::from_vec(data.clone()));
+                        self.set_instance_baseline(class_id, PaddedBuf::from_vec(data.clone()));
                     }
                 } else if is_models {
                     if slot >= self.model_precache.len() {
@@ -284,8 +299,7 @@ impl StringTableStore {
                 self.ingest_userinfo(idx, &entry_data);
             } else if is_baseline && !entry_data.is_empty() {
                 if let Ok(class_id) = entry_key.parse::<u16>() {
-                    self.instance_baselines
-                        .insert(class_id, PaddedBuf::from_vec(entry_data));
+                    self.set_instance_baseline(class_id, PaddedBuf::from_vec(entry_data));
                 }
             } else if is_models && !entry_key.is_empty() {
                 if idx >= self.model_precache.len() {

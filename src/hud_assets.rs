@@ -71,11 +71,8 @@ impl Tf2HudAssets {
             ctx.set_fonts(fonts);
         }
 
-        // 2. Open stock vanilla VPKs for `scripts/mod_textures.txt` + `materials/hud/*.vtf`
+        // 2. Open stock vanilla VPKs (session-cached) and decode `mod_textures.txt` + all 7 HUD VTFs IN PARALLEL!
         let assets = AssetStore::open_tf2(tf_dir, None);
-        if let Some(mod_tex_bytes) = assets.read_file("scripts/mod_textures.txt") {
-            out.icons = parse_mod_textures(&String::from_utf8_lossy(&mod_tex_bytes));
-        }
 
         const D_PATHS: [&str; 3] = [
             "materials/hud/d_images.vtf",
@@ -88,48 +85,96 @@ impl Tf2HudAssets {
             "materials/hud/dneg_images_v3.vtf",
         ];
 
-        for i in 0..3 {
-            if let Some(bytes) = assets.read_file(D_PATHS[i]) {
-                if let Some((w, h, rgba)) = decode_vtf_to_rgba8(&bytes) {
-                    let img = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
-                    let handle =
-                        ctx.load_texture(format!("tf2_d_images_{i}"), img, TextureOptions::LINEAR);
-                    out.d_atlases[i] = Some((handle, [w as f32, h as f32]));
-                }
-            }
-            if let Some(bytes) = assets.read_file(DNEG_PATHS[i]) {
-                if let Some((w, h, rgba)) = decode_vtf_to_rgba8(&bytes) {
-                    let img = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
-                    let handle = ctx.load_texture(
-                        format!("tf2_dneg_images_{i}"),
-                        img,
-                        TextureOptions::LINEAR,
-                    );
-                    out.dneg_atlases[i] = Some((handle, [w as f32, h as f32]));
-                }
-            }
-        }
+        let mut decoded_d: [Option<(u32, u32, Vec<u8>)>; 3] = [None, None, None];
+        let mut decoded_dneg: [Option<(u32, u32, Vec<u8>)>; 3] = [None, None, None];
+        let mut decoded_scope: Option<(u32, u32, Vec<u8>)> = None;
+        let mut parsed_icons: HashMap<String, KillIconRect> = HashMap::new();
 
-        // 3. Load Sniper scope upper-left quadrant (`scope_sniper_ul.vtf`: dark mask on white lens)
-        if let Some(bytes) = assets.read_file("materials/hud/scope_sniper_ul.vtf") {
-            if let Some((w, h, mut rgba)) = decode_vtf_to_rgba8(&bytes) {
-                for px in rgba.chunks_exact_mut(4) {
-                    // Convert brightness into transparent lens center + opaque dark scope vignette
-                    let lum = ((px[0] as u32 * 77 + px[1] as u32 * 150 + px[2] as u32 * 29) >> 8)
-                        .min(255) as u8;
-                    let mask_a = 255u8.saturating_sub(lum);
-                    px[0] = 6;
-                    px[1] = 8;
-                    px[2] = 12;
-                    px[3] = mask_a;
-                }
+        std::thread::scope(|s| {
+            let assets_ref = &assets;
+            let h_icons = s.spawn(move || {
+                assets_ref
+                    .read_file("scripts/mod_textures.txt")
+                    .map(|b| parse_mod_textures(&String::from_utf8_lossy(&b)))
+                    .unwrap_or_default()
+            });
+            let h_d: Vec<_> = D_PATHS
+                .iter()
+                .map(|&p| {
+                    s.spawn(move || {
+                        assets_ref
+                            .read_file(p)
+                            .and_then(|b| decode_vtf_to_rgba8(&b))
+                    })
+                })
+                .collect();
+            let h_dneg: Vec<_> = DNEG_PATHS
+                .iter()
+                .map(|&p| {
+                    s.spawn(move || {
+                        assets_ref
+                            .read_file(p)
+                            .and_then(|b| decode_vtf_to_rgba8(&b))
+                    })
+                })
+                .collect();
+            let h_scope = s.spawn(move || {
+                assets_ref
+                    .read_file("materials/hud/scope_sniper_ul.vtf")
+                    .and_then(|b| decode_vtf_to_rgba8(&b))
+                    .map(|(w, h, mut rgba)| {
+                        for px in rgba.chunks_exact_mut(4) {
+                            // Convert brightness into transparent lens center + opaque dark scope vignette
+                            let lum = ((px[0] as u32 * 77
+                                + px[1] as u32 * 150
+                                + px[2] as u32 * 29)
+                                >> 8)
+                                .min(255) as u8;
+                            let mask_a = 255u8.saturating_sub(lum);
+                            px[0] = 6;
+                            px[1] = 8;
+                            px[2] = 12;
+                            px[3] = mask_a;
+                        }
+                        (w, h, rgba)
+                    })
+            });
+
+            parsed_icons = h_icons.join().unwrap_or_default();
+            for (i, h) in h_d.into_iter().enumerate() {
+                decoded_d[i] = h.join().ok().flatten();
+            }
+            for (i, h) in h_dneg.into_iter().enumerate() {
+                decoded_dneg[i] = h.join().ok().flatten();
+            }
+            decoded_scope = h_scope.join().ok().flatten();
+        });
+
+        out.icons = parsed_icons;
+        for i in 0..3 {
+            if let Some((w, h, rgba)) = decoded_d[i].take() {
                 let img = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
-                out.scope_ul = Some(ctx.load_texture(
-                    "tf2_scope_sniper_ul",
+                let handle =
+                    ctx.load_texture(format!("tf2_d_images_{i}"), img, TextureOptions::LINEAR);
+                out.d_atlases[i] = Some((handle, [w as f32, h as f32]));
+            }
+            if let Some((w, h, rgba)) = decoded_dneg[i].take() {
+                let img = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+                let handle = ctx.load_texture(
+                    format!("tf2_dneg_images_{i}"),
                     img,
                     TextureOptions::LINEAR,
-                ));
+                );
+                out.dneg_atlases[i] = Some((handle, [w as f32, h as f32]));
             }
+        }
+        if let Some((w, h, rgba)) = decoded_scope {
+            let img = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+            out.scope_ul = Some(ctx.load_texture(
+                "tf2_scope_sniper_ul",
+                img,
+                TextureOptions::LINEAR,
+            ));
         }
 
         out

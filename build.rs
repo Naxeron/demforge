@@ -4,9 +4,24 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=shaders/");
+    println!("cargo:rustc-check-cfg=cfg(has_system_lzma)");
 
     if env::var_os("CARGO_FEATURE_VIEWER").is_none() {
         return;
+    }
+
+    // Prefer native system liblzma (xz-utils) when available (~6x faster per core than pure-Rust lzma-rs).
+    let has_liblzma = Command::new("pkg-config")
+        .args(["--exists", "liblzma"])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+        || std::path::Path::new("/usr/lib64/liblzma.so").exists()
+        || std::path::Path::new("/usr/lib/liblzma.so").exists()
+        || std::path::Path::new("/usr/lib/x86_64-linux-gnu/liblzma.so").exists();
+    if has_liblzma {
+        println!("cargo:rustc-cfg=has_system_lzma");
+        println!("cargo:rustc-link-lib=lzma");
     }
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
