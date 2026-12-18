@@ -1,4 +1,28 @@
 #version 460
+#extension GL_EXT_nonuniform_qualifier : require
+
+layout(set = 0, binding = 0) uniform sampler u_world_sampler;
+layout(set = 0, binding = 2) uniform texture2D u_textures[];
+layout(set = 0, binding = 4) uniform sampler u_clamp_sampler;
+
+layout(set = 0, binding = 3) uniform SceneUniforms {
+    vec4 sun_dir_has_sky;
+    vec4 sun_color_fog_start;
+    vec4 ambient_fog_end;
+    vec4 fog_color_density;
+    uvec4 sky_ids_0;
+    uvec4 sky_ids_1;           // up, dn, fx_softglow, fx_smoke
+    vec4 sky_vscale_0;
+    vec4 sky_vscale_1;
+    vec4 cam_pos_pad;
+    mat4 view_proj;
+    uvec4 dlight_info;
+    vec4 dlight_pos_rad[16];
+    vec4 dlight_col[16];
+    uvec4 fx_tex_ids;          // fire, medibeam, beam, starflash
+    vec4 shadow_col_exposure;  // rgb = shadow_control color, w = map tonemap exposure
+    vec4 cubemap_probes[16];
+} u_scene;
 
 layout(location = 0) in vec2 v_uv;
 layout(location = 1) in vec4 v_color;
@@ -7,90 +31,104 @@ layout(location = 3) in float v_time;
 
 layout(location = 0) out vec4 out_color;
 
-// Premultiplied-alpha output (`ONE`, `ONE_MINUS_SRC_ALPHA`):
-// - `alpha = 0` emits pure additive HDR glow (flame cores, crit sparks, medigun core, tracers)
-// - `alpha > 0` blends soft opaque puffs (smoke ribbons, explosion clouds) in the SAME single pass!
+// Premultiplied-alpha output (`ONE`, `ONE_MINUS_SRC_ALPHA`) powered by REAL stock TF2 FX VTFs!
 void main() {
     vec2 p = v_uv;
+    vec2 uv01 = p * 0.5 + 0.5;
 
     if (v_kind == 0u) {
-        // Soft radial energy glow / rocket exhaust / crit spark / sticky LED
-        float r2 = dot(p, p);
-        if (r2 >= 1.0) {
-            discard;
+        // Soft radial energy glow / rocket exhaust / crit spark / sticky LED (`materials/effects/softglow.vtf`)
+        uint tex_id = u_scene.sky_ids_1.z;
+        if (tex_id != 0u) {
+            vec4 s = texture(sampler2D(u_textures[nonuniformEXT(tex_id)], u_clamp_sampler), clamp(uv01, 0.0, 1.0));
+            float mask = max(s.r, max(s.g, s.b)) * s.a;
+            if (mask < 0.005) discard;
+            out_color = vec4(v_color.rgb * s.rgb * s.a * 1.25, v_color.a * mask);
+        } else {
+            float r2 = dot(p, p);
+            if (r2 >= 1.0) discard;
+            float falloff = pow(1.0 - r2, 2.2);
+            float core = exp(-r2 * 7.5) * 0.65;
+            out_color = vec4(v_color.rgb * (falloff + core), v_color.a * falloff);
         }
-        float falloff = pow(1.0 - r2, 2.2);
-        float core = exp(-r2 * 7.5) * 0.65;
-        vec3 col = v_color.rgb * (falloff + core);
-        out_color = vec4(col, v_color.a * falloff);
     } else if (v_kind == 1u) {
-        // Stylized TF2 billowing cartoon smoke / explosion fireball puff
-        float r = length(p);
-        if (r >= 1.0) {
-            discard;
+        // Billowing smoke or fiery explosion cloud (`largesmoke.vtf` or `fire_cloud2.vtf`!)
+        bool is_fire = (v_color.r > v_color.b * 1.45 && v_color.r > 0.95);
+        uint tex_id = is_fire ? u_scene.fx_tex_ids.x : u_scene.sky_ids_1.w;
+        if (tex_id != 0u) {
+            vec4 s = texture(sampler2D(u_textures[nonuniformEXT(tex_id)], u_clamp_sampler), clamp(uv01, 0.0, 1.0));
+            float a = clamp(s.a * v_color.a, 0.0, 1.0);
+            if (a < 0.01) discard;
+            float shade = mix(0.78, 1.15, clamp(-p.y * 0.5 + 0.5, 0.0, 1.0));
+            vec3 rgb = s.rgb * v_color.rgb * shade;
+            out_color = is_fire ? vec4(rgb * a * 1.4, a * 0.65) : vec4(rgb * a, a);
+        } else {
+            float r = length(p);
+            if (r >= 1.0) discard;
+            float edge = 1.0 - smoothstep(0.68, 0.98, r);
+            float a = clamp(edge * v_color.a, 0.0, 1.0);
+            out_color = vec4(v_color.rgb * a, a);
         }
-        float ang = atan(p.y, p.x);
-        float wobble = 0.09 * sin(ang * 5.0 + v_time * 3.0) + 0.06 * cos(ang * 3.0 - v_time * 2.1);
-        float edge = 1.0 - smoothstep(0.68 + wobble, 0.98 + wobble, r);
-        float inner = exp(-r * r * 3.2);
-        float a = clamp(edge * v_color.a, 0.0, 1.0);
-        // Subtle painterly top-lit shading on billowing puffs
-        float shade = mix(0.74, 1.15, clamp(-p.y * 0.5 + 0.5, 0.0, 1.0));
-        vec3 rgb = v_color.rgb * shade + v_color.rgb * (inner * 0.35);
-        out_color = vec4(rgb * a, a);
     } else if (v_kind == 2u) {
-        // Medigun healing beam ribbon (`v_uv.x` = 0..1 along beam, `v_uv.y` = -1..1 across width)
+        // Authentic TF2 Medigun healing beam (`materials/effects/medicbeam_curl.vtf`!)
         float dist_edge = abs(p.y);
-        if (dist_edge >= 1.0) {
-            discard;
-        }
-        float core = exp(-dist_edge * dist_edge * 9.5);
-        float halo = pow(1.0 - dist_edge, 2.2);
-        float pulse = 0.72 + 0.28 * sin(p.x * 24.0 - v_time * 16.0);
-        float pulse2 = 0.80 + 0.20 * sin(p.x * 42.0 - v_time * 26.0 + p.y * 2.0);
+        if (dist_edge >= 1.0) discard;
         float end_fade = smoothstep(0.0, 0.06, p.x) * smoothstep(1.0, 0.92, p.x);
-        vec3 rgb = v_color.rgb * (halo * 0.85 * pulse + core * 1.45 * pulse2) * end_fade;
-        // Bright hot white-tinted inner core just like TF2's medigun beam!
-        rgb += vec3(0.45, 0.45, 0.48) * (core * pulse2 * end_fade);
-        out_color = vec4(rgb, 0.0);
-    } else if (v_kind == 3u) {
-        // Bullet tracer / rocket smoke ribbon (`v_uv.x` = 0..1 along trail, `v_uv.y` = -1..1 across width)
-        float dist_edge = abs(p.y);
-        if (dist_edge >= 1.0) {
-            discard;
+        uint tex_id = u_scene.fx_tex_ids.y;
+        if (tex_id != 0u) {
+            vec2 buv = vec2(p.x * 3.5 - v_time * 3.2, p.y * 0.5 + 0.5);
+            vec4 s = texture(sampler2D(u_textures[nonuniformEXT(tex_id)], u_world_sampler), buv);
+            float core = exp(-dist_edge * dist_edge * 8.5);
+            float lum = max(s.r, max(s.g, s.b));
+            vec3 rgb = (v_color.rgb * (lum * 1.35 + core * 0.95) + vec3(0.4, 0.4, 0.45) * core) * end_fade;
+            out_color = vec4(rgb, 0.0);
+        } else {
+            float core = exp(-dist_edge * dist_edge * 9.5);
+            float halo = pow(1.0 - dist_edge, 2.2);
+            vec3 rgb = v_color.rgb * (halo * 0.85 + core * 1.45) * end_fade;
+            out_color = vec4(rgb, 0.0);
         }
-        float profile = pow(1.0 - dist_edge, 1.8);
+    } else if (v_kind == 3u) {
+        // Bullet tracer / rocket smoke ribbon (`materials/effects/beam_generic_2.vtf`!)
+        float dist_edge = abs(p.y);
+        if (dist_edge >= 1.0) discard;
         float end_fade = smoothstep(0.0, 0.08, p.x) * smoothstep(1.0, 0.15, p.x);
+        uint tex_id = u_scene.fx_tex_ids.z;
+        float profile = pow(1.0 - dist_edge, 1.8);
+        if (tex_id != 0u) {
+            vec2 ruv = vec2(p.x * 2.5 - v_time * 1.5, clamp(p.y * 0.5 + 0.5, 0.01, 0.99));
+            vec4 s = texture(sampler2D(u_textures[nonuniformEXT(tex_id)], u_world_sampler), ruv);
+            profile *= clamp(s.a * 1.35, 0.15, 1.0);
+        }
         float a = clamp(profile * end_fade * v_color.a, 0.0, 1.0);
         if (v_color.a <= 0.001) {
-            // Pure additive HDR laser / bullet tracer streak
             float core = exp(-dist_edge * dist_edge * 8.0);
             vec3 rgb = v_color.rgb * (profile * 0.72 + core * 1.55) * end_fade;
             out_color = vec4(rgb, 0.0);
         } else {
-            // Soft premultiplied rocket smoke ribbon
             out_color = vec4(v_color.rgb * a, a);
         }
     } else if (v_kind == 4u) {
-        // Soft grounded contact shadow disc beneath players, buildings, & payload carts!
+        // Ground contact shadow tinted with the map's authentic `shadow_control` color!
         float r2 = dot(p, p);
-        if (r2 >= 1.0) {
-            discard;
-        }
+        if (r2 >= 1.0) discard;
         float a = pow(1.0 - r2, 1.9) * v_color.a;
-        out_color = vec4(0.0, 0.0, 0.0, a);
+        vec3 sc = u_scene.shadow_col_exposure.rgb * 0.25;
+        out_color = vec4(sc * a, a);
     } else {
-        // Stylized TF2 fiery 4-point + 8-point muzzle flash star (`alpha = 0`, pure additive HDR bloom!)
-        float r = length(p);
-        if (r >= 1.0) {
-            discard;
+        // Authentic TF2 muzzle flash star (`materials/effects/starflash01.vtf`!)
+        uint tex_id = u_scene.fx_tex_ids.w;
+        if (tex_id != 0u) {
+            vec4 s = texture(sampler2D(u_textures[nonuniformEXT(tex_id)], u_clamp_sampler), clamp(uv01, 0.0, 1.0));
+            float m = max(s.r, max(s.g, s.b)) * s.a;
+            if (m < 0.005) discard;
+            vec3 rgb = v_color.rgb * s.rgb * 2.2 + vec3(0.9, 0.8, 0.55) * (m * m);
+            out_color = vec4(rgb, 0.0);
+        } else {
+            float r = length(p);
+            if (r >= 1.0) discard;
+            float core = exp(-r * r * 9.5);
+            out_color = vec4(v_color.rgb * (1.0 - r) * 1.5 + vec3(1.1, 1.0, 0.7) * core, 0.0);
         }
-        float ang = atan(p.y, p.x);
-        float rays4 = pow(abs(cos(ang * 2.0)), 4.0);
-        float rays8 = pow(abs(cos(ang * 4.0 + 0.4)), 6.0) * 0.55;
-        float spike = clamp(1.0 - r / (0.42 + 0.56 * max(rays4, rays8)), 0.0, 1.0);
-        float core = exp(-r * r * 9.5);
-        vec3 rgb = v_color.rgb * (spike * spike * 1.45 + core * 2.2) + vec3(1.2, 1.05, 0.75) * core;
-        out_color = vec4(rgb, 0.0);
     }
 }

@@ -14,7 +14,10 @@
 
 use crate::mdl::{load_mdl, ParsedMdl};
 use crate::vpk::{AssetStore, VmtInfo};
-use crate::vtf::{decode_vtf, decode_vtf_linear, DecodedVtf, GpuTexFormat};
+use crate::vtf::{
+    decode_vtf, decode_vtf_cubemap, decode_vtf_linear, decode_vtf_rgbs_hdr, f32_to_f16,
+    DecodedCubemap, DecodedVtf, GpuTexFormat,
+};
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::Path;
@@ -32,17 +35,20 @@ const LUMP_LEAFS: usize = 10;
 const LUMP_EDGES: usize = 12;
 const LUMP_SURFEDGES: usize = 13;
 const LUMP_MODELS: usize = 14;
+const LUMP_WORLDLIGHTS: usize = 15;
 const LUMP_LEAFFACES: usize = 16;
 const LUMP_DISPINFO: usize = 26;
 const LUMP_DISP_VERTS: usize = 33;
 const LUMP_GAME_LUMP: usize = 35;
 const LUMP_PAKFILE: usize = 40;
+const LUMP_CUBEMAPS: usize = 42;
 const LUMP_TEXDATA_STRING_DATA: usize = 43;
 const LUMP_TEXDATA_STRING_TABLE: usize = 44;
 const LUMP_OVERLAYS: usize = 45;
 const LUMP_LEAF_AMBIENT_INDEX_HDR: usize = 51;
 const LUMP_LEAF_AMBIENT_INDEX: usize = 52;
 const LUMP_LIGHTING_HDR: usize = 53;
+const LUMP_WORLDLIGHTS_HDR: usize = 54;
 const LUMP_LEAF_AMBIENT_LIGHTING_HDR: usize = 55;
 const LUMP_LEAF_AMBIENT_LIGHTING: usize = 56;
 const LUMP_FACES_HDR: usize = 58;
@@ -59,6 +65,7 @@ const SKY_SURF_MASK: i32 = SURF_SKY | SURF_SKY2D;
 const SKIP_SURF_MASK: i32 = SURF_NODRAW | SURF_HINT | SURF_SKIP | SURF_TRIGGER;
 
 pub const MAX_WORLD_TEXTURES: usize = 4090;
+pub const MAX_CUBEMAPS: usize = 128;
 
 /// Bit flags packed into the upper 16 bits of `WorldVertex::blend_flags`.
 pub const WORLD_FLAG_ALPHATEST: u32 = 1 << 16;
@@ -76,6 +83,7 @@ pub const WORLD_FLAG_ENVMAP: u32 = 1 << 27;
 pub const WORLD_FLAG_SCROLL: u32 = 1 << 28;
 pub const WORLD_FLAG_DETAIL_SOFT: u32 = 1 << 29;
 pub const WORLD_FLAG_DETAIL_ADDITIVE: u32 = 1 << 30;
+pub const WORLD_FLAG_BLEND_MODULATE: u32 = 1 << 31;
 
 const DETAIL_SCALE_LUT: [f32; 16] = [
     1.0, 1.2, 1.5, 1.9, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 10.0, 12.0, 16.0, 0.5,
@@ -180,12 +188,37 @@ struct BspNode {
     children: [i32; 2],
 }
 
-/// Compact BSP tree for O(depth ~15) point-to-leaf, PVS-stage, and VRAD ambient cube lookups.
+/// Baked `env_cubemap` probe position and GPU bindless cubemap index.
+#[derive(Debug, Clone, Copy)]
+pub struct CubemapProbe {
+    pub pos: [f32; 3],
+    pub slot: u32,
+}
+
+/// Static baked BSP world light (`dworldlight_t` from `LUMP_WORLDLIGHTS_HDR` / `LUMP_WORLDLIGHTS`).
+#[derive(Debug, Clone, Copy)]
+pub struct WorldLight {
+    pub origin: [f32; 3],
+    pub intensity: [f32; 3],
+    pub normal: [f32; 3],
+    pub ltype: i32, // 0=surface, 1=point, 2=spotlight
+    pub stopdot: f32,
+    pub stopdot2: f32,
+    pub exponent: f32,
+    pub radius: f32,
+    pub const_attn: f32,
+    pub lin_attn: f32,
+    pub quad_attn: f32,
+}
+
+/// Compact BSP tree for O(depth ~15) point-to-leaf, PVS-stage, VRAD ambient cube, worldlights, & cubemap lookups.
 #[derive(Debug, Clone, Default)]
 pub struct BspTree {
     nodes: Vec<BspNode>,
     leaf_stage: Vec<i16>, // >=0 = playable stage idx, -2 = 3D skybox, -1 = solid/void
     leaf_ambient: Vec<Option<AmbientCube>>,
+    pub cubemap_probes: Vec<CubemapProbe>,
+    pub world_lights: Vec<WorldLight>,
 }
 
 impl BspTree {
@@ -228,9 +261,183 @@ impl BspTree {
         }
     }
 
-    /// Sample baked VRAD 6-sided ambient lighting at `pos`, returning `(amb_top, amb_bot, sun_vis)`
-    /// so dynamic players, cosmetics, weapons, and POV viewmodels blend naturally between outdoor
-    /// sunlight and indoor room shadows!
+    /// Fast 5-step BSP leaf solid-space visibility check between `a` and `b` so indoor/wall-occluded
+    /// point/spot lamps do not bleed through solid architecture onto players or static props.
+    #[inline]
+    pub fn has_los(&self, a: [f32; 3], b: [f32; 3]) -> bool {
+        if self.nodes.is_empty() {
+            return true;
+        }
+        for t in [0.16f32, 0.34, 0.52, 0.70, 0.88] {
+            let p = [
+                a[0] + (b[0] - a[0]) * t,
+                a[1] + (b[1] - a[1]) * t,
+                a[2] + (b[2] - a[2]) * t,
+            ];
+            if self.raw_stage_for_pos(p) == STAGE_INVALID {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Evaluate nearby visible `LUMP_WORLDLIGHTS_HDR` point/spot/surface lamps into upper/lower
+    /// hemisphere radiance (matching Source Engine `engine/l_studio.cpp` `Engine_WorldLightDistanceFalloff`).
+    pub fn eval_world_lights_hemi(&self, pos: [f32; 3], lm_scale: f32) -> ([f32; 3], [f32; 3]) {
+        if self.world_lights.is_empty() {
+            return ([0.0; 3], [0.0; 3]);
+        }
+        let mut top = [0.0f32; 3];
+        let mut bot = [0.0f32; 3];
+        for wl in &self.world_lights {
+            let dx = wl.origin[0] - pos[0];
+            let dy = wl.origin[1] - pos[1];
+            let dz = wl.origin[2] - pos[2];
+            let d2 = dx * dx + dy * dy + dz * dz;
+            let max_r = if wl.radius > 1.0 { wl.radius } else { 1400.0 };
+            if d2 > max_r * max_r || d2 < 1e-4 {
+                continue;
+            }
+            let dist = d2.sqrt();
+            let inv_d = 1.0 / dist;
+            let dir = [dx * inv_d, dy * inv_d, dz * inv_d];
+            let falloff = match wl.ltype {
+                0 => {
+                    // emit_surface
+                    let dot2 = -(dir[0] * wl.normal[0] + dir[1] * wl.normal[1] + dir[2] * wl.normal[2]);
+                    if dot2 <= 0.01 {
+                        continue;
+                    }
+                    dot2 / d2.max(1.0)
+                }
+                1 => {
+                    // emit_point
+                    let denom = (wl.const_attn + wl.lin_attn * dist + wl.quad_attn * d2).max(1.0);
+                    1.0 / denom
+                }
+                2 => {
+                    // emit_spotlight
+                    let dot2 = -(dir[0] * wl.normal[0] + dir[1] * wl.normal[1] + dir[2] * wl.normal[2]);
+                    if dot2 <= wl.stopdot2 {
+                        continue;
+                    }
+                    let cone = if dot2 >= wl.stopdot {
+                        1.0
+                    } else {
+                        ((dot2 - wl.stopdot2) / (wl.stopdot - wl.stopdot2).max(1e-4))
+                            .clamp(0.0, 1.0)
+                            .powf(wl.exponent.max(1.0))
+                    };
+                    let denom = (wl.const_attn + wl.lin_attn * dist + wl.quad_attn * d2).max(1.0);
+                    cone / denom
+                }
+                _ => continue,
+            };
+            let max_c = wl.intensity[0].max(wl.intensity[1]).max(wl.intensity[2]);
+            let peak = max_c * falloff * lm_scale;
+            if peak < 0.015 {
+                continue;
+            }
+            if !self.has_los(pos, wl.origin) {
+                continue;
+            }
+            let sc = falloff * lm_scale;
+            // Weight upper/lower hemisphere softly so overhead streetlamps light top & sides smoothly
+            let w_top = (dir[2] * 0.45 + 0.55).clamp(0.18, 0.95);
+            let w_bot = (1.0 - w_top * 0.72).clamp(0.18, 0.85);
+            for k in 0..3 {
+                let rad = (wl.intensity[k] * sc).min(3.0);
+                top[k] += rad * w_top;
+                bot[k] += rad * w_bot;
+            }
+        }
+        (
+            [top[0].min(4.0), top[1].min(4.0), top[2].min(4.0)],
+            [bot[0].min(3.5), bot[1].min(3.5), bot[2].min(3.5)],
+        )
+    }
+
+    /// Evaluate nearby visible `LUMP_WORLDLIGHTS_HDR` direct illumination for a surface `(pos, n)`.
+    pub fn eval_world_lights_normal(
+        &self,
+        pos: [f32; 3],
+        n: [f32; 3],
+        is_nocull: bool,
+        lm_scale: f32,
+    ) -> [f32; 3] {
+        if self.world_lights.is_empty() {
+            return [0.0; 3];
+        }
+        let mut acc = [0.0f32; 3];
+        for wl in &self.world_lights {
+            let dx = wl.origin[0] - pos[0];
+            let dy = wl.origin[1] - pos[1];
+            let dz = wl.origin[2] - pos[2];
+            let d2 = dx * dx + dy * dy + dz * dz;
+            let max_r = if wl.radius > 1.0 { wl.radius } else { 1400.0 };
+            if d2 > max_r * max_r || d2 < 1e-4 {
+                continue;
+            }
+            let dist = d2.sqrt();
+            let inv_d = 1.0 / dist;
+            let dir = [dx * inv_d, dy * inv_d, dz * inv_d];
+            let ndl_raw = dir[0] * n[0] + dir[1] * n[1] + dir[2] * n[2];
+            let ndl = if is_nocull {
+                ndl_raw.abs().max(0.25)
+            } else {
+                // Soft wrap matching Source half-Lambert prop shading
+                (ndl_raw * 0.6 + 0.4).clamp(0.0, 1.0)
+            };
+            if ndl <= 0.005 {
+                continue;
+            }
+            let falloff = match wl.ltype {
+                0 => {
+                    let dot2 = -(dir[0] * wl.normal[0] + dir[1] * wl.normal[1] + dir[2] * wl.normal[2]);
+                    if dot2 <= 0.01 {
+                        continue;
+                    }
+                    dot2 / d2.max(1.0)
+                }
+                1 => {
+                    let denom = (wl.const_attn + wl.lin_attn * dist + wl.quad_attn * d2).max(1.0);
+                    1.0 / denom
+                }
+                2 => {
+                    let dot2 = -(dir[0] * wl.normal[0] + dir[1] * wl.normal[1] + dir[2] * wl.normal[2]);
+                    if dot2 <= wl.stopdot2 {
+                        continue;
+                    }
+                    let cone = if dot2 >= wl.stopdot {
+                        1.0
+                    } else {
+                        ((dot2 - wl.stopdot2) / (wl.stopdot - wl.stopdot2).max(1e-4))
+                            .clamp(0.0, 1.0)
+                            .powf(wl.exponent.max(1.0))
+                    };
+                    let denom = (wl.const_attn + wl.lin_attn * dist + wl.quad_attn * d2).max(1.0);
+                    cone / denom
+                }
+                _ => continue,
+            };
+            let max_c = wl.intensity[0].max(wl.intensity[1]).max(wl.intensity[2]);
+            if max_c * falloff * ndl * lm_scale < 0.012 {
+                continue;
+            }
+            if !self.has_los(pos, wl.origin) {
+                continue;
+            }
+            let sc = falloff * ndl * lm_scale;
+            for k in 0..3 {
+                acc[k] += (wl.intensity[k] * sc).min(3.0);
+            }
+        }
+        [acc[0].min(4.5), acc[1].min(4.5), acc[2].min(4.5)]
+    }
+
+    /// Sample baked VRAD 6-sided ambient lighting + nearby `LUMP_WORLDLIGHTS_HDR` lamps at `pos`,
+    /// returning `(amb_top, amb_bot, sun_vis)` so dynamic players, cosmetics, weapons, and POV
+    /// viewmodels blend naturally between outdoor sunlight, indoor rooms, and night streetlamps!
     pub fn sample_entity_lighting(
         &self,
         pos: [f32; 3],
@@ -243,6 +450,8 @@ impl BspTree {
                 self.point_leaf([pos[0], pos[1], pos[2] + 32.0])
                     .and_then(|l| self.leaf_ambient.get(l).copied().flatten())
             });
+        let (wl_top, wl_bot) =
+            self.eval_world_lights_hemi([pos[0], pos[1], pos[2] + 18.0], 2.0);
         if let Some(c) = cube {
             let up = c.eval_mapped([0.0, 0.0, 1.0]);
             let dn = c.eval_mapped([0.0, 0.0, -1.0]);
@@ -256,29 +465,68 @@ impl BspTree {
                 (sx[2] + nx[2] + sy[2] + ny[2]) * 0.25,
             ];
             let amb_top = [
-                (up[0] * 0.65 + side_avg[0] * 0.35).clamp(0.06, 1.6),
-                (up[1] * 0.65 + side_avg[1] * 0.35).clamp(0.06, 1.6),
-                (up[2] * 0.65 + side_avg[2] * 0.35).clamp(0.06, 1.6),
+                (up[0] * 0.65 + side_avg[0] * 0.35 + wl_top[0]).clamp(0.025, 4.5),
+                (up[1] * 0.65 + side_avg[1] * 0.35 + wl_top[1]).clamp(0.025, 4.5),
+                (up[2] * 0.65 + side_avg[2] * 0.35 + wl_top[2]).clamp(0.025, 4.5),
             ];
             let amb_bot = [
-                (dn[0] * 0.70 + side_avg[0] * 0.30).clamp(0.04, 1.3),
-                (dn[1] * 0.70 + side_avg[1] * 0.30).clamp(0.04, 1.3),
-                (dn[2] * 0.70 + side_avg[2] * 0.30).clamp(0.04, 1.3),
+                (dn[0] * 0.70 + side_avg[0] * 0.30 + wl_bot[0]).clamp(0.02, 3.8),
+                (dn[1] * 0.70 + side_avg[1] * 0.30 + wl_bot[1]).clamp(0.02, 3.8),
+                (dn[2] * 0.70 + side_avg[2] * 0.30 + wl_bot[2]).clamp(0.02, 3.8),
             ];
             let sun_sample = c.eval_mapped(env.sun_dir);
             let sun_luma =
                 sun_sample[0] * 0.299 + sun_sample[1] * 0.587 + sun_sample[2] * 0.114;
-            let sun_vis = ((sun_luma - 0.12) / 0.55).clamp(0.18, 1.0);
+            let sun_vis = ((sun_luma - 0.14) / 0.75).clamp(0.10, 1.0);
             (amb_top, amb_bot, sun_vis)
         } else {
             let amb_top = [
-                env.ambient_color[0].max(0.28),
-                env.ambient_color[1].max(0.32),
-                env.ambient_color[2].max(0.40),
+                (env.ambient_color[0].max(0.28) + wl_top[0]).min(4.5),
+                (env.ambient_color[1].max(0.32) + wl_top[1]).min(4.5),
+                (env.ambient_color[2].max(0.40) + wl_top[2]).min(4.5),
             ];
-            let amb_bot = [amb_top[0] * 0.6, amb_top[1] * 0.6, amb_top[2] * 0.6];
+            let amb_bot = [
+                (amb_top[0] * 0.6 + wl_bot[0]).min(3.8),
+                (amb_top[1] * 0.6 + wl_bot[1]).min(3.8),
+                (amb_top[2] * 0.6 + wl_bot[2]).min(3.8),
+            ];
             (amb_top, amb_bot, 0.85)
         }
+    }
+
+    /// Return the nearest baked BSP `env_cubemap` slot for `pos` (0 = default map cubemap).
+    #[inline]
+    pub fn nearest_cubemap(&self, pos: [f32; 3]) -> u32 {
+        let mut best_slot = 0u32;
+        let mut best_d2 = f32::MAX;
+        for p in &self.cubemap_probes {
+            let d2 = dist3_sq(pos, p.pos);
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_slot = p.slot;
+            }
+        }
+        best_slot
+    }
+
+    /// Fill up to `max_out` nearest baked cubemap probes to `cam_pos` as `[x, y, z, f32::from_bits(slot)]`.
+    pub fn nearest_cubemap_probes(&self, cam_pos: [f32; 3], max_out: usize) -> Vec<[f32; 4]> {
+        if self.cubemap_probes.is_empty() || max_out == 0 {
+            return Vec::new();
+        }
+        let mut scored: Vec<(f32, CubemapProbe)> = self
+            .cubemap_probes
+            .iter()
+            .map(|&p| (dist3_sq(cam_pos, p.pos), p))
+            .collect();
+        if scored.len() > max_out {
+            scored.select_nth_unstable_by(max_out, |a, b| a.0.total_cmp(&b.0));
+            scored.truncate(max_out);
+        }
+        scored
+            .into_iter()
+            .map(|(_, p)| [p.pos[0], p.pos[1], p.pos[2], f32::from_bits(p.slot)])
+            .collect()
     }
 
     #[inline]
@@ -289,7 +537,7 @@ impl BspTree {
     }
 }
 
-/// Map lighting, atmospheric fog, and 6-face skybox bindings parsed from `LUMP_ENTITIES`.
+/// Map lighting, atmospheric fog, tonemapper, shadows, FX sprite slots, and 6-face skybox bindings.
 #[derive(Debug, Clone, Copy)]
 pub struct BspEnvironment {
     pub sun_dir: [f32; 3],
@@ -302,6 +550,15 @@ pub struct BspEnvironment {
     pub sky_tex_ids: [u32; 6], // order: rt, bk, lf, ft, up, dn
     pub sky_v_scale: [f32; 6], // 2.0 for half-height skyboxes (e.g. sky_tf2_04side), else 1.0
     pub has_skybox: bool,
+    pub has_hdr_skybox: bool,
+    pub has_cubemaps: bool,
+    pub tonemap_exposure: f32,
+    pub tonemap_bloom_scale: f32,
+    pub color_lut_weight: f32,
+    pub shadow_color: [f32; 3],
+    /// Stock TF2 FX sprite bindless slots in `BspWorld::textures`:
+    /// `[0]=softglow, [1]=largesmoke, [2]=fire_cloud, [3]=medicbeam_curl, [4]=beam_generic, [5]=starflash`
+    pub fx_tex_ids: [u32; 6],
 }
 
 impl Default for BspEnvironment {
@@ -317,11 +574,18 @@ impl Default for BspEnvironment {
             sky_tex_ids: [0; 6],
             sky_v_scale: [1.0; 6],
             has_skybox: false,
+            has_hdr_skybox: false,
+            has_cubemaps: false,
+            tonemap_exposure: 0.88,
+            tonemap_bloom_scale: 0.50,
+            color_lut_weight: 0.0,
+            shadow_color: [0.14, 0.16, 0.22],
+            fx_tex_ids: [0; 6],
         }
     }
 }
 
-/// Complete GPU-ready map mesh + 3D skybox + per-PVS-stage ranges + submodels + textures + lightmap.
+/// Complete GPU-ready map mesh + 3D skybox + per-PVS-stage ranges + submodels + textures + HDR lightmap + cubemaps + LUT.
 pub struct BspWorld {
     pub vertices: Vec<WorldVertex>,
     pub indices: Vec<u32>,
@@ -333,9 +597,13 @@ pub struct BspWorld {
     pub submodels: Vec<SubmodelRanges>,
     pub bsp_tree: BspTree,
     pub textures: Vec<DecodedVtf>,
+    pub cubemaps: Vec<DecodedCubemap>,
     pub lightmap_width: u32,
     pub lightmap_height: u32,
-    pub lightmap_rgba: Vec<u8>,
+    /// Linear HDR lightmap atlas (`R16G16B16A16_SFLOAT`, 4 × `u16` per texel).
+    pub lightmap_rgba16f: Vec<u16>,
+    /// Optional 32×32×32 RGBA8 3D color-correction LUT loaded from map `color_correction` `.raw` file.
+    pub color_lut_rgba: Option<Vec<u8>>,
     pub env: BspEnvironment,
     pub bounds_min: [f32; 3],
     pub bounds_max: [f32; 3],
@@ -350,6 +618,7 @@ impl BspWorld {
     /// Minimal placeholder world for instant GUI startup before a demo/map is opened,
     /// or for entity-only preview when a demo's `.bsp` is not installed locally.
     pub fn empty() -> Self {
+        let one_f16 = f32_to_f16(1.0);
         Self {
             vertices: Vec::new(),
             indices: Vec::new(),
@@ -360,15 +629,12 @@ impl BspWorld {
             sky_camera: None,
             submodels: Vec::new(),
             bsp_tree: BspTree::default(),
-            textures: vec![DecodedVtf {
-                width: 1,
-                height: 1,
-                format: GpuTexFormat::Rgba8Srgb,
-                data: vec![255, 255, 255, 255],
-            }],
+            textures: vec![DecodedVtf::solid_rgba8(1, 1, vec![255, 255, 255, 255], true)],
+            cubemaps: vec![fallback_cubemap()],
             lightmap_width: 1,
             lightmap_height: 1,
-            lightmap_rgba: vec![255, 255, 255, 255],
+            lightmap_rgba16f: vec![one_f16, one_f16, one_f16, one_f16],
+            color_lut_rgba: None,
             env: BspEnvironment::default(),
             bounds_min: [-512.0; 3],
             bounds_max: [512.0; 3],
@@ -494,9 +760,10 @@ struct ParsedEntities {
     env: BspEnvironment,
     sky_cameras: Vec<(String, SkyCameraInfo)>,
     brush_entities: Vec<BrushEntityInstance>,
+    color_lut_file: Option<(String, f32)>,
 }
 
-/// 6-sided VRAD ambient light cube decoded to linear RGB (`+X, -X, +Y, -Y, +Z, -Z`).
+/// 6-sided VRAD ambient light cube decoded to linear HDR RGB (`+X, -X, +Y, -Y, +Z, -Z`).
 #[derive(Debug, Clone, Copy)]
 pub struct AmbientCube {
     faces: [[f32; 3]; 6],
@@ -517,42 +784,50 @@ impl AmbientCube {
         ]
     }
 
+    /// True linear HDR evaluation calibrated to Source Engine `ColorRGBExp32ToVector` scale
+    /// (without over-boosting sky ambient blue on outdoor/3D-skybox cards).
     fn eval_mapped(&self, n: [f32; 3]) -> [f32; 3] {
         let raw_l = self.eval(n);
-        let map_c = |v: f32| -> f32 {
-            let lin = (v * 1.15).max(0.0);
-            (lin / (1.0 + lin * 0.25)).clamp(0.03, 1.8)
-        };
-        [map_c(raw_l[0]), map_c(raw_l[1]), map_c(raw_l[2])]
+        [
+            (raw_l[0] * 1.15).clamp(0.015, 8.0),
+            (raw_l[1] * 1.15).clamp(0.015, 8.0),
+            (raw_l[2] * 1.15).clamp(0.015, 8.0),
+        ]
     }
 }
 
-/// Simple shelf-packer for baked VRAD lightmap patches with 1px clamped borders.
+/// Simple shelf-packer for baked VRAD linear HDR lightmap patches (`R16G16B16A16_SFLOAT`) with 1px clamped borders.
 struct LightmapAtlas {
     width: u32,
     height: u32,
-    pixels: Vec<u8>,
+    pixels: Vec<u16>,
+    scale: f32, // 1.0 for HDR lightmaps, 2.0 for SDR-only lightmaps
     cur_x: u32,
     cur_y: u32,
     row_h: u32,
 }
 
 impl LightmapAtlas {
-    fn new(width: u32, height: u32) -> Self {
-        let mut pixels = vec![190u8; (width * height * 4) as usize];
+    fn new(width: u32, height: u32, scale: f32) -> Self {
+        let def_f16 = f32_to_f16(0.55);
+        let one_f16 = f32_to_f16(1.0);
+        let mut pixels = vec![def_f16; (width * height * 4) as usize];
+        // Neutral fallback 4x4 texel block at (0..4, 0..4)
+        let fb = f32_to_f16(0.75);
         for y in 0..4 {
             for x in 0..4 {
                 let idx = ((y * width + x) * 4) as usize;
-                pixels[idx] = 220;
-                pixels[idx + 1] = 220;
-                pixels[idx + 2] = 220;
-                pixels[idx + 3] = 255;
+                pixels[idx] = fb;
+                pixels[idx + 1] = fb;
+                pixels[idx + 2] = fb;
+                pixels[idx + 3] = one_f16;
             }
         }
         Self {
             width,
             height,
             pixels,
+            scale,
             cur_x: 6,
             cur_y: 0,
             row_h: 6,
@@ -590,18 +865,19 @@ impl LightmapAtlas {
         self.cur_x += pw;
         self.row_h = self.row_h.max(ph);
 
-        let sample = |lx: i32, ly: i32| -> [u8; 4] {
+        let sc = self.scale;
+        let one_f16 = f32_to_f16(1.0);
+        let sample = |lx: i32, ly: i32| -> [u16; 4] {
             let cx = lx.clamp(0, lw as i32 - 1) as usize;
             let cy = ly.clamp(0, lh as i32 - 1) as usize;
             let off = start + (cy * lw as usize + cx) * 4;
             let rgb = decode_rgbexp32(&lighting[off..off + 4]);
-            let to_u8 = |v: f32| -> u8 {
-                let lin = (v * 0.72).max(0.0);
-                let mapped = lin / (1.0 + lin * 0.25);
-                let srgb = mapped.clamp(0.0, 1.0).powf(1.0 / 2.2);
-                (srgb * 255.0) as u8
-            };
-            [to_u8(rgb[0]), to_u8(rgb[1]), to_u8(rgb[2]), 255]
+            [
+                f32_to_f16((rgb[0] * sc).clamp(0.0, 32.0)),
+                f32_to_f16((rgb[1] * sc).clamp(0.0, 32.0)),
+                f32_to_f16((rgb[2] * sc).clamp(0.0, 32.0)),
+                one_f16,
+            ]
         };
 
         for py in 0..ph {
@@ -621,6 +897,15 @@ impl LightmapAtlas {
             lw as f32 * inv_w,
             lh as f32 * inv_h,
         ))
+    }
+
+    /// Trim unused trailing rows (rounded to 64px) and return `(final_height, v_uv_scale)`.
+    fn trim_unused_rows(&mut self) -> (u32, f32) {
+        let used = ((self.cur_y + self.row_h + 63) & !63).clamp(64, self.height);
+        let v_scale = self.height as f32 / used as f32;
+        self.pixels.truncate((self.width * used * 4) as usize);
+        self.height = used;
+        (used, v_scale)
     }
 }
 
@@ -754,11 +1039,11 @@ pub fn load_bsp(bsp_path: &Path, tf_dir: &Path) -> Result<BspWorld, String> {
     };
 
     // Prefer HDR faces + lighting when present
-    let (faces_raw, lighting_raw) =
+    let (faces_raw, lighting_raw, is_hdr_lighting) =
         if lumps[LUMP_FACES_HDR].len > 0 && lumps[LUMP_LIGHTING_HDR].len > 0 {
-            (read_lump(LUMP_FACES_HDR)?, read_lump(LUMP_LIGHTING_HDR)?)
+            (read_lump(LUMP_FACES_HDR)?, read_lump(LUMP_LIGHTING_HDR)?, true)
         } else {
-            (read_lump(LUMP_FACES)?, read_lump(LUMP_LIGHTING)?)
+            (read_lump(LUMP_FACES)?, read_lump(LUMP_LIGHTING)?, false)
         };
 
     let faces: Vec<Face> = faces_raw
@@ -798,7 +1083,7 @@ pub fn load_bsp(bsp_path: &Path, tf_dir: &Path) -> Result<BspWorld, String> {
     let leaffaces_raw = read_lump(LUMP_LEAFFACES).unwrap_or_default();
     let vis_raw = read_lump(LUMP_VISIBILITY).unwrap_or_default();
 
-    let (bsp_tree, num_stages, face_stage, primary_sky_camera) = build_pvs_stages(
+    let (mut bsp_tree, num_stages, face_stage, primary_sky_camera) = build_pvs_stages(
         &planes,
         &nodes_raw,
         &leaves_raw,
@@ -807,6 +1092,8 @@ pub fn load_bsp(bsp_path: &Path, tf_dir: &Path) -> Result<BspWorld, String> {
         faces.len(),
         &parsed_ents.sky_cameras,
     );
+    // Load static point/spot/surface world lights (`LUMP_WORLDLIGHTS_HDR` / `LUMP_WORLDLIGHTS`)
+    bsp_tree.world_lights = load_world_lights(&read_lump, &lumps);
 
     // Parse displacements (`ddispinfo_t` = 176B, `CDispVert` = 20B including blend alpha!)
     let disp_raw = read_lump(LUMP_DISPINFO)?;
@@ -834,12 +1121,12 @@ pub fn load_bsp(bsp_path: &Path, tf_dir: &Path) -> Result<BspWorld, String> {
     let leaf_ambient = load_leaf_ambient_cubes(&read_lump, &lumps);
 
     // Deduplicated bindless texture pool (slot 0 = 4x4 white fallback)
-    let mut textures: Vec<DecodedVtf> = vec![DecodedVtf {
-        width: 4,
-        height: 4,
-        format: GpuTexFormat::Rgba8Srgb,
-        data: vec![255u8; 4 * 4 * 4],
-    }];
+    let mut textures: Vec<DecodedVtf> = vec![DecodedVtf::solid_rgba8(
+        4,
+        4,
+        vec![255u8; 4 * 4 * 4],
+        true,
+    )];
     let mut vtf_cache: HashMap<String, u32> = HashMap::with_capacity(512);
     let mut vmt_cache: HashMap<String, VmtInfo> = HashMap::with_capacity(512);
     let mut missing_textures: Vec<String> = Vec::new();
@@ -854,6 +1141,35 @@ pub fn load_bsp(bsp_path: &Path, tf_dir: &Path) -> Result<BspWorld, String> {
             &mut parsed_ents.env,
         );
     }
+
+    // Load stock TF2 FX sprites into bindless pool for authentic combat particles & beams!
+    load_fx_sprites(&assets, &mut textures, &mut vtf_cache, &mut parsed_ents.env);
+
+    // Load baked BSP `env_cubemap` HDR/SDR cubemaps from LUMP_CUBEMAPS + pakfile!
+    let cubemaps_raw = read_lump(LUMP_CUBEMAPS).unwrap_or_default();
+    let map_stem = bsp_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let (cubemaps, cubemap_probes, has_real_cubemaps) =
+        load_bsp_cubemaps(&assets, &map_stem, &cubemaps_raw);
+    parsed_ents.env.has_cubemaps = has_real_cubemaps;
+
+    // Load optional map `color_correction` 32x32x32 `.raw` 3D LUT!
+    let color_lut_rgba = parsed_ents.color_lut_file.as_ref().and_then(|(path, weight)| {
+        let raw = assets.read_file(path)?;
+        if raw.len() == 32 * 32 * 32 * 3 {
+            let mut rgba = Vec::with_capacity(32 * 32 * 32 * 4);
+            for rgb in raw.chunks_exact(3) {
+                rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+            }
+            parsed_ents.env.color_lut_weight = *weight;
+            Some(rgba)
+        } else {
+            None
+        }
+    });
 
     let mut texdata_to_slot: HashMap<i32, ResolvedTex> = HashMap::new();
 
@@ -924,15 +1240,30 @@ pub fn load_bsp(bsp_path: &Path, tf_dir: &Path) -> Result<BspWorld, String> {
             .as_deref()
             .and_then(|p| load_vtf_cached(&assets, p, &mut textures, &mut vtf_cache))
             .unwrap_or(0);
-        let detail_slot = if albedo_slot != 0 && !vmt.is_water && vmt.detail_blend_factor > 0.02 {
-            vmt.detail
+        // On 2-texture displacements, prefer Valve `$blendmodulatetexture` (R=range, G=midpoint)
+        // for crisp painterly grass/dirt/rock borders; otherwise pack `$detail` grain!
+        let blend_mod_slot = if albedo2_slot != 0 {
+            vmt.blendmodulatetexture
                 .as_deref()
                 .and_then(|p| load_vtf_linear_cached(&assets, p, &mut textures, &mut vtf_cache))
                 .unwrap_or(0)
         } else {
             0
         };
-        let slot2 = (albedo2_slot & 0xFFFF) | pack_detail_hi16(detail_slot, vmt.detail_scale);
+        let detail_slot =
+            if blend_mod_slot == 0 && albedo_slot != 0 && !vmt.is_water && vmt.detail_blend_factor > 0.02 {
+                vmt.detail
+                    .as_deref()
+                    .and_then(|p| load_vtf_linear_cached(&assets, p, &mut textures, &mut vtf_cache))
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+        let slot2 = if blend_mod_slot != 0 {
+            (albedo2_slot & 0xFFFF) | ((blend_mod_slot & 0xFFFF) << 16)
+        } else {
+            (albedo2_slot & 0xFFFF) | pack_detail_hi16(detail_slot, vmt.detail_scale)
+        };
 
         if albedo_slot == 0 && !vmt.is_water && !vmt.is_refract {
             missing_textures.push(name);
@@ -987,7 +1318,9 @@ pub fn load_bsp(bsp_path: &Path, tf_dir: &Path) -> Result<BspWorld, String> {
         if vmt.has_scroll {
             flags |= WORLD_FLAG_SCROLL;
         }
-        if detail_slot != 0 {
+        if blend_mod_slot != 0 {
+            flags |= WORLD_FLAG_BLEND_MODULATE;
+        } else if detail_slot != 0 {
             if vmt.detail_blend_factor < 0.70 {
                 flags |= WORLD_FLAG_DETAIL_SOFT;
             }
@@ -1032,7 +1365,9 @@ pub fn load_bsp(bsp_path: &Path, tf_dir: &Path) -> Result<BspWorld, String> {
         entry
     };
 
-    let mut atlas = LightmapAtlas::new(4096, 4096);
+    // Source Engine applies `cOverbright = 2.0` to linear VRAD HDR lightmaps (and 4.0 to SDR-only lightmaps).
+    let lm_scale = if is_hdr_lighting { 2.0 } else { 3.5 };
+    let mut atlas = LightmapAtlas::new(4096, 4096, lm_scale);
     let mut vertices: Vec<WorldVertex> = Vec::with_capacity(faces.len() * 6);
     let mut sky_vertices: Vec<[f32; 3]> = Vec::with_capacity(2048);
     let mut stage_buckets: Vec<StageIndexBuckets> =
@@ -1132,7 +1467,13 @@ pub fn load_bsp(bsp_path: &Path, tf_dir: &Path) -> Result<BspWorld, String> {
         let lh = (face.lm_size[1] + 1).max(0) as u32;
         let lm_rect = atlas.pack_patch(&lighting_raw, face.lightofs, lw, lh);
         let alpha16 = (rt.alpha.clamp(0.0, 1.0) * 65535.0).round() as u32;
-        let blend_flags = rt.flags | (alpha16 & 0xffff);
+        let brush_flags = rt.flags & !WORLD_FLAG_BLEND_MODULATE;
+        let blend_flags = brush_flags | (alpha16 & 0xffff);
+        let brush_tex_id2 = if (rt.flags & WORLD_FLAG_BLEND_MODULATE) != 0 {
+            0
+        } else {
+            rt.slot2 & 0xFFFF_0000
+        };
 
         let base_v = vertices.len() as u32;
         let mut poly_verts = 0u32;
@@ -1181,7 +1522,7 @@ pub fn load_bsp(bsp_path: &Path, tf_dir: &Path) -> Result<BspWorld, String> {
                 lm_uv,
                 color: rt.tint,
                 tex_id: rt.slot,
-                tex_id2: rt.slot2 & 0xFFFF_0000,
+                tex_id2: brush_tex_id2,
                 blend_flags,
             });
             poly_verts += 1;
@@ -1513,6 +1854,8 @@ pub fn load_bsp(bsp_path: &Path, tf_dir: &Path) -> Result<BspWorld, String> {
         &bsp_tree,
         &leaf_ambient,
         &parsed_ents.env,
+        is_hdr_lighting,
+        lm_scale,
         &mut textures,
         &mut vtf_cache,
         &mut vmt_cache,
@@ -1562,9 +1905,17 @@ pub fn load_bsp(bsp_path: &Path, tf_dir: &Path) -> Result<BspWorld, String> {
         });
     }
 
-    // Attach baked VRAD leaf ambient cubes to `bsp_tree` for runtime entity/viewmodel lighting!
-    let mut bsp_tree = bsp_tree;
+    // Trim unused trailing rows of the HDR lightmap atlas and rescale V coordinates cleanly!
+    let (_final_lm_h, lm_v_scale) = atlas.trim_unused_rows();
+    if (lm_v_scale - 1.0).abs() > 1e-6 {
+        for v in &mut vertices {
+            v.lm_uv[1] *= lm_v_scale;
+        }
+    }
+
+    // Attach baked VRAD leaf ambient cubes & cubemap probes to `bsp_tree` for runtime entity/viewmodel lighting!
     bsp_tree.leaf_ambient = leaf_ambient;
+    bsp_tree.cubemap_probes = cubemap_probes;
 
     Ok(BspWorld {
         vertices,
@@ -1577,9 +1928,11 @@ pub fn load_bsp(bsp_path: &Path, tf_dir: &Path) -> Result<BspWorld, String> {
         submodels,
         bsp_tree,
         textures,
+        cubemaps,
         lightmap_width: atlas.width,
         lightmap_height: atlas.height,
-        lightmap_rgba: atlas.pixels,
+        lightmap_rgba16f: atlas.pixels,
+        color_lut_rgba,
         env: parsed_ents.env,
         bounds_min,
         bounds_max,
@@ -1648,6 +2001,8 @@ fn build_pvs_stages(
             nodes,
             leaf_stage: vec![0; num_leaves],
             leaf_ambient: Vec::new(),
+            cubemap_probes: Vec::new(),
+            world_lights: Vec::new(),
         };
         let primary_sky = sky_cameras.first().map(|(_, s)| *s);
         return (tree, 1, vec![0; num_faces], primary_sky);
@@ -1702,6 +2057,8 @@ fn build_pvs_stages(
         nodes,
         leaf_stage: vec![0; num_leaves],
         leaf_ambient: Vec::new(),
+        cubemap_probes: Vec::new(),
+        world_lights: Vec::new(),
     };
 
     // Identify all PVS components containing a `sky_camera` entity -> STAGE_SKY3D
@@ -1781,6 +2138,8 @@ fn build_pvs_stages(
         nodes: tmp_tree.nodes,
         leaf_stage,
         leaf_ambient: Vec::new(),
+        cubemap_probes: Vec::new(),
+        world_lights: Vec::new(),
     };
 
     (bsp_tree, num_stages, face_stage, primary_sky)
@@ -2105,6 +2464,8 @@ fn bake_static_props(
     bsp_tree: &BspTree,
     leaf_ambient: &[Option<AmbientCube>],
     env: &BspEnvironment,
+    is_hdr_lighting: bool,
+    lm_scale: f32,
     textures: &mut Vec<DecodedVtf>,
     vtf_cache: &mut HashMap<String, u32>,
     vmt_cache: &mut HashMap<String, VmtInfo>,
@@ -2292,6 +2653,10 @@ fn bake_static_props(
 
         let rot = angle_matrix(angles);
 
+        // Load exact VRAD baked per-vertex static prop lighting (`sp_hdr_<i>.vhv` / `sp_<i>.vhv`)
+        // from BSP pakfile when available (captures exact streetlamp cones, shadows, and skybox color!).
+        let vhv_colors = load_static_prop_vhv(assets, i, parsed, is_hdr_lighting, lm_scale);
+
         for sub in &parsed.submeshes {
             let mat_key = (prop_type, skin, sub.material_slot);
             let pm = *skin_mat_cache.entry(mat_key).or_insert_with(|| {
@@ -2411,11 +2776,29 @@ fn bake_static_props(
                     ];
                     let wn = norm3(mul_mat3(rot, mv.normal));
 
-                    // Evaluate baked VRAD 6-sided ambient cube!
-                    // For two-sided foliage/ivy (`$nocull`), average +n and -n so thin leaves
-                    // facing walls never turn pitch black!
-                    let baked = if let Some(c) = cube {
-                        if is_nocull {
+                    // Prefer exact VRAD per-vertex baked static prop lighting (`.vhv`),
+                    // falling back to 6-sided VRAD leaf ambient cube + local worldlights!
+                    let baked = if let Some(ref vc) = vhv_colors {
+                        if let Some(&Some(c_vhv)) = vc.get(src_idx as usize) {
+                            c_vhv
+                        } else if let Some(c) = cube {
+                            let base_c = c.eval_mapped(wn);
+                            let wl_c = bsp_tree.eval_world_lights_normal(wpos, wn, is_nocull, lm_scale);
+                            [
+                                (base_c[0] + wl_c[0]).min(8.0),
+                                (base_c[1] + wl_c[1]).min(8.0),
+                                (base_c[2] + wl_c[2]).min(8.0),
+                            ]
+                        } else {
+                            let wl_c = bsp_tree.eval_world_lights_normal(wpos, wn, is_nocull, lm_scale);
+                            [
+                                (env.ambient_color[0] * 0.55 + wl_c[0]).min(8.0),
+                                (env.ambient_color[1] * 0.55 + wl_c[1]).min(8.0),
+                                (env.ambient_color[2] * 0.55 + wl_c[2]).min(8.0),
+                            ]
+                        }
+                    } else if let Some(c) = cube {
+                        let base_c = if is_nocull {
                             let l_pos = c.eval_mapped(wn);
                             let l_neg = c.eval_mapped([-wn[0], -wn[1], -wn[2]]);
                             [
@@ -2425,7 +2808,13 @@ fn bake_static_props(
                             ]
                         } else {
                             c.eval_mapped(wn)
-                        }
+                        };
+                        let wl_c = bsp_tree.eval_world_lights_normal(wpos, wn, is_nocull, lm_scale);
+                        [
+                            (base_c[0] + wl_c[0]).min(8.0),
+                            (base_c[1] + wl_c[1]).min(8.0),
+                            (base_c[2] + wl_c[2]).min(8.0),
+                        ]
                     } else {
                         let ndl = if is_nocull {
                             dot3(wn, env.sun_dir).abs()
@@ -2433,18 +2822,29 @@ fn bake_static_props(
                             dot3(wn, env.sun_dir)
                         };
                         let hl = (ndl * 0.5 + 0.5).powi(2);
+                        let wl_c = bsp_tree.eval_world_lights_normal(wpos, wn, is_nocull, lm_scale);
                         [
-                            env.ambient_color[0] * 0.65 + env.sun_color[0] * hl * 0.65,
-                            env.ambient_color[1] * 0.65 + env.sun_color[1] * hl * 0.65,
-                            env.ambient_color[2] * 0.65 + env.sun_color[2] * hl * 0.65,
+                            (env.ambient_color[0] * 0.65 + env.sun_color[0] * hl * 0.65 + wl_c[0]).min(8.0),
+                            (env.ambient_color[1] * 0.65 + env.sun_color[1] * hl * 0.65 + wl_c[1]).min(8.0),
+                            (env.ambient_color[2] * 0.65 + env.sun_color[2] * hl * 0.65 + wl_c[2]).min(8.0),
                         ]
                     };
 
-                    let color = [
-                        baked[0] * pm.tint[0],
-                        baked[1] * pm.tint[1],
-                        baked[2] * pm.tint[2],
-                    ];
+                    let color = if (pm.flags & WORLD_FLAG_UNLIT) != 0 {
+                        // Source `UnlitGeneric` static props (e.g. 3D skybox forest cards) use `$color`/`$color2`
+                        // in sRGB space without VRAD world lighting!
+                        [
+                            pm.tint[0].clamp(0.0, 2.0).powf(2.2),
+                            pm.tint[1].clamp(0.0, 2.0).powf(2.2),
+                            pm.tint[2].clamp(0.0, 2.0).powf(2.2),
+                        ]
+                    } else {
+                        [
+                            baked[0] * pm.tint[0],
+                            baked[1] * pm.tint[1],
+                            baked[2] * pm.tint[2],
+                        ]
+                    };
 
                     let id = (vertices.len() as u32) - base_v;
                     vertices.push(WorldVertex {
@@ -2466,6 +2866,125 @@ fn bake_static_props(
     }
 
     baked_count
+}
+
+/// Decode VRAD baked per-vertex static prop lighting (`sp_hdr_<i>.vhv` / `sp_<i>.vhv`) from BSP pakfile.
+/// Follows `public/materialsystem/hardwareverts.h` and `materialsystem/stdshaders/common_vs_fxc.h`:
+/// each vertex stores BGRA8 `LinearToVertexLight`, decoded as `pow((c / 255.0) * 2.0, 2.2) * lm_scale`.
+fn load_static_prop_vhv(
+    assets: &AssetStore,
+    prop_idx: usize,
+    parsed: &ParsedMdl,
+    is_hdr: bool,
+    lm_scale: f32,
+) -> Option<Vec<Option<[f32; 3]>>> {
+    if parsed.lod0_sg_vvd_indices.is_empty() {
+        return None;
+    }
+    let pak = assets.pak.as_ref()?;
+    let bytes = if is_hdr {
+        pak.read_file(&format!("sp_hdr_{prop_idx}.vhv"))
+            .or_else(|| pak.read_file(&format!("sp_{prop_idx}.vhv")))?
+    } else {
+        pak.read_file(&format!("sp_{prop_idx}.vhv"))
+            .or_else(|| pak.read_file(&format!("sp_hdr_{prop_idx}.vhv")))?
+    };
+    // HardwareVerts::FileHeader_t = 40 bytes
+    if bytes.len() < 40 {
+        return None;
+    }
+    let version = i32_le(&bytes, 0);
+    let checksum = i32_le(&bytes, 4) as u32;
+    let vertex_size = i32_le(&bytes, 12) as u32;
+    let num_meshes = i32_le(&bytes, 20).max(0) as usize;
+    if version != 2 || vertex_size != 4 || checksum != parsed.checksum {
+        return None;
+    }
+    if 40 + num_meshes * 28 > bytes.len() {
+        return None;
+    }
+
+    // Collect LOD-0 meshes from HardwareVerts::MeshHeader_t (28 bytes each)
+    let mut lod0_meshes: Vec<(usize, usize)> = Vec::new();
+    for m in 0..num_meshes {
+        let mo = 40 + m * 28;
+        let lod = i32_le(&bytes, mo) as u32;
+        let m_verts = i32_le(&bytes, mo + 4).max(0) as usize;
+        let m_ofs = i32_le(&bytes, mo + 8).max(0) as usize;
+        if lod == 0 && m_ofs + m_verts * 4 <= bytes.len() {
+            lod0_meshes.push((m_verts, m_ofs));
+        }
+    }
+    if lod0_meshes.len() != parsed.lod0_sg_vvd_indices.len() {
+        return None;
+    }
+    // Verify vertex counts match every strip group before applying
+    for ((m_verts, _), sg_vvd) in lod0_meshes.iter().zip(parsed.lod0_sg_vvd_indices.iter()) {
+        if *m_verts != sg_vvd.len() {
+            return None;
+        }
+    }
+
+    let mut out = vec![None; parsed.vertices.len()];
+    for ((m_verts, m_ofs), sg_vvd) in lod0_meshes.iter().zip(parsed.lod0_sg_vvd_indices.iter()) {
+        for v in 0..*m_verts {
+            let vvd_idx = sg_vvd[v] as usize;
+            if vvd_idx >= out.len() {
+                continue;
+            }
+            let off = m_ofs + v * 4;
+            // VRAD writes BGRA8 (`vradstaticprops.cpp:1585`)
+            let b = bytes[off] as f32 / 255.0;
+            let g = bytes[off + 1] as f32 / 255.0;
+            let r = bytes[off + 2] as f32 / 255.0;
+            // Exact Valve `common_vs_fxc.h` `GammaToLinear(col * cOverbright)` * map lightmap scale
+            let lr = ((r * 2.0).powf(2.2) * lm_scale).clamp(0.008, 6.5);
+            let lg = ((g * 2.0).powf(2.2) * lm_scale).clamp(0.008, 6.5);
+            let lb = ((b * 2.0).powf(2.2) * lm_scale).clamp(0.008, 6.5);
+            out[vvd_idx] = Some([lr, lg, lb]);
+        }
+    }
+    Some(out)
+}
+
+/// Parse static point, spotlight, and surface lamps from `LUMP_WORLDLIGHTS_HDR` (fallback `LUMP_WORLDLIGHTS`).
+fn load_world_lights<F>(read_lump: &F, lumps: &[LumpDir; 64]) -> Vec<WorldLight>
+where
+    F: Fn(usize) -> Result<Vec<u8>, String>,
+{
+    let raw = if lumps[LUMP_WORLDLIGHTS_HDR].len >= 88 {
+        read_lump(LUMP_WORLDLIGHTS_HDR).unwrap_or_default()
+    } else if lumps[LUMP_WORLDLIGHTS].len >= 88 {
+        read_lump(LUMP_WORLDLIGHTS).unwrap_or_default()
+    } else {
+        return Vec::new();
+    };
+    let mut lights = Vec::with_capacity(raw.len() / 88);
+    for c in raw.chunks_exact(88) {
+        let ltype = i32_le(c, 40);
+        // Keep emit_surface (0), emit_point (1), emit_spotlight (2) — skip global sun/sky (3, 5)
+        if ltype != 0 && ltype != 1 && ltype != 2 {
+            continue;
+        }
+        let intensity = [f32_le(c, 12), f32_le(c, 16), f32_le(c, 20)];
+        if intensity[0] <= 0.01 && intensity[1] <= 0.01 && intensity[2] <= 0.01 {
+            continue;
+        }
+        lights.push(WorldLight {
+            origin: [f32_le(c, 0), f32_le(c, 4), f32_le(c, 8)],
+            intensity,
+            normal: norm3([f32_le(c, 24), f32_le(c, 28), f32_le(c, 32)]),
+            ltype,
+            stopdot: f32_le(c, 48),
+            stopdot2: f32_le(c, 52),
+            exponent: f32_le(c, 56),
+            radius: f32_le(c, 60).max(0.0),
+            const_attn: f32_le(c, 64).max(0.0),
+            lin_attn: f32_le(c, 68).max(0.0),
+            quad_attn: f32_le(c, 72).max(0.0),
+        });
+    }
+    lights
 }
 
 fn load_leaf_ambient_cubes<F>(read_lump: &F, lumps: &[LumpDir; 64]) -> Vec<Option<AmbientCube>>
@@ -2503,7 +3022,9 @@ where
         for s in 0..n {
             let base = (first + s) * 28;
             for face in 0..6 {
-                let rgb = decode_rgbexp32(&lit_raw[base + face * 4..base + face * 4 + 4]);
+                // Exact Valve `ColorRGBExp32ToVector` (`modelloader.cpp:6120`):
+                // Leaf ambient cubes encode `r * 2^exp` (255x larger than TexLightToLinear)!
+                let rgb = decode_rgbexp32_cube(&lit_raw[base + face * 4..base + face * 4 + 4]);
                 for k in 0..3 {
                     accum[face][k] += rgb[k];
                 }
@@ -2532,12 +3053,19 @@ fn parse_entities(raw: &[u8]) -> ParsedEntities {
     let mut brush_entities = Vec::new();
     let mut got_light_env = false;
     let mut got_fog = false;
+    let mut got_shadow_ctrl = false;
+    let mut color_lut_file: Option<(String, f32)> = None;
+    let mut tonemap_min: Option<f32> = None;
+    let mut tonemap_max: Option<f32> = None;
+    let mut tonemap_bloom: Option<f32> = None;
 
     let mut cur: HashMap<String, String> = HashMap::new();
+    let mut on_map_spawn: Vec<String> = Vec::new();
     for line in text.lines() {
         let s = line.trim();
         if s == "{" {
             cur.clear();
+            on_map_spawn.clear();
         } else if s == "}" {
             let cn = cur.get("classname").map(|x| x.as_str()).unwrap_or("");
             match cn {
@@ -2604,35 +3132,105 @@ fn parse_entities(raw: &[u8]) -> ParsedEntities {
                     let shine = [p.cos() * y.cos(), p.cos() * y.sin(), -p.sin()];
                     env.sun_dir = norm3([-shine[0], -shine[1], (-shine[2]).max(0.18)]);
 
-                    if let Some((rgb, bright)) = cur.get("_light").and_then(|v| parse_light_rgba(v))
-                    {
-                        let gain = (bright / 450.0).clamp(0.15, 1.35);
+                    let light_str = cur
+                        .get("_lighthdr")
+                        .filter(|v| !v.starts_with("-1"))
+                        .or_else(|| cur.get("_light"));
+                    if let Some((rgb, bright)) = light_str.and_then(|v| parse_light_rgba(v)) {
+                        let scale_hdr = cur
+                            .get("_lightscalehdr")
+                            .and_then(|v| v.trim().parse::<f32>().ok())
+                            .unwrap_or(1.0)
+                            .clamp(0.25, 2.0);
+                        let gain = ((bright * scale_hdr) / 450.0).clamp(0.15, 2.0);
                         env.sun_color = [rgb[0] * gain, rgb[1] * gain, rgb[2] * gain];
                     }
-                    if let Some((rgb, bright)) =
-                        cur.get("_ambient").and_then(|v| parse_light_rgba(v))
-                    {
-                        let gain = (bright / 400.0).clamp(0.08, 1.0);
+                    let amb_str = cur
+                        .get("_ambienthdr")
+                        .filter(|v| !v.starts_with("-1"))
+                        .or_else(|| cur.get("_ambient"));
+                    if let Some((rgb, bright)) = amb_str.and_then(|v| parse_light_rgba(v)) {
+                        let scale_hdr = cur
+                            .get("_ambientscalehdr")
+                            .and_then(|v| v.trim().parse::<f32>().ok())
+                            .unwrap_or(1.0)
+                            .clamp(0.25, 2.0);
+                        let gain = ((bright * scale_hdr) / 400.0).clamp(0.08, 1.4);
                         env.ambient_color = [rgb[0] * gain, rgb[1] * gain, rgb[2] * gain];
                     }
                 }
                 "env_fog_controller" if !got_fog => {
                     got_fog = true;
+                    let enabled = cur.get("fogenable").map(|v| v != "0").unwrap_or(true);
                     if let Some(rgb) = cur.get("fogcolor").and_then(|v| parse_rgb255(v)) {
                         env.fog_color = rgb;
                     }
                     if let Some(fs) = cur.get("fogstart").and_then(|v| v.trim().parse::<f32>().ok())
                     {
-                        env.fog_start = fs.max(200.0);
+                        env.fog_start = fs.max(50.0);
                     }
                     if let Some(fe) = cur.get("fogend").and_then(|v| v.trim().parse::<f32>().ok()) {
-                        env.fog_end = fe.max(env.fog_start + 1000.0);
+                        env.fog_end = fe.max(env.fog_start + 500.0);
                     }
                     if let Some(fd) = cur
                         .get("fogmaxdensity")
                         .and_then(|v| v.trim().parse::<f32>().ok())
                     {
-                        env.fog_max_density = fd.clamp(0.0, 0.72);
+                        env.fog_max_density = if enabled { fd.clamp(0.0, 0.85) } else { 0.0 };
+                    } else if !enabled {
+                        env.fog_max_density = 0.0;
+                    }
+                }
+                "shadow_control" if !got_shadow_ctrl => {
+                    got_shadow_ctrl = true;
+                    if let Some(rgb) = cur.get("color").and_then(|v| parse_rgb255(v)) {
+                        env.shadow_color = rgb;
+                    }
+                }
+                "color_correction" => {
+                    let disabled = cur.get("startdisabled").map(|s| s == "1").unwrap_or(false);
+                    if !disabled {
+                        if let Some(fname) = cur.get("filename").filter(|f| !f.is_empty()) {
+                            let min_f = cur
+                                .get("minfalloff")
+                                .and_then(|v| v.trim().parse::<f32>().ok())
+                                .unwrap_or(-1.0);
+                            let max_f = cur
+                                .get("maxfalloff")
+                                .and_then(|v| v.trim().parse::<f32>().ok())
+                                .unwrap_or(-1.0);
+                            let weight = cur
+                                .get("maxweight")
+                                .and_then(|v| v.trim().parse::<f32>().ok())
+                                .unwrap_or(1.0)
+                                .clamp(0.0, 1.0);
+                            let is_global = min_f < 0.0 || max_f < 0.0;
+                            if weight > 0.01 && (is_global || color_lut_file.is_none()) {
+                                color_lut_file = Some((fname.replace('\\', "/"), weight));
+                            }
+                        }
+                    }
+                }
+                "logic_auto" => {
+                    for out_val in &on_map_spawn {
+                        // Valve entity I/O outputs use comma or \x1b separators:
+                        // `target,InputName,Param,Delay,Refire`
+                        let sep = if out_val.contains('\x1b') { '\x1b' } else { ',' };
+                        let parts: Vec<&str> = out_val.split(sep).collect();
+                        if parts.len() >= 3 {
+                            let input = parts[1].trim();
+                            if let Ok(v) = parts[2].trim().parse::<f32>() {
+                                if v.is_finite() {
+                                    if input.eq_ignore_ascii_case("SetAutoExposureMin") {
+                                        tonemap_min = Some(v.clamp(0.25, 2.5));
+                                    } else if input.eq_ignore_ascii_case("SetAutoExposureMax") {
+                                        tonemap_max = Some(v.clamp(0.35, 3.0));
+                                    } else if input.eq_ignore_ascii_case("SetBloomScale") {
+                                        tonemap_bloom = Some(v.clamp(0.0, 2.0));
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 "func_brush"
@@ -2668,9 +3266,23 @@ fn parse_entities(raw: &[u8]) -> ParsedEntities {
             }
         } else if s.starts_with('"') {
             if let Some((k, v)) = parse_ent_kv(s) {
-                cur.insert(k.to_ascii_lowercase(), v);
+                let kl = k.to_ascii_lowercase();
+                if kl == "onmapspawn" {
+                    on_map_spawn.push(v);
+                } else {
+                    cur.insert(kl, v);
+                }
             }
         }
+    }
+
+    if let (Some(lo), Some(hi)) = (tonemap_min, tonemap_max) {
+        env.tonemap_exposure = ((lo + hi) * 0.56).clamp(0.55, 1.35);
+    } else if let Some(hi) = tonemap_max {
+        env.tonemap_exposure = (hi * 0.88).clamp(0.55, 1.35);
+    }
+    if let Some(bs) = tonemap_bloom {
+        env.tonemap_bloom_scale = bs;
     }
 
     ParsedEntities {
@@ -2678,6 +3290,7 @@ fn parse_entities(raw: &[u8]) -> ParsedEntities {
         env,
         sky_cameras,
         brush_entities,
+        color_lut_file,
     }
 }
 
@@ -2691,26 +3304,56 @@ fn load_skybox_faces(
     let suffixes = ["rt", "bk", "lf", "ft", "up", "dn"];
     let clean = skyname.trim().to_ascii_lowercase();
     let base_candidates: Vec<String> = if let Some(no_hdr) = clean.strip_suffix("_hdr") {
-        vec![no_hdr.to_string(), clean.clone()]
+        vec![clean.clone(), no_hdr.to_string()]
     } else {
-        vec![clean.clone()]
+        vec![clean.clone(), format!("{clean}_hdr")]
     };
 
     for base in base_candidates {
         let mut ids = [0u32; 6];
         let mut scales = [1.0f32; 6];
         let mut loaded = 0usize;
+        let mut any_fp16 = false;
         for (i, suf) in suffixes.iter().enumerate() {
             let mat = format!("skybox/{base}{suf}");
             let vmt = assets.resolve_vmt(&mat);
-            if let Some(vtf_path) = &vmt.basetexture {
-                if let Some(slot) = load_vtf_cached(assets, vtf_path, textures, vtf_cache) {
-                    ids[i] = slot;
-                    let tex = &textures[slot as usize];
-                    let is_half = i < 4 && (vmt.half_height_sky || tex.height * 2 == tex.width);
-                    scales[i] = if is_half { 2.0 } else { 1.0 };
-                    loaded += 1;
+            let slot_opt = vmt
+                .hdr_compressed_texture
+                .as_deref()
+                .and_then(|p| {
+                    let cache_key = format!("rgbs:{p}:{:.2},{:.2},{:.2}", vmt.color_tint[0], vmt.color_tint[1], vmt.color_tint[2]);
+                    if let Some(&slot) = vtf_cache.get(&cache_key) {
+                        return Some(slot);
+                    }
+                    if textures.len() >= MAX_WORLD_TEXTURES {
+                        return None;
+                    }
+                    let bytes = assets.read_file(p)?;
+                    let decoded = decode_vtf_rgbs_hdr(&bytes, vmt.color_tint)?;
+                    let slot = textures.len() as u32;
+                    textures.push(decoded);
+                    vtf_cache.insert(cache_key, slot);
+                    Some(slot)
+                })
+                .or_else(|| {
+                    vmt.hdr_basetexture
+                        .as_deref()
+                        .and_then(|p| load_vtf_cached(assets, p, textures, vtf_cache))
+                })
+                .or_else(|| {
+                    vmt.basetexture
+                        .as_deref()
+                        .and_then(|p| load_vtf_cached(assets, p, textures, vtf_cache))
+                });
+            if let Some(slot) = slot_opt {
+                ids[i] = slot;
+                let tex = &textures[slot as usize];
+                if tex.format == GpuTexFormat::Rgba16Sfloat {
+                    any_fp16 = true;
                 }
+                let is_half = i < 4 && (vmt.half_height_sky || tex.height * 2 == tex.width);
+                scales[i] = if is_half { 2.0 } else { 1.0 };
+                loaded += 1;
             }
         }
         if loaded >= 4 {
@@ -2723,9 +3366,147 @@ fn load_skybox_faces(
             env.sky_tex_ids = ids;
             env.sky_v_scale = scales;
             env.has_skybox = true;
+            env.has_hdr_skybox = any_fp16;
             return;
         }
     }
+}
+
+fn load_fx_sprites(
+    assets: &AssetStore,
+    textures: &mut Vec<DecodedVtf>,
+    vtf_cache: &mut HashMap<String, u32>,
+    env: &mut BspEnvironment,
+) {
+    const FX_CANDIDATES: [&[&str]; 6] = [
+        // 0: soft radial glow / rocket exhaust / crit halo / sticky LED
+        &["materials/effects/softglow.vtf", "materials/effects/brightglow_y.vtf"],
+        // 1: billowing cartoon smoke puff
+        &["materials/effects/largesmoke.vtf", "materials/effects/wispy_smoke.vtf"],
+        // 2: fiery explosion / burning cloud
+        &["materials/effects/fire_cloud2.vtf", "materials/effects/fireball.vtf"],
+        // 3: medigun healing beam curl
+        &["materials/effects/medicbeam_curl.vtf", "materials/effects/beam_generic_2.vtf"],
+        // 4: rocket smoke ribbon / tracer streak
+        &["materials/effects/beam_generic_2.vtf", "materials/effects/beam001.vtf"],
+        // 5: muzzle flash star
+        &["materials/effects/starflash01.vtf", "materials/effects/star001.vtf"],
+    ];
+    for (slot_idx, cands) in FX_CANDIDATES.iter().enumerate() {
+        for &path in *cands {
+            if let Some(id) = load_vtf_cached(assets, path, textures, vtf_cache) {
+                env.fx_tex_ids[slot_idx] = id;
+                break;
+            }
+        }
+    }
+}
+
+fn fallback_cubemap() -> DecodedCubemap {
+    let mut data = Vec::with_capacity(6 * 4);
+    for _ in 0..6 {
+        data.extend_from_slice(&[64u8, 72, 84, 255]);
+    }
+    DecodedCubemap {
+        size: 1,
+        format: GpuTexFormat::Rgba8Srgb,
+        mips: vec![crate::vtf::DecodedMip {
+            width: 1,
+            height: 1,
+            offset: 0,
+            size: data.len(),
+        }],
+        data,
+    }
+}
+
+fn load_bsp_cubemaps(
+    assets: &AssetStore,
+    map_stem: &str,
+    cubemaps_raw: &[u8],
+) -> (Vec<DecodedCubemap>, Vec<CubemapProbe>, bool) {
+    // Discover internal `materials/maps/<dir>/` prefix from pakfile (handles renamed BSPs too!)
+    let mut map_dirs: Vec<String> = Vec::new();
+    if !map_stem.is_empty() {
+        map_dirs.push(format!("materials/maps/{map_stem}/"));
+    }
+    if let Some(pak) = &assets.pak {
+        for name in pak.entry_names() {
+            if let Some(rest) = name.strip_prefix("materials/maps/") {
+                if let Some((dir, file)) = rest.split_once('/') {
+                    if file.ends_with(".vtf")
+                        && (file.starts_with('c') || file.starts_with("cubemapdefault"))
+                    {
+                        let pref = format!("materials/maps/{dir}/");
+                        if !map_dirs.contains(&pref) {
+                            map_dirs.push(pref);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let load_cube_name = |fname_no_ext: &str| -> Option<DecodedCubemap> {
+        for pref in &map_dirs {
+            for ext in [".hdr.vtf", ".vtf"] {
+                let p = format!("{pref}{fname_no_ext}{ext}");
+                if let Some(bytes) = assets.read_file(&p) {
+                    if let Some(cm) = decode_vtf_cubemap(&bytes) {
+                        return Some(cm);
+                    }
+                }
+            }
+        }
+        None
+    };
+
+    let mut cubemaps: Vec<DecodedCubemap> = Vec::new();
+    let mut probes: Vec<CubemapProbe> = Vec::new();
+    let mut default_loaded = false;
+
+    if let Some(def_cm) = load_cube_name("cubemapdefault") {
+        cubemaps.push(def_cm);
+        default_loaded = true;
+    } else {
+        cubemaps.push(fallback_cubemap());
+    }
+
+    // Parse `dcubemapsample_t` (origin: [i32; 3], size: i32 = 16 bytes)
+    let raw_probes: Vec<[i32; 3]> = cubemaps_raw
+        .chunks_exact(16)
+        .map(|c| [i32_le(c, 0), i32_le(c, 4), i32_le(c, 8)])
+        .collect();
+
+    if !raw_probes.is_empty() {
+        let max_slots = MAX_CUBEMAPS - 1;
+        let step = if raw_probes.len() > max_slots {
+            (raw_probes.len() as f32 / max_slots as f32).max(1.0)
+        } else {
+            1.0
+        };
+        let mut cursor = 0.0f32;
+        while (cursor as usize) < raw_probes.len() && cubemaps.len() < MAX_CUBEMAPS {
+            let o = raw_probes[cursor as usize];
+            let fname = format!("c{}_{}_{}", o[0], o[1], o[2]);
+            if let Some(cm) = load_cube_name(&fname) {
+                let slot = cubemaps.len() as u32;
+                if !default_loaded {
+                    cubemaps[0] = cm.clone();
+                    default_loaded = true;
+                }
+                cubemaps.push(cm);
+                probes.push(CubemapProbe {
+                    pos: [o[0] as f32, o[1] as f32, o[2] as f32],
+                    slot,
+                });
+            }
+            cursor += step;
+        }
+    }
+
+    let has_any = default_loaded || !probes.is_empty();
+    (cubemaps, probes, has_any)
 }
 
 fn load_vtf_cached(
@@ -2799,6 +3580,13 @@ fn mul_mat3(m: [[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
 #[inline]
 fn decode_rgbexp32(b: &[u8]) -> [f32; 3] {
     let scale = 2.0f32.powi(b[3] as i8 as i32) / 255.0;
+    [b[0] as f32 * scale, b[1] as f32 * scale, b[2] as f32 * scale]
+}
+
+/// Exact Valve `ColorRGBExp32ToVector` (`mathlib/color_conversion.cpp:454`) used for `LUMP_LEAF_AMBIENT_LIGHTING*`.
+#[inline]
+fn decode_rgbexp32_cube(b: &[u8]) -> [f32; 3] {
+    let scale = 2.0f32.powi(b[3] as i8 as i32);
     [b[0] as f32 * scale, b[1] as f32 * scale, b[2] as f32 * scale]
 }
 

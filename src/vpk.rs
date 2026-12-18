@@ -1,5 +1,5 @@
 //! From-scratch Valve VPK (v1/v2) reader, embedded BSP pakfile (ZIP) reader,
-//! and VMT `$basetexture` resolver.
+//! loose `tf/` + `tf/download/` filesystem overlay, and DX9 VMT material resolver.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -59,7 +59,7 @@ impl VpkArchive {
             ));
         }
 
-        let mut entries = HashMap::with_capacity(16384);
+        let mut entries = HashMap::with_capacity(24576);
         let mut pos = header_size;
         let tree_end = header_size + tree_size;
 
@@ -77,6 +77,16 @@ impl VpkArchive {
             if ext.is_empty() {
                 break;
             }
+            let keep_ext = ext.eq_ignore_ascii_case("vmt")
+                || ext.eq_ignore_ascii_case("vtf")
+                || ext.eq_ignore_ascii_case("mdl")
+                || ext.eq_ignore_ascii_case("vvd")
+                || ext.eq_ignore_ascii_case("vtx")
+                || ext.eq_ignore_ascii_case("raw")
+                || ext.eq_ignore_ascii_case("txt")
+                || ext.eq_ignore_ascii_case("res")
+                || ext.eq_ignore_ascii_case("vdf")
+                || ext.eq_ignore_ascii_case("vbsp");
             loop {
                 let Some(dir) = read_cstr(&data, &mut pos) else {
                     break;
@@ -108,20 +118,14 @@ impl VpkArchive {
                     if pos + preload_bytes > tree_end {
                         break;
                     }
-                    let preload = if preload_bytes > 0 {
+                    let preload = if keep_ext && preload_bytes > 0 {
                         data[pos..pos + preload_bytes].to_vec()
                     } else {
                         Vec::new()
                     };
                     pos += preload_bytes;
 
-                    // Index materials (VMT/VTF) and StudioMDL models (MDL/VVD/VTX)
-                    if ext.eq_ignore_ascii_case("vmt")
-                        || ext.eq_ignore_ascii_case("vtf")
-                        || ext.eq_ignore_ascii_case("mdl")
-                        || ext.eq_ignore_ascii_case("vvd")
-                        || ext.eq_ignore_ascii_case("vtx")
-                    {
+                    if keep_ext {
                         let full = if dir == " " {
                             format!("{name}.{ext}").to_ascii_lowercase()
                         } else {
@@ -225,12 +229,17 @@ impl ZipPak {
                 let name_end = (name_start + name_len).min(end);
                 let name = String::from_utf8_lossy(&data[name_start..name_end])
                     .replace('\\', "/")
+                    .trim_start_matches('/')
                     .to_ascii_lowercase();
                 if name.ends_with(".vmt")
                     || name.ends_with(".vtf")
                     || name.ends_with(".mdl")
                     || name.ends_with(".vvd")
                     || name.ends_with(".vtx")
+                    || name.ends_with(".raw")
+                    || name.ends_with(".txt")
+                    || name.ends_with(".vbsp")
+                    || name.ends_with(".vhv")
                 {
                     entries.insert(
                         name,
@@ -246,6 +255,10 @@ impl ZipPak {
             }
         }
         Self { data, entries }
+    }
+
+    pub fn entry_names(&self) -> impl Iterator<Item = &str> {
+        self.entries.keys().map(|s| s.as_str())
     }
 
     pub fn read_file(&self, normalized_path: &str) -> Option<Vec<u8>> {
@@ -311,35 +324,56 @@ fn find_eocd(data: &[u8]) -> Option<usize> {
     None
 }
 
-/// Combined TF2 asset filesystem (embedded BSP pakfile first, then VPKs).
+/// Combined vanilla TF2 asset filesystem:
+/// 1. Embedded BSP `LUMP_PAKFILE` (map-local cubemaps, custom textures, models, LUTs)
+/// 2. Stock TF2 & HL2 VPKs (`tf2_textures`, `tf2_misc`, `hl2_textures`, `hl2_misc`)
+/// 3. Loose files under `tf/` and `tf/download/` (community map assets, fonts, scripts)
 pub struct AssetStore {
     pub pak: Option<ZipPak>,
     pub vpks: Vec<VpkArchive>,
+    pub loose_roots: Vec<PathBuf>,
 }
 
-/// Parsed metadata from a Valve Material (`.vmt`) file.
+/// Parsed metadata from a Valve Material (`.vmt`) file (DX9 high-settings semantics).
 #[derive(Debug, Clone, Default)]
 pub struct VmtInfo {
     pub basetexture: Option<String>,
+    pub hdr_basetexture: Option<String>,
+    pub hdr_compressed_texture: Option<String>,
     pub basetexture2: Option<String>,
+    pub blendmodulatetexture: Option<String>,
     pub bumpmap: Option<String>,
     pub detail: Option<String>,
     pub detail_scale: f32,
     pub detail_blend_factor: f32,
     pub detail_blend_mode: u8,
+    pub lightwarptexture: Option<String>,
+    pub phongexponenttexture: Option<String>,
     pub ssbump: bool,
     pub phong: bool,
     pub phong_exponent: f32,
+    pub phong_exponent_factor: f32,
     pub phong_boost: f32,
+    pub phong_fresnel_ranges: [f32; 3],
+    pub phong_albedo_tint: bool,
     pub basemap_alpha_phong_mask: bool,
+    pub halflambert: bool,
     pub envmap: bool,
+    pub envmap_name: Option<String>,
+    pub envmap_tint: [f32; 3],
+    pub normalmap_alpha_envmap_mask: bool,
+    pub basemap_alpha_envmap_mask: bool,
     pub rimlight: bool,
+    pub rimlight_exponent: f32,
+    pub rimlight_boost: f32,
+    pub rimmask: bool,
     pub alphatest: bool,
     pub translucent: bool,
     pub additive: bool,
     pub decal_modulate: bool,
     pub nocull: bool,
     pub selfillum: bool,
+    pub selfillum_tint: [f32; 3],
     pub unlit: bool,
     pub is_water: bool,
     pub is_refract: bool,
@@ -354,23 +388,36 @@ pub struct VmtInfo {
 impl AssetStore {
     pub fn open_tf2(tf_dir: &Path, bsp_pak: Option<Vec<u8>>) -> Self {
         let mut vpks = Vec::new();
-        for name in ["tf2_misc_dir.vpk", "tf2_textures_dir.vpk"] {
+        // Stock vanilla TF2 VPKs (matches vanilla gameinfo.txt order without tf/custom FPS-pack overrides)
+        for name in ["tf2_textures_dir.vpk", "tf2_misc_dir.vpk"] {
             let p = tf_dir.join(name);
             if let Ok(vpk) = VpkArchive::open(&p) {
                 vpks.push(vpk);
             }
         }
-        // Also check sibling hl2 VPKs if present
+        // Sibling HL2 shared VPKs
         if let Some(parent) = tf_dir.parent() {
-            for name in ["hl2/hl2_misc_dir.vpk", "hl2/hl2_textures_dir.vpk"] {
+            for name in ["hl2/hl2_textures_dir.vpk", "hl2/hl2_misc_dir.vpk"] {
                 let p = parent.join(name);
                 if let Ok(vpk) = VpkArchive::open(&p) {
                     vpks.push(vpk);
                 }
             }
         }
+        let mut loose_roots = Vec::new();
+        if tf_dir.is_dir() {
+            loose_roots.push(tf_dir.to_path_buf());
+        }
+        let dl = tf_dir.join("download");
+        if dl.is_dir() {
+            loose_roots.push(dl);
+        }
         let pak = bsp_pak.map(ZipPak::from_bytes);
-        Self { pak, vpks }
+        Self {
+            pak,
+            vpks,
+            loose_roots,
+        }
     }
 
     pub fn read_file(&self, path: &str) -> Option<Vec<u8>> {
@@ -388,16 +435,31 @@ impl AssetStore {
                 return Some(bytes);
             }
         }
+        for root in &self.loose_roots {
+            let p = root.join(&norm);
+            if p.is_file() {
+                if let Ok(bytes) = std::fs::read(&p) {
+                    return Some(bytes);
+                }
+            }
+        }
         None
     }
 
-    /// Resolve a material name into parsed VMT properties (`$basetexture`, `$basetexture2`,
-    /// `$alphatest`, `$translucent`, `$nocull`, `$color`/`$color2`, skybox transform).
+    /// Resolve a material name into parsed DX9 VMT properties.
     pub fn resolve_vmt(&self, mat_name: &str) -> VmtInfo {
         let clean = normalize_mat_path(mat_name);
         let mut info = VmtInfo {
             detail_scale: 4.0,
             detail_blend_factor: 1.0,
+            phong_exponent: 10.0,
+            phong_exponent_factor: 0.0,
+            phong_boost: 1.0,
+            phong_fresnel_ranges: [0.05, 0.5, 1.0],
+            envmap_tint: [1.0, 1.0, 1.0],
+            rimlight_exponent: 4.0,
+            rimlight_boost: 1.0,
+            selfillum_tint: [1.0, 1.0, 1.0],
             color_tint: [1.0, 1.0, 1.0],
             alpha: 1.0,
             ..Default::default()
@@ -429,7 +491,10 @@ impl AssetStore {
                 return true;
             }
         }
-        self.vpks.iter().any(|v| v.entries.contains_key(&norm))
+        if self.vpks.iter().any(|v| v.entries.contains_key(&norm)) {
+            return true;
+        }
+        self.loose_roots.iter().any(|r| r.join(&norm).is_file())
     }
 
     /// Resolve a BSP material name into its `$basetexture` `.vtf` bytes.
@@ -463,43 +528,147 @@ impl AssetStore {
         let text = String::from_utf8_lossy(&bytes);
 
         let mut include_target: Option<String> = None;
-        let mut hdr_fallback: Option<String> = None;
         let mut saw_shader = false;
         let mut water_fog_color: Option<[f32; 3]> = None;
 
+        // Track nested block depth so DX8/Pyrovision/srgb fallback sub-blocks don't pollute DX9 keys!
+        let mut depth_braces: i32 = 0;
+        let mut skip_depth: Option<i32> = None;
+        let mut pending_skip_block = false;
+        let mut in_proxies_depth: Option<i32> = None;
+        let mut pending_proxies_block = false;
+
         for raw_line in text.lines() {
             let line = strip_vmt_comment(raw_line).trim();
-            if line.is_empty() || line.starts_with('{') || line.starts_with('}') {
+            if line.is_empty() {
                 continue;
             }
-            if !saw_shader && !line.contains(' ') && !line.contains('\t') {
-                saw_shader = true;
-                let sh = line.trim_matches('"').to_ascii_lowercase();
-                if sh == "water" {
-                    out.is_water = true;
-                    out.translucent = true;
-                } else if sh == "unlitgeneric" || sh == "unlittwotexture" {
-                    out.unlit = true;
-                } else if sh == "refract" {
-                    out.is_refract = true;
-                    out.translucent = true;
-                } else if sh == "decalmodulate" {
-                    out.decal_modulate = true;
-                    out.translucent = true;
+
+            // Count braces on this line
+            let opens = line.chars().filter(|&c| c == '{').count() as i32;
+            let closes = line.chars().filter(|&c| c == '}').count() as i32;
+
+            if line == "{" {
+                depth_braces += 1;
+                if pending_skip_block {
+                    skip_depth = Some(depth_braces);
+                    pending_skip_block = false;
+                }
+                if pending_proxies_block {
+                    in_proxies_depth = Some(depth_braces);
+                    pending_proxies_block = false;
                 }
                 continue;
             }
+            if line == "}" {
+                if skip_depth == Some(depth_braces) {
+                    skip_depth = None;
+                }
+                if in_proxies_depth == Some(depth_braces) {
+                    in_proxies_depth = None;
+                }
+                depth_braces = (depth_braces - 1).max(0);
+                continue;
+            }
+
+            // If we're inside a skipped fallback block (`<dx90`, `dx80`, `pyro_vision`, `hdr_dx8`, etc.), ignore
+            if let Some(sd) = skip_depth {
+                depth_braces += opens - closes;
+                if depth_braces < sd {
+                    skip_depth = None;
+                }
+                continue;
+            }
+
+            // Single-token header or sub-block name
+            if !line.contains(' ') && !line.contains('\t') && opens == 0 && closes == 0 {
+                let tok = line.trim_matches('"').to_ascii_lowercase();
+                if !saw_shader {
+                    saw_shader = true;
+                    if tok == "water" {
+                        out.is_water = true;
+                        out.translucent = true;
+                    } else if tok == "unlitgeneric" || tok == "unlittwotexture" {
+                        out.unlit = true;
+                    } else if tok == "refract" {
+                        out.is_refract = true;
+                        out.translucent = true;
+                    } else if tok == "decalmodulate" {
+                        out.decal_modulate = true;
+                        out.translucent = true;
+                    }
+                    continue;
+                }
+                // Check for DX8 / low-end / pyrovision sub-blocks to skip cleanly
+                if tok.contains("dx8")
+                    || tok.contains("dx7")
+                    || tok.contains("dx6")
+                    || tok.starts_with("<dx9")
+                    || tok.starts_with("<=dx8")
+                    || tok.contains("pyro_vision")
+                    || tok == "360?"
+                    || tok == "srgb?"
+                {
+                    pending_skip_block = true;
+                    continue;
+                }
+                if tok == "proxies" {
+                    pending_proxies_block = true;
+                    continue;
+                }
+                continue;
+            }
+
+            // Handle inline `{` / `}` on key-value lines
+            if opens > 0 || closes > 0 {
+                let stripped = line.replace('{', " ").replace('}', " ");
+                let tok = stripped.trim().trim_matches('"').to_ascii_lowercase();
+                if tok.contains("dx8") || tok.starts_with("<dx9") || tok.contains("pyro_vision") {
+                    if opens > closes {
+                        skip_depth = Some(depth_braces + 1);
+                    }
+                    depth_braces = (depth_braces + opens - closes).max(0);
+                    continue;
+                }
+                depth_braces = (depth_braces + opens - closes).max(0);
+                if let Some(pd) = in_proxies_depth {
+                    if depth_braces < pd {
+                        in_proxies_depth = None;
+                    }
+                }
+            }
+
+            // Inside Proxies, only check for TextureScroll rate
+            if in_proxies_depth.is_some() {
+                if let Some((k, v)) = parse_kv(line) {
+                    if k.eq_ignore_ascii_case("texturescrollrate") {
+                        if let Ok(r) = v.trim().parse::<f32>() {
+                            if r.abs() > 0.01 {
+                                out.has_scroll = true;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+
             if let Some((k, v)) = parse_kv(line) {
                 let kl = k.to_ascii_lowercase();
                 match kl.as_str() {
                     "$basetexture" if out.basetexture.is_none() => {
                         out.basetexture = Some(normalize_vtf_path(&v));
                     }
-                    "$hdrbasetexture" | "$hdrcompressedtexture" if hdr_fallback.is_none() => {
-                        hdr_fallback = Some(normalize_vtf_path(&v));
+                    "$hdrbasetexture" if out.hdr_basetexture.is_none() => {
+                        out.hdr_basetexture = Some(normalize_vtf_path(&v));
+                    }
+                    "$hdrcompressedtexture" if out.hdr_compressed_texture.is_none() => {
+                        out.hdr_compressed_texture = Some(normalize_vtf_path(&v));
                     }
                     "$basetexture2" if out.basetexture2.is_none() => {
                         out.basetexture2 = Some(normalize_vtf_path(&v));
+                    }
+                    "$blendmodulatetexture" if out.blendmodulatetexture.is_none() => {
+                        out.blendmodulatetexture = Some(normalize_vtf_path(&v));
                     }
                     "$bumpmap" if out.bumpmap.is_none() => {
                         out.bumpmap = Some(normalize_vtf_path(&v));
@@ -526,6 +695,12 @@ impl AssetStore {
                             out.detail_blend_mode = m.clamp(0, 15) as u8;
                         }
                     }
+                    "$lightwarptexture" if out.lightwarptexture.is_none() => {
+                        out.lightwarptexture = Some(normalize_vtf_path(&v));
+                    }
+                    "$phongexponenttexture" if out.phongexponenttexture.is_none() => {
+                        out.phongexponenttexture = Some(normalize_vtf_path(&v));
+                    }
                     "$ssbump" => {
                         if parse_vmt_bool(&v) {
                             out.ssbump = true;
@@ -538,12 +713,37 @@ impl AssetStore {
                     }
                     "$phongexponent" => {
                         if let Ok(e) = v.trim().parse::<f32>() {
-                            out.phong_exponent = e.clamp(1.0, 256.0);
+                            if e.is_finite() && e > 0.1 {
+                                out.phong_exponent = e.clamp(1.0, 256.0);
+                            }
+                        }
+                    }
+                    "$phongexponentfactor" => {
+                        if let Ok(e) = v.trim().parse::<f32>() {
+                            if e.is_finite() && e > 0.1 {
+                                out.phong_exponent_factor = e.clamp(1.0, 256.0);
+                            }
                         }
                     }
                     "$phongboost" => {
                         if let Ok(b) = v.trim().parse::<f32>() {
-                            out.phong_boost = b.clamp(0.0, 16.0);
+                            if b.is_finite() {
+                                out.phong_boost = b.clamp(0.0, 16.0);
+                            }
+                        }
+                    }
+                    "$phongfresnelranges" => {
+                        if let Some(r) = parse_vmt_vec3(&v) {
+                            out.phong_fresnel_ranges = [
+                                r[0].clamp(0.0, 10.0),
+                                r[1].clamp(0.0, 10.0),
+                                r[2].clamp(0.0, 16.0),
+                            ];
+                        }
+                    }
+                    "$phongalbedotint" => {
+                        if parse_vmt_bool(&v) {
+                            out.phong_albedo_tint = true;
                         }
                     }
                     "$basemapalphaphongmask" => {
@@ -551,15 +751,57 @@ impl AssetStore {
                             out.basemap_alpha_phong_mask = true;
                         }
                     }
+                    "$halflambert" => {
+                        if parse_vmt_bool(&v) {
+                            out.halflambert = true;
+                        }
+                    }
                     "$envmap" => {
                         let vt = v.trim();
                         if !vt.is_empty() && vt != "0" && !vt.eq_ignore_ascii_case("none") {
                             out.envmap = true;
+                            if out.envmap_name.is_none() {
+                                out.envmap_name = Some(vt.replace('\\', "/").to_ascii_lowercase());
+                            }
+                        }
+                    }
+                    "$envmaptint" => {
+                        if let Some(c) = parse_vmt_color_raw(&v, 0.0, 4.0) {
+                            out.envmap_tint = c;
+                        }
+                    }
+                    "$normalmapalphaenvmapmask" => {
+                        if parse_vmt_bool(&v) {
+                            out.normalmap_alpha_envmap_mask = true;
+                        }
+                    }
+                    "$basealphaenvmapmask" => {
+                        if parse_vmt_bool(&v) {
+                            out.basemap_alpha_envmap_mask = true;
                         }
                     }
                     "$rimlight" => {
                         if parse_vmt_bool(&v) {
                             out.rimlight = true;
+                        }
+                    }
+                    "$rimlightexponent" => {
+                        if let Ok(e) = v.trim().parse::<f32>() {
+                            if e.is_finite() && e > 0.1 {
+                                out.rimlight_exponent = e.clamp(0.5, 64.0);
+                            }
+                        }
+                    }
+                    "$rimlightboost" => {
+                        if let Ok(b) = v.trim().parse::<f32>() {
+                            if b.is_finite() {
+                                out.rimlight_boost = b.clamp(0.0, 12.0);
+                            }
+                        }
+                    }
+                    "$rimmask" => {
+                        if parse_vmt_bool(&v) {
+                            out.rimmask = true;
                         }
                     }
                     "$blendtintbybasealpha" => {
@@ -603,6 +845,11 @@ impl AssetStore {
                     "$selfillum" => {
                         if parse_vmt_bool(&v) {
                             out.selfillum = true;
+                        }
+                    }
+                    "$selfillumtint" => {
+                        if let Some(c) = parse_vmt_color_raw(&v, 0.0, 8.0) {
+                            out.selfillum_tint = c;
                         }
                     }
                     "%compilewater" => {
@@ -655,7 +902,7 @@ impl AssetStore {
             self.resolve_vmt_recursive(&normalize_mat_path(&inc), depth + 1, out);
         }
         if out.basetexture.is_none() {
-            out.basetexture = hdr_fallback;
+            out.basetexture = out.hdr_basetexture.clone();
         }
         true
     }
@@ -676,27 +923,38 @@ fn parse_vmt_bool(v: &str) -> bool {
     t == "1" || t.eq_ignore_ascii_case("true")
 }
 
-fn parse_vmt_color(v: &str) -> Option<[f32; 3]> {
+fn parse_vmt_vec3(v: &str) -> Option<[f32; 3]> {
+    let inner = v
+        .trim()
+        .trim_matches(|c| matches!(c, '[' | ']' | '{' | '}' | ' ' | '\t'));
+    let mut vals = inner.split_whitespace().filter_map(|s| s.parse::<f32>().ok());
+    Some([vals.next()?, vals.next()?, vals.next()?])
+}
+
+fn parse_vmt_color_raw(v: &str, lo: f32, hi: f32) -> Option<[f32; 3]> {
     let trimmed = v.trim();
     let is_byte = trimmed.starts_with('{');
-    let inner = trimmed.trim_matches(|c| matches!(c, '[' | ']' | '{' | '}' | ' ' | '\t'));
-    let mut vals = inner.split_whitespace().filter_map(|s| s.parse::<f32>().ok());
-    let mut r = vals.next()?;
-    let mut g = vals.next()?;
-    let mut b = vals.next()?;
-    if is_byte || r > 1.5 || g > 1.5 || b > 1.5 {
-        r /= 255.0;
-        g /= 255.0;
-        b /= 255.0;
+    let mut vals = parse_vmt_vec3(trimmed)?;
+    if is_byte || vals[0] > 4.0 || vals[1] > 4.0 || vals[2] > 4.0 {
+        vals[0] /= 255.0;
+        vals[1] /= 255.0;
+        vals[2] /= 255.0;
     }
-    Some([r.clamp(0.05, 1.5), g.clamp(0.05, 1.5), b.clamp(0.05, 1.5)])
+    Some([
+        vals[0].clamp(lo, hi),
+        vals[1].clamp(lo, hi),
+        vals[2].clamp(lo, hi),
+    ])
+}
+
+fn parse_vmt_color(v: &str) -> Option<[f32; 3]> {
+    parse_vmt_color_raw(v, 0.02, 1.5)
 }
 
 /// Strip `maps/<mapname>/..._<x>_<y>_<z>` cubemap patch suffixes to fall back to the base VMT.
 fn strip_bsp_patch_prefix(clean: &str) -> Option<String> {
     let rest = clean.strip_prefix("maps/")?;
     let (_, after_map) = rest.split_once('/')?;
-    // Trim trailing `_<int>_<int>_<int>` cubemap coordinates if present
     let parts: Vec<&str> = after_map.rsplitn(4, '_').collect();
     if parts.len() == 4
         && parts[0].parse::<i32>().is_ok()
@@ -708,7 +966,6 @@ fn strip_bsp_patch_prefix(clean: &str) -> Option<String> {
     Some(after_map.to_string())
 }
 
-/// Strip `maps/<mapname>/..._<x>_<y>_<z>` cubemap patch prefixes if needed.
 fn normalize_mat_path(raw: &str) -> String {
     let mut s = raw
         .replace('\\', "/")

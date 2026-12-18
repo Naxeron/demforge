@@ -12,9 +12,11 @@ use crate::analyzer::HighlightKind;
 use crate::browser::{
     format_unix_date, DemoEntry, DemoSort, DirEntryItem, SequenceClip,
 };
+use crate::hud_assets::Tf2HudAssets;
 use crate::timeline::{DemoTimeline, SampledFrame};
 use egui::{
-    Align, Color32, CornerRadius, FontId, Layout, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2,
+    Align, Color32, CornerRadius, FontFamily, FontId, Layout, Pos2, Rect, Sense, Stroke,
+    StrokeKind, Vec2,
 };
 use std::path::PathBuf;
 
@@ -130,6 +132,9 @@ pub struct GuiState {
     pub timeline_scroll: f32, // normalized [0..1] start of visible window
     pub timeline_follow_playhead: bool,
 
+    // Live vanilla TF2 HUD assets (fonts, killfeed icons, sniper scope)
+    pub hud_assets: Tf2HudAssets,
+
     // Status toast & telemetry
     pub status_toast: Option<String>,
     pub toast_age_secs: f32,
@@ -220,11 +225,11 @@ pub fn build_ui(
         if let Some(tl) = timeline {
             let r = root_ui.max_rect();
             if gui.show_tf2_hud && cam_mode == CameraMode::Pov {
-                paint_tf2_hud_overlay(root_ui, r, tl, sampled, cur_tick);
+                paint_tf2_hud_overlay(root_ui, r, tl, sampled, cur_tick, &gui.hud_assets);
             }
             // Paint only a whisper-quiet floating killfeed in fullscreen if enabled
             if gui.show_killfeed {
-                paint_killfeed_overlay(root_ui, r, tl, cur_tick as i32);
+                paint_killfeed_overlay(root_ui, r, tl, cur_tick as i32, &gui.hud_assets);
             }
         }
         return actions;
@@ -548,12 +553,12 @@ pub fn build_ui(
 
                     // Optional authentic TF2 POV HUD (crosshair, HP cross, ammo/uber, damage numbers)
                     if gui.show_tf2_hud && cam_mode == CameraMode::Pov {
-                        paint_tf2_hud_overlay(ui, monitor_rect, tl, sampled, cur_tick);
+                        paint_tf2_hud_overlay(ui, monitor_rect, tl, sampled, cur_tick, &gui.hud_assets);
                     }
 
                     // Optional live TF2 killfeed in top-right of monitor
                     if gui.show_killfeed {
-                        paint_killfeed_overlay(ui, monitor_rect, tl, cur_tick as i32);
+                        paint_killfeed_overlay(ui, monitor_rect, tl, cur_tick as i32, &gui.hud_assets);
                     }
 
                     // Missing BSP notice (entity-only fallback still works cleanly!)
@@ -2377,14 +2382,33 @@ fn class_base_hp(class_id: u8) -> i16 {
     }
 }
 
+#[inline]
+fn tf2_build_font(assets: &Tf2HudAssets, size: f32) -> FontId {
+    if assets.has_tf2_build_font {
+        FontId::new(size, FontFamily::Name("tf2build".into()))
+    } else {
+        FontId::proportional(size)
+    }
+}
+
+#[inline]
+fn tf2_secondary_font(assets: &Tf2HudAssets, size: f32) -> FontId {
+    if assets.has_tf2_secondary_font {
+        FontId::new(size, FontFamily::Name("tf2secondary".into()))
+    } else {
+        FontId::proportional(size)
+    }
+}
+
 /// Authentic, crisp TF2 POV HUD overlay (crosshair + hitmarker, health cross with overheal,
-/// live weapon clip / Medic Ubercharge bar, floating damage numbers, & Sniper scope vignette).
+/// live weapon clip / Medic Ubercharge bar, floating damage numbers, & real TF2 Sniper scope).
 fn paint_tf2_hud_overlay(
     ui: &egui::Ui,
     monitor: Rect,
     tl: &DemoTimeline,
     sampled: &SampledFrame,
     cur_tick: f64,
+    hud_assets: &Tf2HudAssets,
 ) {
     let Some(pov) = sampled.players.iter().find(|p| p.is_pov()).copied() else {
         return;
@@ -2396,30 +2420,74 @@ fn paint_tf2_hud_overlay(
     let painter = ui.painter_at(monitor);
     let center = monitor.center();
 
-    // 1. Sniper Scope Vignette OR Crisp TF2 Crosshair
+    // 1. Authentic TF2 Sniper Scope (`materials/hud/scope_sniper_ul.vtf` mirrored 4x) OR Crisp Crosshair
     if pov.is_zoomed() {
-        let r = monitor.height().min(monitor.width()) * 0.44;
-        // Dark outer scope mask using thick circle stroke + side rectangles
-        painter.circle_stroke(
-            center,
-            r + 180.0,
-            Stroke::new(360.0, Color32::from_rgba_unmultiplied(6, 8, 12, 242)),
-        );
-        painter.circle_stroke(
-            center,
-            r,
-            Stroke::new(2.0, Color32::from_rgba_unmultiplied(15, 18, 24, 240)),
-        );
-        // Scope crosshairs
-        painter.line_segment(
-            [Pos2::new(monitor.left(), center.y), Pos2::new(monitor.right(), center.y)],
-            Stroke::new(1.2, Color32::from_rgba_unmultiplied(10, 12, 16, 220)),
-        );
-        painter.line_segment(
-            [Pos2::new(center.x, monitor.top()), Pos2::new(center.x, monitor.bottom())],
-            Stroke::new(1.2, Color32::from_rgba_unmultiplied(10, 12, 16, 220)),
-        );
-        painter.circle_filled(center, 2.5, Color32::from_rgb(255, 64, 52));
+        if let Some(ref scope_tex) = hud_assets.scope_ul {
+            // TF2's `scope_sniper_ul.vtf` is authored for a 4:3 aperture (`wide = tall * 4/3`)
+            // with solid black pillarboxes on widescreen displays (`tf_hud_scope.cpp`).
+            let scope_h = monitor.height();
+            let scope_w = scope_h * (4.0 / 3.0);
+            let scope_rect = Rect::from_center_size(center, Vec2::new(scope_w, scope_h));
+            let mask_col = Color32::BLACK;
+            // Solid black pillarboxes outside the 4:3 scope aperture on widescreen monitors
+            if scope_rect.left() > monitor.left() {
+                painter.rect_filled(
+                    Rect::from_min_max(monitor.min, Pos2::new(scope_rect.left() + 1.0, monitor.bottom())),
+                    CornerRadius::ZERO,
+                    mask_col,
+                );
+            }
+            if scope_rect.right() < monitor.right() {
+                painter.rect_filled(
+                    Rect::from_min_max(Pos2::new(scope_rect.right() - 1.0, monitor.top()), monitor.max),
+                    CornerRadius::ZERO,
+                    mask_col,
+                );
+            }
+            // Draw the 4 mirrored quadrants of `scope_sniper_ul.vtf`
+            let mut mesh = egui::epaint::Mesh::with_texture(scope_tex.id());
+            let mut push_quad = |r: Rect, u0: f32, v0: f32, u1: f32, v1: f32| {
+                let b = mesh.vertices.len() as u32;
+                let c = Color32::WHITE;
+                mesh.vertices.push(egui::epaint::Vertex { pos: r.left_top(), uv: Pos2::new(u0, v0), color: c });
+                mesh.vertices.push(egui::epaint::Vertex { pos: r.right_top(), uv: Pos2::new(u1, v0), color: c });
+                mesh.vertices.push(egui::epaint::Vertex { pos: r.right_bottom(), uv: Pos2::new(u1, v1), color: c });
+                mesh.vertices.push(egui::epaint::Vertex { pos: r.left_bottom(), uv: Pos2::new(u0, v1), color: c });
+                mesh.indices.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
+            };
+            let ul = Rect::from_min_max(scope_rect.min, center);
+            let ur = Rect::from_min_max(Pos2::new(center.x, scope_rect.top()), Pos2::new(scope_rect.right(), center.y));
+            let ll = Rect::from_min_max(Pos2::new(scope_rect.left(), center.y), Pos2::new(center.x, scope_rect.bottom()));
+            let lr = Rect::from_min_max(center, scope_rect.max);
+            push_quad(ul, 0.0, 0.0, 1.0, 1.0);
+            push_quad(ur, 1.0, 0.0, 0.0, 1.0);
+            push_quad(ll, 0.0, 1.0, 1.0, 0.0);
+            push_quad(lr, 1.0, 1.0, 0.0, 0.0);
+            painter.add(egui::Shape::mesh(mesh));
+        } else {
+            let r = monitor.height().min(monitor.width()) * 0.44;
+            painter.circle_stroke(
+                center,
+                r + 180.0,
+                Stroke::new(360.0, Color32::from_rgba_unmultiplied(6, 8, 12, 242)),
+            );
+            painter.circle_stroke(
+                center,
+                r,
+                Stroke::new(2.0, Color32::from_rgba_unmultiplied(15, 18, 24, 240)),
+            );
+            // Fallback crosshairs when real `scope_sniper_ul.vtf` is unavailable
+            painter.line_segment(
+                [Pos2::new(monitor.left(), center.y), Pos2::new(monitor.right(), center.y)],
+                Stroke::new(1.2, Color32::from_rgba_unmultiplied(10, 12, 16, 220)),
+            );
+            painter.line_segment(
+                [Pos2::new(center.x, monitor.top()), Pos2::new(center.x, monitor.bottom())],
+                Stroke::new(1.2, Color32::from_rgba_unmultiplied(10, 12, 16, 220)),
+            );
+        }
+        // Subtle Sniper laser dot at scope center
+        painter.circle_filled(center, 2.2, Color32::from_rgb(255, 64, 52));
     } else {
         // Crisp competitive TF2 green crosshair with subtle dark 1px outline
         let gap = 3.0;
@@ -2476,7 +2544,7 @@ fn paint_tf2_hud_overlay(
                 let x_off = ((dmg_slot as f32) - 0.5) * 18.0 * if dmg_slot % 2 == 0 { 1.0 } else { -1.0 };
                 let pos = Pos2::new(center.x + 28.0 + x_off, center.y - 26.0 - rise);
                 let txt = format!("-{}", tr.damage);
-                let font = FontId::proportional(if tr.is_crit { 20.0 } else { 17.0 });
+                let font = tf2_build_font(hud_assets, if tr.is_crit { 22.0 } else { 18.5 });
                 let col = if tr.is_crit {
                     Color32::from_rgba_unmultiplied(110, 255, 86, alpha)
                 } else {
@@ -2599,14 +2667,14 @@ fn paint_tf2_hud_overlay(
         Pos2::new(hp_box.left() + 48.0, hp_box.center().y + 2.0),
         egui::Align2::LEFT_CENTER,
         format!("{hp}"),
-        FontId::proportional(27.0),
+        tf2_build_font(hud_assets, 28.0),
         hp_col,
     );
     painter.text(
         Pos2::new(hp_box.right() - 8.0, hp_box.top() + 5.0),
         egui::Align2::RIGHT_TOP,
         class_short(pov.class_id).to_uppercase(),
-        FontId::monospace(9.0),
+        tf2_secondary_font(hud_assets, 10.5),
         Color32::from_rgb(175, 168, 156),
     );
 
@@ -2655,7 +2723,7 @@ fn paint_tf2_hud_overlay(
             Pos2::new(ammo_box.center().x, ammo_box.center().y - 3.0),
             egui::Align2::CENTER_CENTER,
             format!("{}", pov.clip1),
-            FontId::proportional(28.0),
+            tf2_build_font(hud_assets, 29.0),
             if pov.clip1 == 0 {
                 Color32::from_rgb(255, 92, 76)
             } else {
@@ -2663,10 +2731,10 @@ fn paint_tf2_hud_overlay(
             },
         );
         painter.text(
-            Pos2::new(ammo_box.center().x, ammo_box.bottom() - 7.0),
+            Pos2::new(ammo_box.center().x, ammo_box.bottom() - 6.0),
             egui::Align2::CENTER_BOTTOM,
             "CLIP",
-            FontId::monospace(9.0),
+            tf2_secondary_font(hud_assets, 10.0),
             Color32::from_rgb(168, 162, 150),
         );
         right_y -= 56.0;
@@ -2699,7 +2767,7 @@ fn paint_tf2_hud_overlay(
             Pos2::new(uber_box.left() + 8.0, uber_box.top() + 5.0),
             egui::Align2::LEFT_TOP,
             format!("ÜBERCHARGE  {}%", pov.uber_pct),
-            FontId::monospace(10.0),
+            tf2_build_font(hud_assets, 11.5),
             if pov.uber_pct >= 98 {
                 Color32::from_rgb(255, 222, 86)
             } else {
@@ -2759,7 +2827,13 @@ fn paint_tf2_hud_overlay(
     }
 }
 
-fn paint_killfeed_overlay(ui: &egui::Ui, monitor: Rect, tl: &DemoTimeline, cur_tick: i32) {
+fn paint_killfeed_overlay(
+    ui: &egui::Ui,
+    monitor: Rect,
+    tl: &DemoTimeline,
+    cur_tick: i32,
+    hud_assets: &Tf2HudAssets,
+) {
     // Show kills from the last ~5.0 seconds up to cur_tick (max 5 rows)
     let window_ticks = (5.0 / tl.tick_interval.max(0.005)) as i32;
     let idx = tl.kills.partition_point(|k| k.tick <= cur_tick);
@@ -2784,7 +2858,7 @@ fn paint_killfeed_overlay(ui: &egui::Ui, monitor: Rect, tl: &DemoTimeline, cur_t
     };
 
     let painter = ui.painter_at(monitor);
-    let font = FontId::proportional(11.5);
+    let font = tf2_secondary_font(hud_assets, 13.0);
     let mut y = monitor.top() + 10.0;
     for k in recent {
         let is_pov_involved = tl.pov_entity_id.map_or(false, |pe| {
@@ -2792,7 +2866,7 @@ fn paint_killfeed_overlay(ui: &egui::Ui, monitor: Rect, tl: &DemoTimeline, cur_t
         });
         let atk = sanitize_display_name(&k.attacker);
         let vic = sanitize_display_name(&k.victim);
-        let weap = format!("[{}]", k.weapon);
+        let icon_opt = hud_assets.lookup_kill_icon(&k.weapon, is_pov_involved, 20.0);
 
         let atk_col = team_col(k.attacker_team, is_pov_involved);
         let vic_col = team_col(k.victim_team, is_pov_involved);
@@ -2802,17 +2876,32 @@ fn paint_killfeed_overlay(ui: &egui::Ui, monitor: Rect, tl: &DemoTimeline, cur_t
             Color32::from_rgb(218, 224, 234)
         };
 
-        // Paint attacker, [weapon], and victim as 3 separate galleys so RTL-script Steam names
-        // can NEVER reverse the weapon name or the opponent's name!
+        // Paint attacker, TF2 weapon icon (or fallback [weapon]), and victim as 3 separate elements
+        // so RTL-script Steam names can NEVER reverse the weapon icon or opponent name!
         let g_atk = painter.layout_no_wrap(atk, font.clone(), atk_col);
-        let g_weap = painter.layout_no_wrap(weap, font.clone(), weap_col);
         let g_vic = painter.layout_no_wrap(vic, font.clone(), vic_col);
+        let fallback_weap = if icon_opt.is_none() {
+            Some(painter.layout_no_wrap(format!("[{}]", k.weapon), font.clone(), weap_col))
+        } else {
+            None
+        };
 
-        let gap = 7.0;
-        let pad_x = 9.0;
-        let pad_y = 4.0;
-        let content_w = g_atk.size().x + gap + g_weap.size().x + gap + g_vic.size().x;
-        let content_h = g_atk.size().y.max(g_weap.size().y).max(g_vic.size().y);
+        let mid_w = if let Some((_, _, sz)) = icon_opt {
+            sz.x
+        } else {
+            fallback_weap.as_ref().map(|g| g.size().x).unwrap_or(0.0)
+        };
+        let mid_h = if let Some((_, _, sz)) = icon_opt {
+            sz.y
+        } else {
+            fallback_weap.as_ref().map(|g| g.size().y).unwrap_or(0.0)
+        };
+
+        let gap = 6.0;
+        let pad_x = 10.0;
+        let pad_y = 3.5;
+        let content_w = g_atk.size().x + gap + mid_w + gap + g_vic.size().x;
+        let content_h = g_atk.size().y.max(mid_h).max(g_vic.size().y);
         let w = content_w + pad_x * 2.0;
         let h = content_h + pad_y * 2.0;
         let r = Rect::from_min_size(Pos2::new(monitor.right() - w - 10.0, y), Vec2::new(w, h));
@@ -2820,13 +2909,13 @@ fn paint_killfeed_overlay(ui: &egui::Ui, monitor: Rect, tl: &DemoTimeline, cur_t
         let (bg, border) = if is_pov_involved {
             // Authentic TF2 cream-white killfeed highlight when POV player gets/takes a kill!
             (
-                Color32::from_rgba_unmultiplied(235, 228, 212, 232),
+                Color32::from_rgba_unmultiplied(238, 228, 206, 236),
                 Color32::from_rgba_unmultiplied(180, 165, 138, 210),
             )
         } else {
             (
-                Color32::from_rgba_unmultiplied(18, 21, 28, 210),
-                Color32::from_rgba_unmultiplied(70, 84, 108, 120),
+                Color32::from_rgba_unmultiplied(24, 22, 20, 212),
+                Color32::from_rgba_unmultiplied(68, 64, 58, 130),
             )
         };
 
@@ -2834,14 +2923,20 @@ fn paint_killfeed_overlay(ui: &egui::Ui, monitor: Rect, tl: &DemoTimeline, cur_t
         painter.rect_stroke(r, CornerRadius::same(4), Stroke::new(1.0, border), StrokeKind::Inside);
 
         let mut x = r.left() + pad_x;
-        let ty = r.top() + pad_y;
-        let atk_w = g_atk.size().x;
-        let weap_w = g_weap.size().x;
-        painter.galley(Pos2::new(x, ty), g_atk, atk_col);
-        x += atk_w + gap;
-        painter.galley(Pos2::new(x, ty), g_weap, weap_col);
-        x += weap_w + gap;
-        painter.galley(Pos2::new(x, ty), g_vic, vic_col);
+        let cy = r.center().y;
+        let atk_sz = g_atk.size();
+        let vic_sz = g_vic.size();
+        painter.galley(Pos2::new(x, cy - atk_sz.y * 0.5), g_atk, atk_col);
+        x += atk_sz.x + gap;
+        if let Some((tex_id, uv, sz)) = icon_opt {
+            let icon_rect = Rect::from_min_size(Pos2::new(x, cy - sz.y * 0.5), sz);
+            painter.image(tex_id, icon_rect, uv, Color32::WHITE);
+        } else if let Some(g_weap) = fallback_weap {
+            let wy = cy - g_weap.size().y * 0.5;
+            painter.galley(Pos2::new(x, wy), g_weap, weap_col);
+        }
+        x += mid_w + gap;
+        painter.galley(Pos2::new(x, cy - vic_sz.y * 0.5), g_vic, vic_col);
 
         y += h + 4.0;
     }

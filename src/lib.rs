@@ -17,6 +17,8 @@ pub mod bsp;
 #[cfg(feature = "viewer")]
 pub mod gui;
 #[cfg(feature = "viewer")]
+pub mod hud_assets;
+#[cfg(feature = "viewer")]
 pub mod math;
 #[cfg(feature = "viewer")]
 pub mod mdl;

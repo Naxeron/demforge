@@ -5,21 +5,25 @@ layout(set = 0, binding = 0) uniform sampler u_world_sampler;
 layout(set = 0, binding = 1) uniform sampler2D u_lightmap;
 layout(set = 0, binding = 2) uniform texture2D u_textures[];
 layout(set = 0, binding = 4) uniform sampler u_clamp_sampler;
+layout(set = 0, binding = 5) uniform textureCube u_cubemaps[];
 
 layout(set = 0, binding = 3) uniform SceneUniforms {
-    vec4 sun_dir_has_sky;      // xyz = sun_dir, w = has_skybox
+    vec4 sun_dir_has_sky;      // xyz = sun_dir, w = 0 none / 1 SDR sky / 2 HDR fp16 sky
     vec4 sun_color_fog_start;  // rgb = sun_color, w = fog_start
     vec4 ambient_fog_end;      // rgb = ambient_color, w = fog_end
     vec4 fog_color_density;    // rgb = fog_color, w = fog_max_density
     uvec4 sky_ids_0;           // rt, bk, lf, ft
-    uvec4 sky_ids_1;           // up, dn, 0, 0
+    uvec4 sky_ids_1;           // up, dn, fx_softglow, fx_smoke
     vec4 sky_vscale_0;         // rt, bk, lf, ft
     vec4 sky_vscale_1;         // up, dn, 0, 0
     vec4 cam_pos_pad;          // xyz = cam_pos, w = time_secs
     mat4 view_proj;
-    uvec4 dlight_info;         // x = active dlight count (<= 16)
-    vec4 dlight_pos_rad[16];   // xyz = world pos, w = inv_radius (1.0 / radius)
+    uvec4 dlight_info;         // x = dlights, y = cubemap_probes, z = has_cubemaps, w = cam_cubemap
+    vec4 dlight_pos_rad[16];   // xyz = world pos, w = inv_radius
     vec4 dlight_col[16];       // rgb = linear HDR radiance
+    uvec4 fx_tex_ids;          // fire, medibeam, beam, starflash
+    vec4 shadow_col_exposure;  // rgb = shadow_control color, w = map tonemap exposure
+    vec4 cubemap_probes[16];   // xyz = probe world pos, w = uintBitsToFloat(slot)
 } u_scene;
 
 layout(location = 0) in vec3 v_world_pos;
@@ -45,40 +49,54 @@ vec3 sample_skybox(vec3 dir) {
     uint tex_id;
     float v_scale;
     vec2 uv;
-    if (ad.y >= ad.x && ad.y >= ad.z) {
-        if (d.y > 0.0) {
-            tex_id = u_scene.sky_ids_0.x;
-            v_scale = u_scene.sky_vscale_0.x;
-            uv = vec2((d.x / d.y) * 0.5 + 0.5, (-d.z / d.y) * 0.5 + 0.5);
-        } else {
-            tex_id = u_scene.sky_ids_0.z;
-            v_scale = u_scene.sky_vscale_0.z;
-            uv = vec2((d.x / d.y) * 0.5 + 0.5, (d.z / d.y) * 0.5 + 0.5);
-        }
-    } else if (ad.x >= ad.y && ad.x >= ad.z) {
+    if (ad.x >= ad.y && ad.x >= ad.z) {
         if (d.x > 0.0) {
-            tex_id = u_scene.sky_ids_0.y;
-            v_scale = u_scene.sky_vscale_0.y;
+            tex_id = u_scene.sky_ids_0.x; v_scale = u_scene.sky_vscale_0.x;
             uv = vec2((-d.y / d.x) * 0.5 + 0.5, (-d.z / d.x) * 0.5 + 0.5);
         } else {
-            tex_id = u_scene.sky_ids_0.w;
-            v_scale = u_scene.sky_vscale_0.w;
+            tex_id = u_scene.sky_ids_0.z; v_scale = u_scene.sky_vscale_0.z;
             uv = vec2((-d.y / d.x) * 0.5 + 0.5, (d.z / d.x) * 0.5 + 0.5);
+        }
+    } else if (ad.y >= ad.x && ad.y >= ad.z) {
+        if (d.y > 0.0) {
+            tex_id = u_scene.sky_ids_0.y; v_scale = u_scene.sky_vscale_0.y;
+            uv = vec2((d.x / d.y) * 0.5 + 0.5, (-d.z / d.y) * 0.5 + 0.5);
+        } else {
+            tex_id = u_scene.sky_ids_0.w; v_scale = u_scene.sky_vscale_0.w;
+            uv = vec2((d.x / d.y) * 0.5 + 0.5, (d.z / d.y) * 0.5 + 0.5);
         }
     } else {
         if (d.z > 0.0) {
-            tex_id = u_scene.sky_ids_1.x;
-            v_scale = u_scene.sky_vscale_1.x;
-            uv = vec2((d.x / d.z) * 0.5 + 0.5, (d.y / d.z) * 0.5 + 0.5);
+            tex_id = u_scene.sky_ids_1.x; v_scale = u_scene.sky_vscale_1.x;
+            uv = vec2((-d.y / d.z) * 0.5 + 0.5, (d.x / d.z) * 0.5 + 0.5);
         } else {
-            tex_id = u_scene.sky_ids_1.y;
-            v_scale = u_scene.sky_vscale_1.y;
-            uv = vec2((-d.x / d.z) * 0.5 + 0.5, (d.y / d.z) * 0.5 + 0.5);
+            tex_id = u_scene.sky_ids_1.y; v_scale = u_scene.sky_vscale_1.y;
+            uv = vec2((d.y / d.z) * 0.5 + 0.5, (d.x / d.z) * 0.5 + 0.5);
         }
     }
-    uv.x = clamp(uv.x, 0.004, 0.996);
-    uv.y = clamp(uv.y * v_scale, 0.004, 0.996);
-    return texture(sampler2D(u_textures[nonuniformEXT(tex_id)], u_clamp_sampler), uv).rgb;
+    uv.x = clamp(uv.x, 0.002, 0.998);
+    uv.y = clamp(uv.y * v_scale, 0.002, 0.998);
+    return textureLod(sampler2D(u_textures[nonuniformEXT(tex_id)], u_clamp_sampler), uv, 0.0).rgb;
+}
+
+// Sample the nearest baked BSP `env_cubemap` probe around this world position (falls back to skybox if none).
+vec3 sample_local_env(vec3 world_pos, vec3 refl_dir, float lod) {
+    if (u_scene.dlight_info.z == 0u) {
+        return sample_skybox(refl_dir);
+    }
+    uint count = min(u_scene.dlight_info.y, 16u);
+    uint best_slot = u_scene.dlight_info.w;
+    float best_d2 = 1e30;
+    for (uint i = 0u; i < count; ++i) {
+        vec3 dp = world_pos - u_scene.cubemap_probes[i].xyz;
+        float d2 = dot(dp, dp);
+        if (d2 < best_d2) {
+            best_d2 = d2;
+            best_slot = floatBitsToUint(u_scene.cubemap_probes[i].w);
+        }
+    }
+    vec3 c = textureLod(samplerCube(u_cubemaps[nonuniformEXT(best_slot)], u_clamp_sampler), refl_dir, lod).rgb;
+    return min(c, vec3(6.0));
 }
 
 vec3 perturb_normal_from_uv(vec3 N, vec3 world_pos, vec2 uv, vec3 ts_n, float strength) {
@@ -93,24 +111,14 @@ vec3 perturb_normal_from_uv(vec3 N, vec3 world_pos, vec2 uv, vec3 ts_n, float st
     float inv_det = 1.0 / det;
     vec3 T = (dp1 * duv2.y - dp2 * duv1.y) * inv_det;
     vec3 B = (dp2 * duv1.x - dp1 * duv2.x) * inv_det;
-    float tl = length(T);
-    float bl = length(B);
-    if (tl < 1e-5 || bl < 1e-5) {
+    if (length(T) < 1e-5 || length(B) < 1e-5) {
         return N;
     }
     T = normalize(T - N * dot(N, T));
     B = normalize(B - N * dot(N, B));
-    vec3 perturbed = normalize(T * (ts_n.x * strength) + B * (ts_n.y * strength) + N * max(ts_n.z, 0.15));
-    return perturbed;
+    return normalize(T * (ts_n.x * strength) + B * (ts_n.y * strength) + N * max(ts_n.z, 0.15));
 }
 
-// Lift SDR skybox/fog colors smoothly into pre-tonemap linear HDR space
-vec3 sdr_to_hdr(vec3 c) {
-    float lum = dot(c, vec3(0.299, 0.587, 0.114));
-    return c * (1.02 + 0.32 * lum);
-}
-
-// Evaluate up to 16 live combat dynamic point lights (explosions, rockets, medibeams, muzzle flashes)
 vec3 eval_dlights(vec3 world_pos, vec3 n) {
     uint count = min(u_scene.dlight_info.x, 16u);
     if (count == 0u) {
@@ -149,11 +157,12 @@ void main() {
     bool has_scroll     = (v_flags &  4096u) != 0u;
     bool detail_soft    = (v_flags &  8192u) != 0u;
     bool detail_add     = (v_flags & 16384u) != 0u;
+    bool has_blend_mod  = (v_flags & 32768u) != 0u;
 
     uint albedo_id  = v_tex_id & 0xFFFFu;
     uint bump_id    = v_tex_id >> 16u;
     uint albedo2_id = v_tex_id2 & 0xFFFFu;
-    uint detail_id  = (v_tex_id2 >> 16u) & 0xFFFu;
+    uint detail_id  = has_blend_mod ? 0u : ((v_tex_id2 >> 16u) & 0xFFFu);
     uint detail_sc  = (v_tex_id2 >> 28u) & 0xFu;
     float t_sec     = u_scene.cam_pos_pad.w;
 
@@ -164,10 +173,22 @@ void main() {
 
     vec4 albedo = texture(sampler2D(u_textures[nonuniformEXT(albedo_id)], u_world_sampler), uv);
 
-    // 2-texture displacement blending (`WorldVertexTransition`: grass/dirt/rock/snow paths)
-    if (albedo2_id != 0u && v_blend > 0.001) {
-        vec4 albedo2 = texture(sampler2D(u_textures[nonuniformEXT(albedo2_id)], u_world_sampler), uv);
-        albedo = mix(albedo, albedo2, v_blend);
+    // 2-texture displacement blending (`WorldVertexTransition`) with exact Valve `$blendmodulatetexture`!
+    if (albedo2_id != 0u) {
+        float bf = v_blend;
+        if (has_blend_mod) {
+            uint bm_id = (v_tex_id2 >> 16u) & 0xFFFFu;
+            if (bm_id != 0u) {
+                vec4 modt = texture(sampler2D(u_textures[nonuniformEXT(bm_id)], u_world_sampler), uv);
+                float minb = clamp(modt.g - modt.r, 0.0, 1.0);
+                float maxb = clamp(modt.g + modt.r, 0.0, 1.0);
+                bf = smoothstep(minb, maxb, bf);
+            }
+        }
+        if (bf > 0.001) {
+            vec4 albedo2 = texture(sampler2D(u_textures[nonuniformEXT(albedo2_id)], u_world_sampler), uv);
+            albedo = mix(albedo, albedo2, bf);
+        }
     }
 
     // Authentic Source `$detail` painterly brushstroke surface grain (`overlays/detail001..006`)!
@@ -187,7 +208,7 @@ void main() {
         }
     }
 
-    // Strict alpha-test discard ONLY when VMT sets $alphatest (or opaque prop with cutout)
+    // Strict alpha-test discard ONLY when VMT sets $alphatest
     if (is_alphatest && !is_translucent && albedo.a < 0.35) {
         discard;
     }
@@ -208,13 +229,13 @@ void main() {
             const vec3 b1 = vec3(-0.40824829,  0.70710678, 0.57735027);
             const vec3 b2 = vec3(-0.40824829, -0.70710678, 0.57735027);
             vec3 ts_n = normalize(bsample.r * b0 + bsample.g * b1 + bsample.b * b2 + vec3(0.0, 0.0, 0.001));
-            n = perturb_normal_from_uv(geo_n, v_world_pos, uv, ts_n, 0.65);
-            ssbump_ao = clamp(dot(bsample.rgb, vec3(0.57735)) * 1.18, 0.62, 1.12);
+            n = perturb_normal_from_uv(geo_n, v_world_pos, uv, ts_n, 0.68);
+            ssbump_ao = clamp(dot(bsample.rgb, vec3(0.57735)) * 1.15, 0.60, 1.12);
         } else {
             vec3 ts_n = vec3(bsample.x * 2.0 - 1.0, -(bsample.y * 2.0 - 1.0), max(bsample.z * 2.0 - 1.0, 0.1));
             n = perturb_normal_from_uv(geo_n, v_world_pos, uv, normalize(ts_n), 0.72);
             if (has_phong || has_envmap) {
-                spec_mask = clamp(bsample.a, 0.12, 1.0);
+                spec_mask = clamp(bsample.a, 0.08, 1.0);
             }
         }
     }
@@ -231,7 +252,7 @@ void main() {
     vec3 dlight = is_unlit ? vec3(0.0) : eval_dlights(v_world_pos, n);
 
     if (is_water) {
-        // Stylized TF2 water: animated dual-frequency ripples + REAL 6-face TF2 skybox reflection!
+        // Stylized TF2 water: animated dual-frequency ripples + baked local cubemap / skybox reflection!
         float w1 = sin(v_world_pos.x * 0.042 + v_world_pos.y * 0.028 + t_sec * 1.65) * 0.042;
         float w2 = cos(v_world_pos.y * 0.056 - v_world_pos.x * 0.031 - t_sec * 1.35) * 0.034;
         float w3 = sin((v_world_pos.x + v_world_pos.y) * 0.095 + t_sec * 2.4) * 0.018;
@@ -239,15 +260,15 @@ void main() {
         float fresnel = pow(1.0 - max(dot(wn, view_dir), 0.0), 3.2);
         vec3 refl_dir = reflect(-view_dir, wn);
         refl_dir.z = max(refl_dir.z, 0.04);
-        vec3 sky_refl = sdr_to_hdr(sample_skybox(refl_dir));
+        vec3 env_refl = sample_local_env(v_world_pos, refl_dir, 0.5);
         float spec = pow(max(dot(wn, half_v), 0.0), 64.0);
-        vec3 deep = v_color * (amb_col * 0.65 + sun_col * 0.32 + vec3(0.07) + dlight * 0.6);
-        lit = mix(deep, sky_refl * 1.05, clamp(0.16 + fresnel * 0.76, 0.0, 0.88))
-            + sun_col * (spec * 1.15) + dlight * 0.28;
+        vec3 deep = v_color * (amb_col * 0.65 + sun_col * 0.35 + dlight * 0.6);
+        lit = mix(deep, env_refl, clamp(0.18 + fresnel * 0.72, 0.0, 0.88))
+            + sun_col * (spec * 1.15) + dlight * 0.25;
         out_alpha = clamp(0.72 + fresnel * 0.24, 0.60, 0.94);
     } else if (is_unlit) {
-        // Unlit decals/waterfalls/signs lifted into HDR space
-        lit = sdr_to_hdr(albedo.rgb * v_color) * (has_scroll ? 0.82 : 0.94);
+        float inv_exp = 1.0 / clamp(u_scene.shadow_col_exposure.w, 0.55, 1.25);
+        lit = albedo.rgb * v_color * (has_scroll ? 0.82 : 0.96) * mix(1.0, inv_exp, 0.5);
         if (is_translucent) {
             out_alpha = clamp(albedo.a * mat_alpha, 0.0, 1.0);
             if (out_alpha < 0.02) {
@@ -255,32 +276,28 @@ void main() {
             }
         }
     } else if (is_prop || is_overlay) {
-        // Static prop or map overlay: `v_color` carries baked VRAD 6-sided leaf ambient cube * VMT tint!
+        // Static prop or map overlay: `v_color` carries true linear HDR VRAD 6-sided ambient cube * VMT tint!
         float hl = dot(n, sun_dir) * 0.5 + 0.5;
-        hl = hl * hl;
-        float bump_contrast = (bump_id != 0u) ? (0.88 + 0.24 * clamp(dot(n, sun_dir) * 0.5 + 0.5, 0.0, 1.0)) : 1.0;
-        float rim = is_overlay ? 0.0 : pow(1.0 - max(dot(n, view_dir), 0.0), 3.5) * max(n.z * 0.5 + 0.5, 0.15);
-        vec3 prop_light = v_color * (0.94 + 0.26 * hl) * bump_contrast * ssbump_ao
-                        + sun_col * (0.10 * hl)
-                        + amb_col * (0.14 * rim)
-                        + dlight;
+        float bump_contrast = (bump_id != 0u) ? (0.86 + 0.28 * hl) : (0.94 + 0.12 * hl);
+        vec3 prop_light = v_color * bump_contrast * ssbump_ao + dlight;
         lit = albedo.rgb * prop_light;
 
-        // Crisp Phong / Envmap specular on metallic or glossy TF2 props (tanks, rails, lamps, glass)
+        // Crisp Phong / baked local `env_cubemap` reflections on metallic or glossy TF2 props
         if ((has_phong || has_envmap) && !is_overlay) {
             float fresnel = pow(1.0 - max(dot(n, view_dir), 0.0), 4.0);
-            float spec = pow(max(dot(n, half_v), 0.0), has_phong ? 24.0 : 32.0);
-            float lum_gate = clamp(dot(v_color, vec3(0.3, 0.6, 0.1)), 0.12, 1.2);
-            lit += sun_col * (spec * spec_mask * 0.48 * lum_gate);
+            float ndl_pos = max(dot(n, sun_dir), 0.0);
+            float spec = pow(max(dot(n, half_v), 0.0), has_phong ? 24.0 : 32.0) * ndl_pos;
+            float lum_gate = clamp(dot(v_color, vec3(0.3, 0.6, 0.1)), 0.05, 1.6);
+            lit += sun_col * (spec * spec_mask * 0.42 * lum_gate);
             if (has_envmap) {
-                vec3 sky_refl = sdr_to_hdr(sample_skybox(reflect(-view_dir, n)));
-                lit += sky_refl * (spec_mask * (0.06 + 0.22 * fresnel) * lum_gate);
+                vec3 env_refl = sample_local_env(v_world_pos, reflect(-view_dir, n), 1.0);
+                lit += env_refl * (spec_mask * (0.05 + 0.24 * fresnel) * clamp(lum_gate, 0.25, 1.2));
             }
         }
 
         if (is_selfillum) {
             float glow = clamp(albedo.a, 0.15, 1.0);
-            lit = mix(lit, albedo.rgb * 1.95, glow);
+            lit = mix(lit, albedo.rgb * 2.1, glow);
         }
         if (is_translucent || is_overlay) {
             out_alpha = clamp(albedo.a * mat_alpha, 0.0, 1.0);
@@ -289,31 +306,29 @@ void main() {
             }
         }
     } else {
-        // Brush & displacement surfaces: baked VRAD HDR lightmap + normal-map directional micro-relief + dlights!
+        // Brush & displacement surfaces: TRUE `R16G16B16A16_SFLOAT` linear HDR VRAD lightmap!
         vec3 lm = texture(u_lightmap, v_lm_uv).rgb;
-        float hemi = mix(0.86, 1.08, n.z * 0.5 + 0.5);
-        float sun = max(dot(n, sun_dir), 0.0);
-        // Subtle normal relief modulation relative to geometric normal so flat lightmapped wood/brick pops!
-        float n_diff = (bump_id != 0u) ? clamp(1.0 + (dot(n, sun_dir) - dot(geo_n, sun_dir)) * 0.55, 0.65, 1.35) : 1.0;
-        vec3 light = (lm * 1.72 * ssbump_ao * n_diff) + amb_col * (0.11 * hemi) + sun_col * (0.10 * sun) + dlight;
+        float n_diff = (bump_id != 0u) ? clamp(1.0 + (dot(n, sun_dir) - dot(geo_n, sun_dir)) * 0.55, 0.62, 1.38) : 1.0;
+        vec3 light = max(lm * ssbump_ao * n_diff, vec3(0.003)) + dlight;
         lit = albedo.rgb * v_color * light;
 
-        // Subtle Phong/Envmap sheen on metal walls, glass windows, & wet stone
+        // Baked local `env_cubemap` + Phong sheen on metal walls, glass windows, & wet stone
         if (has_phong || has_envmap) {
-            float lm_gate = clamp(dot(lm, vec3(0.3, 0.6, 0.1)) * 1.4, 0.08, 1.2);
-            float fresnel = pow(1.0 - max(dot(n, view_dir), 0.0), 3.8);
-            float spec = pow(max(dot(n, half_v), 0.0), 28.0);
-            lit += sun_col * (spec * max(spec_mask, 0.22) * 0.38 * lm_gate);
+            float lm_gate = clamp(dot(lm, vec3(0.3, 0.6, 0.1)), 0.05, 1.6);
+            float fresnel = pow(1.0 - max(dot(n, view_dir), 0.0), 4.0);
+            float ndl_pos = max(dot(n, sun_dir), 0.0);
+            float spec = pow(max(dot(n, half_v), 0.0), 28.0) * ndl_pos;
+            lit += sun_col * (spec * max(spec_mask, 0.18) * 0.35 * lm_gate);
             if (has_envmap) {
-                vec3 sky_refl = sdr_to_hdr(sample_skybox(reflect(-view_dir, n)));
-                float env_w = is_translucent ? (0.18 + 0.45 * fresnel) : (0.05 + 0.18 * fresnel);
-                lit += sky_refl * (max(spec_mask, 0.25) * env_w * lm_gate);
+                vec3 env_refl = sample_local_env(v_world_pos, reflect(-view_dir, n), is_translucent ? 0.5 : 1.2);
+                float env_w = is_translucent ? (0.18 + 0.42 * fresnel) : (0.04 + 0.18 * fresnel);
+                lit += env_refl * (max(spec_mask, 0.22) * env_w * clamp(lm_gate, 0.25, 1.25));
             }
         }
 
         if (is_selfillum) {
             float glow = clamp(albedo.a, 0.25, 1.0);
-            lit = mix(lit, albedo.rgb * 2.05, glow);
+            lit = mix(lit, albedo.rgb * 2.15, glow);
         }
         if (is_translucent) {
             out_alpha = (albedo_id == 0u) ? mat_alpha : clamp(albedo.a * mat_alpha, 0.0, 1.0);
@@ -328,12 +343,13 @@ void main() {
         out_alpha = clamp(lum * mat_alpha, 0.0, 0.85);
     }
 
-    // Map-authentic atmospheric fog from `env_fog_controller` (tonemapped cleanly in final HDR composite pass!)
+    // Map-authentic atmospheric fog from `env_fog_controller` (in true linear HDR space!)
     float dist = length(v_world_pos - u_scene.cam_pos_pad.xyz);
     float fog_start = u_scene.sun_color_fog_start.w;
     float fog_end = max(u_scene.ambient_fog_end.w, fog_start + 500.0);
     float fog_max = u_scene.fog_color_density.w;
     float fog = clamp((dist - fog_start) / (fog_end - fog_start), 0.0, 1.0) * fog_max;
-    vec3 fog_hdr = sdr_to_hdr(u_scene.fog_color_density.rgb);
+    float inv_exp = 1.0 / clamp(u_scene.shadow_col_exposure.w, 0.55, 1.25);
+    vec3 fog_hdr = u_scene.fog_color_density.rgb * mix(1.0, inv_exp, 0.72);
     out_color = vec4(mix(lit, fog_hdr, fog), out_alpha);
 }

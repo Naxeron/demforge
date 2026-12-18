@@ -22,6 +22,9 @@ layout(set = 0, binding = 3) uniform SceneUniforms {
     uvec4 dlight_info;
     vec4 dlight_pos_rad[16];
     vec4 dlight_col[16];
+    uvec4 fx_tex_ids;
+    vec4 shadow_col_exposure;
+    vec4 cubemap_probes[16];
 } u_scene;
 
 layout(set = 1, binding = 1, std430) readonly buffer BoneMatrices {
@@ -30,11 +33,11 @@ layout(set = 1, binding = 1, std430) readonly buffer BoneMatrices {
 
 layout(push_constant) uniform ModelPush {
     mat4 model;        // 64B
-    vec4 tint_uber;    // 16B: rgb = tint multiplier, a = uber/crit glow [0..1]
+    vec4 tint_uber;    // 16B: rgb = tint multiplier, a = uber/crit glow
     vec4 amb_top_sun;  // 16B: rgb = VRAD leaf upper ambient, a = sun visibility [0..1]
     vec4 amb_bot_pad;  // 16B: rgb = VRAD leaf lower ambient, a = unused
-    uint bone_offset;  // 4B:  0xFFFFFFFF = rigid unskinned model, else index into u_bones[]
-    uint _p0;
+    uint bone_offset;  // 4B:  0xFFFFFFFF = rigid unskinned model
+    uint cubemap_id;   // 4B:  nearest baked BSP env_cubemap slot
     uint _p1;
     uint _p2;
 } pc; // 128B exact Vulkan guaranteed push constant budget
@@ -47,6 +50,7 @@ layout(location = 4) out flat uint v_flags;
 layout(location = 5) out vec4 v_tint_uber;
 layout(location = 6) out vec4 v_amb_top_sun;
 layout(location = 7) out vec3 v_amb_bot;
+layout(location = 8) out flat uint v_cubemap_id;
 
 void main() {
     vec3 local_pos = in_pos;
@@ -70,4 +74,5 @@ void main() {
     v_tint_uber = pc.tint_uber;
     v_amb_top_sun = pc.amb_top_sun;
     v_amb_bot = pc.amb_bot_pad.rgb;
+    v_cubemap_id = pc.cubemap_id;
 }

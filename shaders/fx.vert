@@ -19,6 +19,9 @@ layout(set = 0, binding = 3) uniform SceneUniforms {
     uvec4 dlight_info;
     vec4 dlight_pos_rad[16];
     vec4 dlight_col[16];
+    uvec4 fx_tex_ids;
+    vec4 shadow_col_exposure;
+    vec4 cubemap_probes[16];
 } u_scene;
 
 layout(location = 0) out vec2 v_uv;

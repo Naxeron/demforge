@@ -96,6 +96,18 @@ impl SequenceClip {
     }
 }
 
+/// Resolve a map `.bsp` across `tf/maps/`, `tf/download/maps/`, and `tf/maps/workshop/`.
+pub fn locate_map_bsp(tf_dir: &Path, map_name: &str) -> Option<PathBuf> {
+    let fname = format!("{map_name}.bsp");
+    for sub in ["maps", "download/maps", "maps/workshop", "workshop/maps"] {
+        let p = tf_dir.join(sub).join(&fname);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
 /// Locate the local Team Fortress 2 `tf/` directory from an optional demo path hint or Steam defaults.
 pub fn auto_detect_tf_dir(hint: Option<&Path>) -> Option<PathBuf> {
     if let Some(p) = hint {
@@ -208,8 +220,8 @@ pub fn scan_demo_dir(dir: &Path, tf_dir: Option<&Path>) -> FolderScan {
                 };
 
             let has_map_bsp = tf_dir
-                .map(|tf| tf.join("maps").join(format!("{map_name}.bsp")).exists())
-                .unwrap_or(false);
+                .and_then(|tf| locate_map_bsp(tf, &map_name))
+                .is_some();
 
             demos.push(DemoEntry {
                 path: p,

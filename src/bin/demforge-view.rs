@@ -4,13 +4,15 @@ use demforge::anim::{
     BoneMergeResult, WeaponStance,
 };
 use demforge::browser::{
-    auto_detect_tf_dir, default_demo_dir, scan_demo_dir, sort_demos, DemoSort, SequenceClip,
+    auto_detect_tf_dir, default_demo_dir, locate_map_bsp, scan_demo_dir, sort_demos, DemoSort,
+    SequenceClip,
 };
 use demforge::bsp::{angle_matrix, load_bsp, BspWorld};
 use demforge::export::{render_json, render_sequence_json, render_sequence_vdm, render_vdm};
 use demforge::gui::{
     build_ui, configure_style, CameraMode, GuiState, LeftTab, LoadedMapStats, RightTab, SPEEDS,
 };
+use demforge::hud_assets::Tf2HudAssets;
 use demforge::math::{cross3, len3, source_angles_forward, source_angles_right, Mat4};
 use demforge::models::ClassModelPack;
 use demforge::timeline::{DemoTimeline, SampledFrame};
@@ -286,6 +288,11 @@ impl ViewerApp {
 
         let egui_ctx = egui::Context::default();
         configure_style(&egui_ctx);
+        let hud_assets = opts
+            .tf_dir
+            .as_deref()
+            .map(|tf| Tf2HudAssets::load(&egui_ctx, tf))
+            .unwrap_or_default();
 
         let tf_dir_input = opts
             .tf_dir
@@ -345,6 +352,7 @@ impl ViewerApp {
             timeline_zoom: 1.0,
             timeline_scroll: 0.0,
             timeline_follow_playhead: true,
+            hud_assets,
             status_toast: None,
             toast_age_secs: 0.0,
             fps: 0.0,
@@ -487,7 +495,7 @@ impl ViewerApp {
                     let bsp_path = map_override.or_else(|| {
                         tf_dir
                             .as_ref()
-                            .map(|tf| tf.join("maps").join(format!("{map_name}.bsp")))
+                            .and_then(|tf| locate_map_bsp(tf, &map_name))
                     });
                     let bsp_out = if map_name == cur_loaded_map && !cur_loaded_map.is_empty() {
                         None // already resident on GPU!
@@ -1114,6 +1122,7 @@ impl ViewerApp {
             self.navigate_browser(dir);
         }
         if let Some(new_tf) = actions.set_tf_dir {
+            self.gui.hud_assets = Tf2HudAssets::load(&self.egui_ctx, &new_tf);
             self.gui.tf_dir = Some(new_tf.clone());
             self.gui.tf_dir_input = new_tf.to_string_lossy().into_owned();
             let dir = self.gui.browser_dir.clone();
@@ -2536,7 +2545,7 @@ fn main() {
         let bsp_path = opts.map_override.clone().or_else(|| {
             opts.tf_dir
                 .as_ref()
-                .map(|tf| tf.join("maps").join(format!("{}.bsp", tl.header.map_name)))
+                .and_then(|tf| locate_map_bsp(tf, &tl.header.map_name))
         });
         let (bsp, has_bsp) = match (&bsp_path, opts.tf_dir.as_ref()) {
             (Some(bp), Some(tf)) if bp.exists() => match load_bsp(bp, tf) {
@@ -2565,7 +2574,7 @@ fn main() {
             .map(|m| m.precache_vm_arms.len())
             .unwrap_or(0);
         println!(
-            "Loaded BSP ({} brushes + {} disps + {} static props + {} overlays, {} PVS stage(s), sky3d={} -> {} tris, {} tex, {} dyn models, {} hats/wearables, {} vm_arms, {} explosions, {} tracers, skybox={})",
+            "Loaded BSP ({} brushes + {} disps + {} static props + {} overlays, {} PVS stage(s), sky3d={} -> {} tris, {} tex, {} cubemaps, lut={}, {} dyn models, {} hats/wearables, {} vm_arms, {} explosions, {} tracers, skybox={})",
             bsp.brush_faces,
             bsp.disp_faces,
             bsp.static_props,
@@ -2574,6 +2583,8 @@ fn main() {
             bsp.sky_camera.is_some(),
             bsp.indices.len() / 3,
             bsp.textures.len(),
+            bsp.cubemaps.len(),
+            bsp.color_lut_rgba.is_some(),
             dyn_mod_count,
             wear_count,
             vm_arms_count,

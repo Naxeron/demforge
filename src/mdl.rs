@@ -68,9 +68,12 @@ pub struct MdlBodyPart {
 /// or upload directly as a dynamic / GPU-skinned TF2 class/weapon model.
 #[derive(Debug, Clone)]
 pub struct ParsedMdl {
+    pub checksum: u32,
     pub vertices: Vec<MdlVertex>,
     pub submeshes: Vec<MdlSubmesh>,
     pub bodyparts: Vec<MdlBodyPart>,
+    /// Per-strip-group LOD-0 VVD vertex index lists (for matching BSP `sp_hdr_*.vhv` vertex lighting).
+    pub lod0_sg_vvd_indices: Vec<Vec<u32>>,
     pub bones: Vec<MdlBone>,
     pub texture_names: Vec<String>,
     pub cd_textures: Vec<String>,
@@ -188,6 +191,7 @@ pub fn parse_mdl_buffers(mdl: &[u8], vvd: &[u8], vtx: &[u8]) -> Option<ParsedMdl
     if !(44..=49).contains(&version) {
         return None;
     }
+    let checksum = i32_le(mdl, 8) as u32;
 
     let num_textures = i32_le(mdl, 204).max(0) as usize;
     let texture_index = i32_le(mdl, 208).max(0) as usize;
@@ -248,6 +252,7 @@ pub fn parse_mdl_buffers(mdl: &[u8], vvd: &[u8], vtx: &[u8]) -> Option<ParsedMdl
 
     let mut submeshes: Vec<MdlSubmesh> = Vec::new();
     let mut bodyparts: Vec<MdlBodyPart> = Vec::new();
+    let mut lod0_sg_vvd_indices: Vec<Vec<u32>> = Vec::new();
     let bp_count = num_bodyparts.min(vtx_num_bp);
 
     for bp_i in 0..bp_count {
@@ -369,6 +374,21 @@ pub fn parse_mdl_buffers(mdl: &[u8], vvd: &[u8], vtx: &[u8]) -> Option<ParsedMdl
                         continue;
                     };
 
+                    if var_i == 0 {
+                        let mut sg_vvd = Vec::with_capacity(sg_num_verts);
+                        for lv in 0..sg_num_verts {
+                            let orig_mesh_vid =
+                                u16_le(vtx, sg_verts_base + lv * VTX_VERTEX_SIZE + 4) as usize;
+                            let global_v = base_v + orig_mesh_vid;
+                            sg_vvd.push(if global_v < vvd_verts.len() {
+                                global_v as u32
+                            } else {
+                                u32::MAX
+                            });
+                        }
+                        lod0_sg_vvd_indices.push(sg_vvd);
+                    }
+
                     let resolve_v = |sg_i_pos: usize| -> Option<u32> {
                         if sg_i_pos >= sg_num_idx {
                             return None;
@@ -466,9 +486,11 @@ pub fn parse_mdl_buffers(mdl: &[u8], vvd: &[u8], vtx: &[u8]) -> Option<ParsedMdl
     let bones = parse_mdl_bones(mdl);
 
     Some(ParsedMdl {
+        checksum,
         vertices: vvd_verts,
         submeshes,
         bodyparts,
+        lod0_sg_vvd_indices,
         bones,
         texture_names,
         cd_textures,

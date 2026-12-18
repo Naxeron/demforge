@@ -7,7 +7,7 @@ use crate::anim::{ClassAnimSet, ViewModelAnimSet, IDENTITY_3X4};
 use crate::mdl::{load_mdl, MdlBone, MdlSubmesh, ParsedMdl};
 use crate::timeline::DemoTimeline;
 use crate::vpk::AssetStore;
-use crate::vtf::{decode_vtf, decode_vtf_linear, DecodedVtf, GpuTexFormat};
+use crate::vtf::{decode_vtf, decode_vtf_linear, DecodedVtf};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -22,6 +22,36 @@ pub const MODEL_FLAG_RIMLIGHT: u32 = 1 << 5;
 pub const MODEL_FLAG_ENVMAP: u32 = 1 << 6;
 pub const MODEL_FLAG_BLEND_TINT_ALPHA: u32 = 1 << 7;
 
+pub const MAT_EXTRA_HALFLAMBERT: u32 = 1 << 0;
+pub const MAT_EXTRA_RIMMASK: u32 = 1 << 1;
+pub const MAT_EXTRA_NORMAL_ALPHA_ENVMASK: u32 = 1 << 2;
+pub const MAT_EXTRA_BASE_ALPHA_ENVMASK: u32 = 1 << 3;
+
+/// Per-material DX9 TF2 `VertexLitGeneric` shading parameters uploaded to Set 1 binding 2 SSBO.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct GpuModelMaterial {
+    /// `x = phong_exp, y = phong_boost, z = phong_exp_factor, w = phong_albedo_tint (0/1)`
+    pub phong_params: [f32; 4],
+    /// `xyz = phong_fresnel_ranges, w = rimlight_exponent`
+    pub fresnel_rim: [f32; 4],
+    /// `xyz = envmap_tint, w = rimlight_boost`
+    pub env_rim_tint: [f32; 4],
+    /// `x = lightwarp_slot (0=none), y = phong_exp_tex_slot (0=none), z = MAT_EXTRA_*, w = selfillum_tint_rgb8`
+    pub tex_slots: [u32; 4],
+}
+
+impl Default for GpuModelMaterial {
+    fn default() -> Self {
+        Self {
+            phong_params: [12.0, 0.35, 150.0, 0.0],
+            fresnel_rim: [0.05, 0.5, 1.0, 4.0],
+            env_rim_tint: [0.35, 0.35, 0.35, 1.0],
+            tex_slots: [0, 0, MAT_EXTRA_HALFLAMBERT, 0x00ff_ffff],
+        }
+    }
+}
+
 /// Compact 48-byte vertex for GPU-skinned TF2 characters, hats, viewmodels, weapons, buildings, & props.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -30,7 +60,7 @@ pub struct ModelVertex {
     pub normal: [f32; 3],
     pub uv: [f32; 2],
     pub tex_id: u32,           // low 16 bits = albedo slot, high 16 bits = linear $bumpmap slot (0 = none)
-    pub flags: u32,            // MODEL_FLAG_*
+    pub flags: u32,            // low 16 bits = MODEL_FLAG_*, high 16 bits = index into `u_materials[]`
     pub bone_ids: [u8; 4],     // up to 3 StudioMDL bone indices
     pub bone_weights: [u8; 4], // UNORM [0..255] skinning weights
 }
@@ -94,6 +124,8 @@ pub struct ClassModelPack {
     pub vertices: Vec<ModelVertex>,
     pub indices: Vec<u32>,
     pub textures: Vec<DecodedVtf>,
+    /// Per-material TF2 `VertexLitGeneric` shading parameters (`$lightwarptexture`, `$phongexponenttexture`, etc.).
+    pub materials: Vec<GpuModelMaterial>,
     /// Indexed by `[class_id (1..=9)][team_slot (0 = RED, 1 = BLU)]` (default body=0 fallback).
     pub class_meshes: [[MeshSlice; 2]; 10],
     /// Live `m_nBody` bodypart slices per class (`1..=9`).
@@ -123,12 +155,13 @@ impl ClassModelPack {
         Self {
             vertices: Vec::new(),
             indices: Vec::new(),
-            textures: vec![DecodedVtf {
-                width: 4,
-                height: 4,
-                format: GpuTexFormat::Rgba8Srgb,
-                data: vec![255u8; 4 * 4 * 4],
-            }],
+            textures: vec![DecodedVtf::solid_rgba8(
+                4,
+                4,
+                vec![255u8; 4 * 4 * 4],
+                true,
+            )],
+            materials: vec![GpuModelMaterial::default()],
             class_meshes: [[MeshSlice::default(); 2]; 10],
             class_bodyparts: std::array::from_fn(|_| Vec::new()),
             class_anims: std::array::from_fn(|_| None),
@@ -168,6 +201,7 @@ impl ClassModelPack {
 
         let mut pack = Self::empty();
         let mut vtf_cache: HashMap<String, u32> = HashMap::with_capacity(256);
+        let mut mat_cache: HashMap<String, (u32, u32)> = HashMap::with_capacity(256);
 
         // TF2 `TFClass_*` enum order (1..=9):
         const CLASS_INFO: [(usize, &str, &str); 9] = [
@@ -205,7 +239,9 @@ impl ClassModelPack {
                     &mut pack.vertices,
                     &mut pack.indices,
                     &mut pack.textures,
+                    &mut pack.materials,
                     &mut vtf_cache,
+                    &mut mat_cache,
                 );
                 pack.class_meshes[cls_id][team_slot] = slice;
             }
@@ -225,7 +261,9 @@ impl ClassModelPack {
                             &mut pack.vertices,
                             &mut pack.indices,
                             &mut pack.textures,
+                            &mut pack.materials,
                             &mut vtf_cache,
+                            &mut mat_cache,
                         );
                         let s1 = append_submeshes_skin(
                             &assets,
@@ -235,7 +273,9 @@ impl ClassModelPack {
                             &mut pack.vertices,
                             &mut pack.indices,
                             &mut pack.textures,
+                            &mut pack.materials,
                             &mut vtf_cache,
+                            &mut mat_cache,
                         );
                         variants.push([s0, s1]);
                     }
@@ -254,7 +294,9 @@ impl ClassModelPack {
                 &mut pack.vertices,
                 &mut pack.indices,
                 &mut pack.textures,
+                &mut pack.materials,
                 &mut vtf_cache,
+                &mut mat_cache,
             ) {
                 pack.class_default_weapons[cls_id] = Some(wm);
             }
@@ -270,7 +312,9 @@ impl ClassModelPack {
                 &mut pack.vertices,
                 &mut pack.indices,
                 &mut pack.textures,
+                &mut pack.materials,
                 &mut vtf_cache,
+                &mut mat_cache,
             );
         }
 
@@ -339,7 +383,9 @@ impl ClassModelPack {
                     &mut pack.vertices,
                     &mut pack.indices,
                     &mut pack.textures,
+                    &mut pack.materials,
                     &mut vtf_cache,
+                    &mut mat_cache,
                 ) {
                     // Also register under its matching TF2 class slot if it's a standard c_<class>_arms
                     for (cls_id, slug, _) in CLASS_INFO {
@@ -362,7 +408,9 @@ impl ClassModelPack {
                             &mut pack.vertices,
                             &mut pack.indices,
                             &mut pack.textures,
+                            &mut pack.materials,
                             &mut vtf_cache,
+                            &mut mat_cache,
                         ) {
                             pack.viewmodel_arms_by_class[cls_id] = Some(vp);
                         }
@@ -384,7 +432,9 @@ impl ClassModelPack {
                     &mut pack.vertices,
                     &mut pack.indices,
                     &mut pack.textures,
+                    &mut pack.materials,
                     &mut vtf_cache,
+                    &mut mat_cache,
                 ) {
                     pack.precache_weapons.insert(weap_mi, wm);
                     pack.loaded_dynamic_models += 1;
@@ -410,7 +460,9 @@ impl ClassModelPack {
                     &mut pack.vertices,
                     &mut pack.indices,
                     &mut pack.textures,
+                    &mut pack.materials,
                     &mut vtf_cache,
+                    &mut mat_cache,
                 ) {
                     pack.precache_wearables.insert(wr_mi, wm);
                     pack.loaded_wearables += 1;
@@ -444,7 +496,9 @@ impl ClassModelPack {
                         &mut pack.vertices,
                         &mut pack.indices,
                         &mut pack.textures,
+                        &mut pack.materials,
                         &mut vtf_cache,
+                        &mut mat_cache,
                     );
                     if !slice.is_empty() {
                         pack.precache_props.insert(
@@ -492,7 +546,9 @@ impl ClassModelPack {
                         &mut pack.vertices,
                         &mut pack.indices,
                         &mut pack.textures,
+                        &mut pack.materials,
                         &mut vtf_cache,
+                        &mut mat_cache,
                     );
                     if !slice.is_empty() {
                         pack.precache_props.insert(
@@ -512,13 +568,16 @@ impl ClassModelPack {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_weapon_mesh(
     assets: &AssetStore,
     path: &str,
     vertices: &mut Vec<ModelVertex>,
     indices: &mut Vec<u32>,
     textures: &mut Vec<DecodedVtf>,
+    materials: &mut Vec<GpuModelMaterial>,
     vtf_cache: &mut HashMap<String, u32>,
+    mat_cache: &mut HashMap<String, (u32, u32)>,
 ) -> Option<WeaponMesh> {
     let parsed = load_mdl(assets, path)?;
     // Find the weapon's root attachment bone (`weapon_bone` or `weapon_bone_L` or bone 0)
@@ -540,12 +599,16 @@ fn load_weapon_mesh(
         (IDENTITY_3X4, false)
     };
 
-    let s0 = append_mdl_skin(assets, &parsed, 0, vertices, indices, textures, vtf_cache);
+    let s0 = append_mdl_skin(
+        assets, &parsed, 0, vertices, indices, textures, materials, vtf_cache, mat_cache,
+    );
     if s0.is_empty() {
         return None;
     }
     let s1 = if parsed.num_skinfamilies > 1 {
-        let s = append_mdl_skin(assets, &parsed, 1, vertices, indices, textures, vtf_cache);
+        let s = append_mdl_skin(
+            assets, &parsed, 1, vertices, indices, textures, materials, vtf_cache, mat_cache,
+        );
         if s.is_empty() { s0 } else { s }
     } else {
         s0
@@ -560,13 +623,16 @@ fn load_weapon_mesh(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_wearable_mesh(
     assets: &AssetStore,
     path: &str,
     vertices: &mut Vec<ModelVertex>,
     indices: &mut Vec<u32>,
     textures: &mut Vec<DecodedVtf>,
+    materials: &mut Vec<GpuModelMaterial>,
     vtf_cache: &mut HashMap<String, u32>,
+    mat_cache: &mut HashMap<String, (u32, u32)>,
 ) -> Option<WearableMesh> {
     let parsed = load_mdl(assets, path)?;
     if parsed.bones.is_empty() {
@@ -581,12 +647,16 @@ fn load_wearable_mesh(
         .and_then(|vmt| vmt.colortint_base)
         .unwrap_or([1.0, 1.0, 1.0]);
 
-    let s0 = append_mdl_skin(assets, &parsed, 0, vertices, indices, textures, vtf_cache);
+    let s0 = append_mdl_skin(
+        assets, &parsed, 0, vertices, indices, textures, materials, vtf_cache, mat_cache,
+    );
     if s0.is_empty() {
         return None;
     }
     let s1 = if parsed.num_skinfamilies > 1 {
-        let s = append_mdl_skin(assets, &parsed, 1, vertices, indices, textures, vtf_cache);
+        let s = append_mdl_skin(
+            assets, &parsed, 1, vertices, indices, textures, materials, vtf_cache, mat_cache,
+        );
         if s.is_empty() { s0 } else { s }
     } else {
         s0
@@ -599,6 +669,7 @@ fn load_wearable_mesh(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_viewmodel_arm_pack(
     assets: &AssetStore,
     arm_mdl_path: &str,
@@ -606,16 +677,22 @@ fn load_viewmodel_arm_pack(
     vertices: &mut Vec<ModelVertex>,
     indices: &mut Vec<u32>,
     textures: &mut Vec<DecodedVtf>,
+    materials: &mut Vec<GpuModelMaterial>,
     vtf_cache: &mut HashMap<String, u32>,
+    mat_cache: &mut HashMap<String, (u32, u32)>,
 ) -> Option<ViewModelArmPack> {
     let parsed = load_mdl(assets, arm_mdl_path)?;
     let anim = ViewModelAnimSet::load(assets, arm_mdl_path, parsed.bones.clone(), needed_seqs)?;
-    let s0 = append_mdl_skin(assets, &parsed, 0, vertices, indices, textures, vtf_cache);
+    let s0 = append_mdl_skin(
+        assets, &parsed, 0, vertices, indices, textures, materials, vtf_cache, mat_cache,
+    );
     if s0.is_empty() {
         return None;
     }
     let s1 = if parsed.num_skinfamilies > 1 {
-        let s = append_mdl_skin(assets, &parsed, 1, vertices, indices, textures, vtf_cache);
+        let s = append_mdl_skin(
+            assets, &parsed, 1, vertices, indices, textures, materials, vtf_cache, mat_cache,
+        );
         if s.is_empty() { s0 } else { s }
     } else {
         s0
@@ -665,6 +742,7 @@ fn extract_bsp_pakfile(bsp_path: &Path) -> Option<Vec<u8>> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn append_mdl_skin(
     assets: &AssetStore,
     parsed: &ParsedMdl,
@@ -672,7 +750,9 @@ fn append_mdl_skin(
     vertices: &mut Vec<ModelVertex>,
     indices: &mut Vec<u32>,
     textures: &mut Vec<DecodedVtf>,
+    materials: &mut Vec<GpuModelMaterial>,
     vtf_cache: &mut HashMap<String, u32>,
+    mat_cache: &mut HashMap<String, (u32, u32)>,
 ) -> MeshSlice {
     append_submeshes_skin(
         assets,
@@ -682,8 +762,45 @@ fn append_mdl_skin(
         vertices,
         indices,
         textures,
+        materials,
         vtf_cache,
+        mat_cache,
     )
+}
+
+fn load_char_vtf_cached(
+    assets: &AssetStore,
+    vtf_path: &str,
+    linear: bool,
+    textures: &mut Vec<DecodedVtf>,
+    vtf_cache: &mut HashMap<String, u32>,
+) -> u32 {
+    let key = if linear {
+        format!("L:{vtf_path}")
+    } else {
+        vtf_path.to_string()
+    };
+    if let Some(&id) = vtf_cache.get(&key) {
+        return id;
+    }
+    if textures.len() >= MAX_CHAR_TEXTURES - 1 {
+        return 0;
+    }
+    let Some(bytes) = assets.read_file(vtf_path) else {
+        return 0;
+    };
+    let dec = if linear {
+        decode_vtf_linear(&bytes)
+    } else {
+        decode_vtf(&bytes)
+    };
+    let Some(dec) = dec else {
+        return 0;
+    };
+    let id = textures.len() as u32;
+    textures.push(dec);
+    vtf_cache.insert(key, id);
+    id
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -695,79 +812,122 @@ fn append_submeshes_skin(
     vertices: &mut Vec<ModelVertex>,
     indices: &mut Vec<u32>,
     textures: &mut Vec<DecodedVtf>,
+    materials: &mut Vec<GpuModelMaterial>,
     vtf_cache: &mut HashMap<String, u32>,
+    mat_cache: &mut HashMap<String, (u32, u32)>,
 ) -> MeshSlice {
     let first_index = indices.len() as u32;
     for sub in submeshes {
         let (tex_id, flags) = if let Some(mat_path) =
             parsed.resolve_material(assets, skin, sub.material_slot)
         {
-            let vmt = assets.resolve_vmt(&mat_path);
-            let albedo_slot = vmt
-                .basetexture
-                .as_deref()
-                .and_then(|vtf_path| {
-                    if let Some(&id) = vtf_cache.get(vtf_path) {
-                        return Some(id);
-                    }
-                    if textures.len() >= MAX_CHAR_TEXTURES - 1 {
-                        return None;
-                    }
-                    let bytes = assets.read_file(vtf_path)?;
-                    let dec = decode_vtf(&bytes)?;
-                    let id = textures.len() as u32;
-                    textures.push(dec);
-                    vtf_cache.insert(vtf_path.to_string(), id);
-                    Some(id)
-                })
-                .unwrap_or(0);
-            let bump_slot = vmt
-                .bumpmap
-                .as_deref()
-                .and_then(|vtf_path| {
-                    let key = format!("L:{vtf_path}");
-                    if let Some(&id) = vtf_cache.get(&key) {
-                        return Some(id);
-                    }
-                    if textures.len() >= MAX_CHAR_TEXTURES - 1 {
-                        return None;
-                    }
-                    let bytes = assets.read_file(vtf_path)?;
-                    let dec = decode_vtf_linear(&bytes)?;
-                    let id = textures.len() as u32;
-                    textures.push(dec);
-                    vtf_cache.insert(key, id);
-                    Some(id)
-                })
-                .unwrap_or(0);
+            if let Some(&cached) = mat_cache.get(&mat_path) {
+                cached
+            } else {
+                let vmt = assets.resolve_vmt(&mat_path);
+                let albedo_slot = vmt
+                    .basetexture
+                    .as_deref()
+                    .map(|p| load_char_vtf_cached(assets, p, false, textures, vtf_cache))
+                    .unwrap_or(0);
+                let bump_slot = vmt
+                    .bumpmap
+                    .as_deref()
+                    .map(|p| load_char_vtf_cached(assets, p, true, textures, vtf_cache))
+                    .unwrap_or(0);
+                let lightwarp_slot = vmt
+                    .lightwarptexture
+                    .as_deref()
+                    .map(|p| load_char_vtf_cached(assets, p, true, textures, vtf_cache))
+                    .unwrap_or(0);
+                let phong_exp_slot = vmt
+                    .phongexponenttexture
+                    .as_deref()
+                    .map(|p| load_char_vtf_cached(assets, p, true, textures, vtf_cache))
+                    .unwrap_or(0);
 
-            let mut f = 0u32;
-            if vmt.alphatest || vmt.translucent {
-                f |= MODEL_FLAG_ALPHATEST;
+                let mut f = 0u32;
+                if vmt.alphatest || vmt.translucent {
+                    f |= MODEL_FLAG_ALPHATEST;
+                }
+                if vmt.selfillum || vmt.unlit {
+                    f |= MODEL_FLAG_SELFILLUM;
+                }
+                if vmt.nocull {
+                    f |= MODEL_FLAG_NOCULL;
+                }
+                if vmt.phong {
+                    f |= MODEL_FLAG_PHONG;
+                }
+                if vmt.basemap_alpha_phong_mask {
+                    f |= MODEL_FLAG_BASEMAP_ALPHA_PHONG;
+                }
+                if vmt.rimlight {
+                    f |= MODEL_FLAG_RIMLIGHT;
+                }
+                if vmt.envmap {
+                    f |= MODEL_FLAG_ENVMAP;
+                }
+                if vmt.blend_tint_by_base_alpha {
+                    f |= MODEL_FLAG_BLEND_TINT_ALPHA;
+                }
+
+                let mut extra = 0u32;
+                if vmt.halflambert || lightwarp_slot != 0 {
+                    extra |= MAT_EXTRA_HALFLAMBERT;
+                }
+                if vmt.rimmask {
+                    extra |= MAT_EXTRA_RIMMASK;
+                }
+                if vmt.normalmap_alpha_envmap_mask {
+                    extra |= MAT_EXTRA_NORMAL_ALPHA_ENVMASK;
+                }
+                if vmt.basemap_alpha_envmap_mask {
+                    extra |= MAT_EXTRA_BASE_ALPHA_ENVMASK;
+                }
+                let si_r = (vmt.selfillum_tint[0].clamp(0.0, 2.0) * 127.0).round() as u32;
+                let si_g = (vmt.selfillum_tint[1].clamp(0.0, 2.0) * 127.0).round() as u32;
+                let si_b = (vmt.selfillum_tint[2].clamp(0.0, 2.0) * 127.0).round() as u32;
+                let si_packed = (si_r & 0xFF) | ((si_g & 0xFF) << 8) | ((si_b & 0xFF) << 16);
+
+                let exp_factor = if vmt.phong_exponent_factor > 0.1 {
+                    vmt.phong_exponent_factor
+                } else {
+                    150.0
+                };
+                let mat_idx = if materials.len() < 65535 {
+                    let id = materials.len() as u32;
+                    materials.push(GpuModelMaterial {
+                        phong_params: [
+                            vmt.phong_exponent,
+                            vmt.phong_boost,
+                            exp_factor,
+                            if vmt.phong_albedo_tint { 1.0 } else { 0.0 },
+                        ],
+                        fresnel_rim: [
+                            vmt.phong_fresnel_ranges[0],
+                            vmt.phong_fresnel_ranges[1],
+                            vmt.phong_fresnel_ranges[2],
+                            vmt.rimlight_exponent,
+                        ],
+                        env_rim_tint: [
+                            vmt.envmap_tint[0],
+                            vmt.envmap_tint[1],
+                            vmt.envmap_tint[2],
+                            vmt.rimlight_boost,
+                        ],
+                        tex_slots: [lightwarp_slot, phong_exp_slot, extra, si_packed],
+                    });
+                    id
+                } else {
+                    0
+                };
+
+                let packed_tex = (albedo_slot & 0xFFFF) | ((bump_slot & 0xFFFF) << 16);
+                let packed_flags = (f & 0xFFFF) | ((mat_idx & 0xFFFF) << 16);
+                mat_cache.insert(mat_path, (packed_tex, packed_flags));
+                (packed_tex, packed_flags)
             }
-            if vmt.selfillum || vmt.unlit {
-                f |= MODEL_FLAG_SELFILLUM;
-            }
-            if vmt.nocull {
-                f |= MODEL_FLAG_NOCULL;
-            }
-            if vmt.phong {
-                f |= MODEL_FLAG_PHONG;
-            }
-            if vmt.basemap_alpha_phong_mask {
-                f |= MODEL_FLAG_BASEMAP_ALPHA_PHONG;
-            }
-            if vmt.rimlight {
-                f |= MODEL_FLAG_RIMLIGHT;
-            }
-            if vmt.envmap {
-                f |= MODEL_FLAG_ENVMAP;
-            }
-            if vmt.blend_tint_by_base_alpha {
-                f |= MODEL_FLAG_BLEND_TINT_ALPHA;
-            }
-            let packed_tex = (albedo_slot & 0xFFFF) | ((bump_slot & 0xFFFF) << 16);
-            (packed_tex, f)
         } else {
             (0, 0)
         };

@@ -1,5 +1,6 @@
 //! From-scratch Valve Texture Format (`VTF\0` v7.0–v7.5) parser producing
-//! GPU-native BC1/BC2/BC3 compressed blocks or RGBA8 texels directly for Vulkan.
+//! GPU-native full-mipchain BC1/BC2/BC3, RGBA8, and RGBA16F textures & cubemaps directly for Vulkan,
+//! plus CPU DXT1/DXT3/DXT5 -> RGBA8 decoding for HUD/killfeed atlases.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GpuTexFormat {
@@ -11,6 +12,15 @@ pub enum GpuTexFormat {
     Bc1RgbaUnorm,
     Bc2Unorm,
     Bc3Unorm,
+    Rgba16Sfloat,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct DecodedMip {
+    pub width: u32,
+    pub height: u32,
+    pub offset: usize,
+    pub size: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -18,37 +28,81 @@ pub struct DecodedVtf {
     pub width: u32,
     pub height: u32,
     pub format: GpuTexFormat,
-    /// Mip 0 pixel/block data (for BC formats, raw DXT blocks ready for GPU upload).
+    /// Packed mipmap chain (mip 0 largest .. mip N-1 smallest).
     pub data: Vec<u8>,
+    pub mips: Vec<DecodedMip>,
 }
 
-// `ImageFormat` values from `source-sdk-2013/src/public/bitmap/imageformat.h`
+impl DecodedVtf {
+    pub fn solid_rgba8(width: u32, height: u32, data: Vec<u8>, srgb: bool) -> Self {
+        let size = data.len();
+        Self {
+            width,
+            height,
+            format: if srgb {
+                GpuTexFormat::Rgba8Srgb
+            } else {
+                GpuTexFormat::Rgba8Unorm
+            },
+            data,
+            mips: vec![DecodedMip {
+                width,
+                height,
+                offset: 0,
+                size,
+            }],
+        }
+    }
+}
+
+/// Decoded 6-face cubemap (baked BSP `env_cubemap` VTF) with full mipmap chain.
+/// Each mip level stores 6 contiguous faces (`+X, -X, +Y, -Y, +Z, -Z`) of `size / 6` bytes each.
+#[derive(Debug, Clone)]
+pub struct DecodedCubemap {
+    pub size: u32,
+    pub format: GpuTexFormat,
+    pub data: Vec<u8>,
+    pub mips: Vec<DecodedMip>,
+}
+
+// `ImageFormat` values from `source-engine/public/bitmap/imageformat.h`
 const FMT_RGBA8888: i32 = 0;
 const FMT_ABGR8888: i32 = 1;
 const FMT_RGB888: i32 = 2;
 const FMT_BGR888: i32 = 3;
+const FMT_RGB565: i32 = 4;
 const FMT_I8: i32 = 5;
+const FMT_IA88: i32 = 6;
+const FMT_A8: i32 = 8;
 const FMT_ARGB8888: i32 = 11;
 const FMT_BGRA8888: i32 = 12;
 const FMT_DXT1: i32 = 13;
 const FMT_DXT3: i32 = 14;
 const FMT_DXT5: i32 = 15;
 const FMT_BGRX8888: i32 = 16;
+const FMT_BGR565: i32 = 17;
+const FMT_BGRA4444: i32 = 19;
 const FMT_DXT1_ONEBITALPHA: i32 = 20;
+const FMT_BGRA5551: i32 = 21;
+const FMT_UV88: i32 = 22;
+const FMT_RGBA16161616F: i32 = 24;
+const FMT_RGBA16161616: i32 = 25;
 
 const TEXTUREFLAGS_ENVMAP: u32 = 0x0000_4000;
 
-/// Decode mip 0 (frame 0, face 0) of a VTF file into a Vulkan-uploadable sRGB color texture.
-pub fn decode_vtf(bytes: &[u8]) -> Option<DecodedVtf> {
-    decode_vtf_with_srgb(bytes, true)
+struct VtfHeader {
+    width: u32,
+    height: u32,
+    depth: usize,
+    flags: u32,
+    num_frames: usize,
+    image_fmt: i32,
+    mip_count: usize,
+    image_data_offset: usize,
+    faces: usize,
 }
 
-/// Decode a VTF file into a linear (UNORM) texture for `$bumpmap` / `$ssbump` normal maps.
-pub fn decode_vtf_linear(bytes: &[u8]) -> Option<DecodedVtf> {
-    decode_vtf_with_srgb(bytes, false)
-}
-
-fn decode_vtf_with_srgb(bytes: &[u8], srgb: bool) -> Option<DecodedVtf> {
+fn parse_vtf_header(bytes: &[u8]) -> Option<VtfHeader> {
     if bytes.len() < 64 || &bytes[0..4] != b"VTF\0" {
         return None;
     }
@@ -78,15 +132,7 @@ fn decode_vtf_with_srgb(bytes: &[u8], srgb: bool) -> Option<DecodedVtf> {
         1
     };
 
-    let faces = if (flags & TEXTUREFLAGS_ENVMAP) != 0 {
-        // v7.5+ dropped the 7th spheremap face; v7.1..7.4 has 7 if startFrame==0xFFFF? Use 6.
-        6usize
-    } else {
-        1usize
-    };
-
-    // Locate the start of the high-res mipmap stack
-    let mut image_data_offset = if ver_minor >= 3 && bytes.len() >= 80 {
+    let image_data_offset = if ver_minor >= 3 && bytes.len() >= 80 {
         let num_resources = u32::from_le_bytes(bytes[68..72].try_into().ok()?) as usize;
         let mut found = None;
         let dict_start = 80usize;
@@ -112,39 +158,114 @@ fn decode_vtf_with_srgb(bytes: &[u8], srgb: bool) -> Option<DecodedVtf> {
         header_size + low_size
     };
 
-    // Walk mips from smallest (`mip_count - 1`) up to mip 0.
-    // Pick the largest mip <= 512x512 (or mip 0 if <= 512) to keep startup & VRAM lightning fast,
-    // while keeping BC dimensions multiples of 4!
-    let mut mip_offsets: Vec<(u32, u32, usize, usize)> = Vec::with_capacity(mip_count);
-    for mip in (0..mip_count).rev() {
-        let mw = (width >> mip).max(1);
-        let mh = (height >> mip).max(1);
-        let md = (depth >> mip).max(1);
-        let slice_sz = mip_byte_size(mw, mh, image_fmt)?;
-        let total_mip_sz = slice_sz * md * faces * num_frames;
-        if image_data_offset + slice_sz > bytes.len() {
-            break;
-        }
-        mip_offsets.push((mw, mh, image_data_offset, slice_sz));
-        image_data_offset += total_mip_sz;
+    if image_data_offset >= bytes.len() {
+        return None;
     }
 
-    // Choose highest-res valid mip (preferring <= 512x512 for fast load, fallback to largest available)
-    let &(w, h, off, sz) = mip_offsets
-        .iter()
-        .rev()
-        .find(|&&(mw, mh, _, _)| mw <= 512 && mh <= 512)
-        .or_else(|| mip_offsets.last())?;
+    // Detect 6 vs 7 cubemap faces (VTF v7.1–v7.4 stores a 7th spheremap face; v7.5 dropped it).
+    let faces = if (flags & TEXTUREFLAGS_ENVMAP) != 0 {
+        let mut single_face_stack = 0usize;
+        for mip in 0..mip_count {
+            let mw = (width >> mip).max(1);
+            let mh = (height >> mip).max(1);
+            let md = (depth >> mip).max(1);
+            single_face_stack += mip_byte_size(mw, mh, image_fmt)? * md;
+        }
+        let avail = bytes.len() - image_data_offset;
+        if ver_minor < 5 && single_face_stack > 0 && avail >= single_face_stack * 7 * num_frames {
+            7usize
+        } else {
+            6usize
+        }
+    } else {
+        1usize
+    };
 
-    let raw = bytes.get(off..off + sz)?;
-
-    // BC1/BC2/BC3 upload directly to Vulkan if width & height are multiples of 4 (or >= 4)
-    let is_bc = matches!(
+    Some(VtfHeader {
+        width,
+        height,
+        depth,
+        flags,
+        num_frames,
         image_fmt,
+        mip_count,
+        image_data_offset,
+        faces,
+    })
+}
+
+/// Decode a VTF file (full resolution + full mipmap chain, frame 0, face 0) into an sRGB color texture.
+pub fn decode_vtf(bytes: &[u8]) -> Option<DecodedVtf> {
+    decode_vtf_with_srgb(bytes, true)
+}
+
+/// Decode a VTF file into a linear (UNORM or RGBA16F) texture for `$bumpmap`, `$ssbump`,
+/// `$lightwarptexture`, `$phongexponenttexture`, `$detail`, and `$blendmodulatetexture`.
+pub fn decode_vtf_linear(bytes: &[u8]) -> Option<DecodedVtf> {
+    decode_vtf_with_srgb(bytes, false)
+}
+
+/// Decode a 2D VTF texture with full mipmap chain (up to full native 2048/4096 resolution!).
+fn decode_vtf_with_srgb(bytes: &[u8], srgb: bool) -> Option<DecodedVtf> {
+    let hdr = parse_vtf_header(bytes)?;
+
+    // Walk mips from smallest (`mip_count - 1`) up to mip 0 as laid out in VTF files.
+    let mut raw_mips: Vec<(u32, u32, usize, usize)> = Vec::with_capacity(hdr.mip_count);
+    let mut cursor = hdr.image_data_offset;
+    for mip in (0..hdr.mip_count).rev() {
+        let mw = (hdr.width >> mip).max(1);
+        let mh = (hdr.height >> mip).max(1);
+        let md = (hdr.depth >> mip).max(1);
+        let slice_sz = mip_byte_size(mw, mh, hdr.image_fmt)?;
+        let total_mip_sz = slice_sz * md * hdr.faces * hdr.num_frames;
+        if cursor + slice_sz > bytes.len() {
+            break;
+        }
+        raw_mips.push((mw, mh, cursor, slice_sz));
+        cursor += total_mip_sz;
+    }
+    if raw_mips.is_empty() {
+        return None;
+    }
+
+    // Reverse so index 0 is largest mip (mip 0), down to smallest mip.
+    // Cap only truly gigantic >2048 textures to 2048 so VRAM stays tidy while keeping all vanilla TF2 res (<=2048) 1:1.
+    let mut chain: Vec<(u32, u32, usize, usize)> = raw_mips
+        .into_iter()
+        .rev()
+        .skip_while(|&(mw, mh, _, _)| mw > 2048 || mh > 2048)
+        .collect();
+    if chain.is_empty() {
+        return None;
+    }
+
+    let (base_w, base_h, _, _) = chain[0];
+    let is_bc = matches!(
+        hdr.image_fmt,
         FMT_DXT1 | FMT_DXT1_ONEBITALPHA | FMT_DXT3 | FMT_DXT5
     );
-    if is_bc && w >= 4 && h >= 4 && (w % 4 == 0) && (h % 4 == 0) {
-        let format = match (image_fmt, srgb) {
+    let use_bc_direct = is_bc && base_w >= 4 && base_h >= 4 && (base_w % 4 == 0) && (base_h % 4 == 0);
+    let is_fp16 = hdr.image_fmt == FMT_RGBA16161616F;
+
+    // Validate expected halving sequence so Vulkan mip chain is strictly well-formed.
+    let mut valid_chain = Vec::with_capacity(chain.len());
+    let mut exp_w = base_w;
+    let mut exp_h = base_h;
+    for &(mw, mh, off, sz) in &chain {
+        if mw != exp_w || mh != exp_h {
+            break;
+        }
+        valid_chain.push((mw, mh, off, sz));
+        if exp_w == 1 && exp_h == 1 {
+            break;
+        }
+        exp_w = (exp_w >> 1).max(1);
+        exp_h = (exp_h >> 1).max(1);
+    }
+    chain = valid_chain;
+
+    if use_bc_direct {
+        let format = match (hdr.image_fmt, srgb) {
             (FMT_DXT1 | FMT_DXT1_ONEBITALPHA, true) => GpuTexFormat::Bc1RgbaSrgb,
             (FMT_DXT3, true) => GpuTexFormat::Bc2Srgb,
             (FMT_DXT5, true) => GpuTexFormat::Bc3Srgb,
@@ -153,67 +274,587 @@ fn decode_vtf_with_srgb(bytes: &[u8], srgb: bool) -> Option<DecodedVtf> {
             (FMT_DXT5, false) => GpuTexFormat::Bc3Unorm,
             _ => unreachable!(),
         };
+        let total: usize = chain.iter().map(|&(_, _, _, sz)| sz).sum();
+        let mut data = Vec::with_capacity(total);
+        let mut mips = Vec::with_capacity(chain.len());
+        for (mw, mh, off, sz) in chain {
+            let dst_off = data.len();
+            data.extend_from_slice(&bytes[off..off + sz]);
+            mips.push(DecodedMip {
+                width: mw,
+                height: mh,
+                offset: dst_off,
+                size: sz,
+            });
+        }
         return Some(DecodedVtf {
-            width: w,
-            height: h,
+            width: base_w,
+            height: base_h,
             format,
-            data: raw.to_vec(),
+            data,
+            mips,
         });
     }
 
-    // Uncompressed formats -> convert to RGBA8
-    let px = (w * h) as usize;
-    let mut rgba = Vec::with_capacity(px * 4);
-    match image_fmt {
-        FMT_RGBA8888 => rgba.extend_from_slice(&raw[..px * 4]),
-        FMT_BGRA8888 => {
-            for c in raw.chunks_exact(4) {
-                rgba.extend_from_slice(&[c[2], c[1], c[0], c[3]]);
-            }
+    if is_fp16 {
+        let total: usize = chain.iter().map(|&(_, _, _, sz)| sz).sum();
+        let mut data = Vec::with_capacity(total);
+        let mut mips = Vec::with_capacity(chain.len());
+        for (mw, mh, off, sz) in chain {
+            let dst_off = data.len();
+            data.extend_from_slice(&bytes[off..off + sz]);
+            mips.push(DecodedMip {
+                width: mw,
+                height: mh,
+                offset: dst_off,
+                size: sz,
+            });
         }
-        FMT_BGRX8888 => {
-            for c in raw.chunks_exact(4) {
-                rgba.extend_from_slice(&[c[2], c[1], c[0], 255]);
-            }
-        }
-        FMT_ABGR8888 => {
-            for c in raw.chunks_exact(4) {
-                rgba.extend_from_slice(&[c[3], c[2], c[1], c[0]]);
-            }
-        }
-        FMT_ARGB8888 => {
-            for c in raw.chunks_exact(4) {
-                rgba.extend_from_slice(&[c[1], c[2], c[3], c[0]]);
-            }
-        }
-        FMT_RGB888 => {
-            for c in raw.chunks_exact(3) {
-                rgba.extend_from_slice(&[c[0], c[1], c[2], 255]);
-            }
-        }
-        FMT_BGR888 => {
-            for c in raw.chunks_exact(3) {
-                rgba.extend_from_slice(&[c[2], c[1], c[0], 255]);
-            }
-        }
-        FMT_I8 => {
-            for &g in raw {
-                rgba.extend_from_slice(&[g, g, g, 255]);
-            }
-        }
-        _ => return None,
+        return Some(DecodedVtf {
+            width: base_w,
+            height: base_h,
+            format: GpuTexFormat::Rgba16Sfloat,
+            data,
+            mips,
+        });
+    }
+
+    // Uncompressed (or small <4px BC) -> convert each mip to RGBA8
+    let mut data = Vec::new();
+    let mut mips = Vec::with_capacity(chain.len());
+    for (mw, mh, off, sz) in chain {
+        let raw = bytes.get(off..off + sz)?;
+        let rgba = convert_slice_to_rgba8(raw, mw, mh, hdr.image_fmt)?;
+        let dst_off = data.len();
+        let len = rgba.len();
+        data.extend_from_slice(&rgba);
+        mips.push(DecodedMip {
+            width: mw,
+            height: mh,
+            offset: dst_off,
+            size: len,
+        });
     }
 
     Some(DecodedVtf {
-        width: w,
-        height: h,
+        width: base_w,
+        height: base_h,
         format: if srgb {
             GpuTexFormat::Rgba8Srgb
         } else {
             GpuTexFormat::Rgba8Unorm
         },
-        data: rgba,
+        data,
+        mips,
     })
+}
+
+/// Decode a baked BSP `env_cubemap` VTF (`TEXTUREFLAGS_ENVMAP`) into 6 contiguous cube faces per mip.
+pub fn decode_vtf_cubemap(bytes: &[u8]) -> Option<DecodedCubemap> {
+    let hdr = parse_vtf_header(bytes)?;
+    if (hdr.flags & TEXTUREFLAGS_ENVMAP) == 0 || hdr.width != hdr.height || hdr.faces < 6 {
+        return None;
+    }
+
+    let mut raw_mips: Vec<(u32, usize, usize)> = Vec::with_capacity(hdr.mip_count);
+    let mut cursor = hdr.image_data_offset;
+    for mip in (0..hdr.mip_count).rev() {
+        let ms = (hdr.width >> mip).max(1);
+        let md = (hdr.depth >> mip).max(1);
+        let slice_sz = mip_byte_size(ms, ms, hdr.image_fmt)?;
+        let total_mip_sz = slice_sz * md * hdr.faces * hdr.num_frames;
+        if cursor + slice_sz * 6 > bytes.len() {
+            break;
+        }
+        raw_mips.push((ms, cursor, slice_sz));
+        cursor += total_mip_sz;
+    }
+    if raw_mips.is_empty() {
+        return None;
+    }
+    raw_mips.reverse();
+
+    let base_s = raw_mips[0].0;
+    let is_bc = matches!(
+        hdr.image_fmt,
+        FMT_DXT1 | FMT_DXT1_ONEBITALPHA | FMT_DXT3 | FMT_DXT5
+    );
+    let use_bc_direct = is_bc && base_s >= 4 && (base_s % 4 == 0);
+    let is_fp16 = hdr.image_fmt == FMT_RGBA16161616F;
+
+    let mut valid = Vec::with_capacity(raw_mips.len());
+    let mut exp_s = base_s;
+    for &(ms, off, slice_sz) in &raw_mips {
+        if ms != exp_s {
+            break;
+        }
+        valid.push((ms, off, slice_sz));
+        if exp_s == 1 {
+            break;
+        }
+        exp_s = (exp_s >> 1).max(1);
+    }
+
+    let mut data = Vec::new();
+    let mut mips = Vec::with_capacity(valid.len());
+    let format = if is_fp16 {
+        GpuTexFormat::Rgba16Sfloat
+    } else if use_bc_direct {
+        match hdr.image_fmt {
+            FMT_DXT1 | FMT_DXT1_ONEBITALPHA => GpuTexFormat::Bc1RgbaSrgb,
+            FMT_DXT3 => GpuTexFormat::Bc2Srgb,
+            FMT_DXT5 => GpuTexFormat::Bc3Srgb,
+            _ => unreachable!(),
+        }
+    } else {
+        GpuTexFormat::Rgba8Srgb
+    };
+
+    for (ms, off, slice_sz) in valid {
+        let dst_off = data.len();
+        if is_fp16 || use_bc_direct {
+            // In VTF layout, frame 0's 6 faces (+X, -X, +Y, -Y, +Z, -Z) are stored contiguously!
+            data.extend_from_slice(&bytes[off..off + slice_sz * 6]);
+        } else {
+            for face in 0..6 {
+                let f_off = off + face * slice_sz;
+                let rgba = convert_slice_to_rgba8(&bytes[f_off..f_off + slice_sz], ms, ms, hdr.image_fmt)?;
+                data.extend_from_slice(&rgba);
+            }
+        }
+        let len = data.len() - dst_off;
+        mips.push(DecodedMip {
+            width: ms,
+            height: ms,
+            offset: dst_off,
+            size: len,
+        });
+    }
+
+    Some(DecodedCubemap {
+        size: base_s,
+        format,
+        data,
+        mips,
+    })
+}
+
+/// Decode mip 0 of any VTF (including DXT1/DXT3/DXT5) to CPU RGBA8 for egui HUD / killfeed atlases.
+pub fn decode_vtf_to_rgba8(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let hdr = parse_vtf_header(bytes)?;
+    let mut last_valid: Option<(u32, u32, usize, usize)> = None;
+    let mut cursor = hdr.image_data_offset;
+    for mip in (0..hdr.mip_count).rev() {
+        let mw = (hdr.width >> mip).max(1);
+        let mh = (hdr.height >> mip).max(1);
+        let md = (hdr.depth >> mip).max(1);
+        let slice_sz = mip_byte_size(mw, mh, hdr.image_fmt)?;
+        let total_mip_sz = slice_sz * md * hdr.faces * hdr.num_frames;
+        if cursor + slice_sz > bytes.len() {
+            break;
+        }
+        last_valid = Some((mw, mh, cursor, slice_sz));
+        cursor += total_mip_sz;
+    }
+    let (w, h, off, sz) = last_valid?;
+    let raw = bytes.get(off..off + sz)?;
+    let rgba = convert_slice_to_rgba8(raw, w, h, hdr.image_fmt)?;
+    Some((w, h, rgba))
+}
+
+fn convert_slice_to_rgba8(raw: &[u8], w: u32, h: u32, fmt: i32) -> Option<Vec<u8>> {
+    let px = (w as usize) * (h as usize);
+    match fmt {
+        FMT_DXT1 | FMT_DXT1_ONEBITALPHA => Some(decompress_bc1(raw, w, h)),
+        FMT_DXT3 => Some(decompress_bc2(raw, w, h)),
+        FMT_DXT5 => Some(decompress_bc3(raw, w, h)),
+        FMT_RGBA8888 => Some(raw.get(..px * 4)?.to_vec()),
+        FMT_BGRA8888 => {
+            let mut out = Vec::with_capacity(px * 4);
+            for c in raw.get(..px * 4)?.chunks_exact(4) {
+                out.extend_from_slice(&[c[2], c[1], c[0], c[3]]);
+            }
+            Some(out)
+        }
+        FMT_BGRX8888 => {
+            let mut out = Vec::with_capacity(px * 4);
+            for c in raw.get(..px * 4)?.chunks_exact(4) {
+                out.extend_from_slice(&[c[2], c[1], c[0], 255]);
+            }
+            Some(out)
+        }
+        FMT_ABGR8888 => {
+            let mut out = Vec::with_capacity(px * 4);
+            for c in raw.get(..px * 4)?.chunks_exact(4) {
+                out.extend_from_slice(&[c[3], c[2], c[1], c[0]]);
+            }
+            Some(out)
+        }
+        FMT_ARGB8888 => {
+            let mut out = Vec::with_capacity(px * 4);
+            for c in raw.get(..px * 4)?.chunks_exact(4) {
+                out.extend_from_slice(&[c[1], c[2], c[3], c[0]]);
+            }
+            Some(out)
+        }
+        FMT_RGB888 => {
+            let mut out = Vec::with_capacity(px * 4);
+            for c in raw.get(..px * 3)?.chunks_exact(3) {
+                out.extend_from_slice(&[c[0], c[1], c[2], 255]);
+            }
+            Some(out)
+        }
+        FMT_BGR888 => {
+            let mut out = Vec::with_capacity(px * 4);
+            for c in raw.get(..px * 3)?.chunks_exact(3) {
+                out.extend_from_slice(&[c[2], c[1], c[0], 255]);
+            }
+            Some(out)
+        }
+        FMT_RGB565 => {
+            let mut out = Vec::with_capacity(px * 4);
+            for c in raw.get(..px * 2)?.chunks_exact(2) {
+                let v = u16::from_le_bytes([c[0], c[1]]);
+                let r = (((v >> 11) & 31) * 255 / 31) as u8;
+                let g = (((v >> 5) & 63) * 255 / 63) as u8;
+                let b = ((v & 31) * 255 / 31) as u8;
+                out.extend_from_slice(&[r, g, b, 255]);
+            }
+            Some(out)
+        }
+        FMT_BGR565 => {
+            let mut out = Vec::with_capacity(px * 4);
+            for c in raw.get(..px * 2)?.chunks_exact(2) {
+                let v = u16::from_le_bytes([c[0], c[1]]);
+                let b = (((v >> 11) & 31) * 255 / 31) as u8;
+                let g = (((v >> 5) & 63) * 255 / 63) as u8;
+                let r = ((v & 31) * 255 / 31) as u8;
+                out.extend_from_slice(&[r, g, b, 255]);
+            }
+            Some(out)
+        }
+        FMT_BGRA4444 => {
+            let mut out = Vec::with_capacity(px * 4);
+            for c in raw.get(..px * 2)?.chunks_exact(2) {
+                let v = u16::from_le_bytes([c[0], c[1]]);
+                let b = ((v & 15) * 17) as u8;
+                let g = (((v >> 4) & 15) * 17) as u8;
+                let r = (((v >> 8) & 15) * 17) as u8;
+                let a = (((v >> 12) & 15) * 17) as u8;
+                out.extend_from_slice(&[r, g, b, a]);
+            }
+            Some(out)
+        }
+        FMT_BGRA5551 => {
+            let mut out = Vec::with_capacity(px * 4);
+            for c in raw.get(..px * 2)?.chunks_exact(2) {
+                let v = u16::from_le_bytes([c[0], c[1]]);
+                let b = ((v & 31) * 255 / 31) as u8;
+                let g = (((v >> 5) & 31) * 255 / 31) as u8;
+                let r = (((v >> 10) & 31) * 255 / 31) as u8;
+                let a = if (v & 0x8000) != 0 { 255 } else { 0 };
+                out.extend_from_slice(&[r, g, b, a]);
+            }
+            Some(out)
+        }
+        FMT_I8 => {
+            let mut out = Vec::with_capacity(px * 4);
+            for &g in raw.get(..px)? {
+                out.extend_from_slice(&[g, g, g, 255]);
+            }
+            Some(out)
+        }
+        FMT_IA88 => {
+            let mut out = Vec::with_capacity(px * 4);
+            for c in raw.get(..px * 2)?.chunks_exact(2) {
+                out.extend_from_slice(&[c[0], c[0], c[0], c[1]]);
+            }
+            Some(out)
+        }
+        FMT_A8 => {
+            let mut out = Vec::with_capacity(px * 4);
+            for &a in raw.get(..px)? {
+                out.extend_from_slice(&[255, 255, 255, a]);
+            }
+            Some(out)
+        }
+        FMT_UV88 => {
+            let mut out = Vec::with_capacity(px * 4);
+            for c in raw.get(..px * 2)?.chunks_exact(2) {
+                // Signed 8-bit DuDv offsets -> unsigned [0..255] centered at 128
+                let u = (c[0] as i8 as i16 + 128).clamp(0, 255) as u8;
+                let v = (c[1] as i8 as i16 + 128).clamp(0, 255) as u8;
+                out.extend_from_slice(&[u, v, 255, 255]);
+            }
+            Some(out)
+        }
+        FMT_RGBA16161616 => {
+            let mut out = Vec::with_capacity(px * 4);
+            for c in raw.get(..px * 8)?.chunks_exact(8) {
+                out.extend_from_slice(&[c[1], c[3], c[5], c[7]]);
+            }
+            Some(out)
+        }
+        FMT_RGBA16161616F => {
+            let mut out = Vec::with_capacity(px * 4);
+            for c in raw.get(..px * 8)?.chunks_exact(8) {
+                let r = f16_to_f32(u16::from_le_bytes([c[0], c[1]]));
+                let g = f16_to_f32(u16::from_le_bytes([c[2], c[3]]));
+                let b = f16_to_f32(u16::from_le_bytes([c[4], c[5]]));
+                let a = f16_to_f32(u16::from_le_bytes([c[6], c[7]]));
+                let to_u8 = |v: f32| (v.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0).round() as u8;
+                out.extend_from_slice(&[to_u8(r), to_u8(g), to_u8(b), (a.clamp(0.0, 1.0) * 255.0) as u8]);
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+#[inline]
+fn decode_rgb565(c: u16) -> [u8; 3] {
+    let r = (((c >> 11) & 31) as u32 * 527 + 23) >> 6;
+    let g = (((c >> 5) & 63) as u32 * 259 + 33) >> 6;
+    let b = ((c & 31) as u32 * 527 + 23) >> 6;
+    [r as u8, g as u8, b as u8]
+}
+
+fn decode_bc_color_block(block: &[u8], four_color_always: bool) -> ([[u8; 4]; 4], u32) {
+    let c0 = u16::from_le_bytes([block[0], block[1]]);
+    let c1 = u16::from_le_bytes([block[2], block[3]]);
+    let rgb0 = decode_rgb565(c0);
+    let rgb1 = decode_rgb565(c1);
+    let mut pal = [[0u8; 4]; 4];
+    pal[0] = [rgb0[0], rgb0[1], rgb0[2], 255];
+    pal[1] = [rgb1[0], rgb1[1], rgb1[2], 255];
+    if four_color_always || c0 > c1 {
+        for ch in 0..3 {
+            pal[2][ch] = ((2 * rgb0[ch] as u32 + rgb1[ch] as u32 + 1) / 3) as u8;
+            pal[3][ch] = ((rgb0[ch] as u32 + 2 * rgb1[ch] as u32 + 1) / 3) as u8;
+        }
+        pal[2][3] = 255;
+        pal[3][3] = 255;
+    } else {
+        for ch in 0..3 {
+            pal[2][ch] = ((rgb0[ch] as u32 + rgb1[ch] as u32) / 2) as u8;
+        }
+        pal[2][3] = 255;
+        pal[3] = [0, 0, 0, 0];
+    }
+    let bits = u32::from_le_bytes([block[4], block[5], block[6], block[7]]);
+    (pal, bits)
+}
+
+fn decompress_bc1(raw: &[u8], w: u32, h: u32) -> Vec<u8> {
+    let bw = ((w + 3) / 4).max(1) as usize;
+    let bh = ((h + 3) / 4).max(1) as usize;
+    let mut out = vec![0u8; (w * h * 4) as usize];
+    for by in 0..bh {
+        for bx in 0..bw {
+            let off = (by * bw + bx) * 8;
+            if off + 8 > raw.len() {
+                continue;
+            }
+            let (pal, bits) = decode_bc_color_block(&raw[off..off + 8], false);
+            for py in 0..4 {
+                let y = by * 4 + py;
+                if y >= h as usize {
+                    continue;
+                }
+                for px in 0..4 {
+                    let x = bx * 4 + px;
+                    if x >= w as usize {
+                        continue;
+                    }
+                    let idx = ((bits >> (2 * (py * 4 + px))) & 3) as usize;
+                    let dst = (y * w as usize + x) * 4;
+                    out[dst..dst + 4].copy_from_slice(&pal[idx]);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn decompress_bc2(raw: &[u8], w: u32, h: u32) -> Vec<u8> {
+    let bw = ((w + 3) / 4).max(1) as usize;
+    let bh = ((h + 3) / 4).max(1) as usize;
+    let mut out = vec![0u8; (w * h * 4) as usize];
+    for by in 0..bh {
+        for bx in 0..bw {
+            let off = (by * bw + bx) * 16;
+            if off + 16 > raw.len() {
+                continue;
+            }
+            let abits = u64::from_le_bytes(raw[off..off + 8].try_into().unwrap());
+            let (pal, cbits) = decode_bc_color_block(&raw[off + 8..off + 16], true);
+            for py in 0..4 {
+                let y = by * 4 + py;
+                if y >= h as usize {
+                    continue;
+                }
+                for px in 0..4 {
+                    let x = bx * 4 + px;
+                    if x >= w as usize {
+                        continue;
+                    }
+                    let p = py * 4 + px;
+                    let cidx = ((cbits >> (2 * p)) & 3) as usize;
+                    let a4 = ((abits >> (4 * p)) & 0xf) as u8;
+                    let dst = (y * w as usize + x) * 4;
+                    out[dst] = pal[cidx][0];
+                    out[dst + 1] = pal[cidx][1];
+                    out[dst + 2] = pal[cidx][2];
+                    out[dst + 3] = a4 * 17;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn decompress_bc3(raw: &[u8], w: u32, h: u32) -> Vec<u8> {
+    let bw = ((w + 3) / 4).max(1) as usize;
+    let bh = ((h + 3) / 4).max(1) as usize;
+    let mut out = vec![0u8; (w * h * 4) as usize];
+    for by in 0..bh {
+        for bx in 0..bw {
+            let off = (by * bw + bx) * 16;
+            if off + 16 > raw.len() {
+                continue;
+            }
+            let a0 = raw[off] as u32;
+            let a1 = raw[off + 1] as u32;
+            let mut apal = [0u8; 8];
+            apal[0] = a0 as u8;
+            apal[1] = a1 as u8;
+            if a0 > a1 {
+                apal[2] = ((6 * a0 + a1 + 3) / 7) as u8;
+                apal[3] = ((5 * a0 + 2 * a1 + 3) / 7) as u8;
+                apal[4] = ((4 * a0 + 3 * a1 + 3) / 7) as u8;
+                apal[5] = ((3 * a0 + 4 * a1 + 3) / 7) as u8;
+                apal[6] = ((2 * a0 + 5 * a1 + 3) / 7) as u8;
+                apal[7] = ((a0 + 6 * a1 + 3) / 7) as u8;
+            } else {
+                apal[2] = ((4 * a0 + a1 + 2) / 5) as u8;
+                apal[3] = ((3 * a0 + 2 * a1 + 2) / 5) as u8;
+                apal[4] = ((2 * a0 + 3 * a1 + 2) / 5) as u8;
+                apal[5] = ((a0 + 4 * a1 + 2) / 5) as u8;
+                apal[6] = 0;
+                apal[7] = 255;
+            }
+            let abits: u64 = (raw[off + 2] as u64)
+                | ((raw[off + 3] as u64) << 8)
+                | ((raw[off + 4] as u64) << 16)
+                | ((raw[off + 5] as u64) << 24)
+                | ((raw[off + 6] as u64) << 32)
+                | ((raw[off + 7] as u64) << 40);
+            let (pal, cbits) = decode_bc_color_block(&raw[off + 8..off + 16], true);
+            for py in 0..4 {
+                let y = by * 4 + py;
+                if y >= h as usize {
+                    continue;
+                }
+                for px in 0..4 {
+                    let x = bx * 4 + px;
+                    if x >= w as usize {
+                        continue;
+                    }
+                    let p = py * 4 + px;
+                    let cidx = ((cbits >> (2 * p)) & 3) as usize;
+                    let aidx = ((abits >> (3 * p)) & 7) as usize;
+                    let dst = (y * w as usize + x) * 4;
+                    out[dst] = pal[cidx][0];
+                    out[dst + 1] = pal[cidx][1];
+                    out[dst + 2] = pal[cidx][2];
+                    out[dst + 3] = apal[aidx];
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Decode a Valve RGBS compressed-HDR skybox VTF (`$hdrcompressedTexture`) into true linear
+/// `R16G16B16A16_SFLOAT` using Valve's exact `sky_hdr_dx9.cpp` + `sky_hdr_compressed_rgbs_ps2x.fxc`
+/// decode (`linear = (rgb / 255.0) * (a / 255.0) * 8.0 * color_tint`).
+pub fn decode_vtf_rgbs_hdr(bytes: &[u8], tint: [f32; 3]) -> Option<DecodedVtf> {
+    let (w, h, rgba) = decode_vtf_to_rgba8(bytes)?;
+    let texels = (w as usize) * (h as usize);
+    let mut fp16 = Vec::with_capacity(texels * 8);
+    let one_f16 = f32_to_f16(1.0).to_le_bytes();
+    for px in rgba.chunks_exact(4) {
+        let scale = (px[3] as f32 / 255.0) * 8.0;
+        let r = (px[0] as f32 / 255.0) * scale * tint[0];
+        let g = (px[1] as f32 / 255.0) * scale * tint[1];
+        let b = (px[2] as f32 / 255.0) * scale * tint[2];
+        fp16.extend_from_slice(&f32_to_f16(r).to_le_bytes());
+        fp16.extend_from_slice(&f32_to_f16(g).to_le_bytes());
+        fp16.extend_from_slice(&f32_to_f16(b).to_le_bytes());
+        fp16.extend_from_slice(&one_f16);
+    }
+    let size = fp16.len();
+    Some(DecodedVtf {
+        width: w,
+        height: h,
+        format: GpuTexFormat::Rgba16Sfloat,
+        mips: vec![DecodedMip {
+            width: w,
+            height: h,
+            offset: 0,
+            size,
+        }],
+        data: fp16,
+    })
+}
+
+/// Convert IEEE-754 `f32` to IEEE-754 binary16 (`u16` half-float) for `R16G16B16A16_SFLOAT` lightmaps.
+#[inline]
+pub fn f32_to_f16(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32 - 127;
+    let frac = bits & 0x007f_ffff;
+    if exp > 15 {
+        if exp == 128 && frac != 0 {
+            return sign | 0x7e00; // NaN
+        }
+        return sign | 0x7bff; // clamp to finite max half (65504.0) to avoid Inf artifacts
+    }
+    if exp < -14 {
+        if exp < -24 {
+            return sign;
+        }
+        let mant = (frac | 0x0080_0000) >> (-14 - exp + 13);
+        return sign | (mant as u16);
+    }
+    sign | (((exp + 15) as u16) << 10) | ((frac >> 13) as u16)
+}
+
+#[inline]
+pub fn f16_to_f32(h: u16) -> f32 {
+    let sign = ((h as u32) & 0x8000) << 16;
+    let exp = ((h >> 10) & 0x1f) as i32;
+    let frac = (h & 0x03ff) as u32;
+    let bits = if exp == 0 {
+        if frac == 0 {
+            sign
+        } else {
+            let mut e = -14i32;
+            let mut f = frac;
+            while (f & 0x0400) == 0 {
+                f <<= 1;
+                e -= 1;
+            }
+            f &= 0x03ff;
+            sign | (((e + 127) as u32) << 23) | (f << 13)
+        }
+    } else if exp == 31 {
+        sign | 0x7f80_0000 | (frac << 13)
+    } else {
+        sign | (((exp - 15 + 127) as u32) << 23) | (frac << 13)
+    };
+    f32::from_bits(bits)
 }
 
 fn mip_byte_size(w: u32, h: u32, fmt: i32) -> Option<usize> {
@@ -223,9 +864,11 @@ fn mip_byte_size(w: u32, h: u32, fmt: i32) -> Option<usize> {
     Some(match fmt {
         FMT_DXT1 | FMT_DXT1_ONEBITALPHA => bw * bh * 8,
         FMT_DXT3 | FMT_DXT5 => bw * bh * 16,
+        FMT_RGBA16161616F | FMT_RGBA16161616 => px * 8,
         FMT_RGBA8888 | FMT_ABGR8888 | FMT_ARGB8888 | FMT_BGRA8888 | FMT_BGRX8888 => px * 4,
         FMT_RGB888 | FMT_BGR888 => px * 3,
-        FMT_I8 => px,
+        FMT_RGB565 | FMT_BGR565 | FMT_BGRA4444 | FMT_BGRA5551 | FMT_IA88 | FMT_UV88 => px * 2,
+        FMT_I8 | FMT_A8 => px,
         _ => return None,
     })
 }
