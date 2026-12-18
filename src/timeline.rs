@@ -24,6 +24,9 @@ pub struct PlayerSnapshot {
     pub health: i16,
     pub uber_pct: u8,
     pub weapon_model_index: u16,
+    pub body: u16,
+    pub clip1: i16,
+    pub cond: u32,    // TF_COND_* bitmask (bits 0..31)
     pub origin: [f32; 3],
     pub vel: [f32; 3],
     pub pitch: f32,
@@ -50,6 +53,31 @@ impl PlayerSnapshot {
     pub fn is_ducking(self) -> bool {
         (self.flags & 8) != 0
     }
+
+    #[inline]
+    pub fn is_zoomed(self) -> bool {
+        (self.cond & (1 << 1)) != 0
+    }
+
+    #[inline]
+    pub fn is_stealthed(self) -> bool {
+        (self.cond & (1 << 4)) != 0
+    }
+
+    #[inline]
+    pub fn is_invulnerable(self) -> bool {
+        (self.cond & ((1 << 5) | (1 << 8))) != 0
+    }
+
+    #[inline]
+    pub fn is_critboosted(self) -> bool {
+        (self.cond & (1 << 11)) != 0
+    }
+
+    #[inline]
+    pub fn is_burning(self) -> bool {
+        (self.cond & (1 << 22)) != 0
+    }
 }
 
 /// Compact per-projectile snapshot stored contiguously in a single flat buffer.
@@ -70,6 +98,7 @@ pub struct DynamicPropSnapshot {
     pub entity_id: u16,
     pub model_index: u16,
     pub skin: i8,
+    pub body: u16,
     pub team: u8,
     pub scale: f32,
     pub origin: [f32; 3],
@@ -120,6 +149,8 @@ pub struct ExplosionEvent {
 #[derive(Debug, Clone, Copy)]
 pub struct TracerEvent {
     pub tick: i32,
+    pub attacker_entity: u8,
+    pub victim_entity: u8,
     pub start_pos: [f32; 3],
     pub end_pos: [f32; 3],
     pub team: u8,
@@ -340,6 +371,8 @@ impl DemoTimeline {
                                                         if dsq > 24.0 * 24.0 && dsq < 4200.0 * 4200.0 {
                                                             tracers.push(TracerEvent {
                                                                 tick,
+                                                                attacker_entity: aeid as u8,
+                                                                victim_entity: veid as u8,
                                                                 start_pos: s_pos,
                                                                 end_pos: e_pos,
                                                                 team: ap.team as u8,
@@ -432,6 +465,7 @@ impl DemoTimeline {
                             let uber = (world.player_uber_charge(eid as u16) * 100.0)
                                 .clamp(0.0, 100.0) as u8;
                             let weapon_model_index = world.player_weapon_model_index(eid);
+                            let clip1 = world.player_weapon_clip(eid);
                             players_flat.push(PlayerSnapshot {
                                 entity_id: eid as u8,
                                 team: p.team as u8,
@@ -440,6 +474,9 @@ impl DemoTimeline {
                                 health: p.health.clamp(-32768, 32767) as i16,
                                 uber_pct: uber,
                                 weapon_model_index,
+                                body: p.body,
+                                clip1,
+                                cond: p.player_cond,
                                 origin: p.origin,
                                 vel: p.velocity,
                                 pitch,
@@ -492,6 +529,7 @@ impl DemoTimeline {
                                 entity_id: eid as u16,
                                 model_index: dp.model_index,
                                 skin: dp.skin,
+                                body: dp.body,
                                 team: dp.team,
                                 scale: dp.scale,
                                 origin: w_orig,

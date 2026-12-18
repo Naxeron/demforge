@@ -15,6 +15,9 @@ layout(set = 0, binding = 3) uniform SceneUniforms {
     vec4 sky_vscale_1;
     vec4 cam_pos_pad;
     mat4 view_proj;
+    uvec4 dlight_info;
+    vec4 dlight_pos_rad[16];
+    vec4 dlight_col[16];
 } u_scene;
 
 layout(set = 1, binding = 0) uniform texture2D u_char_textures[];
@@ -89,10 +92,31 @@ vec3 sample_skybox_soft(vec3 dir) {
     return texture(sampler2D(u_textures[nonuniformEXT(tex_id)], u_clamp_sampler), uv).rgb;
 }
 
-// Matching calibrated Source HDR tonemap (world + characters share identical exposure!)
-vec3 tonemap_source(vec3 x) {
-    vec3 c = max(x, vec3(0.0)) * 1.12;
-    return (c * (c * 0.85 + 0.65)) / (c * (c * 0.85 + 1.35) + 0.14);
+vec3 sdr_to_hdr(vec3 c) {
+    float lum = dot(c, vec3(0.299, 0.587, 0.114));
+    return c * (1.02 + 0.32 * lum);
+}
+
+vec3 eval_dlights(vec3 world_pos, vec3 n) {
+    uint count = min(u_scene.dlight_info.x, 16u);
+    if (count == 0u) {
+        return vec3(0.0);
+    }
+    vec3 acc = vec3(0.0);
+    for (uint i = 0u; i < count; ++i) {
+        vec3 to_l = u_scene.dlight_pos_rad[i].xyz - world_pos;
+        float inv_r = u_scene.dlight_pos_rad[i].w;
+        float dist = length(to_l);
+        float norm_d = dist * inv_r;
+        if (norm_d < 1.0) {
+            float atten = 1.0 - norm_d;
+            atten = atten * atten;
+            vec3 ldir = to_l / max(dist, 0.001);
+            float ndl = clamp(dot(n, ldir) * 0.65 + 0.35, 0.15, 1.0);
+            acc += u_scene.dlight_col[i].rgb * (atten * ndl);
+        }
+    }
+    return acc;
 }
 
 void main() {
@@ -151,7 +175,8 @@ void main() {
     vec3 lightwarp   = mix(cool_shadow, warm_term, warped);
 
     vec3 sun_col = max(u_scene.sun_color_fog_start.rgb, vec3(0.42));
-    vec3 diffuse_light = vrad_amb * 0.82 + sun_col * (lightwarp * (0.92 * sun_vis));
+    vec3 dlight = eval_dlights(v_world_pos, n);
+    vec3 diffuse_light = vrad_amb * 0.84 + sun_col * (lightwarp * (0.94 * sun_vis)) + dlight;
 
     // 3. Dedicated TF2 Phong Specular (`$phong` + `$phongfresnelranges` — metal guns, leather, helmets!)
     float ndotv = max(dot(n, view_dir), 0.0);
@@ -159,37 +184,48 @@ void main() {
     float phong_exp = basemap_phong ? 18.0 : 22.0;
     float spec_term = pow(max(dot(n, half_v), 0.0), phong_exp);
     float phong_fresnel = mix(0.35, 1.35, fresnel);
-    float phong_gain = has_phong ? 0.58 : 0.16;
-    vec3 key_spec_col = mix(vrad_amb * 0.9 + vec3(0.12), sun_col * 1.15, sun_vis);
+    float phong_gain = has_phong ? 0.62 : 0.16;
+    vec3 key_spec_col = mix(vrad_amb * 0.9 + vec3(0.12), sun_col * 1.18, sun_vis) + dlight * 0.8;
     vec3 specular = key_spec_col * (spec_term * phong_mask * phong_fresnel * phong_gain);
 
-    // 4. Signature TF2 Dedicated Rim Light (silhouettes pop crisply, supercharged on Uber/Crit!)
+    // 4. Signature TF2 Dedicated Rim Light + Live Ubercharge Metallic Invulnerability Sheen!
+    //    `v_tint_uber.a`: 0 = normal, 0..1 = crit/uber-ready glow, >= 1.5 = RED/BLU LIVE UBERCHARGE!
+    float is_invuln = step(1.4, v_tint_uber.a);
+    float glow_amt = clamp(v_tint_uber.a, 0.0, 1.0);
     float rim_up = max(n.z * 0.5 + 0.5, 0.22);
-    float rim_strength = (has_rimlight ? 0.62 : 0.44) * mix(0.45, 1.0, phong_mask) + v_tint_uber.a * 1.15;
-    vec3 rim_col = mix(vrad_amb * 1.45 + vec3(0.18), vec3(1.35, 1.10, 0.28), v_tint_uber.a);
+    float rim_strength = (has_rimlight ? 0.64 : 0.44) * mix(0.45, 1.0, phong_mask) + glow_amt * 1.25;
+    vec3 rim_col = mix(vrad_amb * 1.45 + vec3(0.18), vec3(1.65, 1.30, 0.35), glow_amt);
     vec3 rim = rim_col * (fresnel * rim_up * rim_strength);
 
     // 5. Optional subtle skybox environment sheen (`$envmap` on scopes, chrome, visors)
     vec3 env_spec = vec3(0.0);
-    if (has_envmap) {
-        vec3 sky_refl = sample_skybox_soft(reflect(-view_dir, n));
-        env_spec = sky_refl * (phong_mask * (0.08 + 0.28 * fresnel) * clamp(sun_vis + 0.25, 0.25, 1.0));
+    if (has_envmap || is_invuln > 0.5) {
+        vec3 sky_refl = sdr_to_hdr(sample_skybox_soft(reflect(-view_dir, n)));
+        float emask = (is_invuln > 0.5) ? 0.85 : phong_mask;
+        env_spec = sky_refl * (emask * (0.08 + 0.32 * fresnel) * clamp(sun_vis + 0.3, 0.3, 1.0));
     }
 
     vec3 lit = base_rgb * diffuse_light + specular + rim + env_spec;
 
-    if (is_selfillum) {
-        float glow = clamp(albedo.a, 0.25, 1.0);
-        lit = mix(lit, base_rgb * 1.45, glow);
+    if (is_invuln > 0.5) {
+        // Iconic TF2 glossy metallic Ubercharge invulnerability sheen (pulsing bright team chrome!)
+        float pulse = 0.88 + 0.12 * sin(u_scene.cam_pos_pad.w * 11.0 + v_world_pos.z * 0.12);
+        vec3 uber_col = (v_tint_uber.a > 2.2) ? vec3(0.32, 0.72, 1.65) : vec3(1.65, 0.36, 0.24);
+        float chrome = pow(max(dot(n, half_v), 0.0), 10.0) * 1.15 + fresnel * 1.85;
+        lit = mix(lit * 0.45, uber_col * (0.65 + chrome) * pulse, 0.78);
     }
 
-    lit = tonemap_source(lit);
+    if (is_selfillum) {
+        float glow = clamp(albedo.a, 0.25, 1.0);
+        lit = mix(lit, base_rgb * 2.05, glow);
+    }
 
-    // Subtle distance fog matching the map (viewmodel is <40 HU so fog = 0 naturally!)
+    // Subtle distance fog matching the map (tonemapped cleanly in final HDR composite pass!)
     float dist = length(v_world_pos - u_scene.cam_pos_pad.xyz);
     float fog_start = u_scene.sun_color_fog_start.w;
     float fog_end = max(u_scene.ambient_fog_end.w, fog_start + 500.0);
     float fog = clamp((dist - fog_start) / (fog_end - fog_start), 0.0, 1.0) * (u_scene.fog_color_density.w * 0.85);
+    vec3 fog_hdr = sdr_to_hdr(u_scene.fog_color_density.rgb);
 
-    out_color = vec4(mix(lit, u_scene.fog_color_density.rgb, fog), 1.0);
+    out_color = vec4(mix(lit, fog_hdr, fog), 1.0);
 }

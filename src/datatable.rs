@@ -112,11 +112,14 @@ pub enum TrackSlot {
     EyeYaw,          // m_angEyeAngles[1]
     ViewOffsetZ,     // m_vecViewOffset[2]
     ActiveWeapon,    // m_hActiveWeapon
+    Body,            // m_nBody (player/prop bodygroup bitmask, scene-tracked only)
+    PlayerCond,      // m_nPlayerCond (TF_COND_* bitmask 0..31, scene-tracked only)
     // Medigun & weapon fields
     ChargeLevel,     // m_flChargeLevel
     OwnerEntity,     // m_hOwnerEntity / m_hOwner / m_hThrower
     HealingTarget,   // m_hHealingTarget
     WorldModelIndex, // m_iWorldModelIndex (weapons)
+    WeaponClip1,     // m_iClip1 (live magazine clip for POV HUD, scene-tracked only)
     // Projectile & dynamic prop fields
     InitialVel,      // m_vInitialVelocity
     Critical,        // m_bCritical
@@ -691,7 +694,7 @@ impl DataTables {
 
         for info in class_infos {
             let kind = classify_server_class(&info.class_name, &raw_tables, &info.dt_name, track_scene);
-            let flat = flatten_send_table(&raw_tables, &info.dt_name, kind)?;
+            let flat = flatten_send_table(&raw_tables, &info.dt_name, kind, track_scene)?;
             let tracked_class = kind != ClassKind::Other;
             let fast_props = flat
                 .iter()
@@ -803,7 +806,13 @@ fn classify_server_class(
     }
 }
 
-fn classify_track_slot(kind: ClassKind, table: &str, prop: &str, ty: SendPropType) -> TrackSlot {
+fn classify_track_slot(
+    kind: ClassKind,
+    table: &str,
+    prop: &str,
+    ty: SendPropType,
+    track_scene: bool,
+) -> TrackSlot {
     match kind {
         ClassKind::Player => match (table, prop, ty) {
             (_, "m_vecOrigin", SendPropType::VectorXy) => TrackSlot::OriginXY,
@@ -821,6 +830,8 @@ fn classify_track_slot(kind: ClassKind, table: &str, prop: &str, ty: SendPropTyp
             (_, "m_angEyeAngles[1]", _) => TrackSlot::EyeYaw,
             (_, "m_vecViewOffset[2]", _) => TrackSlot::ViewOffsetZ,
             (_, "m_hActiveWeapon", _) => TrackSlot::ActiveWeapon,
+            (_, "m_nBody", _) if track_scene => TrackSlot::Body,
+            (_, "m_nPlayerCond", _) if track_scene => TrackSlot::PlayerCond,
             _ => TrackSlot::None,
         },
         ClassKind::Medigun => match prop {
@@ -829,12 +840,14 @@ fn classify_track_slot(kind: ClassKind, table: &str, prop: &str, ty: SendPropTyp
             "m_hHealingTarget" => TrackSlot::HealingTarget,
             "m_iWorldModelIndex" => TrackSlot::WorldModelIndex,
             "m_nModelIndex" => TrackSlot::ModelIndex,
+            "m_iClip1" if track_scene => TrackSlot::WeaponClip1,
             _ => TrackSlot::None,
         },
         ClassKind::Weapon => match prop {
             "m_iWorldModelIndex" => TrackSlot::WorldModelIndex,
             "m_nModelIndex" => TrackSlot::ModelIndex,
             "m_hOwnerEntity" | "m_hOwner" => TrackSlot::OwnerEntity,
+            "m_iClip1" if track_scene => TrackSlot::WeaponClip1,
             _ => TrackSlot::None,
         },
         ClassKind::Projectile => match (prop, ty) {
@@ -855,6 +868,7 @@ fn classify_track_slot(kind: ClassKind, table: &str, prop: &str, ty: SendPropTyp
             ("m_angRotation", SendPropType::Vector) => TrackSlot::Angles,
             ("m_nModelIndex", _) => TrackSlot::ModelIndex,
             ("m_nSkin", _) => TrackSlot::Skin,
+            ("m_nBody", _) => TrackSlot::Body,
             ("m_flModelScale", _) => TrackSlot::ModelScale,
             ("m_fEffects", _) => TrackSlot::Effects,
             ("moveparent", _) => TrackSlot::MoveParent,
@@ -902,12 +916,13 @@ fn flatten_send_table(
     tables: &HashMap<String, RawSendTable>,
     root_dt: &str,
     kind: ClassKind,
+    track_scene: bool,
 ) -> Result<Vec<CompiledProp>, DemoError> {
     let mut excludes: HashSet<(String, String)> = HashSet::new();
     collect_excludes(tables, root_dt, &mut excludes);
 
     let mut flat: Vec<(u32, CompiledProp)> = Vec::with_capacity(128);
-    gather_props(tables, root_dt, &excludes, kind, &mut flat)?;
+    gather_props(tables, root_dt, &excludes, kind, track_scene, &mut flat)?;
 
     // Exact Valve `SendTable_SortByChangesOften`:
     // Moves `SPROP_CHANGES_OFTEN` props to front using pairwise swaps (NOT stable sort!).
@@ -946,10 +961,11 @@ fn gather_props(
     dt_name: &str,
     excludes: &HashSet<(String, String)>,
     kind: ClassKind,
+    track_scene: bool,
     out: &mut Vec<(u32, CompiledProp)>,
 ) -> Result<(), DemoError> {
     let mut tmp = Vec::new();
-    gather_props_iterate(tables, dt_name, excludes, kind, &mut tmp, out)?;
+    gather_props_iterate(tables, dt_name, excludes, kind, track_scene, &mut tmp, out)?;
     out.extend(tmp);
     Ok(())
 }
@@ -959,6 +975,7 @@ fn gather_props_iterate(
     dt_name: &str,
     excludes: &HashSet<(String, String)>,
     kind: ClassKind,
+    track_scene: bool,
     tmp: &mut Vec<(u32, CompiledProp)>,
     out: &mut Vec<(u32, CompiledProp)>,
 ) -> Result<(), DemoError> {
@@ -974,9 +991,24 @@ fn gather_props_iterate(
         }
         if prop.ty == SendPropType::DataTable {
             if (prop.flags & SPROP_COLLAPSIBLE) != 0 {
-                gather_props_iterate(tables, &prop.exclude_or_dt_name, excludes, kind, tmp, out)?;
+                gather_props_iterate(
+                    tables,
+                    &prop.exclude_or_dt_name,
+                    excludes,
+                    kind,
+                    track_scene,
+                    tmp,
+                    out,
+                )?;
             } else {
-                gather_props(tables, &prop.exclude_or_dt_name, excludes, kind, out)?;
+                gather_props(
+                    tables,
+                    &prop.exclude_or_dt_name,
+                    excludes,
+                    kind,
+                    track_scene,
+                    out,
+                )?;
             }
         } else {
             let arr_elem = if prop.ty == SendPropType::Array && idx > 0 {
@@ -985,7 +1017,7 @@ fn gather_props_iterate(
                 None
             };
             let decoder = PropDecoder::from_raw(prop, arr_elem)?;
-            let track = classify_track_slot(kind, &table.name, &prop.name, prop.ty);
+            let track = classify_track_slot(kind, &table.name, &prop.name, prop.ty, track_scene);
             tmp.push((
                 prop.flags,
                 CompiledProp {

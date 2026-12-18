@@ -16,6 +16,9 @@ layout(set = 0, binding = 3) uniform SceneUniforms {
     vec4 sky_vscale_1;
     vec4 cam_pos_pad;
     mat4 view_proj;
+    uvec4 dlight_info;
+    vec4 dlight_pos_rad[16];
+    vec4 dlight_col[16];
 } u_scene;
 
 layout(location = 0) out vec2 v_uv;

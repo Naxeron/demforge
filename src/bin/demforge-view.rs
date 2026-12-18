@@ -1,6 +1,7 @@
 use demforge::analyzer::{analyze_file, AnalyzerConfig, HighlightKind, ScanMode};
 use demforge::anim::{
-    bonemerge_onto_skeleton, mat3x4_to_col_major_mat4, mul_mat3x4, BoneMergeResult,
+    bonemerge_onto_skeleton, classify_weapon_stance, mat3x4_to_col_major_mat4, mul_mat3x4,
+    BoneMergeResult, WeaponStance,
 };
 use demforge::browser::{
     auto_detect_tf_dir, default_demo_dir, scan_demo_dir, sort_demos, DemoSort, SequenceClip,
@@ -14,8 +15,8 @@ use demforge::math::{cross3, len3, source_angles_forward, source_angles_right, M
 use demforge::models::ClassModelPack;
 use demforge::timeline::{DemoTimeline, SampledFrame};
 use demforge::vk_renderer::{
-    EguiDrawData, EntityInstance, FxVertex, HudVertex, ModelDraw, Sky3dView, SkyCamBasis,
-    SubmodelDraw, VkRenderer, MAX_BONE_MATRICES,
+    DynamicLight, EguiDrawData, EntityInstance, FxVertex, HudVertex, ModelDraw, Sky3dView,
+    SkyCamBasis, SubmodelDraw, VkRenderer, MAX_BONE_MATRICES, MAX_DYNAMIC_LIGHTS,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -198,6 +199,7 @@ struct ViewerApp {
     player_globals: Vec<[[f32; 4]; 3]>,
     vm_globals: Vec<[[f32; 4]; 3]>,
     fx_verts: Vec<FxVertex>,
+    dlights: Vec<DynamicLight>,
     trail_pts: Vec<[f32; 3]>,
     instances: Vec<EntityInstance>,
     hud_verts: Vec<HudVertex>,
@@ -329,6 +331,8 @@ impl ViewerApp {
             min_viewmodels: false,
             show_wearables: true,
             show_combat_fx: true,
+            show_bloom: true,
+            show_tf2_hud: true,
             show_killfeed: true,
             show_sightlines: false,
             mark_in: None,
@@ -396,6 +400,7 @@ impl ViewerApp {
             player_globals: Vec::with_capacity(128),
             vm_globals: Vec::with_capacity(96),
             fx_verts: Vec::with_capacity(4096),
+            dlights: Vec::with_capacity(32),
             trail_pts: Vec::with_capacity(32),
             instances: Vec::with_capacity(512),
             hud_verts: Vec::new(),
@@ -1272,8 +1277,18 @@ impl ViewerApp {
             }
         };
 
+        let pov_zoomed = self.cam_mode == CameraMode::Pov
+            && self
+                .sampled
+                .players
+                .iter()
+                .find(|p| p.is_pov())
+                .map(|p| p.is_alive() && p.is_zoomed())
+                .unwrap_or(false);
+        let active_fov = if pov_zoomed { 22.0 } else { self.gui.fov_deg };
+
         let view = Mat4::look_from_source_angles(cam_pos, cam_pitch, cam_yaw);
-        let proj = Mat4::perspective_reverse_z_vk(self.gui.fov_deg, aspect, 4.0);
+        let proj = Mat4::perspective_reverse_z_vk(active_fov, aspect, 4.0);
         let view_proj = proj.mul(view);
 
         // Compute exact camera basis for seamless far-plane skybox ray projection
@@ -1286,7 +1301,7 @@ impl ViewerApp {
             cam_right = [cam_right[0] / rlen, cam_right[1] / rlen, cam_right[2] / rlen];
         }
         let cam_up = cross3(cam_right, cam_fwd);
-        let tan_half = (self.gui.fov_deg.to_radians() * 0.5).tan();
+        let tan_half = (active_fov.to_radians() * 0.5).tan();
         let sky_basis = SkyCamBasis {
             fwd: cam_fwd,
             right_scaled: [
@@ -1309,20 +1324,22 @@ impl ViewerApp {
                 sc.origin[2] + cam_pos[2] * inv_s,
             ];
             let s_view = Mat4::look_from_source_angles(sky_cam_pos, cam_pitch, cam_yaw);
-            let s_proj = Mat4::perspective_reverse_z_vk(self.gui.fov_deg, aspect, 1.0);
+            let s_proj = Mat4::perspective_reverse_z_vk(active_fov, aspect, 1.0);
             Sky3dView {
                 view_proj: s_proj.mul(s_view),
                 cam_pos: sky_cam_pos,
             }
         });
 
-        // Build animated TF2 mercenary models + cosmetics/hats + held weapons + POV viewmodel
-        // + live dynamic props/buildings/payload + projectiles + real-time Combat FX!
+        // Build animated TF2 mercenary models + live m_nBody bodygroups + multi-stance weapons
+        // + cosmetics/hats + POV viewmodel + dynamic props/buildings/payload + projectiles
+        // + real-time Combat FX, ground contact shadows, & dynamic point lights!
         self.submodel_draws.clear();
         self.model_draws.clear();
         self.viewmodel_draws.clear();
         self.bone_mats.clear();
         self.fx_verts.clear();
+        self.dlights.clear();
         self.instances.clear();
 
         let time_secs = self
@@ -1352,16 +1369,79 @@ impl ViewerApp {
                         continue;
                     }
                 }
+                // Respect live Spy cloak (`TF_COND_STEALTHED`)
+                if p.is_stealthed() && !p.is_pov() {
+                    continue;
+                }
                 let cid = (p.class_id as usize).clamp(1, 9);
                 let team_slot = if p.team == 3 { 1usize } else { 0usize };
                 let yaw_rad = p.yaw.to_radians();
                 let pitch_rad = p.pitch.to_radians();
                 let airborne = p.is_airborne();
+                let is_invuln = p.is_invulnerable();
+                let is_crit = p.is_critboosted();
                 let uber_ready = p.uber_pct >= 90;
+                // Encoded glow: >= 1.5 = live metallic Ubercharge (1.8 RED, 2.5 BLU), 1.0 = Crit, 0.55 = Uber ready
+                let uber_glow = if is_invuln {
+                    if p.team == 3 { 2.5 } else { 1.8 }
+                } else if is_crit {
+                    1.0
+                } else if uber_ready {
+                    0.55
+                } else {
+                    0.0
+                };
                 let (amb_top, amb_bot, sun_vis) = bsp_tree.sample_entity_lighting(
                     [p.origin[0], p.origin[1], p.origin[2] + 44.0],
                     &bsp_env,
                 );
+
+                // Emit grounded contact shadow disc beneath living players so feet feel planted!
+                if !airborne {
+                    push_ground_shadow(p.origin, 20.0, 0.46, &mut self.fx_verts);
+                }
+
+                // Live Ubercharge or Burning player dynamic light + fire particles!
+                if is_invuln {
+                    let lc = if p.team == 3 {
+                        [0.35, 0.78, 1.55]
+                    } else {
+                        [1.55, 0.36, 0.22]
+                    };
+                    self.dlights.push(DynamicLight {
+                        pos: [p.origin[0], p.origin[1], p.origin[2] + 44.0],
+                        radius: 175.0,
+                        color: lc,
+                    });
+                }
+                if p.is_burning() && self.gui.show_combat_fx {
+                    let seed = (p.entity_id as f32) * 1.91;
+                    for k in 0..3 {
+                        let phase = (time_secs * 5.2 + seed + k as f32 * 0.33).fract();
+                        let ang = time_secs * 6.0 + k as f32 * 2.09 + seed;
+                        let fpos = [
+                            p.origin[0] + ang.cos() * (8.0 + 4.0 * phase),
+                            p.origin[1] + ang.sin() * (8.0 + 4.0 * phase),
+                            p.origin[2] + 18.0 + phase * 46.0,
+                        ];
+                        let rad = (13.0 - 6.0 * phase).max(4.0);
+                        let fade = (1.0 - phase) * 0.85;
+                        push_fx_billboard(
+                            fpos,
+                            rad,
+                            cam_right,
+                            cam_up,
+                            [1.95, 0.72 * (1.0 - phase * 0.4), 0.12, fade],
+                            1,
+                            &mut self.fx_verts,
+                        );
+                    }
+                    self.dlights.push(DynamicLight {
+                        pos: [p.origin[0], p.origin[1], p.origin[2] + 42.0],
+                        radius: 140.0,
+                        color: [1.15, 0.45, 0.12],
+                    });
+                }
 
                 let class_slice = if self.gui.show_class_models {
                     renderer.class_mesh(p.class_id, p.team)
@@ -1374,6 +1454,55 @@ impl ViewerApp {
                     let world_p_3x4 = transform_3x4(p.origin, [0.0, p.yaw, 0.0], 1.0);
                     let world_p_mat4 = mat3x4_to_col_major_mat4(world_p_3x4);
 
+                    // Resolve active weapon + weapon-slot-aware animation stance (PRIMARY / SECONDARY / MELEE)!
+                    let weap_opt = self
+                        .model_pack
+                        .precache_weapons
+                        .get(&p.weapon_model_index)
+                        .or_else(|| self.model_pack.class_default_weapons[cid].as_ref());
+                    let stance = weap_opt
+                        .map(|wm| classify_weapon_stance(cid, &wm.path_lower))
+                        .unwrap_or(WeaponStance::Primary);
+
+                    // Helper closure: emit player body using live `m_nBody` bodygroup variants
+                    // (hiding default helmets/hats/Pyro gas mask under cosmetics, Gunslinger arm, etc.!)
+                    let bodyparts = &self.model_pack.class_bodyparts[cid];
+                    let push_player_body = |draws: &mut Vec<ModelDraw>, boff: u32, m4: [[f32; 4]; 4]| {
+                        if !bodyparts.is_empty() {
+                            for bp in bodyparts {
+                                if bp.variants.is_empty() {
+                                    continue;
+                                }
+                                let var_idx =
+                                    ((p.body as usize) / (bp.base as usize).max(1)) % bp.variants.len();
+                                let sl = bp.variants[var_idx][team_slot];
+                                if sl.index_count > 0 {
+                                    draws.push(ModelDraw {
+                                        slice: sl,
+                                        model_mat: m4,
+                                        tint: [1.0, 1.0, 1.0],
+                                        uber_glow,
+                                        amb_top,
+                                        sun_vis,
+                                        amb_bot,
+                                        bone_offset: boff,
+                                    });
+                                }
+                            }
+                        } else {
+                            draws.push(ModelDraw {
+                                slice: class_slice,
+                                model_mat: m4,
+                                tint: [1.0, 1.0, 1.0],
+                                uber_glow,
+                                amb_top,
+                                sun_vis,
+                                amb_bot,
+                                bone_offset: boff,
+                            });
+                        }
+                    };
+
                     if let Some(anim) = &self.model_pack.class_anims[cid] {
                         if self.bone_mats.len() + anim.mesh_bones.len() <= MAX_BONE_MATRICES {
                             let (bone_offset, weap_r, weap_l) = anim.evaluate_pose(
@@ -1383,26 +1512,13 @@ impl ViewerApp {
                                 p.pitch,
                                 airborne,
                                 p.is_ducking(),
+                                stance,
                                 &mut self.bone_mats,
                                 &mut self.player_globals,
                             );
-                            self.model_draws.push(ModelDraw {
-                                slice: class_slice,
-                                model_mat: world_p_mat4,
-                                tint: [1.0, 1.0, 1.0],
-                                uber_glow: if uber_ready { 1.0 } else { 0.0 },
-                                amb_top,
-                                sun_vis,
-                                amb_bot,
-                                bone_offset,
-                            });
+                            push_player_body(&mut self.model_draws, bone_offset, world_p_mat4);
 
                             // Bone-merge the player's active TF2 weapon (or stock primary) into their animated hand!
-                            let weap_opt = self
-                                .model_pack
-                                .precache_weapons
-                                .get(&p.weapon_model_index)
-                                .or_else(|| self.model_pack.class_default_weapons[cid].as_ref());
                             if let Some(wm) = weap_opt {
                                 let weap_slice = wm.skins[team_slot];
                                 if !weap_slice.is_empty() {
@@ -1433,7 +1549,7 @@ impl ViewerApp {
                                             slice: weap_slice,
                                             model_mat: m4,
                                             tint: [1.0, 1.0, 1.0],
-                                            uber_glow: if uber_ready { 0.7 } else { 0.0 },
+                                            uber_glow,
                                             amb_top,
                                             sun_vis,
                                             amb_bot,
@@ -1452,7 +1568,7 @@ impl ViewerApp {
                                                 slice: weap_slice,
                                                 model_mat: mat3x4_to_col_major_mat4(weap_world),
                                                 tint: [1.0, 1.0, 1.0],
-                                                uber_glow: if uber_ready { 0.7 } else { 0.0 },
+                                                uber_glow,
                                                 amb_top,
                                                 sun_vis,
                                                 amb_bot,
@@ -1505,7 +1621,7 @@ impl ViewerApp {
                                             slice: wr_slice,
                                             model_mat: m4,
                                             tint: wmesh.default_tint,
-                                            uber_glow: if uber_ready { 0.85 } else { 0.0 },
+                                            uber_glow,
                                             amb_top,
                                             sun_vis,
                                             amb_bot,
@@ -1515,30 +1631,16 @@ impl ViewerApp {
                                 }
                             }
                         } else {
-                            self.model_draws.push(ModelDraw {
-                                slice: class_slice,
-                                model_mat: world_p_mat4,
-                                tint: [1.0, 1.0, 1.0],
-                                uber_glow: if uber_ready { 1.0 } else { 0.0 },
-                                amb_top,
-                                sun_vis,
-                                amb_bot,
-                                bone_offset: u32::MAX,
-                            });
+                            push_player_body(&mut self.model_draws, u32::MAX, world_p_mat4);
                         }
                     } else {
                         let tilt_deg = if airborne { -8.0 } else { 0.0 };
                         let m = transform_3x4(p.origin, [tilt_deg, p.yaw, 0.0], 1.0);
-                        self.model_draws.push(ModelDraw {
-                            slice: class_slice,
-                            model_mat: mat3x4_to_col_major_mat4(m),
-                            tint: [1.0, 1.0, 1.0],
-                            uber_glow: if uber_ready { 1.0 } else { 0.0 },
-                            amb_top,
-                            sun_vis,
-                            amb_bot,
-                            bone_offset: u32::MAX,
-                        });
+                        push_player_body(
+                            &mut self.model_draws,
+                            u32::MAX,
+                            mat3x4_to_col_major_mat4(m),
+                        );
                     }
                 } else {
                     // Tactical hitbox fallback when class models aren't available or disabled
@@ -1596,7 +1698,9 @@ impl ViewerApp {
             }
 
             // First-person POV Viewmodel (`c_<class>_arms.mdl` + bone-merged active `c_model` weapon!)
+            // Hidden while Sniper is scoped in (`pov_zoomed`), matching live TF2!
             if self.cam_mode == CameraMode::Pov
+                && !pov_zoomed
                 && self.gui.show_viewmodel
                 && self.gui.show_class_models
                 && self.sampled.pov_viewmodel.visible
@@ -1609,6 +1713,17 @@ impl ViewerApp {
                 let pov_team_slot = pov_player
                     .map(|p| if p.team == 3 { 1usize } else { 0usize })
                     .unwrap_or(0);
+                let pov_uber_glow = pov_player
+                    .map(|p| {
+                        if p.is_invulnerable() {
+                            if p.team == 3 { 2.5 } else { 1.8 }
+                        } else if p.is_critboosted() {
+                            1.0
+                        } else {
+                            0.0
+                        }
+                    })
+                    .unwrap_or(0.0);
                 let arm_pack = self
                     .model_pack
                     .precache_vm_arms
@@ -1652,6 +1767,33 @@ impl ViewerApp {
                             }
                         }
 
+                        // Synced POV Muzzle Flash + Dynamic Fire Light when a shooting sequence triggers!
+                        if self.gui.show_combat_fx
+                            && arms.anim.is_fire_sequence(vm.sequence)
+                            && elapsed < 0.075
+                        {
+                            let fl = (1.0 - elapsed / 0.075).clamp(0.0, 1.0);
+                            let muzzle_pos = [
+                                cam_pos[0] + cam_fwd[0] * 34.0 + cam_right[0] * 4.5 - cam_up[0] * 4.0,
+                                cam_pos[1] + cam_fwd[1] * 34.0 + cam_right[1] * 4.5 - cam_up[1] * 4.0,
+                                cam_pos[2] + cam_fwd[2] * 34.0 + cam_right[2] * 4.5 - cam_up[2] * 4.0,
+                            ];
+                            push_fx_billboard(
+                                muzzle_pos,
+                                10.5 * (0.65 + 0.45 * fl),
+                                cam_right,
+                                cam_up,
+                                [2.4 * fl, 1.45 * fl, 0.45 * fl, 0.0],
+                                5,
+                                &mut self.fx_verts,
+                            );
+                            self.dlights.push(DynamicLight {
+                                pos: muzzle_pos,
+                                radius: 220.0,
+                                color: [1.65 * fl, 1.05 * fl, 0.35 * fl],
+                            });
+                        }
+
                         let world_vm_3x4 = transform_3x4(vm_origin, [cam_pitch, cam_yaw, 0.0], 1.0);
                         let world_vm_mat4 = mat3x4_to_col_major_mat4(world_vm_3x4);
                         let (vm_amb_top, vm_amb_bot, vm_sun_vis) =
@@ -1667,7 +1809,7 @@ impl ViewerApp {
                                 slice: arm_slice,
                                 model_mat: world_vm_mat4,
                                 tint: [1.0, 1.0, 1.0],
-                                uber_glow: 0.0,
+                                uber_glow: pov_uber_glow,
                                 amb_top: vm_amb_top,
                                 sun_vis: vm_sun_vis,
                                 amb_bot: vm_amb_bot,
@@ -1716,7 +1858,7 @@ impl ViewerApp {
                                         slice: weap_slice,
                                         model_mat: m4,
                                         tint: [1.0, 1.0, 1.0],
-                                        uber_glow: 0.0,
+                                        uber_glow: pov_uber_glow,
                                         amb_top: vm_amb_top,
                                         sun_vis: vm_sun_vis,
                                         amb_bot: vm_amb_bot,
@@ -1848,13 +1990,20 @@ impl ViewerApp {
                                     amb_bot,
                                     bone_offset: u32::MAX,
                                 });
+                                if mpath.contains("sentry")
+                                    || mpath.contains("dispenser")
+                                    || mpath.contains("cart")
+                                    || mpath.contains("bomb_cart")
+                                {
+                                    push_ground_shadow(dp.origin, 26.0, 0.38, &mut self.fx_verts);
+                                }
                             }
                         }
                     }
                 }
 
                 // Real-time TF2 Combat FX: Medigun healing beams, rocket exhaust & smoke trails,
-                // crit sparks, sticky LEDs, cartoon explosions, & hitscan bullet tracers!
+                // crit sparks, sticky LEDs, multi-layer cartoon explosions, muzzle flashes, tracers, & dlights!
                 if self.gui.show_combat_fx {
                     emit_combat_fx(
                         tl,
@@ -1866,10 +2015,27 @@ impl ViewerApp {
                         cam_up,
                         &mut self.trail_pts,
                         &mut self.fx_verts,
+                        &mut self.dlights,
                     );
                 }
             }
+
+            // Keep the 16 closest dynamic point lights to the active camera
+            if self.dlights.len() > MAX_DYNAMIC_LIGHTS {
+                self.dlights.sort_by(|a, b| {
+                    let da = (a.pos[0] - cam_pos[0]).powi(2)
+                        + (a.pos[1] - cam_pos[1]).powi(2)
+                        + (a.pos[2] - cam_pos[2]).powi(2);
+                    let db = (b.pos[0] - cam_pos[0]).powi(2)
+                        + (b.pos[1] - cam_pos[1]).powi(2)
+                        + (b.pos[2] - cam_pos[2]).powi(2);
+                    da.total_cmp(&db)
+                });
+                self.dlights.truncate(MAX_DYNAMIC_LIGHTS);
+            }
         }
+
+        let bloom_strength = if self.gui.show_bloom { 0.22 } else { 0.0 };
 
         let egui_draw = if !egui_primitives.is_empty() {
             Some(EguiDrawData {
@@ -1896,6 +2062,8 @@ impl ViewerApp {
                     &self.viewmodel_draws,
                     &self.bone_mats,
                     &self.fx_verts,
+                    &self.dlights,
+                    bloom_strength,
                     &self.instances,
                     &self.hud_verts,
                     egui_draw.as_ref(),
@@ -1928,6 +2096,8 @@ impl ViewerApp {
             &self.viewmodel_draws,
             &self.bone_mats,
             &self.fx_verts,
+            &self.dlights,
+            bloom_strength,
             &self.instances,
             &self.hud_verts,
             egui_draw.as_ref(),
@@ -1977,6 +2147,8 @@ impl ViewerApp {
                             &self.viewmodel_draws,
                             &self.bone_mats,
                             &self.fx_verts,
+                            &self.dlights,
+                            bloom_strength,
                             &self.instances,
                             &self.hud_verts,
                             egui_draw.as_ref(),
@@ -2437,8 +2609,9 @@ fn emit_combat_fx(
     cam_up: [f32; 3],
     trail_pts: &mut Vec<[f32; 3]>,
     out: &mut Vec<FxVertex>,
+    dlights: &mut Vec<DynamicLight>,
 ) {
-    // 1. Medigun Healing Beams (graceful cubic Bezier ribbon + muzzle/patient glow!)
+    // 1. Medigun Healing Beams (graceful cubic Bezier ribbon + muzzle/patient glow + dynamic team light!)
     for beam in &sampled.medibeams {
         let Some(healer) = sampled.players.iter().find(|p| p.entity_id == beam.healer_entity) else {
             continue;
@@ -2472,14 +2645,14 @@ fn emit_combat_fx(
         let is_uber = beam.uber_pct >= 95;
         let col = if is_uber {
             if beam.team == 3 {
-                [0.45, 0.92, 1.85, 0.0]
+                [0.55, 1.15, 2.35, 0.0]
             } else {
-                [1.85, 0.65, 0.32, 0.0]
+                [2.35, 0.75, 0.38, 0.0]
             }
         } else if beam.team == 3 {
-            [0.20, 0.56, 1.50, 0.0]
+            [0.24, 0.68, 1.85, 0.0]
         } else {
-            [1.48, 0.24, 0.16, 0.0]
+            [1.82, 0.28, 0.18, 0.0]
         };
 
         const SEGS: usize = 14;
@@ -2499,11 +2672,16 @@ fn emit_combat_fx(
         }
         let width = if is_uber { 7.2 } else { 5.4 };
         push_fx_ribbon(&pts, width, width * 1.15, cam_pos, col, 2, out);
-        push_fx_billboard(p0, 10.0, cam_right, cam_up, col, 0, out);
-        push_fx_billboard(p3, 14.0, cam_right, cam_up, col, 0, out);
+        push_fx_billboard(p0, 10.5, cam_right, cam_up, col, 0, out);
+        push_fx_billboard(p3, 14.5, cam_right, cam_up, col, 0, out);
+        dlights.push(DynamicLight {
+            pos: pts[SEGS / 2],
+            radius: 190.0,
+            color: [col[0] * 0.42, col[1] * 0.42, col[2] * 0.42],
+        });
     }
 
-    // 2. Live Projectiles: rocket thruster glow + curling smoke ribbon, crit sparks, sticky LEDs!
+    // 2. Live Projectiles: rocket thruster glow + curling smoke ribbon + moving dynamic light, crit sparks, sticky LEDs!
     for pr in &sampled.projectiles {
         let mpath = tl
             .model_precache
@@ -2525,43 +2703,53 @@ fn emit_combat_fx(
                 pr.origin[2] - pr.dir[2] * 10.0,
             ];
             let flicker = 0.88 + 0.16 * (time_secs * 55.0 + pr.entity_id as f32).sin();
-            // Rocket exhaust flame core
+            // Rocket exhaust HDR flame core (triggers soft HDR bloom!)
             push_fx_billboard(
                 tail,
-                12.5 * flicker,
+                13.0 * flicker,
                 cam_right,
                 cam_up,
-                [1.65, 0.72, 0.16, 0.0],
+                [2.25, 0.96, 0.22, 0.0],
                 0,
                 out,
             );
+            dlights.push(DynamicLight {
+                pos: tail,
+                radius: 170.0,
+                color: [1.15 * flicker, 0.56 * flicker, 0.16 * flicker],
+            });
             // Deterministic historical curling smoke ribbon!
             tl.sample_projectile_trail(pr.entity_id, tail, cur_tick, 14, trail_pts);
             if trail_pts.len() >= 2 {
                 let smoke_col = if mpath.contains("flare") {
-                    [0.95, 0.58, 0.30, 0.35]
+                    [1.05, 0.62, 0.30, 0.36]
                 } else {
-                    [0.74, 0.71, 0.68, 0.42]
+                    [0.82, 0.79, 0.75, 0.42]
                 };
                 push_fx_ribbon(trail_pts, 3.2, 12.5, cam_pos, smoke_col, 3, out);
             }
         } else if is_sticky_or_pipe {
             let pulse = 0.70 + 0.30 * (time_secs * 7.5 + pr.entity_id as f32 * 1.7).sin();
             let led_col = if pr.team == 3 {
-                [0.24 * pulse, 0.65 * pulse, 1.55 * pulse, 0.0]
+                [0.28 * pulse, 0.78 * pulse, 1.85 * pulse, 0.0]
             } else {
-                [1.55 * pulse, 0.28 * pulse, 0.16 * pulse, 0.0]
+                [1.85 * pulse, 0.32 * pulse, 0.18 * pulse, 0.0]
             };
             push_fx_billboard(pr.origin, 10.5, cam_right, cam_up, led_col, 0, out);
         }
 
         if pr.critical {
             let crit_col = if pr.team == 3 {
-                [0.35, 0.85, 1.95, 0.0]
+                [0.42, 1.05, 2.55, 0.0]
             } else {
-                [1.95, 0.36, 0.20, 0.0]
+                [2.55, 0.42, 0.22, 0.0]
             };
-            push_fx_billboard(pr.origin, 18.0, cam_right, cam_up, crit_col, 0, out);
+            push_fx_billboard(pr.origin, 18.5, cam_right, cam_up, crit_col, 0, out);
+            dlights.push(DynamicLight {
+                pos: pr.origin,
+                radius: 200.0,
+                color: [crit_col[0] * 0.55, crit_col[1] * 0.55, crit_col[2] * 0.55],
+            });
             for k in 0..3 {
                 let ang = time_secs * 18.0 + k as f32 * 2.094 + pr.entity_id as f32;
                 let sp = [
@@ -2569,12 +2757,12 @@ fn emit_combat_fx(
                     pr.origin[1] + cam_right[1] * ang.cos() * 7.5 + cam_up[1] * ang.sin() * 7.5,
                     pr.origin[2] + cam_right[2] * ang.cos() * 7.5 + cam_up[2] * ang.sin() * 7.5,
                 ];
-                push_fx_billboard(sp, 5.0, cam_right, cam_up, [1.6, 1.5, 1.1, 0.0], 0, out);
+                push_fx_billboard(sp, 5.2, cam_right, cam_up, [2.1, 1.9, 1.35, 0.0], 0, out);
             }
         }
     }
 
-    // 3. Cartoon-stylized TF2 Explosion Fireballs & Rising Smoke Clouds!
+    // 3. Multi-Layer Stylized TF2 Explosions (Smoke Cloud + Fireball + HDR Core Flash + Sparks + Dynamic Light!)
     if !tl.explosions.is_empty() {
         let min_ev_tick = (cur_tick.floor() as i32) - 34;
         let max_ev_tick = cur_tick.ceil() as i32;
@@ -2591,6 +2779,25 @@ fn emit_combat_fx(
             let s = ev.radius_scale;
             let seed = (ev.tick as u32).wrapping_mul(2654435761);
 
+            // Dynamic point light illuminating nearby walls, stairs, rocks, & players!
+            if t < 0.55 {
+                let lf = (1.0 - t / 0.55).powf(1.4);
+                let lcol = if ev.is_crit {
+                    if ev.team == 3 {
+                        [0.85 * lf, 1.75 * lf, 3.2 * lf]
+                    } else {
+                        [3.2 * lf, 0.95 * lf, 0.45 * lf]
+                    }
+                } else {
+                    [2.85 * lf, 1.45 * lf, 0.42 * lf]
+                };
+                dlights.push(DynamicLight {
+                    pos: [ev.pos[0], ev.pos[1], ev.pos[2] + 14.0],
+                    radius: 340.0 * s,
+                    color: lcol,
+                });
+            }
+
             // Smoke cloud layer (drawn first so hot fireball shines cleanly through it)
             if t > 0.08 {
                 let st = ((t - 0.08) / 0.92).clamp(0.0, 1.0);
@@ -2599,70 +2806,98 @@ fn emit_combat_fx(
                     let h = seed.wrapping_add(k.wrapping_mul(0x9E37_79B9));
                     let a1 = (h & 0xFFFF) as f32 * (std::f32::consts::TAU / 65535.0);
                     let a2 = ((h >> 16) & 0xFF) as f32 / 255.0;
-                    let spread = (14.0 + 38.0 * st.powf(0.65)) * s;
-                    let rise = (10.0 + 52.0 * st) * s;
+                    let spread = (14.0 + 40.0 * st.powf(0.65)) * s;
+                    let rise = (10.0 + 54.0 * st) * s;
                     let pos = [
                         ev.pos[0] + a1.cos() * spread * (0.4 + 0.6 * a2),
                         ev.pos[1] + a1.sin() * spread * (0.4 + 0.6 * a2),
                         ev.pos[2] + rise + (a2 - 0.3) * 18.0 * s,
                     ];
-                    let rad = (20.0 + 26.0 * st) * s;
-                    let c = 0.22 + 0.10 * (1.0 - st);
+                    let rad = (20.0 + 28.0 * st) * s;
+                    let c = 0.24 + 0.12 * (1.0 - st);
                     push_fx_billboard(
                         pos,
                         rad,
                         cam_right,
                         cam_up,
-                        [c, c * 0.94, c * 0.90, 0.62 * fade],
+                        [c, c * 0.94, c * 0.90, 0.65 * fade],
                         1,
                         out,
                     );
                 }
             }
 
-            // Fiery TF2 cartoon fireball core
+            // Fiery TF2 cartoon fireball core (HDR radiance triggers authentic warm bloom!)
             if t < 0.62 {
                 let ft = (t / 0.62).clamp(0.0, 1.0);
                 let fade = (1.0 - ft).powf(1.3);
-                for k in 0..5u32 {
+                for k in 0..6u32 {
                     let h = seed.wrapping_add((k + 11).wrapping_mul(0x85EB_CA6B));
                     let a1 = (h & 0xFFFF) as f32 * (std::f32::consts::TAU / 65535.0);
                     let a2 = ((h >> 16) & 0xFF) as f32 / 255.0;
-                    let spread = (8.0 + 28.0 * ft.powf(0.55)) * s;
+                    let spread = (8.0 + 30.0 * ft.powf(0.55)) * s;
                     let pos = [
                         ev.pos[0] + a1.cos() * spread,
                         ev.pos[1] + a1.sin() * spread,
-                        ev.pos[2] + (6.0 + 22.0 * ft + (a2 - 0.3) * 16.0) * s,
+                        ev.pos[2] + (6.0 + 24.0 * ft + (a2 - 0.3) * 16.0) * s,
                     ];
                     let rad = (22.0 + 18.0 * ft) * s * (0.75 + 0.35 * fade);
                     let col = if ev.is_crit {
                         if ev.team == 3 {
-                            [0.45, 0.95, 1.85, 0.85 * fade]
+                            [0.55, 1.25, 2.45, 0.85 * fade]
                         } else {
-                            [1.85, 0.42, 0.20, 0.85 * fade]
+                            [2.45, 0.52, 0.24, 0.85 * fade]
                         }
                     } else {
-                        [1.55, 0.72 * (1.0 - ft * 0.55), 0.14, 0.88 * fade]
+                        [2.15, 0.92 * (1.0 - ft * 0.52), 0.16, 0.88 * fade]
                     };
                     push_fx_billboard(pos, rad, cam_right, cam_up, col, 1, out);
                 }
             }
 
-            // Blinding initial flash burst
+            // Fast radiating glowing sparks flying outward from detonation!
+            if t < 0.45 {
+                let st = (t / 0.45).clamp(0.0, 1.0);
+                let fade = (1.0 - st).powf(1.2);
+                for k in 0..8u32 {
+                    let h = seed.wrapping_add((k + 37).wrapping_mul(0xC2B2_AE35));
+                    let az = (h & 0xFFFF) as f32 * (std::f32::consts::TAU / 65535.0);
+                    let el = (((h >> 16) & 0xFF) as f32 / 255.0) * 1.15 - 0.15;
+                    let spd = (75.0 + (((h >> 24) & 0xFF) as f32 / 255.0) * 65.0) * s;
+                    let dist = spd * st;
+                    let grav = 42.0 * st * st * s;
+                    let sp = [
+                        ev.pos[0] + az.cos() * el.cos() * dist,
+                        ev.pos[1] + az.sin() * el.cos() * dist,
+                        ev.pos[2] + 8.0 + el.sin() * dist - grav,
+                    ];
+                    push_fx_billboard(
+                        sp,
+                        (4.2 * fade + 1.4) * s,
+                        cam_right,
+                        cam_up,
+                        [2.6 * fade, 1.65 * fade, 0.55 * fade, 0.0],
+                        0,
+                        out,
+                    );
+                }
+            }
+
+            // Blinding HDR initial flash burst
             if t < 0.24 {
                 let fl = 1.0 - (t / 0.24);
                 let flash_col = if ev.is_crit {
                     if ev.team == 3 {
-                        [0.6 * fl, 1.2 * fl, 2.2 * fl, 0.0]
+                        [0.85 * fl, 1.65 * fl, 3.2 * fl, 0.0]
                     } else {
-                        [2.2 * fl, 0.7 * fl, 0.35 * fl, 0.0]
+                        [3.2 * fl, 0.95 * fl, 0.45 * fl, 0.0]
                     }
                 } else {
-                    [2.1 * fl, 1.55 * fl, 0.65 * fl, 0.0]
+                    [3.1 * fl, 2.25 * fl, 0.95 * fl, 0.0]
                 };
                 push_fx_billboard(
                     ev.pos,
-                    (74.0 * (0.45 + 0.55 * (1.0 - fl))) * s,
+                    (78.0 * (0.45 + 0.55 * (1.0 - fl))) * s,
                     cam_right,
                     cam_up,
                     flash_col,
@@ -2673,7 +2908,7 @@ fn emit_combat_fx(
         }
     }
 
-    // 4. Crisp Bullet Tracers & Hit Impact Sparks (`player_hurt` events)
+    // 4. Crisp Bullet Tracers, Third-Person Muzzle Flash Stars, & Hit Impact Sparks (`player_hurt` events)
     if !tl.tracers.is_empty() {
         let min_tr_tick = (cur_tick.floor() as i32) - 5;
         let max_tr_tick = cur_tick.ceil() as i32;
@@ -2694,12 +2929,12 @@ fn emit_combat_fx(
 
             let col = if tr.is_crit {
                 if tr.team == 3 {
-                    [0.35 * fade, 0.95 * fade, 2.0 * fade, 0.0]
+                    [0.45 * fade, 1.25 * fade, 2.75 * fade, 0.0]
                 } else {
-                    [2.0 * fade, 0.38 * fade, 0.22 * fade, 0.0]
+                    [2.75 * fade, 0.48 * fade, 0.25 * fade, 0.0]
                 }
             } else {
-                [1.45 * fade, 1.12 * fade, 0.45 * fade, 0.0]
+                [1.85 * fade, 1.42 * fade, 0.58 * fade, 0.0]
             };
 
             if dist > 96.0 {
@@ -2710,14 +2945,45 @@ fn emit_combat_fx(
                     tr.start_pos[1] + dy * s_frac,
                     tr.start_pos[2] + dz * s_frac,
                 ];
-                let w = if tr.is_crit { 2.4 } else { 1.4 };
+                let w = if tr.is_crit { 2.6 } else { 1.45 };
                 push_fx_ribbon(&[p0, tr.end_pos], w, w * 0.8, cam_pos, col, 3, out);
+
+                // Brief third-person muzzle flash star on remote shooter (skip if right at camera!)
+                if age < 2.2 {
+                    let cdx = p0[0] - cam_pos[0];
+                    let cdy = p0[1] - cam_pos[1];
+                    let cdz = p0[2] - cam_pos[2];
+                    if cdx * cdx + cdy * cdy + cdz * cdz > 70.0 * 70.0 {
+                        let mf = 1.0 - age / 2.2;
+                        push_fx_billboard(
+                            p0,
+                            11.5 * mf,
+                            cam_right,
+                            cam_up,
+                            [2.4 * mf, 1.55 * mf, 0.5 * mf, 0.0],
+                            5,
+                            out,
+                        );
+                    }
+                }
             }
             // Hit impact spark at victim chest
-            let spark_r = if tr.is_crit { 16.0 } else { 10.5 } * (0.5 + 0.5 * fade);
+            let spark_r = if tr.is_crit { 17.5 } else { 11.0 } * (0.5 + 0.5 * fade);
             push_fx_billboard(tr.end_pos, spark_r, cam_right, cam_up, col, 0, out);
         }
     }
+}
+
+/// Emit a horizontal soft contact shadow disc just above ground level (`z + 0.8 HU`).
+#[inline]
+fn push_ground_shadow(origin: [f32; 3], radius: f32, alpha: f32, out: &mut Vec<FxVertex>) {
+    let z = origin[2] + 0.85;
+    let col = [0.0, 0.0, 0.0, alpha];
+    let v0 = FxVertex { pos: [origin[0] - radius, origin[1] - radius, z], uv: [-1.0, -1.0], color: col, kind: 4 };
+    let v1 = FxVertex { pos: [origin[0] + radius, origin[1] - radius, z], uv: [ 1.0, -1.0], color: col, kind: 4 };
+    let v2 = FxVertex { pos: [origin[0] + radius, origin[1] + radius, z], uv: [ 1.0,  1.0], color: col, kind: 4 };
+    let v3 = FxVertex { pos: [origin[0] - radius, origin[1] + radius, z], uv: [-1.0,  1.0], color: col, kind: 4 };
+    out.extend_from_slice(&[v0, v1, v2, v0, v2, v3]);
 }
 
 #[inline]

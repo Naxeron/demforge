@@ -56,12 +56,21 @@ pub struct MdlSubmesh {
     pub indices: Vec<u32>,
 }
 
+/// One StudioMDL bodypart (`hat`, `headphones`, `head`, `rightarm`, etc.) with all its
+/// selectable `m_nBody` model variants (`variant = (body / base) % variants.len()`).
+#[derive(Debug, Clone)]
+pub struct MdlBodyPart {
+    pub base: u32,
+    pub variants: Vec<Vec<MdlSubmesh>>,
+}
+
 /// Decoded StudioMDL mesh at LOD 0, ready to stamp out static prop instances
 /// or upload directly as a dynamic / GPU-skinned TF2 class/weapon model.
 #[derive(Debug, Clone)]
 pub struct ParsedMdl {
     pub vertices: Vec<MdlVertex>,
     pub submeshes: Vec<MdlSubmesh>,
+    pub bodyparts: Vec<MdlBodyPart>,
     pub bones: Vec<MdlBone>,
     pub texture_names: Vec<String>,
     pub cd_textures: Vec<String>,
@@ -238,6 +247,7 @@ pub fn parse_mdl_buffers(mdl: &[u8], vvd: &[u8], vtx: &[u8]) -> Option<ParsedMdl
     let vtx_bp_off = i32_le(vtx, 32).max(0) as usize;
 
     let mut submeshes: Vec<MdlSubmesh> = Vec::new();
+    let mut bodyparts: Vec<MdlBodyPart> = Vec::new();
     let bp_count = num_bodyparts.min(vtx_num_bp);
 
     for bp_i in 0..bp_count {
@@ -247,174 +257,206 @@ pub fn parse_mdl_buffers(mdl: &[u8], vvd: &[u8], vtx: &[u8]) -> Option<ParsedMdl
             break;
         }
         let mdl_num_models = i32_le(mdl, mdl_bp + 4).max(0) as usize;
+        let bp_base = i32_le(mdl, mdl_bp + 8).max(1) as u32;
         let mdl_model_off = i32_le(mdl, mdl_bp + 12);
         let vtx_num_models = i32_le(vtx, vtx_bp).max(0) as usize;
         let vtx_model_off = i32_le(vtx, vtx_bp + 4);
-        if mdl_num_models == 0 || vtx_num_models == 0 {
+        let var_count = mdl_num_models.min(vtx_num_models);
+        if var_count == 0 {
             continue;
         }
 
-        // Use default active bodygroup model (index 0)
-        let Some(mdl_mod) = checked_rel(mdl_bp, mdl_model_off, mdl.len(), MSTUDIO_MODEL_SIZE) else {
-            continue;
-        };
-        let Some(vtx_mod) = checked_rel(vtx_bp, vtx_model_off, vtx.len(), VTX_MODEL_SIZE) else {
-            continue;
-        };
+        let mut bp_variants: Vec<Vec<MdlSubmesh>> = Vec::with_capacity(var_count);
 
-        let mdl_num_meshes = i32_le(mdl, mdl_mod + 72).max(0) as usize;
-        let mdl_mesh_off = i32_le(mdl, mdl_mod + 76);
-        let mdl_vert_byte_off = i32_le(mdl, mdl_mod + 84).max(0) as usize;
-        let model_vert_base = mdl_vert_byte_off / MSTUDIO_VERTEX_SIZE;
-
-        let vtx_num_lods = i32_le(vtx, vtx_mod).max(0) as usize;
-        let vtx_lod_off = i32_le(vtx, vtx_mod + 4);
-        if mdl_num_meshes == 0 || vtx_num_lods == 0 {
-            continue;
-        }
-
-        // Always load LOD 0 (highest detail)
-        let Some(vtx_lod) = checked_rel(vtx_mod, vtx_lod_off, vtx.len(), VTX_LOD_SIZE) else {
-            continue;
-        };
-        let vtx_num_meshes = i32_le(vtx, vtx_lod).max(0) as usize;
-        let vtx_mesh_off = i32_le(vtx, vtx_lod + 4);
-        let mesh_count = mdl_num_meshes.min(vtx_num_meshes);
-
-        for m_i in 0..mesh_count {
-            let Some(mdl_mesh) = checked_rel(
-                mdl_mod,
-                mdl_mesh_off + (m_i * MSTUDIO_MESH_SIZE) as i32,
+        for var_i in 0..var_count {
+            let mut var_submeshes: Vec<MdlSubmesh> = Vec::new();
+            let Some(mdl_mod) = checked_rel(
+                mdl_bp,
+                mdl_model_off + (var_i * MSTUDIO_MODEL_SIZE) as i32,
                 mdl.len(),
-                MSTUDIO_MESH_SIZE,
+                MSTUDIO_MODEL_SIZE,
             ) else {
-                break;
+                bp_variants.push(var_submeshes);
+                continue;
             };
-            let Some(vtx_mesh) = checked_rel(
-                vtx_lod,
-                vtx_mesh_off + (m_i * VTX_MESH_SIZE) as i32,
+            let Some(vtx_mod) = checked_rel(
+                vtx_bp,
+                vtx_model_off + (var_i * VTX_MODEL_SIZE) as i32,
                 vtx.len(),
-                VTX_MESH_SIZE,
+                VTX_MODEL_SIZE,
             ) else {
-                break;
+                bp_variants.push(var_submeshes);
+                continue;
             };
 
-            let material_slot = i32_le(mdl, mdl_mesh).max(0) as usize;
-            let mesh_vert_off = i32_le(mdl, mdl_mesh + 12).max(0) as usize;
-            let base_v = model_vert_base + mesh_vert_off;
+            let mdl_num_meshes = i32_le(mdl, mdl_mod + 72).max(0) as usize;
+            let mdl_mesh_off = i32_le(mdl, mdl_mod + 76);
+            let mdl_vert_byte_off = i32_le(mdl, mdl_mod + 84).max(0) as usize;
+            let model_vert_base = mdl_vert_byte_off / MSTUDIO_VERTEX_SIZE;
 
-            let num_sg = i32_le(vtx, vtx_mesh).max(0) as usize;
-            let sg_off = i32_le(vtx, vtx_mesh + 4);
+            let vtx_num_lods = i32_le(vtx, vtx_mod).max(0) as usize;
+            let vtx_lod_off = i32_le(vtx, vtx_mod + 4);
+            if mdl_num_meshes == 0 || vtx_num_lods == 0 {
+                bp_variants.push(var_submeshes);
+                continue;
+            }
 
-            let mut indices = Vec::new();
-            for sg_i in 0..num_sg {
-                let Some(sg) = checked_rel(
-                    vtx_mesh,
-                    sg_off + (sg_i * VTX_STRIPGROUP_SIZE) as i32,
-                    vtx.len(),
-                    VTX_STRIPGROUP_SIZE,
+            // Always load LOD 0 (highest detail)
+            let Some(vtx_lod) = checked_rel(vtx_mod, vtx_lod_off, vtx.len(), VTX_LOD_SIZE) else {
+                bp_variants.push(var_submeshes);
+                continue;
+            };
+            let vtx_num_meshes = i32_le(vtx, vtx_lod).max(0) as usize;
+            let vtx_mesh_off = i32_le(vtx, vtx_lod + 4);
+            let mesh_count = mdl_num_meshes.min(vtx_num_meshes);
+
+            for m_i in 0..mesh_count {
+                let Some(mdl_mesh) = checked_rel(
+                    mdl_mod,
+                    mdl_mesh_off + (m_i * MSTUDIO_MESH_SIZE) as i32,
+                    mdl.len(),
+                    MSTUDIO_MESH_SIZE,
                 ) else {
                     break;
                 };
-                let sg_num_verts = i32_le(vtx, sg).max(0) as usize;
-                let sg_vert_off = i32_le(vtx, sg + 4);
-                let sg_num_idx = i32_le(vtx, sg + 8).max(0) as usize;
-                let sg_idx_off = i32_le(vtx, sg + 12);
-                let sg_num_strips = i32_le(vtx, sg + 16).max(0) as usize;
-                let sg_strip_off = i32_le(vtx, sg + 20);
-
-                let Some(sg_verts_base) = checked_rel(
-                    sg,
-                    sg_vert_off,
+                let Some(vtx_mesh) = checked_rel(
+                    vtx_lod,
+                    vtx_mesh_off + (m_i * VTX_MESH_SIZE) as i32,
                     vtx.len(),
-                    sg_num_verts.saturating_mul(VTX_VERTEX_SIZE),
+                    VTX_MESH_SIZE,
                 ) else {
-                    continue;
-                };
-                let Some(sg_idx_base) = checked_rel(
-                    sg,
-                    sg_idx_off,
-                    vtx.len(),
-                    sg_num_idx.saturating_mul(2),
-                ) else {
-                    continue;
+                    break;
                 };
 
-                let resolve_v = |sg_i_pos: usize| -> Option<u32> {
-                    if sg_i_pos >= sg_num_idx {
-                        return None;
-                    }
-                    let local_v = u16_le(vtx, sg_idx_base + sg_i_pos * 2) as usize;
-                    if local_v >= sg_num_verts {
-                        return None;
-                    }
-                    let orig_mesh_vid =
-                        u16_le(vtx, sg_verts_base + local_v * VTX_VERTEX_SIZE + 4) as usize;
-                    let global_v = base_v + orig_mesh_vid;
-                    if global_v < vvd_verts.len() {
-                        Some(global_v as u32)
-                    } else {
-                        None
-                    }
-                };
+                let material_slot = i32_le(mdl, mdl_mesh).max(0) as usize;
+                let mesh_vert_off = i32_le(mdl, mdl_mesh + 12).max(0) as usize;
+                let base_v = model_vert_base + mesh_vert_off;
 
-                for st_i in 0..sg_num_strips {
-                    let Some(st) = checked_rel(
-                        sg,
-                        sg_strip_off + (st_i * VTX_STRIP_SIZE) as i32,
+                let num_sg = i32_le(vtx, vtx_mesh).max(0) as usize;
+                let sg_off = i32_le(vtx, vtx_mesh + 4);
+
+                let mut indices = Vec::new();
+                for sg_i in 0..num_sg {
+                    let Some(sg) = checked_rel(
+                        vtx_mesh,
+                        sg_off + (sg_i * VTX_STRIPGROUP_SIZE) as i32,
                         vtx.len(),
-                        VTX_STRIP_SIZE,
+                        VTX_STRIPGROUP_SIZE,
                     ) else {
                         break;
                     };
-                    let st_num_idx = i32_le(vtx, st).max(0) as usize;
-                    let st_idx_off = i32_le(vtx, st + 4).max(0) as usize;
-                    let st_flags = vtx[st + 18];
+                    let sg_num_verts = i32_le(vtx, sg).max(0) as usize;
+                    let sg_vert_off = i32_le(vtx, sg + 4);
+                    let sg_num_idx = i32_le(vtx, sg + 8).max(0) as usize;
+                    let sg_idx_off = i32_le(vtx, sg + 12);
+                    let sg_num_strips = i32_le(vtx, sg + 16).max(0) as usize;
+                    let sg_strip_off = i32_le(vtx, sg + 20);
 
-                    if (st_flags & STRIP_IS_TRISTRIP) != 0 {
-                        if st_num_idx < 3 {
-                            continue;
+                    let Some(sg_verts_base) = checked_rel(
+                        sg,
+                        sg_vert_off,
+                        vtx.len(),
+                        sg_num_verts.saturating_mul(VTX_VERTEX_SIZE),
+                    ) else {
+                        continue;
+                    };
+                    let Some(sg_idx_base) = checked_rel(
+                        sg,
+                        sg_idx_off,
+                        vtx.len(),
+                        sg_num_idx.saturating_mul(2),
+                    ) else {
+                        continue;
+                    };
+
+                    let resolve_v = |sg_i_pos: usize| -> Option<u32> {
+                        if sg_i_pos >= sg_num_idx {
+                            return None;
                         }
-                        for k in 0..(st_num_idx - 2) {
-                            let (Some(a), Some(b), Some(c)) = (
-                                resolve_v(st_idx_off + k),
-                                resolve_v(st_idx_off + k + 1),
-                                resolve_v(st_idx_off + k + 2),
-                            ) else {
-                                continue;
-                            };
-                            if a == b || b == c || a == c {
-                                continue;
-                            }
-                            if (k & 1) == 0 {
-                                indices.extend_from_slice(&[a, b, c]);
-                            } else {
-                                indices.extend_from_slice(&[a, c, b]);
-                            }
+                        let local_v = u16_le(vtx, sg_idx_base + sg_i_pos * 2) as usize;
+                        if local_v >= sg_num_verts {
+                            return None;
                         }
-                    } else {
-                        let mut k = 0;
-                        while k + 2 < st_num_idx {
-                            if let (Some(a), Some(b), Some(c)) = (
-                                resolve_v(st_idx_off + k),
-                                resolve_v(st_idx_off + k + 1),
-                                resolve_v(st_idx_off + k + 2),
-                            ) {
-                                indices.extend_from_slice(&[a, b, c]);
+                        let orig_mesh_vid =
+                            u16_le(vtx, sg_verts_base + local_v * VTX_VERTEX_SIZE + 4) as usize;
+                        let global_v = base_v + orig_mesh_vid;
+                        if global_v < vvd_verts.len() {
+                            Some(global_v as u32)
+                        } else {
+                            None
+                        }
+                    };
+
+                    for st_i in 0..sg_num_strips {
+                        let Some(st) = checked_rel(
+                            sg,
+                            sg_strip_off + (st_i * VTX_STRIP_SIZE) as i32,
+                            vtx.len(),
+                            VTX_STRIP_SIZE,
+                        ) else {
+                            break;
+                        };
+                        let st_num_idx = i32_le(vtx, st).max(0) as usize;
+                        let st_idx_off = i32_le(vtx, st + 4).max(0) as usize;
+                        let st_flags = vtx[st + 18];
+
+                        if (st_flags & STRIP_IS_TRISTRIP) != 0 {
+                            if st_num_idx < 3 {
+                                continue;
                             }
-                            k += 3;
+                            for k in 0..(st_num_idx - 2) {
+                                let (Some(a), Some(b), Some(c)) = (
+                                    resolve_v(st_idx_off + k),
+                                    resolve_v(st_idx_off + k + 1),
+                                    resolve_v(st_idx_off + k + 2),
+                                ) else {
+                                    continue;
+                                };
+                                if a == b || b == c || a == c {
+                                    continue;
+                                }
+                                if (k & 1) == 0 {
+                                    indices.extend_from_slice(&[a, b, c]);
+                                } else {
+                                    indices.extend_from_slice(&[a, c, b]);
+                                }
+                            }
+                        } else {
+                            let mut k = 0;
+                            while k + 2 < st_num_idx {
+                                if let (Some(a), Some(b), Some(c)) = (
+                                    resolve_v(st_idx_off + k),
+                                    resolve_v(st_idx_off + k + 1),
+                                    resolve_v(st_idx_off + k + 2),
+                                ) {
+                                    indices.extend_from_slice(&[a, b, c]);
+                                }
+                                k += 3;
+                            }
                         }
                     }
                 }
-            }
 
-            if !indices.is_empty() {
-                submeshes.push(MdlSubmesh {
-                    material_slot,
-                    indices,
-                });
+                if !indices.is_empty() {
+                    if var_i == 0 {
+                        submeshes.push(MdlSubmesh {
+                            material_slot,
+                            indices: indices.clone(),
+                        });
+                    }
+                    var_submeshes.push(MdlSubmesh {
+                        material_slot,
+                        indices,
+                    });
+                }
             }
+            bp_variants.push(var_submeshes);
         }
+
+        bodyparts.push(MdlBodyPart {
+            base: bp_base,
+            variants: bp_variants,
+        });
     }
 
     if submeshes.is_empty() {
@@ -426,6 +468,7 @@ pub fn parse_mdl_buffers(mdl: &[u8], vvd: &[u8], vtx: &[u8]) -> Option<ParsedMdl
     Some(ParsedMdl {
         vertices: vvd_verts,
         submeshes,
+        bodyparts,
         bones,
         texture_names,
         cd_textures,

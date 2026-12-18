@@ -4,7 +4,7 @@
 //! loaded directly from TF2's VPKs & BSP pakfiles via `src/mdl.rs` + `src/anim.rs`.
 
 use crate::anim::{ClassAnimSet, ViewModelAnimSet, IDENTITY_3X4};
-use crate::mdl::{load_mdl, MdlBone, ParsedMdl};
+use crate::mdl::{load_mdl, MdlBone, MdlSubmesh, ParsedMdl};
 use crate::timeline::DemoTimeline;
 use crate::vpk::AssetStore;
 use crate::vtf::{decode_vtf, decode_vtf_linear, DecodedVtf, GpuTexFormat};
@@ -48,6 +48,15 @@ impl MeshSlice {
     }
 }
 
+/// Per-bodypart GPU mesh slices for live `m_nBody` bodygroup selection on TF2 player models
+/// (hiding default helmets/headphones/head under cosmetics, Gunslinger robot arm, Spy mask, etc.).
+#[derive(Debug, Clone)]
+pub struct BodyPartSlices {
+    pub base: u32,
+    /// Indexed by `variant = (body / base) % variants.len()`, then `[0 = RED, 1 = BLU]`.
+    pub variants: Vec<[MeshSlice; 2]>,
+}
+
 /// Bone-merged TF2 weapon mesh (`c_model` / `w_model`) with full bone hierarchy & root inverse bind.
 #[derive(Debug, Clone)]
 pub struct WeaponMesh {
@@ -55,6 +64,7 @@ pub struct WeaponMesh {
     pub bones: Vec<MdlBone>,
     pub root_pose_to_bone: [[f32; 4]; 3],
     pub use_left_hand: bool,
+    pub path_lower: String,
 }
 
 /// Bone-merged TF2 player cosmetic / hat / coat / backpack / shield (`CTFWearable`).
@@ -84,8 +94,10 @@ pub struct ClassModelPack {
     pub vertices: Vec<ModelVertex>,
     pub indices: Vec<u32>,
     pub textures: Vec<DecodedVtf>,
-    /// Indexed by `[class_id (1..=9)][team_slot (0 = RED, 1 = BLU)]`.
+    /// Indexed by `[class_id (1..=9)][team_slot (0 = RED, 1 = BLU)]` (default body=0 fallback).
     pub class_meshes: [[MeshSlice; 2]; 10],
+    /// Live `m_nBody` bodypart slices per class (`1..=9`).
+    pub class_bodyparts: [Vec<BodyPartSlices>; 10],
     /// Skeletal animation sets per class (`1..=9`). When `Some`, class mesh uses GPU skinning!
     pub class_anims: [Option<ClassAnimSet>; 10],
     /// First-person POV viewmodel arms per class (`1..=9`).
@@ -118,6 +130,7 @@ impl ClassModelPack {
                 data: vec![255u8; 4 * 4 * 4],
             }],
             class_meshes: [[MeshSlice::default(); 2]; 10],
+            class_bodyparts: std::array::from_fn(|_| Vec::new()),
             class_anims: std::array::from_fn(|_| None),
             viewmodel_arms_by_class: std::array::from_fn(|_| None),
             precache_vm_arms: HashMap::new(),
@@ -196,6 +209,43 @@ impl ClassModelPack {
                 );
                 pack.class_meshes[cls_id][team_slot] = slice;
             }
+            // Bake per-bodypart variants so live `m_nBody` toggles hats, Pyro head, Gunslinger arm, etc.!
+            let mut bp_slices: Vec<BodyPartSlices> = Vec::with_capacity(parsed.bodyparts.len());
+            for bp in &parsed.bodyparts {
+                let mut variants = Vec::with_capacity(bp.variants.len());
+                for var_subs in &bp.variants {
+                    if var_subs.is_empty() {
+                        variants.push([MeshSlice::default(); 2]);
+                    } else {
+                        let s0 = append_submeshes_skin(
+                            &assets,
+                            &parsed,
+                            var_subs,
+                            0,
+                            &mut pack.vertices,
+                            &mut pack.indices,
+                            &mut pack.textures,
+                            &mut vtf_cache,
+                        );
+                        let s1 = append_submeshes_skin(
+                            &assets,
+                            &parsed,
+                            var_subs,
+                            1,
+                            &mut pack.vertices,
+                            &mut pack.indices,
+                            &mut pack.textures,
+                            &mut vtf_cache,
+                        );
+                        variants.push([s0, s1]);
+                    }
+                }
+                bp_slices.push(BodyPartSlices {
+                    base: bp.base,
+                    variants,
+                });
+            }
+            pack.class_bodyparts[cls_id] = bp_slices;
 
             // Load default stock primary weapon for this class
             if let Some(wm) = load_weapon_mesh(
@@ -506,6 +556,7 @@ fn load_weapon_mesh(
         bones: parsed.bones,
         root_pose_to_bone,
         use_left_hand,
+        path_lower: path.replace('\\', "/").to_ascii_lowercase(),
     })
 }
 
@@ -623,8 +674,31 @@ fn append_mdl_skin(
     textures: &mut Vec<DecodedVtf>,
     vtf_cache: &mut HashMap<String, u32>,
 ) -> MeshSlice {
+    append_submeshes_skin(
+        assets,
+        parsed,
+        &parsed.submeshes,
+        skin,
+        vertices,
+        indices,
+        textures,
+        vtf_cache,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_submeshes_skin(
+    assets: &AssetStore,
+    parsed: &ParsedMdl,
+    submeshes: &[MdlSubmesh],
+    skin: i32,
+    vertices: &mut Vec<ModelVertex>,
+    indices: &mut Vec<u32>,
+    textures: &mut Vec<DecodedVtf>,
+    vtf_cache: &mut HashMap<String, u32>,
+) -> MeshSlice {
     let first_index = indices.len() as u32;
-    for sub in &parsed.submeshes {
+    for sub in submeshes {
         let (tex_id, flags) = if let Some(mat_path) =
             parsed.resolve_material(assets, skin, sub.material_slot)
         {

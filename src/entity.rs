@@ -29,6 +29,8 @@ pub struct PlayerEntityState {
     pub team: i32,
     pub class_id: i32,
     pub active_weapon_ehandle: u32,
+    pub body: u16,
+    pub player_cond: u32,
     /// Continuous count of ticks this player has been airborne (`!(flags & FL_ONGROUND)`).
     pub airborne_ticks: u32,
     /// Z height when the player last left the ground (or entered PVS).
@@ -56,6 +58,8 @@ impl Default for PlayerEntityState {
             team: 0,
             class_id: 0,
             active_weapon_ehandle: 0,
+            body: 0,
+            player_cond: 0,
             airborne_ticks: 0,
             launch_z: 0.0,
             peak_z: 0.0,
@@ -96,12 +100,24 @@ pub struct MedigunState {
     pub charge_level: f32,
 }
 
-/// Tracked live weapon world-model index (links from player `m_hActiveWeapon`).
-#[derive(Debug, Clone, Copy, Default)]
+/// Tracked live weapon world-model index & clip (links from player `m_hActiveWeapon`).
+#[derive(Debug, Clone, Copy)]
 pub struct WeaponState {
     pub active: bool,
     pub world_model_index: u16,
     pub model_index: u16,
+    pub clip1: i16,
+}
+
+impl Default for WeaponState {
+    fn default() -> Self {
+        Self {
+            active: false,
+            world_model_index: 0,
+            model_index: 0,
+            clip1: -1,
+        }
+    }
 }
 
 /// Tracked live dynamic map/gameplay entity (payload cart, sentries, dispensers, doors, ammo/health).
@@ -112,6 +128,7 @@ pub struct DynamicPropState {
     pub origin: [f32; 3],
     pub angles: [f32; 3],
     pub skin: i8,
+    pub body: u16,
     pub scale: f32,
     pub effects: u16,
     pub move_parent: u16, // 0 = none, else 1..2047
@@ -126,6 +143,7 @@ impl Default for DynamicPropState {
             origin: [0.0; 3],
             angles: [0.0; 3],
             skin: 0,
+            body: 0,
             scale: 1.0,
             effects: 0,
             move_parent: 0,
@@ -380,6 +398,22 @@ impl EntityWorld {
         Some((vm_eid, vm, weapon_mi))
     }
 
+    /// Look up the live clip ammo (`m_iClip1`, `-1` if melee/infinite/unknown) for a player's active weapon.
+    pub fn player_weapon_clip(&self, player_eid: usize) -> i16 {
+        let Some(p) = self.players.get(player_eid) else {
+            return -1;
+        };
+        if p.active_weapon_ehandle == 0 || p.active_weapon_ehandle == 0x1F_FFFF {
+            return -1;
+        }
+        let weid = (p.active_weapon_ehandle & 0x7FF) as usize;
+        self.weapons
+            .get(weid)
+            .filter(|w| w.active)
+            .map(|w| w.clip1)
+            .unwrap_or(-1)
+    }
+
     /// Look up the highest medigun charge owned by a given player entity index.
     pub fn player_uber_charge(&self, player_entity: u16) -> f32 {
         let mut best = 0.0f32;
@@ -524,6 +558,7 @@ impl EntityWorld {
                     active: true,
                     world_model_index: 0,
                     model_index: 0,
+                    clip1: -1,
                 };
             }
             ClassKind::Weapon => {
@@ -531,6 +566,7 @@ impl EntityWorld {
                     active: true,
                     world_model_index: 0,
                     model_index: 0,
+                    clip1: -1,
                 };
             }
             ClassKind::Projectile => {
@@ -706,6 +742,12 @@ impl EntityWorld {
                     (TrackSlot::ActiveWeapon, DecodedValue::Int(h)) => {
                         p.active_weapon_ehandle = h as u32;
                     }
+                    (TrackSlot::Body, DecodedValue::Int(b)) => {
+                        p.body = (b.max(0) as u32 & 0xFFFF) as u16;
+                    }
+                    (TrackSlot::PlayerCond, DecodedValue::Int(c)) => {
+                        p.player_cond = c as u32;
+                    }
                     _ => {}
                 }
             }
@@ -729,6 +771,9 @@ impl EntityWorld {
                             self.weapons[eid].model_index = mi as u16;
                         }
                     }
+                    (TrackSlot::WeaponClip1, DecodedValue::Int(c)) => {
+                        self.weapons[eid].clip1 = c.clamp(-1, 999) as i16;
+                    }
                     _ => {}
                 }
             }
@@ -744,6 +789,9 @@ impl EntityWorld {
                         if mi > 0 {
                             w.model_index = mi as u16;
                         }
+                    }
+                    (TrackSlot::WeaponClip1, DecodedValue::Int(c)) => {
+                        w.clip1 = c.clamp(-1, 999) as i16;
                     }
                     _ => {}
                 }
@@ -793,6 +841,9 @@ impl EntityWorld {
                     }
                     (TrackSlot::Skin, DecodedValue::Int(s)) => {
                         dp.skin = s.clamp(-128, 127) as i8;
+                    }
+                    (TrackSlot::Body, DecodedValue::Int(b)) => {
+                        dp.body = (b.max(0) as u32 & 0xFFFF) as u16;
                     }
                     (TrackSlot::ModelScale, DecodedValue::Float(sc)) => {
                         if sc.is_finite() && sc > 0.05 && sc < 20.0 {

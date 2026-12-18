@@ -28,7 +28,17 @@ const MAX_HUD_VERTS: usize = 16384;
 const MAX_EGUI_VERTS: usize = 65536;
 const MAX_EGUI_INDICES: usize = 196608;
 const MAX_EGUI_TEXTURES: u32 = 64;
-const SCENE_UBO_STRIDE: u64 = 256; // satisfies minUniformBufferOffsetAlignment on all GPUs
+const SCENE_UBO_STRIDE: u64 = 768; // 3x256B aligned, fits 736B SceneUniforms + 16 dynamic lights
+pub const MAX_DYNAMIC_LIGHTS: usize = 16;
+const HDR_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
+
+/// Live dynamic point light (explosions, rockets, Medigun beams, muzzle flashes).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DynamicLight {
+    pub pos: [f32; 3],
+    pub radius: f32,
+    pub color: [f32; 3],
+}
 
 /// Camera world-space basis for exact far-plane skybox ray reconstruction.
 #[derive(Debug, Clone, Copy)]
@@ -153,6 +163,13 @@ struct ModelPush {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+struct PostPush {
+    uv_bounds: [f32; 4],
+    params: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 struct SceneUniforms {
     sun_dir_has_sky: [f32; 4],
     sun_color_fog_start: [f32; 4],
@@ -164,10 +181,26 @@ struct SceneUniforms {
     sky_vscale_1: [f32; 4],
     cam_pos_pad: [f32; 4],
     view_proj: [[f32; 4]; 4],
+    dlight_info: [u32; 4],
+    dlight_pos_rad: [[f32; 4]; MAX_DYNAMIC_LIGHTS],
+    dlight_col: [[f32; 4]; MAX_DYNAMIC_LIGHTS],
 }
 
 impl SceneUniforms {
-    fn from_env(env: &BspEnvironment, cam_pos: [f32; 3], view_proj: Mat4, time_secs: f32) -> Self {
+    fn from_env(
+        env: &BspEnvironment,
+        cam_pos: [f32; 3],
+        view_proj: Mat4,
+        time_secs: f32,
+        dlights: &[DynamicLight],
+    ) -> Self {
+        let count = dlights.len().min(MAX_DYNAMIC_LIGHTS);
+        let mut dlight_pos_rad = [[0.0f32; 4]; MAX_DYNAMIC_LIGHTS];
+        let mut dlight_col = [[0.0f32; 4]; MAX_DYNAMIC_LIGHTS];
+        for (i, dl) in dlights.iter().take(count).enumerate() {
+            dlight_pos_rad[i] = [dl.pos[0], dl.pos[1], dl.pos[2], 1.0 / dl.radius.max(1.0)];
+            dlight_col[i] = [dl.color[0], dl.color[1], dl.color[2], 0.0];
+        }
         Self {
             sun_dir_has_sky: [
                 env.sun_dir[0],
@@ -209,6 +242,9 @@ impl SceneUniforms {
             sky_vscale_1: [env.sky_v_scale[4], env.sky_v_scale[5], 1.0, 1.0],
             cam_pos_pad: [cam_pos[0], cam_pos[1], cam_pos[2], time_secs],
             view_proj: view_proj.0,
+            dlight_info: [count as u32, 0, 0, 0],
+            dlight_pos_rad,
+            dlight_col,
         }
     }
 
@@ -219,7 +255,7 @@ impl SceneUniforms {
         sky3d_vp: Mat4,
         time_secs: f32,
     ) -> Self {
-        let mut u = Self::from_env(env, sky3d_cam_pos, sky3d_vp, time_secs);
+        let mut u = Self::from_env(env, sky3d_cam_pos, sky3d_vp, time_secs, &[]);
         let inv_scale = 1.0 / sc.scale.max(1.0);
         if sc.fog_enable {
             u.sun_color_fog_start[3] = sc.fog_start * inv_scale;
@@ -286,8 +322,25 @@ pub struct VkRenderer {
     swapchain_extent: vk::Extent2D,
     swapchain_images: Vec<vk::Image>,
     swapchain_views: Vec<vk::ImageView>,
+    msaa_samples: vk::SampleCountFlags,
+    hdr_msaa_image: Option<GpuImage>,
+    hdr_resolve_image: GpuImage,
+    bloom_a_image: GpuImage,
+    bloom_b_image: GpuImage,
+    bloom_extent: vk::Extent2D,
     depth_image: GpuImage,
     vsync: bool,
+
+    // HDR Bloom + Source Tonemap composite post-processing
+    post_desc_layout: vk::DescriptorSetLayout,
+    post_desc_pool: vk::DescriptorPool,
+    post_ds_extract: vk::DescriptorSet,
+    post_ds_blur_h: vk::DescriptorSet,
+    post_ds_blur_v: vk::DescriptorSet,
+    post_ds_composite: vk::DescriptorSet,
+    post_pipe_layout: vk::PipelineLayout,
+    bloom_pipeline: vk::Pipeline,
+    composite_pipeline: vk::Pipeline,
 
     cmd_pool: vk::CommandPool,
     frames: Vec<FrameSync>,
@@ -430,6 +483,16 @@ impl VkRenderer {
                 chosen.ok_or_else(|| "no Vulkan 1.3 GPU with Wayland/X11 present support".to_string())?;
             let mem_props = instance.get_physical_device_memory_properties(phys_device);
             let phys_features = instance.get_physical_device_features(phys_device);
+            let phys_props = instance.get_physical_device_properties(phys_device);
+            let msaa_mask = phys_props.limits.framebuffer_color_sample_counts
+                & phys_props.limits.framebuffer_depth_sample_counts;
+            let msaa_samples = if msaa_mask.contains(vk::SampleCountFlags::TYPE_4) {
+                vk::SampleCountFlags::TYPE_4
+            } else if msaa_mask.contains(vk::SampleCountFlags::TYPE_2) {
+                vk::SampleCountFlags::TYPE_2
+            } else {
+                vk::SampleCountFlags::TYPE_1
+            };
 
             let queue_prio = [1.0f32];
             let queue_infos = [vk::DeviceQueueCreateInfo::default()
@@ -488,7 +551,9 @@ impl VkRenderer {
                     vsync,
                     vk::SwapchainKHR::null(),
                 )?;
-            let depth_image = create_depth_image(&device, &mem_props, swapchain_extent)?;
+            let depth_image = create_depth_image(&device, &mem_props, swapchain_extent, msaa_samples)?;
+            let (hdr_msaa_image, hdr_resolve_image, bloom_a_image, bloom_b_image, bloom_extent) =
+                create_hdr_targets(&device, &mem_props, swapchain_extent, msaa_samples)?;
 
             // Allocate per-frame sync + persistently mapped instance/HUD buffers
             let cmd_alloc = vk::CommandBufferAllocateInfo::default()
@@ -908,19 +973,78 @@ impl VkRenderer {
                 );
             }
 
-            // Pipelines
+            // 3D HDR MSAA scene pipelines (`R16G16B16A16_SFLOAT` + `D32_SFLOAT` + `msaa_samples`)
             let (world_pipe_layout, world_pipeline, world_translucent_pipeline) =
-                create_world_pipelines(&device, desc_layout, swapchain_format)?;
+                create_world_pipelines(&device, desc_layout, HDR_FORMAT, msaa_samples)?;
             let (sky_geom_pipe_layout, sky_geom_pipeline) =
-                create_sky_geom_pipeline(&device, desc_layout, swapchain_format)?;
+                create_sky_geom_pipeline(&device, desc_layout, HDR_FORMAT, msaa_samples)?;
             let (sky_bg_pipe_layout, sky_bg_pipeline) =
-                create_sky_bg_pipeline(&device, desc_layout, swapchain_format)?;
+                create_sky_bg_pipeline(&device, desc_layout, HDR_FORMAT, msaa_samples)?;
             let (model_pipe_layout, model_pipeline) =
-                create_model_pipeline(&device, desc_layout, char_desc_layout, swapchain_format)?;
+                create_model_pipeline(&device, desc_layout, char_desc_layout, HDR_FORMAT, msaa_samples)?;
             let (fx_pipe_layout, fx_pipeline) =
-                create_fx_pipeline(&device, desc_layout, swapchain_format)?;
+                create_fx_pipeline(&device, desc_layout, HDR_FORMAT, msaa_samples)?;
             let (entity_pipe_layout, entity_pipeline) =
-                create_entity_pipeline(&device, swapchain_format)?;
+                create_entity_pipeline(&device, HDR_FORMAT, msaa_samples)?;
+
+            // Post-processing HDR Bloom + Source HDR Tonemap composite (1x native swapchain)
+            let post_bindings = [
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(0)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(1)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            ];
+            let post_desc_layout = device
+                .create_descriptor_set_layout(
+                    &vk::DescriptorSetLayoutCreateInfo::default().bindings(&post_bindings),
+                    None,
+                )
+                .map_err(|e| format!("post desc layout: {e}"))?;
+            let post_pool_sizes = [vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(8)];
+            let post_desc_pool = device
+                .create_descriptor_pool(
+                    &vk::DescriptorPoolCreateInfo::default()
+                        .max_sets(4)
+                        .pool_sizes(&post_pool_sizes),
+                    None,
+                )
+                .map_err(|e| format!("post desc pool: {e}"))?;
+            let post_layouts4 = [
+                post_desc_layout,
+                post_desc_layout,
+                post_desc_layout,
+                post_desc_layout,
+            ];
+            let post_sets = device
+                .allocate_descriptor_sets(
+                    &vk::DescriptorSetAllocateInfo::default()
+                        .descriptor_pool(post_desc_pool)
+                        .set_layouts(&post_layouts4),
+                )
+                .map_err(|e| format!("alloc post desc sets: {e}"))?;
+            let post_ds_extract = post_sets[0];
+            let post_ds_blur_h = post_sets[1];
+            let post_ds_blur_v = post_sets[2];
+            let post_ds_composite = post_sets[3];
+            update_post_descriptors(
+                &device,
+                lm_sampler,
+                &hdr_resolve_image,
+                &bloom_a_image,
+                &bloom_b_image,
+                [post_ds_extract, post_ds_blur_h, post_ds_blur_v, post_ds_composite],
+            );
+            let (post_pipe_layout, bloom_pipeline, composite_pipeline) =
+                create_post_pipelines(&device, post_desc_layout, swapchain_format)?;
+
             let (hud_pipe_layout, hud_pipeline) =
                 create_hud_pipeline(&device, swapchain_format)?;
 
@@ -967,8 +1091,23 @@ impl VkRenderer {
                 swapchain_extent,
                 swapchain_images,
                 swapchain_views,
+                msaa_samples,
+                hdr_msaa_image,
+                hdr_resolve_image,
+                bloom_a_image,
+                bloom_b_image,
+                bloom_extent,
                 depth_image,
                 vsync,
+                post_desc_layout,
+                post_desc_pool,
+                post_ds_extract,
+                post_ds_blur_h,
+                post_ds_blur_v,
+                post_ds_composite,
+                post_pipe_layout,
+                bloom_pipeline,
+                composite_pipeline,
                 cmd_pool,
                 frames,
                 frame_idx: 0,
@@ -1062,6 +1201,12 @@ impl VkRenderer {
                 self.device.destroy_image_view(v, None);
             }
             destroy_image(&self.device, &self.depth_image);
+            if let Some(ref ms) = self.hdr_msaa_image {
+                destroy_image(&self.device, ms);
+            }
+            destroy_image(&self.device, &self.hdr_resolve_image);
+            destroy_image(&self.device, &self.bloom_a_image);
+            destroy_image(&self.device, &self.bloom_b_image);
 
             let old = self.swapchain;
             let (sc, fmt, ext, imgs, views) = create_swapchain(
@@ -1081,7 +1226,28 @@ impl VkRenderer {
             self.swapchain_extent = ext;
             self.swapchain_images = imgs;
             self.swapchain_views = views;
-            self.depth_image = create_depth_image(&self.device, &self.mem_props, ext)?;
+            self.depth_image =
+                create_depth_image(&self.device, &self.mem_props, ext, self.msaa_samples)?;
+            let (ms_img, res_img, ba_img, bb_img, b_ext) =
+                create_hdr_targets(&self.device, &self.mem_props, ext, self.msaa_samples)?;
+            self.hdr_msaa_image = ms_img;
+            self.hdr_resolve_image = res_img;
+            self.bloom_a_image = ba_img;
+            self.bloom_b_image = bb_img;
+            self.bloom_extent = b_ext;
+            update_post_descriptors(
+                &self.device,
+                self.lm_sampler,
+                &self.hdr_resolve_image,
+                &self.bloom_a_image,
+                &self.bloom_b_image,
+                [
+                    self.post_ds_extract,
+                    self.post_ds_blur_h,
+                    self.post_ds_blur_v,
+                    self.post_ds_composite,
+                ],
+            );
             Ok(())
         }
     }
@@ -1441,6 +1607,8 @@ impl VkRenderer {
         viewmodel_draws: &[ModelDraw],
         bone_mats: &[[[f32; 4]; 4]],
         fx_verts: &[FxVertex],
+        dlights: &[DynamicLight],
+        bloom_strength: f32,
         instances: &[EntityInstance],
         hud_verts: &[HudVertex],
         egui_data: Option<&EguiDrawData<'_>>,
@@ -1548,6 +1716,8 @@ impl VkRenderer {
                 model_draws,
                 viewmodel_draws,
                 fx_count,
+                dlights,
+                bloom_strength,
                 inst_count,
                 hud_count,
                 &egui_calls,
@@ -1614,6 +1784,8 @@ impl VkRenderer {
         model_draws: &[ModelDraw],
         viewmodel_draws: &[ModelDraw],
         fx_count: usize,
+        dlights: &[DynamicLight],
+        bloom_strength: f32,
         inst_count: usize,
         hud_count: usize,
         egui_calls: &[EguiDrawCall],
@@ -1627,8 +1799,9 @@ impl VkRenderer {
             let frame = &self.frames[fi];
 
             // Update SceneUniforms slots inline before starting dynamic rendering:
-            // [0..256) = main camera, [256..512) = 16x 3D skybox, [512..768) = POV viewmodel camera
-            let main_ubo = SceneUniforms::from_env(&self.bsp_env, cam_pos, view_proj, time_secs);
+            // [0..768) = main camera + 16 dlights, [768..1536) = 16x 3D skybox, [1536..2304) = POV viewmodel + 16 dlights
+            let main_ubo =
+                SceneUniforms::from_env(&self.bsp_env, cam_pos, view_proj, time_secs, dlights);
             let main_bytes = std::slice::from_raw_parts(
                 &main_ubo as *const SceneUniforms as *const u8,
                 size_of::<SceneUniforms>(),
@@ -1648,7 +1821,8 @@ impl VkRenderer {
             }
 
             if let Some(vm_vp) = vm_view_proj {
-                let vm_ubo = SceneUniforms::from_env(&self.bsp_env, cam_pos, vm_vp, time_secs);
+                let vm_ubo =
+                    SceneUniforms::from_env(&self.bsp_env, cam_pos, vm_vp, time_secs, dlights);
                 let vm_bytes = std::slice::from_raw_parts(
                     &vm_ubo as *const SceneUniforms as *const u8,
                     size_of::<SceneUniforms>(),
@@ -1661,6 +1835,19 @@ impl VkRenderer {
                 );
             }
 
+            let sw = self.swapchain_extent.width as i32;
+            let sh = self.swapchain_extent.height as i32;
+            let (vx, vy, vw, vh) = if let Some(r) = viewport_rect {
+                let x0 = (r[0].round() as i32).clamp(0, sw);
+                let y0 = (r[1].round() as i32).clamp(0, sh);
+                let x1 = ((r[0] + r[2]).round() as i32).clamp(x0, sw);
+                let y1 = ((r[1] + r[3]).round() as i32).clamp(y0, sh);
+                (x0, y0, (x1 - x0) as u32, (y1 - y0) as u32)
+            } else {
+                (0, 0, self.swapchain_extent.width, self.swapchain_extent.height)
+            };
+            let draw_3d = render_scene && vw > 0 && vh > 0;
+
             let ubo_barrier = [vk::BufferMemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
                 .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
@@ -1671,69 +1858,108 @@ impl VkRenderer {
                 .buffer(self.scene_ubo.buffer)
                 .offset(0)
                 .size(SCENE_UBO_STRIDE * 3)];
-            let barrier_to_color = [vk::ImageMemoryBarrier2::default()
-                .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
-                .src_access_mask(vk::AccessFlags2::NONE)
-                .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
-                .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
-                .old_layout(vk::ImageLayout::UNDEFINED)
-                .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                .image(color_img)
-                .subresource_range(color_subresource())];
-            self.device.cmd_pipeline_barrier2(
-                cmd,
-                &vk::DependencyInfo::default()
-                    .buffer_memory_barriers(&ubo_barrier)
-                    .image_memory_barriers(&barrier_to_color),
-            );
 
-            let color_att = [vk::RenderingAttachmentInfo::default()
-                .image_view(color_view)
-                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                .load_op(vk::AttachmentLoadOp::CLEAR)
-                .store_op(vk::AttachmentStoreOp::STORE)
-                .clear_value(vk::ClearValue {
-                    color: vk::ClearColorValue {
-                        float32: [0.0055, 0.0072, 0.0108, 1.0],
-                    },
-                })];
-            let depth_att = vk::RenderingAttachmentInfo::default()
-                .image_view(self.depth_image.view)
-                .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
-                .load_op(vk::AttachmentLoadOp::CLEAR)
-                .store_op(vk::AttachmentStoreOp::DONT_CARE)
-                .clear_value(vk::ClearValue {
-                    depth_stencil: vk::ClearDepthStencilValue {
-                        depth: 0.0,
-                        stencil: 0,
-                    },
-                });
-            let render_info = vk::RenderingInfo::default()
-                .render_area(vk::Rect2D {
-                    offset: vk::Offset2D { x: 0, y: 0 },
-                    extent: self.swapchain_extent,
-                })
-                .layer_count(1)
-                .color_attachments(&color_att)
-                .depth_attachment(&depth_att);
+            if draw_3d {
+                // =========================================================================
+                // PASS 1: 4x MSAA Linear HDR 3D Scene + Hardware Resolve -> hdr_resolve_image
+                // =========================================================================
+                let mut hdr_barriers = Vec::with_capacity(3);
+                if let Some(ref ms) = self.hdr_msaa_image {
+                    hdr_barriers.push(image_barrier(
+                        ms.image,
+                        vk::ImageLayout::UNDEFINED,
+                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                        vk::PipelineStageFlags2::TOP_OF_PIPE,
+                        vk::AccessFlags2::NONE,
+                        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                        vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                    ));
+                }
+                hdr_barriers.push(image_barrier(
+                    self.hdr_resolve_image.image,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                    vk::AccessFlags2::NONE,
+                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                ));
+                hdr_barriers.push(
+                    vk::ImageMemoryBarrier2::default()
+                        .src_stage_mask(vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS)
+                        .src_access_mask(vk::AccessFlags2::NONE)
+                        .dst_stage_mask(vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS)
+                        .dst_access_mask(vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ)
+                        .old_layout(vk::ImageLayout::UNDEFINED)
+                        .new_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+                        .image(self.depth_image.image)
+                        .subresource_range(vk::ImageSubresourceRange {
+                            aspect_mask: vk::ImageAspectFlags::DEPTH,
+                            base_mip_level: 0,
+                            level_count: 1,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        }),
+                );
+                self.device.cmd_pipeline_barrier2(
+                    cmd,
+                    &vk::DependencyInfo::default()
+                        .buffer_memory_barriers(&ubo_barrier)
+                        .image_memory_barriers(&hdr_barriers),
+                );
 
-            self.device.cmd_begin_rendering(cmd, &render_info);
-
-            let sw = self.swapchain_extent.width as i32;
-            let sh = self.swapchain_extent.height as i32;
-
-            if render_scene {
-                let (vx, vy, vw, vh) = if let Some(r) = viewport_rect {
-                    let x0 = (r[0].round() as i32).clamp(0, sw);
-                    let y0 = (r[1].round() as i32).clamp(0, sh);
-                    let x1 = ((r[0] + r[2]).round() as i32).clamp(x0, sw);
-                    let y1 = ((r[1] + r[3]).round() as i32).clamp(y0, sh);
-                    (x0, y0, (x1 - x0) as u32, (y1 - y0) as u32)
+                let hdr_color_att = [if let Some(ref ms) = self.hdr_msaa_image {
+                    vk::RenderingAttachmentInfo::default()
+                        .image_view(ms.view)
+                        .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                        .resolve_mode(vk::ResolveModeFlags::AVERAGE)
+                        .resolve_image_view(self.hdr_resolve_image.view)
+                        .resolve_image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                        .load_op(vk::AttachmentLoadOp::CLEAR)
+                        .store_op(vk::AttachmentStoreOp::DONT_CARE)
+                        .clear_value(vk::ClearValue {
+                            color: vk::ClearColorValue {
+                                float32: [0.0055, 0.0072, 0.0108, 1.0],
+                            },
+                        })
                 } else {
-                    (0, 0, self.swapchain_extent.width, self.swapchain_extent.height)
-                };
+                    vk::RenderingAttachmentInfo::default()
+                        .image_view(self.hdr_resolve_image.view)
+                        .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                        .load_op(vk::AttachmentLoadOp::CLEAR)
+                        .store_op(vk::AttachmentStoreOp::STORE)
+                        .clear_value(vk::ClearValue {
+                            color: vk::ClearColorValue {
+                                float32: [0.0055, 0.0072, 0.0108, 1.0],
+                            },
+                        })
+                }];
+                let depth_att = vk::RenderingAttachmentInfo::default()
+                    .image_view(self.depth_image.view)
+                    .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+                    .load_op(vk::AttachmentLoadOp::CLEAR)
+                    .store_op(vk::AttachmentStoreOp::DONT_CARE)
+                    .clear_value(vk::ClearValue {
+                        depth_stencil: vk::ClearDepthStencilValue {
+                            depth: 0.0,
+                            stencil: 0,
+                        },
+                    });
+                let hdr_render_info = vk::RenderingInfo::default()
+                    .render_area(vk::Rect2D {
+                        offset: vk::Offset2D { x: vx, y: vy },
+                        extent: vk::Extent2D {
+                            width: vw,
+                            height: vh,
+                        },
+                    })
+                    .layer_count(1)
+                    .color_attachments(&hdr_color_att)
+                    .depth_attachment(&depth_att);
 
-                if vw > 0 && vh > 0 {
+                self.device.cmd_begin_rendering(cmd, &hdr_render_info);
+
+                {
                     let viewport = [vk::Viewport {
                         x: vx as f32,
                         y: vy as f32,
@@ -2378,17 +2604,349 @@ impl VkRenderer {
                             );
                         }
                     }
+                }
+                self.device.cmd_end_rendering(cmd);
 
-                    if hud_count > 0 {
-                        self.device.cmd_bind_pipeline(
-                            cmd,
-                            vk::PipelineBindPoint::GRAPHICS,
-                            self.hud_pipeline,
-                        );
-                        self.device
-                            .cmd_bind_vertex_buffers(cmd, 0, &[frame.hud_buf.buffer], &[0]);
-                        self.device.cmd_draw(cmd, hud_count as u32, 1, 0, 0);
-                    }
+                // Transition resolved linear HDR image for bloom + final tonemap composite
+                let hdr_to_read = [image_barrier(
+                    self.hdr_resolve_image.image,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                    vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                    vk::AccessFlags2::SHADER_SAMPLED_READ,
+                )];
+                self.device.cmd_pipeline_barrier2(
+                    cmd,
+                    &vk::DependencyInfo::default().image_memory_barriers(&hdr_to_read),
+                );
+
+                // =========================================================================
+                // PASS 2: Quarter-Res Separable HDR Bloom (`mat_hdr_level 2`)
+                // =========================================================================
+                if bloom_strength > 0.001 {
+                    let bw = self.bloom_extent.width;
+                    let bh = self.bloom_extent.height;
+                    let b_vp = [vk::Viewport {
+                        x: 0.0,
+                        y: 0.0,
+                        width: bw as f32,
+                        height: bh as f32,
+                        min_depth: 0.0,
+                        max_depth: 1.0,
+                    }];
+                    let b_sc = [vk::Rect2D {
+                        offset: vk::Offset2D { x: 0, y: 0 },
+                        extent: self.bloom_extent,
+                    }];
+                    let inv_sw = 1.0 / (self.swapchain_extent.width.max(1) as f32);
+                    let inv_sh = 1.0 / (self.swapchain_extent.height.max(1) as f32);
+                    let uv_bounds = [
+                        vx as f32 * inv_sw,
+                        vy as f32 * inv_sh,
+                        (vx as u32 + vw) as f32 * inv_sw,
+                        (vy as u32 + vh) as f32 * inv_sh,
+                    ];
+
+                    // 2a. Bright-extract downsample -> bloom_a
+                    let ba_to_att = [image_barrier(
+                        self.bloom_a_image.image,
+                        vk::ImageLayout::UNDEFINED,
+                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                        vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                        vk::AccessFlags2::NONE,
+                        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                        vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                    )];
+                    self.device.cmd_pipeline_barrier2(
+                        cmd,
+                        &vk::DependencyInfo::default().image_memory_barriers(&ba_to_att),
+                    );
+                    let ba_att = [vk::RenderingAttachmentInfo::default()
+                        .image_view(self.bloom_a_image.view)
+                        .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                        .load_op(vk::AttachmentLoadOp::DONT_CARE)
+                        .store_op(vk::AttachmentStoreOp::STORE)];
+                    let ba_info = vk::RenderingInfo::default()
+                        .render_area(b_sc[0])
+                        .layer_count(1)
+                        .color_attachments(&ba_att);
+                    self.device.cmd_begin_rendering(cmd, &ba_info);
+                    self.device.cmd_set_viewport(cmd, 0, &b_vp);
+                    self.device.cmd_set_scissor(cmd, 0, &b_sc);
+                    self.device.cmd_bind_pipeline(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.bloom_pipeline,
+                    );
+                    self.device.cmd_bind_descriptor_sets(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.post_pipe_layout,
+                        0,
+                        std::slice::from_ref(&self.post_ds_extract),
+                        &[],
+                    );
+                    let pc_ext = PostPush {
+                        uv_bounds,
+                        params: [0.0, 1.42, inv_sw, inv_sh],
+                    };
+                    self.device.cmd_push_constants(
+                        cmd,
+                        self.post_pipe_layout,
+                        vk::ShaderStageFlags::FRAGMENT,
+                        0,
+                        std::slice::from_raw_parts(
+                            &pc_ext as *const PostPush as *const u8,
+                            size_of::<PostPush>(),
+                        ),
+                    );
+                    self.device.cmd_draw(cmd, 3, 1, 0, 0);
+                    self.device.cmd_end_rendering(cmd);
+
+                    // 2b. Horizontal Gaussian blur (bloom_a -> bloom_b)
+                    let h_barriers = [
+                        image_barrier(
+                            self.bloom_a_image.image,
+                            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                            vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                            vk::AccessFlags2::SHADER_SAMPLED_READ,
+                        ),
+                        image_barrier(
+                            self.bloom_b_image.image,
+                            vk::ImageLayout::UNDEFINED,
+                            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                            vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                            vk::AccessFlags2::NONE,
+                            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                        ),
+                    ];
+                    self.device.cmd_pipeline_barrier2(
+                        cmd,
+                        &vk::DependencyInfo::default().image_memory_barriers(&h_barriers),
+                    );
+                    let bb_att = [vk::RenderingAttachmentInfo::default()
+                        .image_view(self.bloom_b_image.view)
+                        .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                        .load_op(vk::AttachmentLoadOp::DONT_CARE)
+                        .store_op(vk::AttachmentStoreOp::STORE)];
+                    let bb_info = vk::RenderingInfo::default()
+                        .render_area(b_sc[0])
+                        .layer_count(1)
+                        .color_attachments(&bb_att);
+                    self.device.cmd_begin_rendering(cmd, &bb_info);
+                    self.device.cmd_set_viewport(cmd, 0, &b_vp);
+                    self.device.cmd_set_scissor(cmd, 0, &b_sc);
+                    self.device.cmd_bind_pipeline(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.bloom_pipeline,
+                    );
+                    self.device.cmd_bind_descriptor_sets(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.post_pipe_layout,
+                        0,
+                        std::slice::from_ref(&self.post_ds_blur_h),
+                        &[],
+                    );
+                    let pc_bh = PostPush {
+                        uv_bounds,
+                        params: [1.0, 0.0, 1.0 / (bw.max(1) as f32), 1.0 / (bh.max(1) as f32)],
+                    };
+                    self.device.cmd_push_constants(
+                        cmd,
+                        self.post_pipe_layout,
+                        vk::ShaderStageFlags::FRAGMENT,
+                        0,
+                        std::slice::from_raw_parts(
+                            &pc_bh as *const PostPush as *const u8,
+                            size_of::<PostPush>(),
+                        ),
+                    );
+                    self.device.cmd_draw(cmd, 3, 1, 0, 0);
+                    self.device.cmd_end_rendering(cmd);
+
+                    // 2c. Vertical Gaussian blur (bloom_b -> bloom_a)
+                    let v_barriers = [
+                        image_barrier(
+                            self.bloom_b_image.image,
+                            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                            vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                            vk::AccessFlags2::SHADER_SAMPLED_READ,
+                        ),
+                        image_barrier(
+                            self.bloom_a_image.image,
+                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                            vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                            vk::AccessFlags2::SHADER_SAMPLED_READ,
+                            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                        ),
+                    ];
+                    self.device.cmd_pipeline_barrier2(
+                        cmd,
+                        &vk::DependencyInfo::default().image_memory_barriers(&v_barriers),
+                    );
+                    self.device.cmd_begin_rendering(cmd, &ba_info);
+                    self.device.cmd_set_viewport(cmd, 0, &b_vp);
+                    self.device.cmd_set_scissor(cmd, 0, &b_sc);
+                    self.device.cmd_bind_pipeline(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.bloom_pipeline,
+                    );
+                    self.device.cmd_bind_descriptor_sets(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.post_pipe_layout,
+                        0,
+                        std::slice::from_ref(&self.post_ds_blur_v),
+                        &[],
+                    );
+                    let pc_bv = PostPush {
+                        uv_bounds,
+                        params: [2.0, 0.0, 1.0 / (bw.max(1) as f32), 1.0 / (bh.max(1) as f32)],
+                    };
+                    self.device.cmd_push_constants(
+                        cmd,
+                        self.post_pipe_layout,
+                        vk::ShaderStageFlags::FRAGMENT,
+                        0,
+                        std::slice::from_raw_parts(
+                            &pc_bv as *const PostPush as *const u8,
+                            size_of::<PostPush>(),
+                        ),
+                    );
+                    self.device.cmd_draw(cmd, 3, 1, 0, 0);
+                    self.device.cmd_end_rendering(cmd);
+
+                    let ba_to_read = [image_barrier(
+                        self.bloom_a_image.image,
+                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                        vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                        vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                        vk::AccessFlags2::SHADER_SAMPLED_READ,
+                    )];
+                    self.device.cmd_pipeline_barrier2(
+                        cmd,
+                        &vk::DependencyInfo::default().image_memory_barriers(&ba_to_read),
+                    );
+                }
+            }
+
+            // =========================================================================
+            // PASS 3: Final Swapchain Composite (Source HDR Tonemap + Bloom) + Crisp egui UI
+            // =========================================================================
+            let barrier_to_color = [image_barrier(
+                color_img,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                vk::AccessFlags2::NONE,
+                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+            )];
+            self.device.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().image_memory_barriers(&barrier_to_color),
+            );
+
+            let color_att = [vk::RenderingAttachmentInfo::default()
+                .image_view(color_view)
+                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .clear_value(vk::ClearValue {
+                    color: vk::ClearColorValue {
+                        float32: [0.0055, 0.0072, 0.0108, 1.0],
+                    },
+                })];
+            let swap_render_info = vk::RenderingInfo::default()
+                .render_area(vk::Rect2D {
+                    offset: vk::Offset2D { x: 0, y: 0 },
+                    extent: self.swapchain_extent,
+                })
+                .layer_count(1)
+                .color_attachments(&color_att);
+
+            self.device.cmd_begin_rendering(cmd, &swap_render_info);
+
+            if draw_3d {
+                let comp_vp = [vk::Viewport {
+                    x: vx as f32,
+                    y: vy as f32,
+                    width: vw as f32,
+                    height: vh as f32,
+                    min_depth: 0.0,
+                    max_depth: 1.0,
+                }];
+                let comp_sc = [vk::Rect2D {
+                    offset: vk::Offset2D { x: vx, y: vy },
+                    extent: vk::Extent2D {
+                        width: vw,
+                        height: vh,
+                    },
+                }];
+                let inv_sw = 1.0 / (self.swapchain_extent.width.max(1) as f32);
+                let inv_sh = 1.0 / (self.swapchain_extent.height.max(1) as f32);
+                let uv_bounds = [
+                    vx as f32 * inv_sw,
+                    vy as f32 * inv_sh,
+                    (vx as u32 + vw) as f32 * inv_sw,
+                    (vy as u32 + vh) as f32 * inv_sh,
+                ];
+                self.device.cmd_set_viewport(cmd, 0, &comp_vp);
+                self.device.cmd_set_scissor(cmd, 0, &comp_sc);
+                self.device.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.composite_pipeline,
+                );
+                self.device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.post_pipe_layout,
+                    0,
+                    std::slice::from_ref(&self.post_ds_composite),
+                    &[],
+                );
+                let pc_comp = PostPush {
+                    uv_bounds,
+                    params: [bloom_strength, 1.0, 0.0, 0.0],
+                };
+                self.device.cmd_push_constants(
+                    cmd,
+                    self.post_pipe_layout,
+                    vk::ShaderStageFlags::FRAGMENT,
+                    0,
+                    std::slice::from_raw_parts(
+                        &pc_comp as *const PostPush as *const u8,
+                        size_of::<PostPush>(),
+                    ),
+                );
+                self.device.cmd_draw(cmd, 3, 1, 0, 0);
+
+                if hud_count > 0 {
+                    self.device.cmd_bind_pipeline(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.hud_pipeline,
+                    );
+                    self.device
+                        .cmd_bind_vertex_buffers(cmd, 0, &[frame.hud_buf.buffer], &[0]);
+                    self.device.cmd_draw(cmd, hud_count as u32, 1, 0, 0);
                 }
             }
 
@@ -2529,6 +3087,8 @@ impl VkRenderer {
         viewmodel_draws: &[ModelDraw],
         bone_mats: &[[[f32; 4]; 4]],
         fx_verts: &[FxVertex],
+        dlights: &[DynamicLight],
+        bloom_strength: f32,
         instances: &[EntityInstance],
         hud_verts: &[HudVertex],
         egui_data: Option<&EguiDrawData<'_>>,
@@ -2632,6 +3192,8 @@ impl VkRenderer {
                 model_draws,
                 viewmodel_draws,
                 fx_count,
+                dlights,
+                bloom_strength,
                 inst_count,
                 hud_count,
                 &egui_calls,
@@ -2717,6 +3279,17 @@ impl Drop for VkRenderer {
             self.device.destroy_pipeline_layout(self.entity_pipe_layout, None);
             self.device.destroy_pipeline(self.hud_pipeline, None);
             self.device.destroy_pipeline_layout(self.hud_pipe_layout, None);
+            self.device.destroy_pipeline(self.bloom_pipeline, None);
+            self.device.destroy_pipeline(self.composite_pipeline, None);
+            self.device.destroy_pipeline_layout(self.post_pipe_layout, None);
+            self.device.destroy_descriptor_pool(self.post_desc_pool, None);
+            self.device.destroy_descriptor_set_layout(self.post_desc_layout, None);
+            if let Some(ref ms) = self.hdr_msaa_image {
+                destroy_image(&self.device, ms);
+            }
+            destroy_image(&self.device, &self.hdr_resolve_image);
+            destroy_image(&self.device, &self.bloom_a_image);
+            destroy_image(&self.device, &self.bloom_b_image);
             self.device.destroy_descriptor_pool(self.char_desc_pool, None);
             self.device.destroy_descriptor_set_layout(self.char_desc_layout, None);
             for t in &self.char_textures {
@@ -2866,6 +3439,7 @@ unsafe fn create_depth_image(
     device: &ash::Device,
     mem_props: &vk::PhysicalDeviceMemoryProperties,
     extent: vk::Extent2D,
+    samples: vk::SampleCountFlags,
 ) -> Result<GpuImage, String> {
     unsafe {
         let img = device
@@ -2880,7 +3454,7 @@ unsafe fn create_depth_image(
                     })
                     .mip_levels(1)
                     .array_layers(1)
-                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .samples(samples)
                     .tiling(vk::ImageTiling::OPTIMAL)
                     .usage(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)
                     .initial_layout(vk::ImageLayout::UNDEFINED),
@@ -2919,6 +3493,223 @@ unsafe fn create_depth_image(
             memory,
             view,
         })
+    }
+}
+
+unsafe fn create_color_target_image(
+    device: &ash::Device,
+    mem_props: &vk::PhysicalDeviceMemoryProperties,
+    extent: vk::Extent2D,
+    format: vk::Format,
+    samples: vk::SampleCountFlags,
+    usage: vk::ImageUsageFlags,
+) -> Result<GpuImage, String> {
+    unsafe {
+        let img = device
+            .create_image(
+                &vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(format)
+                    .extent(vk::Extent3D {
+                        width: extent.width.max(1),
+                        height: extent.height.max(1),
+                        depth: 1,
+                    })
+                    .mip_levels(1)
+                    .array_layers(1)
+                    .samples(samples)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .usage(usage)
+                    .initial_layout(vk::ImageLayout::UNDEFINED),
+                None,
+            )
+            .map_err(|e| format!("color target image: {e}"))?;
+        let req = device.get_image_memory_requirements(img);
+        let mem_type =
+            find_mem_type(mem_props, req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
+        let memory = device
+            .allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(req.size)
+                    .memory_type_index(mem_type),
+                None,
+            )
+            .map_err(|e| format!("color target alloc: {e}"))?;
+        device.bind_image_memory(img, memory, 0).map_err(|e| e.to_string())?;
+        let view = device
+            .create_image_view(
+                &vk::ImageViewCreateInfo::default()
+                    .image(img)
+                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .format(format)
+                    .subresource_range(color_subresource()),
+                None,
+            )
+            .map_err(|e| format!("color target view: {e}"))?;
+        Ok(GpuImage {
+            image: img,
+            memory,
+            view,
+        })
+    }
+}
+
+unsafe fn create_hdr_targets(
+    device: &ash::Device,
+    mem_props: &vk::PhysicalDeviceMemoryProperties,
+    extent: vk::Extent2D,
+    samples: vk::SampleCountFlags,
+) -> Result<(Option<GpuImage>, GpuImage, GpuImage, GpuImage, vk::Extent2D), String> {
+    unsafe {
+        let hdr_msaa = if samples != vk::SampleCountFlags::TYPE_1 {
+            Some(create_color_target_image(
+                device,
+                mem_props,
+                extent,
+                HDR_FORMAT,
+                samples,
+                vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSIENT_ATTACHMENT,
+            )?)
+        } else {
+            None
+        };
+        let hdr_resolve = create_color_target_image(
+            device,
+            mem_props,
+            extent,
+            HDR_FORMAT,
+            vk::SampleCountFlags::TYPE_1,
+            vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+        )?;
+        let bloom_extent = vk::Extent2D {
+            width: (extent.width / 4).max(1),
+            height: (extent.height / 4).max(1),
+        };
+        let bloom_a = create_color_target_image(
+            device,
+            mem_props,
+            bloom_extent,
+            HDR_FORMAT,
+            vk::SampleCountFlags::TYPE_1,
+            vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+        )?;
+        let bloom_b = create_color_target_image(
+            device,
+            mem_props,
+            bloom_extent,
+            HDR_FORMAT,
+            vk::SampleCountFlags::TYPE_1,
+            vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+        )?;
+        Ok((hdr_msaa, hdr_resolve, bloom_a, bloom_b, bloom_extent))
+    }
+}
+
+unsafe fn update_post_descriptors(
+    device: &ash::Device,
+    sampler: vk::Sampler,
+    hdr_resolve: &GpuImage,
+    bloom_a: &GpuImage,
+    bloom_b: &GpuImage,
+    sets: [vk::DescriptorSet; 4],
+) {
+    unsafe {
+        let img_hdr = [vk::DescriptorImageInfo::default()
+            .sampler(sampler)
+            .image_view(hdr_resolve.view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        let img_ba = [vk::DescriptorImageInfo::default()
+            .sampler(sampler)
+            .image_view(bloom_a.view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        let img_bb = [vk::DescriptorImageInfo::default()
+            .sampler(sampler)
+            .image_view(bloom_b.view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        let pairs: [(vk::DescriptorSet, &[vk::DescriptorImageInfo], &[vk::DescriptorImageInfo]); 4] = [
+            (sets[0], &img_hdr, &img_hdr), // extract
+            (sets[1], &img_ba, &img_ba),   // blur H
+            (sets[2], &img_bb, &img_bb),   // blur V
+            (sets[3], &img_hdr, &img_ba),  // composite (hdr + bloom_a)
+        ];
+        for (ds, i0, i1) in pairs {
+            let writes = [
+                vk::WriteDescriptorSet::default()
+                    .dst_set(ds)
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(i0),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(ds)
+                    .dst_binding(1)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(i1),
+            ];
+            device.update_descriptor_sets(&writes, &[]);
+        }
+    }
+}
+
+unsafe fn create_post_pipelines(
+    device: &ash::Device,
+    desc_layout: vk::DescriptorSetLayout,
+    swapchain_format: vk::Format,
+) -> Result<(vk::PipelineLayout, vk::Pipeline, vk::Pipeline), String> {
+    unsafe {
+        let vert = load_shader_module(device, include_bytes!(concat!(env!("OUT_DIR"), "/post.vert.spv")))?;
+        let bloom_frag =
+            load_shader_module(device, include_bytes!(concat!(env!("OUT_DIR"), "/bloom.frag.spv")))?;
+        let comp_frag =
+            load_shader_module(device, include_bytes!(concat!(env!("OUT_DIR"), "/composite.frag.spv")))?;
+        let push = [vk::PushConstantRange {
+            stage_flags: vk::ShaderStageFlags::FRAGMENT,
+            offset: 0,
+            size: size_of::<PostPush>() as u32,
+        }];
+        let layout = device
+            .create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default()
+                    .set_layouts(std::slice::from_ref(&desc_layout))
+                    .push_constant_ranges(&push),
+                None,
+            )
+            .map_err(|e| format!("post pipe layout: {e}"))?;
+        let bloom_pipe = build_graphics_pipeline_ex(
+            device,
+            layout,
+            vert,
+            bloom_frag,
+            &[],
+            &[],
+            HDR_FORMAT,
+            vk::Format::UNDEFINED,
+            vk::SampleCountFlags::TYPE_1,
+            false,
+            false,
+            vk::CullModeFlags::NONE,
+            vk::FrontFace::COUNTER_CLOCKWISE,
+            BlendMode::None,
+        )?;
+        let comp_pipe = build_graphics_pipeline_ex(
+            device,
+            layout,
+            vert,
+            comp_frag,
+            &[],
+            &[],
+            swapchain_format,
+            vk::Format::UNDEFINED,
+            vk::SampleCountFlags::TYPE_1,
+            false,
+            false,
+            vk::CullModeFlags::NONE,
+            vk::FrontFace::COUNTER_CLOCKWISE,
+            BlendMode::None,
+        )?;
+        device.destroy_shader_module(vert, None);
+        device.destroy_shader_module(bloom_frag, None);
+        device.destroy_shader_module(comp_frag, None);
+        Ok((layout, bloom_pipe, comp_pipe))
     }
 }
 
@@ -3261,6 +4052,7 @@ unsafe fn create_world_pipelines(
     device: &ash::Device,
     desc_layout: vk::DescriptorSetLayout,
     color_format: vk::Format,
+    samples: vk::SampleCountFlags,
 ) -> Result<(vk::PipelineLayout, vk::Pipeline, vk::Pipeline), String> {
     unsafe {
         let vert = load_shader_module(device, include_bytes!(concat!(env!("OUT_DIR"), "/world.vert.spv")))?;
@@ -3344,6 +4136,8 @@ unsafe fn create_world_pipelines(
             &binding,
             &attrs,
             color_format,
+            vk::Format::D32_SFLOAT,
+            samples,
             true,
             BlendMode::None,
         )?;
@@ -3356,6 +4150,8 @@ unsafe fn create_world_pipelines(
             &binding,
             &attrs,
             color_format,
+            vk::Format::D32_SFLOAT,
+            samples,
             true,
             false,
             vk::CullModeFlags::NONE,
@@ -3372,6 +4168,7 @@ unsafe fn create_sky_geom_pipeline(
     device: &ash::Device,
     desc_layout: vk::DescriptorSetLayout,
     color_format: vk::Format,
+    samples: vk::SampleCountFlags,
 ) -> Result<(vk::PipelineLayout, vk::Pipeline), String> {
     unsafe {
         let vert = load_shader_module(device, include_bytes!(concat!(env!("OUT_DIR"), "/sky.vert.spv")))?;
@@ -3409,6 +4206,8 @@ unsafe fn create_sky_geom_pipeline(
             &binding,
             &attrs,
             color_format,
+            vk::Format::D32_SFLOAT,
+            samples,
             true,
             true,
             vk::CullModeFlags::BACK,
@@ -3425,6 +4224,7 @@ unsafe fn create_sky_bg_pipeline(
     device: &ash::Device,
     desc_layout: vk::DescriptorSetLayout,
     color_format: vk::Format,
+    samples: vk::SampleCountFlags,
 ) -> Result<(vk::PipelineLayout, vk::Pipeline), String> {
     unsafe {
         let vert = load_shader_module(device, include_bytes!(concat!(env!("OUT_DIR"), "/sky_bg.vert.spv")))?;
@@ -3450,6 +4250,8 @@ unsafe fn create_sky_bg_pipeline(
             &[],
             &[],
             color_format,
+            vk::Format::D32_SFLOAT,
+            samples,
             false,
             false,
             vk::CullModeFlags::NONE,
@@ -3467,6 +4269,7 @@ unsafe fn create_model_pipeline(
     world_desc_layout: vk::DescriptorSetLayout,
     char_desc_layout: vk::DescriptorSetLayout,
     color_format: vk::Format,
+    samples: vk::SampleCountFlags,
 ) -> Result<(vk::PipelineLayout, vk::Pipeline), String> {
     unsafe {
         let vert = load_shader_module(device, include_bytes!(concat!(env!("OUT_DIR"), "/model.vert.spv")))?;
@@ -3542,6 +4345,8 @@ unsafe fn create_model_pipeline(
             &binding,
             &attrs,
             color_format,
+            vk::Format::D32_SFLOAT,
+            samples,
             true,
             BlendMode::None,
         )?;
@@ -3555,6 +4360,7 @@ unsafe fn create_fx_pipeline(
     device: &ash::Device,
     world_desc_layout: vk::DescriptorSetLayout,
     color_format: vk::Format,
+    samples: vk::SampleCountFlags,
 ) -> Result<(vk::PipelineLayout, vk::Pipeline), String> {
     unsafe {
         let vert = load_shader_module(device, include_bytes!(concat!(env!("OUT_DIR"), "/fx.vert.spv")))?;
@@ -3606,6 +4412,8 @@ unsafe fn create_fx_pipeline(
             &binding,
             &attrs,
             color_format,
+            vk::Format::D32_SFLOAT,
+            samples,
             true,
             false,
             vk::CullModeFlags::NONE,
@@ -3621,6 +4429,7 @@ unsafe fn create_fx_pipeline(
 unsafe fn create_entity_pipeline(
     device: &ash::Device,
     color_format: vk::Format,
+    samples: vk::SampleCountFlags,
 ) -> Result<(vk::PipelineLayout, vk::Pipeline), String> {
     unsafe {
         let vert = load_shader_module(device, include_bytes!(concat!(env!("OUT_DIR"), "/entity.vert.spv")))?;
@@ -3691,6 +4500,8 @@ unsafe fn create_entity_pipeline(
             &bindings,
             &attrs,
             color_format,
+            vk::Format::D32_SFLOAT,
+            samples,
             true,
             BlendMode::None,
         )?;
@@ -3740,6 +4551,8 @@ unsafe fn create_hud_pipeline(
             &binding,
             &attrs,
             color_format,
+            vk::Format::UNDEFINED,
+            vk::SampleCountFlags::TYPE_1,
             false,
             BlendMode::Alpha,
         )?;
@@ -3806,6 +4619,8 @@ unsafe fn create_egui_pipeline(
             &binding,
             &attrs,
             color_format,
+            vk::Format::UNDEFINED,
+            vk::SampleCountFlags::TYPE_1,
             false,
             BlendMode::Premultiplied,
         )?;
@@ -3995,6 +4810,8 @@ unsafe fn build_graphics_pipeline(
     bindings: &[vk::VertexInputBindingDescription],
     attrs: &[vk::VertexInputAttributeDescription],
     color_format: vk::Format,
+    depth_format: vk::Format,
+    samples: vk::SampleCountFlags,
     depth_test: bool,
     blend_mode: BlendMode,
 ) -> Result<vk::Pipeline, String> {
@@ -4007,6 +4824,8 @@ unsafe fn build_graphics_pipeline(
             bindings,
             attrs,
             color_format,
+            depth_format,
+            samples,
             depth_test,
             depth_test,
             vk::CullModeFlags::NONE,
@@ -4025,6 +4844,8 @@ unsafe fn build_graphics_pipeline_ex(
     bindings: &[vk::VertexInputBindingDescription],
     attrs: &[vk::VertexInputAttributeDescription],
     color_format: vk::Format,
+    depth_format: vk::Format,
+    samples: vk::SampleCountFlags,
     depth_test: bool,
     depth_write: bool,
     cull_mode: vk::CullModeFlags,
@@ -4057,7 +4878,7 @@ unsafe fn build_graphics_pipeline_ex(
             .front_face(front_face)
             .line_width(1.0);
         let ms = vk::PipelineMultisampleStateCreateInfo::default()
-            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+            .rasterization_samples(samples);
         let ds = vk::PipelineDepthStencilStateCreateInfo::default()
             .depth_test_enable(depth_test)
             .depth_write_enable(depth_write)
@@ -4097,7 +4918,7 @@ unsafe fn build_graphics_pipeline_ex(
         let color_fmts = [color_format];
         let mut rendering = vk::PipelineRenderingCreateInfo::default()
             .color_attachment_formats(&color_fmts)
-            .depth_attachment_format(vk::Format::D32_SFLOAT);
+            .depth_attachment_format(depth_format);
 
         let info = [vk::GraphicsPipelineCreateInfo::default()
             .stages(&stages)

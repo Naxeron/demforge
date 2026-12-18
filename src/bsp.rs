@@ -74,6 +74,29 @@ pub const WORLD_FLAG_SSBUMP: u32 = 1 << 25;
 pub const WORLD_FLAG_PHONG: u32 = 1 << 26;
 pub const WORLD_FLAG_ENVMAP: u32 = 1 << 27;
 pub const WORLD_FLAG_SCROLL: u32 = 1 << 28;
+pub const WORLD_FLAG_DETAIL_SOFT: u32 = 1 << 29;
+pub const WORLD_FLAG_DETAIL_ADDITIVE: u32 = 1 << 30;
+
+const DETAIL_SCALE_LUT: [f32; 16] = [
+    1.0, 1.2, 1.5, 1.9, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 10.0, 12.0, 16.0, 0.5,
+];
+
+#[inline]
+fn pack_detail_hi16(detail_slot: u32, scale: f32) -> u32 {
+    if detail_slot == 0 || detail_slot > 0x0FFF {
+        return 0;
+    }
+    let mut best_idx = 0u32;
+    let mut best_err = f32::MAX;
+    for (i, &s) in DETAIL_SCALE_LUT.iter().enumerate() {
+        let err = (s - scale).abs();
+        if err < best_err {
+            best_err = err;
+            best_idx = i as u32;
+        }
+    }
+    ((detail_slot & 0x0FFF) << 16) | ((best_idx & 0xF) << 28)
+}
 
 const STAGE_INVALID: i16 = -1;
 const STAGE_SKY3D: i16 = -2;
@@ -896,11 +919,20 @@ pub fn load_bsp(bsp_path: &Path, tf_dir: &Path) -> Result<BspWorld, String> {
             0
         };
         let slot = (albedo_slot & 0xFFFF) | ((bump_slot & 0xFFFF) << 16);
-        let slot2 = vmt
+        let albedo2_slot = vmt
             .basetexture2
             .as_deref()
             .and_then(|p| load_vtf_cached(&assets, p, &mut textures, &mut vtf_cache))
             .unwrap_or(0);
+        let detail_slot = if albedo_slot != 0 && !vmt.is_water && vmt.detail_blend_factor > 0.02 {
+            vmt.detail
+                .as_deref()
+                .and_then(|p| load_vtf_linear_cached(&assets, p, &mut textures, &mut vtf_cache))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let slot2 = (albedo2_slot & 0xFFFF) | pack_detail_hi16(detail_slot, vmt.detail_scale);
 
         if albedo_slot == 0 && !vmt.is_water && !vmt.is_refract {
             missing_textures.push(name);
@@ -954,6 +986,14 @@ pub fn load_bsp(bsp_path: &Path, tf_dir: &Path) -> Result<BspWorld, String> {
         }
         if vmt.has_scroll {
             flags |= WORLD_FLAG_SCROLL;
+        }
+        if detail_slot != 0 {
+            if vmt.detail_blend_factor < 0.70 {
+                flags |= WORLD_FLAG_DETAIL_SOFT;
+            }
+            if vmt.detail_blend_mode == 1 {
+                flags |= WORLD_FLAG_DETAIL_ADDITIVE;
+            }
         }
 
         let alpha = if vmt.is_water {
@@ -1141,7 +1181,7 @@ pub fn load_bsp(bsp_path: &Path, tf_dir: &Path) -> Result<BspWorld, String> {
                 lm_uv,
                 color: rt.tint,
                 tex_id: rt.slot,
-                tex_id2: 0,
+                tex_id2: rt.slot2 & 0xFFFF_0000,
                 blend_flags,
             });
             poly_verts += 1;
@@ -2050,6 +2090,7 @@ where
 #[derive(Clone, Copy)]
 struct PropMatResolved {
     slot: u32,
+    detail_pack: u32,
     tint: [f32; 3],
     alpha: f32,
     flags: u32,
@@ -2175,7 +2216,24 @@ fn bake_static_props(
         let prop_type = u16_le(&raw, o + 24) as usize;
         let first_leaf = u16_le(&raw, o + 26) as usize;
         let p_leaf_cnt = u16_le(&raw, o + 28) as usize;
+        let flags_u8 = raw.get(o + 31).copied().unwrap_or(0);
         let skin = i32_le(&raw, o + 32);
+        let flags_v10 = if sprp_version >= 9 && stride >= 68 {
+            i32_le(&raw, o + 64) as u32
+        } else {
+            flags_u8 as u32
+        };
+        let use_lighting_origin = ((flags_u8 as u32 | flags_v10) & 0x02) != 0 && stride >= 56;
+        let lighting_origin = if use_lighting_origin {
+            let lo = [f32_le(&raw, o + 44), f32_le(&raw, o + 48), f32_le(&raw, o + 52)];
+            if lo[0].is_finite() && lo[1].is_finite() && lo[2].is_finite() {
+                Some(lo)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         let uniform_scale = if sprp_version >= 11 && stride >= 76 {
             let sc = f32_le(&raw, o + 72);
@@ -2199,8 +2257,11 @@ fn bake_static_props(
             continue;
         };
 
-        // Pick PVS stage AND baked VRAD leaf ambient cube from the prop's BSP leaves!
-        let mut cube: Option<AmbientCube> = None;
+        // Pick PVS stage AND baked VRAD leaf ambient cube from the prop's BSP leaves (or mapper LightingOrigin!)
+        let mut cube: Option<AmbientCube> = lighting_origin.and_then(|lo| {
+            let l_idx = bsp_tree.point_leaf(lo)?;
+            leaf_ambient.get(l_idx).copied().flatten()
+        });
         let mut prop_stage = STAGE_INVALID;
         for li in 0..p_leaf_cnt.min(16) {
             if let Some(&leaf_id) = prop_leaves.get(first_leaf + li) {
@@ -2252,7 +2313,16 @@ fn bake_static_props(
                     } else {
                         0
                     };
+                    let detail_slot = if albedo_slot != 0 && vmt.detail_blend_factor > 0.02 {
+                        vmt.detail
+                            .as_deref()
+                            .and_then(|p| load_vtf_linear_cached(assets, p, textures, vtf_cache))
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
                     let slot = (albedo_slot & 0xFFFF) | ((bump_slot & 0xFFFF) << 16);
+                    let detail_pack = pack_detail_hi16(detail_slot, vmt.detail_scale);
                     let mut flags = WORLD_FLAG_IS_PROP;
                     if vmt.alphatest {
                         flags |= WORLD_FLAG_ALPHATEST;
@@ -2281,6 +2351,14 @@ fn bake_static_props(
                     if vmt.ssbump {
                         flags |= WORLD_FLAG_SSBUMP;
                     }
+                    if detail_slot != 0 {
+                        if vmt.detail_blend_factor < 0.70 {
+                            flags |= WORLD_FLAG_DETAIL_SOFT;
+                        }
+                        if vmt.detail_blend_mode == 1 {
+                            flags |= WORLD_FLAG_DETAIL_ADDITIVE;
+                        }
+                    }
                     let bucket = if vmt.translucent || vmt.additive {
                         BucketKind::Translucent
                     } else if vmt.nocull {
@@ -2290,6 +2368,7 @@ fn bake_static_props(
                     };
                     PropMatResolved {
                         slot,
+                        detail_pack,
                         tint: vmt.color_tint,
                         alpha: vmt.alpha,
                         flags,
@@ -2298,6 +2377,7 @@ fn bake_static_props(
                 } else {
                     PropMatResolved {
                         slot: 0,
+                        detail_pack: 0,
                         tint: [0.75, 0.75, 0.75],
                         alpha: 1.0,
                         flags: WORLD_FLAG_IS_PROP,
@@ -2374,7 +2454,7 @@ fn bake_static_props(
                         lm_uv: [0.0, 0.0],
                         color,
                         tex_id: pm.slot,
-                        tex_id2: 0,
+                        tex_id2: pm.detail_pack,
                         blend_flags,
                     });
                     id

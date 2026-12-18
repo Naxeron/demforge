@@ -323,6 +323,10 @@ pub struct VmtInfo {
     pub basetexture: Option<String>,
     pub basetexture2: Option<String>,
     pub bumpmap: Option<String>,
+    pub detail: Option<String>,
+    pub detail_scale: f32,
+    pub detail_blend_factor: f32,
+    pub detail_blend_mode: u8,
     pub ssbump: bool,
     pub phong: bool,
     pub phong_exponent: f32,
@@ -392,6 +396,8 @@ impl AssetStore {
     pub fn resolve_vmt(&self, mat_name: &str) -> VmtInfo {
         let clean = normalize_mat_path(mat_name);
         let mut info = VmtInfo {
+            detail_scale: 4.0,
+            detail_blend_factor: 1.0,
             color_tint: [1.0, 1.0, 1.0],
             alpha: 1.0,
             ..Default::default()
@@ -497,6 +503,28 @@ impl AssetStore {
                     }
                     "$bumpmap" if out.bumpmap.is_none() => {
                         out.bumpmap = Some(normalize_vtf_path(&v));
+                    }
+                    "$detail" if out.detail.is_none() => {
+                        out.detail = Some(normalize_vtf_path(&v));
+                    }
+                    "$detailscale" => {
+                        if let Ok(sc) = v.trim().parse::<f32>() {
+                            if sc.is_finite() && sc > 0.05 {
+                                out.detail_scale = sc.clamp(0.25, 32.0);
+                            }
+                        }
+                    }
+                    "$detailblendfactor" => {
+                        if let Ok(f) = v.trim().parse::<f32>() {
+                            if f.is_finite() {
+                                out.detail_blend_factor = f.clamp(0.0, 2.0);
+                            }
+                        }
+                    }
+                    "$detailblendmode" => {
+                        if let Ok(m) = v.trim().parse::<i32>() {
+                            out.detail_blend_mode = m.clamp(0, 15) as u8;
+                        }
                     }
                     "$ssbump" => {
                         if parse_vmt_bool(&v) {

@@ -14,6 +14,9 @@ layout(set = 0, binding = 3) uniform SceneUniforms {
     vec4 sky_vscale_1;         // up, dn, 0, 0
     vec4 cam_pos_pad;
     mat4 view_proj;
+    uvec4 dlight_info;
+    vec4 dlight_pos_rad[16];
+    vec4 dlight_col[16];
 } u_scene;
 
 layout(set = 0, binding = 4) uniform sampler u_clamp_sampler;
@@ -32,8 +35,9 @@ void main() {
         vec3 col = mix(horizon, zenith, pow(t, 0.7));
         vec3 sun_dir = normalize(u_scene.sun_dir_has_sky.xyz);
         float sun_glow = pow(max(dot(d, sun_dir), 0.0), 28.0);
-        col += u_scene.sun_color_fog_start.rgb * sun_glow * 0.45;
-        out_color = vec4(col, 1.0);
+        col += u_scene.sun_color_fog_start.rgb * sun_glow * 0.65;
+        float lum = dot(col, vec3(0.299, 0.587, 0.114));
+        out_color = vec4(col * (1.02 + 0.32 * lum), 1.0);
         return;
     }
 
@@ -85,5 +89,6 @@ void main() {
     uv.y = clamp(uv.y * v_scale, 0.002, 0.998);
 
     vec3 sky = texture(sampler2D(u_textures[nonuniformEXT(tex_id)], u_clamp_sampler), uv).rgb;
-    out_color = vec4(sky, 1.0);
+    float lum = dot(sky, vec3(0.299, 0.587, 0.114));
+    out_color = vec4(sky * (1.02 + 0.32 * lum), 1.0);
 }

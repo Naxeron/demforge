@@ -24,6 +24,9 @@ fn main() {
         "shaders/entity.frag",
         "shaders/hud.vert",
         "shaders/hud.frag",
+        "shaders/post.vert",
+        "shaders/bloom.frag",
+        "shaders/composite.frag",
         "shaders/egui.vert",
         "shaders/egui.frag",
     ];

@@ -53,7 +53,7 @@ void main() {
         // Bright hot white-tinted inner core just like TF2's medigun beam!
         rgb += vec3(0.45, 0.45, 0.48) * (core * pulse2 * end_fade);
         out_color = vec4(rgb, 0.0);
-    } else {
+    } else if (v_kind == 3u) {
         // Bullet tracer / rocket smoke ribbon (`v_uv.x` = 0..1 along trail, `v_uv.y` = -1..1 across width)
         float dist_edge = abs(p.y);
         if (dist_edge >= 1.0) {
@@ -63,13 +63,34 @@ void main() {
         float end_fade = smoothstep(0.0, 0.08, p.x) * smoothstep(1.0, 0.15, p.x);
         float a = clamp(profile * end_fade * v_color.a, 0.0, 1.0);
         if (v_color.a <= 0.001) {
-            // Pure additive laser / bullet tracer streak
+            // Pure additive HDR laser / bullet tracer streak
             float core = exp(-dist_edge * dist_edge * 8.0);
-            vec3 rgb = v_color.rgb * (profile * 0.65 + core * 1.35) * end_fade;
+            vec3 rgb = v_color.rgb * (profile * 0.72 + core * 1.55) * end_fade;
             out_color = vec4(rgb, 0.0);
         } else {
             // Soft premultiplied rocket smoke ribbon
             out_color = vec4(v_color.rgb * a, a);
         }
+    } else if (v_kind == 4u) {
+        // Soft grounded contact shadow disc beneath players, buildings, & payload carts!
+        float r2 = dot(p, p);
+        if (r2 >= 1.0) {
+            discard;
+        }
+        float a = pow(1.0 - r2, 1.9) * v_color.a;
+        out_color = vec4(0.0, 0.0, 0.0, a);
+    } else {
+        // Stylized TF2 fiery 4-point + 8-point muzzle flash star (`alpha = 0`, pure additive HDR bloom!)
+        float r = length(p);
+        if (r >= 1.0) {
+            discard;
+        }
+        float ang = atan(p.y, p.x);
+        float rays4 = pow(abs(cos(ang * 2.0)), 4.0);
+        float rays8 = pow(abs(cos(ang * 4.0 + 0.4)), 6.0) * 0.55;
+        float spike = clamp(1.0 - r / (0.42 + 0.56 * max(rays4, rays8)), 0.0, 1.0);
+        float core = exp(-r * r * 9.5);
+        vec3 rgb = v_color.rgb * (spike * spike * 1.45 + core * 2.2) + vec3(1.2, 1.05, 0.75) * core;
+        out_color = vec4(rgb, 0.0);
     }
 }

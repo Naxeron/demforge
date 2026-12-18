@@ -6,7 +6,7 @@
 
 use crate::mdl::{parse_mdl_bones, MdlBone};
 use crate::vpk::AssetStore;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 const STUDIO_ANIM_RAWPOS: u8 = 0x01;
 const STUDIO_ANIM_RAWROT: u8 = 0x02;
@@ -33,6 +33,149 @@ pub struct AnimClip {
     pub quat: Vec<[f32; 4]>,
 }
 
+/// Third-person weapon locomotion stance matching TF2's `*_PRIMARY`, `*_SECONDARY`, `*_MELEE` pose sets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WeaponStance {
+    Primary = 0,
+    Secondary = 1,
+    Melee = 2,
+}
+
+/// Classify a TF2 weapon model path into its third-person animation stance for a given `class_id` (1..=9).
+pub fn classify_weapon_stance(class_id: usize, model_path_lower: &str) -> WeaponStance {
+    let p = model_path_lower;
+    if p.is_empty() {
+        return WeaponStance::Primary;
+    }
+    // Melee weapons across all 9 classes + all-class melees
+    if p.contains("shovel")
+        || p.contains("pickaxe")
+        || p.contains("market_gardener")
+        || p.contains("whip")
+        || p.contains("katana")
+        || p.contains("bat")
+        || p.contains("fish")
+        || p.contains("candy_cane")
+        || p.contains("boston_basher")
+        || p.contains("fan_o_war")
+        || p.contains("atomizer")
+        || p.contains("wrap_assassin")
+        || p.contains("bottle")
+        || p.contains("sword")
+        || p.contains("claymore")
+        || p.contains("eyelander")
+        || p.contains("scimitar")
+        || p.contains("caber")
+        || p.contains("golfclub")
+        || p.contains("skullcutter")
+        || p.contains("claidheamohmor")
+        || p.contains("axe")
+        || p.contains("axtinguisher")
+        || p.contains("powerjack")
+        || p.contains("homewrecker")
+        || p.contains("back_scratcher")
+        || p.contains("sledgehammer")
+        || p.contains("neon_annihilator")
+        || p.contains("hot_hand")
+        || p.contains("fists")
+        || p.contains("boxing")
+        || p.contains("gloves")
+        || p.contains("kgb")
+        || p.contains("gru")
+        || p.contains("warrior_spirit")
+        || p.contains("eviction")
+        || p.contains("wrench")
+        || p.contains("jag")
+        || p.contains("gunslinger")
+        || p.contains("eureka")
+        || p.contains("bonesaw")
+        || p.contains("ubersaw")
+        || p.contains("amputator")
+        || p.contains("vitasaw")
+        || p.contains("solemn")
+        || p.contains("kukri")
+        || p.contains("machete")
+        || p.contains("shahanshah")
+        || p.contains("shiv")
+        || p.contains("bushwacka")
+        || p.contains("knife")
+        || p.contains("kunai")
+        || p.contains("eternal_reward")
+        || p.contains("big_earner")
+        || p.contains("spycicle")
+        || p.contains("pan")
+        || p.contains("ham")
+        || p.contains("sign")
+        || p.contains("paintrain")
+        || p.contains("necro_smasher")
+        || p.contains("saxxy")
+        || p.contains("crossing_guard")
+    {
+        return WeaponStance::Melee;
+    }
+    // Secondary weapons (note: Engineer Shotgun is Primary; Spy Revolver is Secondary!)
+    if p.contains("medigun")
+        || p.contains("sticky")
+        || p.contains("scottish")
+        || p.contains("quickiebomb")
+        || p.contains("pistol")
+        || p.contains("winger")
+        || p.contains("pocket_pistol")
+        || p.contains("lugermorph")
+        || p.contains("flare")
+        || p.contains("detonator")
+        || p.contains("scorch")
+        || p.contains("manmelter")
+        || p.contains("thermal_thruster")
+        || p.contains("gas_passer")
+        || p.contains("smg")
+        || p.contains("carbine")
+        || p.contains("jar")
+        || p.contains("urine")
+        || p.contains("milk")
+        || p.contains("bonk")
+        || p.contains("crit_a_cola")
+        || p.contains("cleaver")
+        || p.contains("sandvich")
+        || p.contains("banana")
+        || p.contains("steak")
+        || p.contains("dalokohs")
+        || p.contains("wrangler")
+        || p.contains("short_circuit")
+        || p.contains("buff")
+        || p.contains("banner")
+        || p.contains("conch")
+        || p.contains("bison")
+        || p.contains("revolver")
+        || p.contains("ambassador")
+        || p.contains("letranger")
+        || p.contains("diamondback")
+        || p.contains("enforcer")
+        || p.contains("sapper")
+    {
+        return WeaponStance::Secondary;
+    }
+    // Multi-class shotguns: Primary on Engineer (9), Secondary on Soldier (3)/Pyro (7)/Heavy (6)
+    if (p.contains("shotgun") || p.contains("reserve_shooter") || p.contains("panic_attack") || p.contains("family_business"))
+        && class_id != 9
+    {
+        return WeaponStance::Secondary;
+    }
+    WeaponStance::Primary
+}
+
+/// Complete locomotion set for one weapon stance (`PRIMARY`, `SECONDARY`, or `MELEE`).
+#[derive(Debug, Clone)]
+pub struct StanceClips {
+    pub stand: AnimClip,
+    pub crouch: AnimClip,
+    pub airwalk: AnimClip,
+    pub run_n: AnimClip,
+    pub run_s: AnimClip,
+    pub run_w: AnimClip,
+    pub run_e: AnimClip,
+}
+
 /// Complete animation state & skeleton for one TF2 mercenary class (`1..=9`).
 #[derive(Debug, Clone)]
 pub struct ClassAnimSet {
@@ -43,13 +186,7 @@ pub struct ClassAnimSet {
     pub weapon_bone_l_idx: Option<usize>,
     pub spine_pivot_idx: Option<usize>,
     pub upper_body_mask: Vec<bool>,
-    pub stand: AnimClip,
-    pub crouch: AnimClip,
-    pub airwalk: AnimClip,
-    pub run_n: AnimClip,
-    pub run_s: AnimClip,
-    pub run_w: AnimClip,
-    pub run_e: AnimClip,
+    pub stances: [StanceClips; 3], // 0 = Primary, 1 = Secondary, 2 = Melee
 }
 
 /// Result of bone-merging a cosmetic/hat or weapon onto an animated parent skeleton.
@@ -71,6 +208,8 @@ pub struct ViewModelAnimSet {
     pub weapon_bone_l_idx: Option<usize>,
     /// Decoded clips indexed by Valve virtual sequence ID (`CTFViewModel::m_nSequence`).
     pub seq_clips: HashMap<u16, AnimClip>,
+    /// Virtual sequence IDs corresponding to active weapon firing/shooting (for POV muzzle flash & dlight!).
+    pub fire_seqs: HashSet<u16>,
     /// Default fallback idle clip when `m_nSequence` isn't present or zero.
     pub fallback_idle: AnimClip,
 }
@@ -160,94 +299,94 @@ impl ClassAnimSet {
             None
         };
 
-        // Spy uses SECONDARY (Revolver) as default primary stance; all other classes use PRIMARY
-        let is_spy = class_slug.eq_ignore_ascii_case("spy");
-        let stand_id = if is_spy {
-            find_seq_first(&["stand_secondary", "stand_melee", "stand_primary"])
-        } else {
-            find_seq_first(&["stand_primary", "stand_secondary", "stand_melee"])
-        }?;
-        let crouch_id = if is_spy {
-            find_seq_first(&["crouch_secondary", "crouch_melee", "crouch_primary"])
-        } else {
-            find_seq_first(&["crouch_primary", "crouch_secondary", "crouch_melee"])
-        }
-        .unwrap_or(stand_id);
-        let airwalk_id = if is_spy {
-            find_seq_first(&[
-                "airwalk_secondary",
-                "a_jumpfloat_secondary",
-                "airwalk_melee",
-            ])
-        } else {
-            find_seq_first(&[
-                "airwalk_primary",
-                "a_jumpfloat_primary",
-                "airwalk_secondary",
-                "crouch_primary",
-            ])
-        }
-        .unwrap_or(crouch_id);
-
-        // Extract directional run clips (`run_PRIMARY` or `run_SECONDARY` 3x3 blendspace)
-        let run_seq_key = if is_spy {
-            "run_secondary"
-        } else {
-            "run_primary"
-        };
-        let mut run_n_id = stand_id;
-        let mut run_s_id = stand_id;
-        let mut run_w_id = stand_id;
-        let mut run_e_id = stand_id;
-
-        if let Some(aids) = seqs
-            .get(run_seq_key)
-            .or_else(|| seqs.get("run_secondary"))
-            .or_else(|| seqs.get("run_melee"))
-        {
-            if aids.len() >= 9 {
-                // Standard TF2 3x3 move_x/move_y grid: (SW, S, SE, W, C, E, NW, N, NE)
-                run_s_id = aids[1];
-                run_w_id = aids[3];
-                run_e_id = aids[5];
-                run_n_id = aids[7];
-            } else if let Some(&first) = aids.first() {
-                run_n_id = first;
-                run_s_id = first;
-                run_w_id = first;
-                run_e_id = first;
+        let load_stance = |tag: &str, fallbacks: &[&str]| -> Option<StanceClips> {
+            let mut stand_cands: Vec<String> = vec![format!("stand_{tag}")];
+            let mut crouch_cands: Vec<String> = vec![format!("crouch_{tag}")];
+            let mut air_cands: Vec<String> = vec![format!("airwalk_{tag}"), format!("a_jumpfloat_{tag}")];
+            let mut run_cands: Vec<String> = vec![format!("run_{tag}")];
+            for fb in fallbacks {
+                stand_cands.push(format!("stand_{fb}"));
+                crouch_cands.push(format!("crouch_{fb}"));
+                air_cands.push(format!("airwalk_{fb}"));
+                run_cands.push(format!("run_{fb}"));
             }
-            // Refine by exact anim name if present (e.g. `a_runN_PRIMARY`)
-            for &aid in aids {
-                if let Some(an) = anim_names.get(aid) {
-                    let al = an.to_ascii_lowercase();
-                    if al.contains("runn_") || al.ends_with("runn") {
-                        run_n_id = aid;
-                    } else if al.contains("runs_") || al.ends_with("runs") {
-                        run_s_id = aid;
-                    } else if al.contains("runw_") || al.ends_with("runw") {
-                        run_w_id = aid;
-                    } else if al.contains("rune_") || al.ends_with("rune") {
-                        run_e_id = aid;
+            let stand_refs: Vec<&str> = stand_cands.iter().map(|s| s.as_str()).collect();
+            let crouch_refs: Vec<&str> = crouch_cands.iter().map(|s| s.as_str()).collect();
+            let air_refs: Vec<&str> = air_cands.iter().map(|s| s.as_str()).collect();
+
+            let stand_id = find_seq_first(&stand_refs)?;
+            let crouch_id = find_seq_first(&crouch_refs).unwrap_or(stand_id);
+            let airwalk_id = find_seq_first(&air_refs).unwrap_or(crouch_id);
+
+            let mut run_n_id = stand_id;
+            let mut run_s_id = stand_id;
+            let mut run_w_id = stand_id;
+            let mut run_e_id = stand_id;
+            if let Some(aids) = run_cands.iter().find_map(|k| seqs.get(k)) {
+                if aids.len() >= 9 {
+                    run_s_id = aids[1];
+                    run_w_id = aids[3];
+                    run_e_id = aids[5];
+                    run_n_id = aids[7];
+                } else if let Some(&first) = aids.first() {
+                    run_n_id = first;
+                    run_s_id = first;
+                    run_w_id = first;
+                    run_e_id = first;
+                }
+                for &aid in aids {
+                    if let Some(an) = anim_names.get(aid) {
+                        let al = an.to_ascii_lowercase();
+                        if al.contains("runn_") || al.ends_with("runn") {
+                            run_n_id = aid;
+                        } else if al.contains("runs_") || al.ends_with("runs") {
+                            run_s_id = aid;
+                        } else if al.contains("runw_") || al.ends_with("runw") {
+                            run_w_id = aid;
+                        } else if al.contains("rune_") || al.ends_with("rune") {
+                            run_e_id = aid;
+                        }
                     }
                 }
             }
-        }
 
-        let stand = decode_anim_clip(&anim_mdl, &anim_bones, &mesh_bones, &mesh_to_anim, stand_id)?;
-        let crouch = decode_anim_clip(&anim_mdl, &anim_bones, &mesh_bones, &mesh_to_anim, crouch_id)
-            .unwrap_or_else(|| stand.clone());
-        let airwalk =
-            decode_anim_clip(&anim_mdl, &anim_bones, &mesh_bones, &mesh_to_anim, airwalk_id)
-                .unwrap_or_else(|| crouch.clone());
-        let run_n = decode_anim_clip(&anim_mdl, &anim_bones, &mesh_bones, &mesh_to_anim, run_n_id)
-            .unwrap_or_else(|| stand.clone());
-        let run_s = decode_anim_clip(&anim_mdl, &anim_bones, &mesh_bones, &mesh_to_anim, run_s_id)
-            .unwrap_or_else(|| run_n.clone());
-        let run_w = decode_anim_clip(&anim_mdl, &anim_bones, &mesh_bones, &mesh_to_anim, run_w_id)
-            .unwrap_or_else(|| run_n.clone());
-        let run_e = decode_anim_clip(&anim_mdl, &anim_bones, &mesh_bones, &mesh_to_anim, run_e_id)
-            .unwrap_or_else(|| run_n.clone());
+            let stand = decode_anim_clip(&anim_mdl, &anim_bones, &mesh_bones, &mesh_to_anim, stand_id)?;
+            let crouch = decode_anim_clip(&anim_mdl, &anim_bones, &mesh_bones, &mesh_to_anim, crouch_id)
+                .unwrap_or_else(|| stand.clone());
+            let airwalk =
+                decode_anim_clip(&anim_mdl, &anim_bones, &mesh_bones, &mesh_to_anim, airwalk_id)
+                    .unwrap_or_else(|| crouch.clone());
+            let run_n = decode_anim_clip(&anim_mdl, &anim_bones, &mesh_bones, &mesh_to_anim, run_n_id)
+                .unwrap_or_else(|| stand.clone());
+            let run_s = decode_anim_clip(&anim_mdl, &anim_bones, &mesh_bones, &mesh_to_anim, run_s_id)
+                .unwrap_or_else(|| run_n.clone());
+            let run_w = decode_anim_clip(&anim_mdl, &anim_bones, &mesh_bones, &mesh_to_anim, run_w_id)
+                .unwrap_or_else(|| run_n.clone());
+            let run_e = decode_anim_clip(&anim_mdl, &anim_bones, &mesh_bones, &mesh_to_anim, run_e_id)
+                .unwrap_or_else(|| run_n.clone());
+
+            Some(StanceClips {
+                stand,
+                crouch,
+                airwalk,
+                run_n,
+                run_s,
+                run_w,
+                run_e,
+            })
+        };
+
+        // Spy uses SECONDARY (Revolver) as default primary stance; all other classes use PRIMARY
+        let is_spy = class_slug.eq_ignore_ascii_case("spy");
+        let primary = if is_spy {
+            load_stance("secondary", &["melee", "primary"])?
+        } else {
+            load_stance("primary", &["secondary", "melee"])?
+        };
+        let secondary = load_stance("secondary", &["primary", "melee"])
+            .unwrap_or_else(|| primary.clone());
+        let melee = load_stance("melee", &["melee_allclass", "secondary", "primary"])
+            .unwrap_or_else(|| primary.clone());
 
         let mut bone_name_to_idx: HashMap<String, usize> = HashMap::with_capacity(mesh_bones.len());
         for (i, b) in mesh_bones.iter().enumerate() {
@@ -267,13 +406,7 @@ impl ClassAnimSet {
             weapon_bone_l_idx,
             spine_pivot_idx,
             upper_body_mask,
-            stand,
-            crouch,
-            airwalk,
-            run_n,
-            run_s,
-            run_w,
-            run_e,
+            stances: [primary, secondary, melee],
         })
     }
 
@@ -290,11 +423,13 @@ impl ClassAnimSet {
         pitch_deg: f32,
         is_airborne: bool,
         is_ducking: bool,
+        stance: WeaponStance,
         out_gpu_mats: &mut Vec<[[f32; 4]; 4]>,
         out_globals: &mut Vec<[[f32; 4]; 3]>,
     ) -> (u32, Option<[[f32; 4]; 3]>, Option<[[f32; 4]; 3]>) {
         let nb = self.mesh_bones.len();
         let bone_offset = out_gpu_mats.len() as u32;
+        let sc = &self.stances[stance as usize];
 
         // Compute horizontal speed and local forward/right velocity components
         let speed_xy = (vel[0] * vel[0] + vel[1] * vel[1]).sqrt();
@@ -302,26 +437,26 @@ impl ClassAnimSet {
         let fwd_v = vel[0] * yaw_rad.cos() + vel[1] * yaw_rad.sin();
         let right_v = vel[0] * yaw_rad.sin() - vel[1] * yaw_rad.cos();
 
-        // Pick primary locomotion clip + smooth speed-scaled cycle phase
+        // Pick locomotion clip for active weapon stance + smooth speed-scaled cycle phase
         let (clip, cycle_rate) = if is_airborne {
-            (&self.airwalk, 1.0f32)
+            (&sc.airwalk, 1.0f32)
         } else if is_ducking {
-            (&self.crouch, if speed_xy > 25.0 { 1.4 } else { 0.85 })
+            (&sc.crouch, if speed_xy > 25.0 { 1.4 } else { 0.85 })
         } else if speed_xy > 35.0 {
             let dir_clip = if fwd_v.abs() >= right_v.abs() * 0.85 {
                 if fwd_v >= 0.0 {
-                    &self.run_n
+                    &sc.run_n
                 } else {
-                    &self.run_s
+                    &sc.run_s
                 }
             } else if right_v >= 0.0 {
-                &self.run_e
+                &sc.run_e
             } else {
-                &self.run_w
+                &sc.run_w
             };
             (dir_clip, (speed_xy / 280.0).clamp(0.45, 1.45))
         } else {
-            (&self.stand, 1.0f32)
+            (&sc.stand, 1.0f32)
         };
 
         // Sample two consecutive frames with sub-frame linear/nlerp interpolation
@@ -646,14 +781,35 @@ impl ViewModelAnimSet {
             .or_else(|| bone_name_to_idx.get("bip_hand_l"))
             .copied();
 
+        // Tag firing/shooting sequences so POV muzzle flashes & recoil dlights sync to exact shots!
+        let mut fire_seqs: HashSet<u16> = HashSet::new();
+        for (idx, vs) in vseqs.iter().enumerate() {
+            let n = &vs.name_lower;
+            if (n.contains("fire") || n.contains("shoot") || n.contains("launch") || n.contains("blast"))
+                && !n.contains("idle")
+                && !n.contains("draw")
+                && !n.contains("reload")
+                && !n.contains("dry")
+                && !n.contains("alt")
+            {
+                fire_seqs.insert(idx as u16);
+            }
+        }
+
         Some(Self {
             mesh_bones,
             bone_name_to_idx,
             weapon_bone_idx,
             weapon_bone_l_idx,
             seq_clips,
+            fire_seqs,
             fallback_idle,
         })
+    }
+
+    #[inline]
+    pub fn is_fire_sequence(&self, seq: u16) -> bool {
+        self.fire_seqs.contains(&seq)
     }
 
     /// Evaluate a live first-person viewmodel animation sequence into `out_gpu_mats` and `out_globals`.

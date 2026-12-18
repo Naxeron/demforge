@@ -113,6 +113,8 @@ pub struct GuiState {
     pub min_viewmodels: bool,
     pub show_wearables: bool,
     pub show_combat_fx: bool,
+    pub show_bloom: bool,
+    pub show_tf2_hud: bool,
     pub show_killfeed: bool,
     pub show_sightlines: bool,
 
@@ -216,9 +218,12 @@ pub fn build_ui(
     // Fullscreen monitor mode (`H` / `F1` hides chrome completely)
     if !gui.visible {
         if let Some(tl) = timeline {
+            let r = root_ui.max_rect();
+            if gui.show_tf2_hud && cam_mode == CameraMode::Pov {
+                paint_tf2_hud_overlay(root_ui, r, tl, sampled, cur_tick);
+            }
             // Paint only a whisper-quiet floating killfeed in fullscreen if enabled
             if gui.show_killfeed {
-                let r = root_ui.max_rect();
                 paint_killfeed_overlay(root_ui, r, tl, cur_tick as i32);
             }
         }
@@ -536,6 +541,11 @@ pub fn build_ui(
                         Stroke::new(1.0, BORDER_SUBTLE),
                         StrokeKind::Outside,
                     );
+
+                    // Optional authentic TF2 POV HUD (crosshair, HP cross, ammo/uber, damage numbers)
+                    if gui.show_tf2_hud && cam_mode == CameraMode::Pov {
+                        paint_tf2_hud_overlay(ui, monitor_rect, tl, sampled, cur_tick);
+                    }
 
                     // Optional live TF2 killfeed in top-right of monitor
                     if gui.show_killfeed {
@@ -1126,6 +1136,10 @@ fn draw_inspector_tab(
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut gui.show_wearables, "Cosmetics / Hats");
                     ui.checkbox(&mut gui.show_combat_fx, "Combat FX");
+                });
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut gui.show_bloom, "HDR Bloom");
+                    ui.checkbox(&mut gui.show_tf2_hud, "TF2 HUD");
                 });
                 ui.checkbox(&mut gui.show_killfeed, "Live Killfeed Overlay");
                 ui.checkbox(&mut gui.show_sightlines, "Player Aim Sightlines");
@@ -2347,6 +2361,399 @@ fn draw_welcome_screen(ui: &mut egui::Ui, gui: &mut GuiState, actions: &mut GuiA
 // =============================================================================
 // IN-MONITOR OVERLAYS & HELPERS
 // =============================================================================
+
+fn class_base_hp(class_id: u8) -> i16 {
+    match class_id {
+        1 | 2 | 8 | 9 => 125, // Scout, Sniper, Spy, Engineer
+        3 => 200,             // Soldier
+        4 | 7 => 175,         // Demoman, Pyro
+        5 => 150,             // Medic
+        6 => 300,             // Heavy
+        _ => 150,
+    }
+}
+
+/// Authentic, crisp TF2 POV HUD overlay (crosshair + hitmarker, health cross with overheal,
+/// live weapon clip / Medic Ubercharge bar, floating damage numbers, & Sniper scope vignette).
+fn paint_tf2_hud_overlay(
+    ui: &egui::Ui,
+    monitor: Rect,
+    tl: &DemoTimeline,
+    sampled: &SampledFrame,
+    cur_tick: f64,
+) {
+    let Some(pov) = sampled.players.iter().find(|p| p.is_pov()).copied() else {
+        return;
+    };
+    if !pov.is_alive() {
+        return;
+    }
+
+    let painter = ui.painter_at(monitor);
+    let center = monitor.center();
+
+    // 1. Sniper Scope Vignette OR Crisp TF2 Crosshair
+    if pov.is_zoomed() {
+        let r = monitor.height().min(monitor.width()) * 0.44;
+        // Dark outer scope mask using thick circle stroke + side rectangles
+        painter.circle_stroke(
+            center,
+            r + 180.0,
+            Stroke::new(360.0, Color32::from_rgba_unmultiplied(6, 8, 12, 242)),
+        );
+        painter.circle_stroke(
+            center,
+            r,
+            Stroke::new(2.0, Color32::from_rgba_unmultiplied(15, 18, 24, 240)),
+        );
+        // Scope crosshairs
+        painter.line_segment(
+            [Pos2::new(monitor.left(), center.y), Pos2::new(monitor.right(), center.y)],
+            Stroke::new(1.2, Color32::from_rgba_unmultiplied(10, 12, 16, 220)),
+        );
+        painter.line_segment(
+            [Pos2::new(center.x, monitor.top()), Pos2::new(center.x, monitor.bottom())],
+            Stroke::new(1.2, Color32::from_rgba_unmultiplied(10, 12, 16, 220)),
+        );
+        painter.circle_filled(center, 2.5, Color32::from_rgb(255, 64, 52));
+    } else {
+        // Crisp competitive TF2 green crosshair with subtle dark 1px outline
+        let gap = 3.0;
+        let arm = 6.5;
+        let outline = Stroke::new(3.0, Color32::from_rgba_unmultiplied(0, 0, 0, 170));
+        let fg = Stroke::new(1.5, Color32::from_rgba_unmultiplied(92, 255, 118, 235));
+        let segs = [
+            [Pos2::new(center.x - gap - arm, center.y), Pos2::new(center.x - gap, center.y)],
+            [Pos2::new(center.x + gap, center.y), Pos2::new(center.x + gap + arm, center.y)],
+            [Pos2::new(center.x, center.y - gap - arm), Pos2::new(center.x, center.y - gap)],
+            [Pos2::new(center.x, center.y + gap), Pos2::new(center.x, center.y + gap + arm)],
+        ];
+        for seg in segs {
+            painter.line_segment(seg, outline);
+        }
+        for seg in segs {
+            painter.line_segment(seg, fg);
+        }
+        painter.circle_filled(center, 1.5, Color32::from_rgba_unmultiplied(0, 0, 0, 175));
+        painter.circle_filled(center, 0.9, Color32::from_rgb(130, 255, 148));
+    }
+
+    // 2. Live POV Hitmarker & Floating Damage Numbers (`player_hurt` events from POV!)
+    if !tl.tracers.is_empty() {
+        let min_t = (cur_tick.floor() as i32) - 46;
+        let max_t = cur_tick.ceil() as i32;
+        let start = tl.tracers.partition_point(|e| e.tick < min_t);
+        let mut recent_hit_fade = 0.0f32;
+        let mut recent_hit_crit = false;
+        let mut dmg_slot = 0usize;
+
+        for tr in &tl.tracers[start..] {
+            if tr.tick > max_t {
+                break;
+            }
+            if tr.attacker_entity != pov.entity_id || tr.damage <= 0 {
+                continue;
+            }
+            let age = (cur_tick - tr.tick as f64) as f32;
+            if !(0.0..=45.0).contains(&age) {
+                continue;
+            }
+            if age <= 9.0 {
+                let f = 1.0 - age / 9.0;
+                if f > recent_hit_fade {
+                    recent_hit_fade = f;
+                    recent_hit_crit = tr.is_crit;
+                }
+            }
+            if dmg_slot < 4 {
+                let frac = (age / 45.0).clamp(0.0, 1.0);
+                let alpha = ((1.0 - frac * frac) * 255.0).round() as u8;
+                let rise = frac * 34.0;
+                let x_off = ((dmg_slot as f32) - 0.5) * 18.0 * if dmg_slot % 2 == 0 { 1.0 } else { -1.0 };
+                let pos = Pos2::new(center.x + 28.0 + x_off, center.y - 26.0 - rise);
+                let txt = format!("-{}", tr.damage);
+                let font = FontId::proportional(if tr.is_crit { 20.0 } else { 17.0 });
+                let col = if tr.is_crit {
+                    Color32::from_rgba_unmultiplied(110, 255, 86, alpha)
+                } else {
+                    Color32::from_rgba_unmultiplied(255, 224, 62, alpha)
+                };
+                painter.text(
+                    pos + Vec2::new(1.5, 1.5),
+                    egui::Align2::CENTER_CENTER,
+                    &txt,
+                    font.clone(),
+                    Color32::from_rgba_unmultiplied(0, 0, 0, (alpha as f32 * 0.85) as u8),
+                );
+                painter.text(pos, egui::Align2::CENTER_CENTER, txt, font, col);
+                dmg_slot += 1;
+            }
+        }
+
+        if recent_hit_fade > 0.02 {
+            let a = (recent_hit_fade * 240.0) as u8;
+            let hm_col = if recent_hit_crit {
+                Color32::from_rgba_unmultiplied(120, 255, 92, a)
+            } else {
+                Color32::from_rgba_unmultiplied(255, 232, 110, a)
+            };
+            let st = Stroke::new(1.8, hm_col);
+            let d0 = 5.0;
+            let d1 = 11.5;
+            for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                painter.line_segment(
+                    [
+                        Pos2::new(center.x + sx * d0, center.y + sy * d0),
+                        Pos2::new(center.x + sx * d1, center.y + sy * d1),
+                    ],
+                    st,
+                );
+            }
+        }
+    }
+
+    // 3. Bottom-Left TF2 Health Cross + Large Numeric HP (above camera hint pill!)
+    let base_hp = class_base_hp(pov.class_id);
+    let hp = pov.health.max(0);
+    let is_overhealed = hp > base_hp;
+    let is_low = hp <= (base_hp * 45) / 100;
+    let team_accent = if pov.team == 3 {
+        Color32::from_rgb(76, 134, 206)
+    } else {
+        Color32::from_rgb(198, 66, 56)
+    };
+
+    let hp_box = Rect::from_min_size(
+        Pos2::new(monitor.left() + 14.0, monitor.bottom() - 88.0),
+        Vec2::new(152.0, 50.0),
+    );
+    painter.rect_filled(
+        hp_box,
+        CornerRadius::same(6),
+        Color32::from_rgba_unmultiplied(22, 20, 18, 205),
+    );
+    painter.rect_stroke(
+        hp_box,
+        CornerRadius::same(6),
+        Stroke::new(1.5, Color32::from_rgba_unmultiplied(team_accent.r(), team_accent.g(), team_accent.b(), 200)),
+        StrokeKind::Inside,
+    );
+
+    // Classic TF2 Health Cross Icon
+    let cx = hp_box.left() + 26.0;
+    let cy = hp_box.center().y;
+    let cross_fill = if is_overhealed {
+        Color32::from_rgb(155, 240, 255)
+    } else if is_low {
+        Color32::from_rgb(245, 68, 56)
+    } else {
+        Color32::from_rgb(235, 228, 214)
+    };
+    if is_overhealed {
+        painter.circle_filled(
+            Pos2::new(cx, cy),
+            18.5,
+            Color32::from_rgba_unmultiplied(110, 225, 255, 58),
+        );
+    }
+    painter.rect_filled(
+        Rect::from_center_size(Pos2::new(cx, cy), Vec2::new(26.0, 10.0)),
+        CornerRadius::same(1),
+        Color32::from_rgb(38, 35, 32),
+    );
+    painter.rect_filled(
+        Rect::from_center_size(Pos2::new(cx, cy), Vec2::new(10.0, 26.0)),
+        CornerRadius::same(1),
+        Color32::from_rgb(38, 35, 32),
+    );
+    let hp_ratio = (hp as f32 / base_hp.max(1) as f32).clamp(0.0, 1.0);
+    let fill_h = 22.0 * hp_ratio;
+    let v_clip = Rect::from_min_max(
+        Pos2::new(cx - 12.0, cy + 11.0 - fill_h),
+        Pos2::new(cx + 12.0, cy + 11.0),
+    );
+    let hp_painter = ui.painter_at(v_clip);
+    hp_painter.rect_filled(
+        Rect::from_center_size(Pos2::new(cx, cy), Vec2::new(22.0, 7.0)),
+        CornerRadius::same(1),
+        cross_fill,
+    );
+    hp_painter.rect_filled(
+        Rect::from_center_size(Pos2::new(cx, cy), Vec2::new(7.0, 22.0)),
+        CornerRadius::same(1),
+        cross_fill,
+    );
+
+    let hp_col = if is_overhealed {
+        Color32::from_rgb(142, 240, 255)
+    } else if is_low {
+        Color32::from_rgb(255, 86, 72)
+    } else {
+        Color32::from_rgb(240, 234, 222)
+    };
+    painter.text(
+        Pos2::new(hp_box.left() + 48.0, hp_box.center().y + 2.0),
+        egui::Align2::LEFT_CENTER,
+        format!("{hp}"),
+        FontId::proportional(27.0),
+        hp_col,
+    );
+    painter.text(
+        Pos2::new(hp_box.right() - 8.0, hp_box.top() + 5.0),
+        egui::Align2::RIGHT_TOP,
+        class_short(pov.class_id).to_uppercase(),
+        FontId::monospace(9.0),
+        Color32::from_rgb(175, 168, 156),
+    );
+
+    // 4. Bottom-Right Live Weapon Clip Ammo &/or Medic Ubercharge Meter!
+    //    Hide `0 CLIP` on clip-less TF2 weapons (Sniper Rifle, Minigun, Flamethrower, Medigun, Melee).
+    let pov_wpath = tl
+        .model_precache
+        .get(pov.weapon_model_index as usize)
+        .map(|s| s.as_str())
+        .unwrap_or("");
+    let clipless_weapon = pov.clip1 == 0
+        && (pov.class_id == 2
+            || pov.class_id == 6
+            || pov.class_id == 7
+            || pov_wpath.contains("sniper")
+            || pov_wpath.contains("flamethrower")
+            || pov_wpath.contains("minigun")
+            || pov_wpath.contains("medigun")
+            || pov_wpath.contains("shovel")
+            || pov_wpath.contains("market_gardener")
+            || pov_wpath.contains("bat")
+            || pov_wpath.contains("wrench")
+            || pov_wpath.contains("knife")
+            || pov_wpath.contains("sword")
+            || pov_wpath.contains("axe")
+            || pov_wpath.contains("saw")
+            || pov_wpath.contains("bottle"));
+    let mut right_y = monitor.bottom() - 88.0;
+    if pov.clip1 >= 0 && !clipless_weapon {
+        let ammo_box = Rect::from_min_size(
+            Pos2::new(monitor.right() - 120.0, right_y),
+            Vec2::new(106.0, 50.0),
+        );
+        painter.rect_filled(
+            ammo_box,
+            CornerRadius::same(6),
+            Color32::from_rgba_unmultiplied(22, 20, 18, 205),
+        );
+        painter.rect_stroke(
+            ammo_box,
+            CornerRadius::same(6),
+            Stroke::new(1.5, Color32::from_rgba_unmultiplied(team_accent.r(), team_accent.g(), team_accent.b(), 190)),
+            StrokeKind::Inside,
+        );
+        painter.text(
+            Pos2::new(ammo_box.center().x, ammo_box.center().y - 3.0),
+            egui::Align2::CENTER_CENTER,
+            format!("{}", pov.clip1),
+            FontId::proportional(28.0),
+            if pov.clip1 == 0 {
+                Color32::from_rgb(255, 92, 76)
+            } else {
+                Color32::from_rgb(242, 236, 224)
+            },
+        );
+        painter.text(
+            Pos2::new(ammo_box.center().x, ammo_box.bottom() - 7.0),
+            egui::Align2::CENTER_BOTTOM,
+            "CLIP",
+            FontId::monospace(9.0),
+            Color32::from_rgb(168, 162, 150),
+        );
+        right_y -= 56.0;
+    }
+
+    if pov.class_id == 5 || pov.uber_pct > 0 {
+        let uber_box = Rect::from_min_size(
+            Pos2::new(monitor.right() - 178.0, right_y + 8.0),
+            Vec2::new(164.0, 38.0),
+        );
+        painter.rect_filled(
+            uber_box,
+            CornerRadius::same(6),
+            Color32::from_rgba_unmultiplied(22, 20, 18, 210),
+        );
+        painter.rect_stroke(
+            uber_box,
+            CornerRadius::same(6),
+            Stroke::new(
+                1.5,
+                if pov.uber_pct >= 98 {
+                    Color32::from_rgb(255, 214, 62)
+                } else {
+                    team_accent
+                },
+            ),
+            StrokeKind::Inside,
+        );
+        painter.text(
+            Pos2::new(uber_box.left() + 8.0, uber_box.top() + 5.0),
+            egui::Align2::LEFT_TOP,
+            format!("ÜBERCHARGE  {}%", pov.uber_pct),
+            FontId::monospace(10.0),
+            if pov.uber_pct >= 98 {
+                Color32::from_rgb(255, 222, 86)
+            } else {
+                Color32::from_rgb(228, 224, 214)
+            },
+        );
+        let bar_bg = Rect::from_min_size(
+            Pos2::new(uber_box.left() + 8.0, uber_box.bottom() - 14.0),
+            Vec2::new(uber_box.width() - 16.0, 8.0),
+        );
+        painter.rect_filled(bar_bg, CornerRadius::same(2), Color32::from_rgb(44, 42, 40));
+        let bar_w = bar_bg.width() * (pov.uber_pct as f32 / 100.0).clamp(0.0, 1.0);
+        if bar_w > 1.0 {
+            let bar_fg = Rect::from_min_size(bar_bg.min, Vec2::new(bar_w, bar_bg.height()));
+            painter.rect_filled(
+                bar_fg,
+                CornerRadius::same(2),
+                if pov.uber_pct >= 98 {
+                    Color32::from_rgb(255, 212, 54)
+                } else {
+                    team_accent
+                },
+            );
+        }
+    }
+
+    // 5. Live Condition Banner (UBERCHARGED / CRIT BOOST / ON FIRE)
+    let mut cond_y = hp_box.top() - 24.0;
+    if pov.is_invulnerable() {
+        paint_badge_pill(
+            ui,
+            Pos2::new(hp_box.left(), cond_y),
+            "ÜBERCHARGED",
+            Color32::from_rgba_unmultiplied(team_accent.r(), team_accent.g(), team_accent.b(), 230),
+            Color32::WHITE,
+        );
+        cond_y -= 24.0;
+    }
+    if pov.is_critboosted() {
+        paint_badge_pill(
+            ui,
+            Pos2::new(hp_box.left(), cond_y),
+            "CRIT BOOSTED",
+            Color32::from_rgba_unmultiplied(195, 145, 18, 230),
+            Color32::WHITE,
+        );
+        cond_y -= 24.0;
+    }
+    if pov.is_burning() {
+        paint_badge_pill(
+            ui,
+            Pos2::new(hp_box.left(), cond_y),
+            "ON FIRE",
+            Color32::from_rgba_unmultiplied(210, 68, 24, 230),
+            Color32::WHITE,
+        );
+    }
+}
 
 fn paint_killfeed_overlay(ui: &egui::Ui, monitor: Rect, tl: &DemoTimeline, cur_tick: i32) {
     // Show kills from the last ~5.0 seconds up to cur_tick (max 5 rows)
