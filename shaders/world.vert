@@ -9,9 +9,9 @@ layout(location = 5) in uint in_tex_id;
 layout(location = 6) in uint in_tex_id2;
 layout(location = 7) in uint in_blend_flags;
 
-layout(push_constant) uniform Push {
+layout(push_constant) uniform WorldPush {
     mat4 view_proj;
-    vec4 cam_pos;
+    mat4 model;
 } pc;
 
 layout(location = 0) out vec3 v_world_pos;
@@ -25,9 +25,10 @@ layout(location = 7) out float v_blend;
 layout(location = 8) out flat uint v_flags;
 
 void main() {
-    gl_Position = pc.view_proj * vec4(in_pos, 1.0);
-    v_world_pos = in_pos;
-    v_normal = in_normal;
+    vec4 wp = pc.model * vec4(in_pos, 1.0);
+    gl_Position = pc.view_proj * wp;
+    v_world_pos = wp.xyz;
+    v_normal = normalize(mat3(pc.model) * in_normal);
     v_uv = in_uv;
     v_lm_uv = in_lm_uv;
     v_color = in_color;

@@ -324,9 +324,15 @@ pub struct VmtInfo {
     pub basetexture2: Option<String>,
     pub alphatest: bool,
     pub translucent: bool,
+    pub additive: bool,
     pub nocull: bool,
+    pub selfillum: bool,
+    pub unlit: bool,
+    pub is_water: bool,
+    pub is_refract: bool,
     pub half_height_sky: bool,
     pub color_tint: [f32; 3],
+    pub alpha: f32,
 }
 
 impl AssetStore {
@@ -375,6 +381,7 @@ impl AssetStore {
         let clean = normalize_mat_path(mat_name);
         let mut info = VmtInfo {
             color_tint: [1.0, 1.0, 1.0],
+            alpha: 1.0,
             ..Default::default()
         };
         if self.resolve_vmt_recursive(&clean, 0, &mut info) {
@@ -439,10 +446,26 @@ impl AssetStore {
 
         let mut include_target: Option<String> = None;
         let mut hdr_fallback: Option<String> = None;
+        let mut saw_shader = false;
+        let mut water_fog_color: Option<[f32; 3]> = None;
 
         for raw_line in text.lines() {
             let line = strip_vmt_comment(raw_line).trim();
             if line.is_empty() || line.starts_with('{') || line.starts_with('}') {
+                continue;
+            }
+            if !saw_shader && !line.contains(' ') && !line.contains('\t') {
+                saw_shader = true;
+                let sh = line.trim_matches('"').to_ascii_lowercase();
+                if sh == "water" {
+                    out.is_water = true;
+                    out.translucent = true;
+                } else if sh == "unlitgeneric" || sh == "unlittwotexture" {
+                    out.unlit = true;
+                } else if sh == "refract" {
+                    out.is_refract = true;
+                    out.translucent = true;
+                }
                 continue;
             }
             if let Some((k, v)) = parse_kv(line) {
@@ -467,9 +490,39 @@ impl AssetStore {
                             out.translucent = true;
                         }
                     }
+                    "$additive" => {
+                        if parse_vmt_bool(&v) {
+                            out.additive = true;
+                            out.translucent = true;
+                        }
+                    }
                     "$nocull" => {
                         if parse_vmt_bool(&v) {
                             out.nocull = true;
+                        }
+                    }
+                    "$selfillum" => {
+                        if parse_vmt_bool(&v) {
+                            out.selfillum = true;
+                        }
+                    }
+                    "%compilewater" => {
+                        if parse_vmt_bool(&v) {
+                            out.is_water = true;
+                            out.translucent = true;
+                        }
+                    }
+                    "$alpha" => {
+                        if let Ok(a) = v.trim().parse::<f32>() {
+                            out.alpha = a.clamp(0.05, 1.0);
+                            if a < 0.99 {
+                                out.translucent = true;
+                            }
+                        }
+                    }
+                    "$fogcolor" | "$refracttint" if water_fog_color.is_none() => {
+                        if let Some(c) = parse_vmt_color(&v) {
+                            water_fog_color = Some(c);
                         }
                     }
                     "$basetexturetransform" => {
@@ -488,6 +541,14 @@ impl AssetStore {
                     }
                     _ => {}
                 }
+            }
+        }
+
+        if out.is_water {
+            if let Some(wc) = water_fog_color {
+                out.color_tint = wc;
+            } else if out.color_tint == [1.0, 1.0, 1.0] {
+                out.color_tint = [0.16, 0.34, 0.42];
             }
         }
 

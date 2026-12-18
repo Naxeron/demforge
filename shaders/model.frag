@@ -12,6 +12,7 @@ layout(set = 0, binding = 3) uniform SceneUniforms {
     vec4 sky_vscale_0;
     vec4 sky_vscale_1;
     vec4 cam_pos_pad;
+    mat4 view_proj;
 } u_scene;
 
 layout(set = 1, binding = 0) uniform texture2D u_char_textures[];
@@ -27,11 +28,19 @@ layout(location = 0) out vec4 out_color;
 
 void main() {
     vec4 albedo = texture(sampler2D(u_char_textures[nonuniformEXT(v_tex_id)], u_world_sampler), v_uv);
-    if ((v_flags & 1u) != 0u && albedo.a < 0.35) {
+    bool is_alphatest = (v_flags & 1u) != 0u;
+    bool is_selfillum = (v_flags & 2u) != 0u;
+    bool is_nocull    = (v_flags & 4u) != 0u;
+
+    if (is_alphatest && albedo.a < 0.35) {
         discard;
     }
 
     vec3 n = normalize(v_normal);
+    if (is_nocull && !gl_FrontFacing) {
+        n = -n;
+    }
+
     vec3 sun_dir = normalize(u_scene.sun_dir_has_sky.xyz);
     vec3 view_dir = normalize(u_scene.cam_pos_pad.xyz - v_world_pos);
 
@@ -50,6 +59,11 @@ void main() {
 
     vec3 lit = albedo.rgb * v_tint_uber.rgb * (amb_col * (0.62 * hemi) + sun_col * (0.95 * warped))
              + rim_col * (fresnel * rim_mask * (0.55 + v_tint_uber.a * 0.9));
+
+    if (is_selfillum) {
+        float glow = clamp(albedo.a, 0.25, 1.0);
+        lit = mix(lit, albedo.rgb * 1.35, glow);
+    }
 
     // Subtle distance fog matching the map
     float dist = length(v_world_pos - u_scene.cam_pos_pad.xyz);

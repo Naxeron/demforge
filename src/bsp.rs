@@ -1,9 +1,13 @@
 //! From-scratch Valve VBSP v20 loader with:
 //! - LZMA lump decompression
-//! - `LUMP_ENTITIES` parsing (`skyname`, `light_environment`, `env_fog_controller`, static brush entities)
-//! - Authentic 6-face TF2 skybox loading (`rt, bk, lf, ft, up, dn`) + `SURF_SKY` occlusion mesh
-//! - Worldspawn brushes + static `func_brush`/`func_illusionary`/`func_wall` submodels
+//! - `LUMP_ENTITIES` parsing (`skyname`, `sky_camera`, `light_environment`, `env_fog_controller`, static brush entities)
+//! - `LUMP_NODES` / `LUMP_LEAFS` / `LUMP_LEAFFACES` / `LUMP_VISIBILITY` PVS connected-component stage partitioning
+//!   (cleanly isolates multi-stage maps like `pl_patagonia` and extracts the 16x 3D Skybox!)
+//! - Authentic 6-face TF2 skybox loading (`rt, bk, lf, ft, up, dn`) + per-stage `SURF_SKY` occlusion mesh
+//! - Worldspawn brushes + static `func_brush`/`func_illusionary`/`func_wall` + dynamic `*N` brush submodels
 //! - Terrain displacements (`LUMP_DISPINFO` + `LUMP_DISP_VERTS`) with 2-texture `WorldVertexTransition` alpha blending
+//! - Map overlays (`LUMP_OVERLAYS`) clipped against target BSP faces with VRAD leaf-cube illumination
+//! - Dedicated opaque, double-sided (`$nocull`), overlay, and translucent/water index ranges
 //! - Shelf-packed `4096x4096` baked VRAD HDR lightmap atlas
 //! - `LUMP_GAME_LUMP` (`sprp`) static props decoded via StudioMDL (`.mdl`/`.vvd`/`.dx90.vtx`)
 //!   with baked VRAD 6-sided leaf ambient cube lighting (`LUMP_LEAF_AMBIENT_LIGHTING_HDR`)
@@ -19,18 +23,23 @@ const LUMP_ENTITIES: usize = 0;
 const LUMP_PLANES: usize = 1;
 const LUMP_TEXDATA: usize = 2;
 const LUMP_VERTEXES: usize = 3;
+const LUMP_VISIBILITY: usize = 4;
+const LUMP_NODES: usize = 5;
 const LUMP_TEXINFO: usize = 6;
 const LUMP_FACES: usize = 7;
 const LUMP_LIGHTING: usize = 8;
+const LUMP_LEAFS: usize = 10;
 const LUMP_EDGES: usize = 12;
 const LUMP_SURFEDGES: usize = 13;
 const LUMP_MODELS: usize = 14;
+const LUMP_LEAFFACES: usize = 16;
 const LUMP_DISPINFO: usize = 26;
 const LUMP_DISP_VERTS: usize = 33;
 const LUMP_GAME_LUMP: usize = 35;
 const LUMP_PAKFILE: usize = 40;
 const LUMP_TEXDATA_STRING_DATA: usize = 43;
 const LUMP_TEXDATA_STRING_TABLE: usize = 44;
+const LUMP_OVERLAYS: usize = 45;
 const LUMP_LEAF_AMBIENT_INDEX_HDR: usize = 51;
 const LUMP_LEAF_AMBIENT_INDEX: usize = 52;
 const LUMP_LIGHTING_HDR: usize = 53;
@@ -54,9 +63,19 @@ pub const MAX_WORLD_TEXTURES: usize = 4090;
 /// Bit flags packed into the upper 16 bits of `WorldVertex::blend_flags`.
 pub const WORLD_FLAG_ALPHATEST: u32 = 1 << 16;
 pub const WORLD_FLAG_IS_PROP: u32 = 1 << 17;
+pub const WORLD_FLAG_NOCULL: u32 = 1 << 18;
+pub const WORLD_FLAG_SELFILLUM: u32 = 1 << 19;
+pub const WORLD_FLAG_UNLIT: u32 = 1 << 20;
+pub const WORLD_FLAG_WATER: u32 = 1 << 21;
+pub const WORLD_FLAG_TRANSLUCENT: u32 = 1 << 22;
+pub const WORLD_FLAG_OVERLAY: u32 = 1 << 23;
+pub const WORLD_FLAG_ADDITIVE: u32 = 1 << 24;
 
-/// 64-byte cache-line-aligned vertex uploaded directly to Vulkan for single-draw-call
-/// bindless world + displacement + static prop rendering.
+const STAGE_INVALID: i16 = -1;
+const STAGE_SKY3D: i16 = -2;
+
+/// 64-byte cache-line-aligned vertex uploaded directly to Vulkan for single-buffer
+/// bindless world + displacement + static prop + overlay + translucent rendering.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct WorldVertex {
@@ -64,10 +83,129 @@ pub struct WorldVertex {
     pub normal: [f32; 3],
     pub uv: [f32; 2],
     pub lm_uv: [f32; 2],
-    pub color: [f32; 3],  // tint / fallback reflectivity (or baked VRAD prop cube light)
+    pub color: [f32; 3],  // tint / fallback reflectivity (or baked VRAD prop/overlay cube light)
     pub tex_id: u32,      // primary bindless texture slot
     pub tex_id2: u32,     // secondary blend texture slot (displacements), 0 if unused
-    pub blend_flags: u32, // low 16 bits = unorm blend alpha [0..65535], high 16 bits = WORLD_FLAG_*
+    pub blend_flags: u32, // low 16 bits = unorm disp blend or material alpha [0..65535], high 16 bits = WORLD_FLAG_*
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct IndexRange {
+    pub first_index: u32,
+    pub index_count: u32,
+}
+
+impl IndexRange {
+    #[inline]
+    pub fn is_empty(self) -> bool {
+        self.index_count == 0
+    }
+}
+
+/// Per-PVS-stage (or 3D skybox) draw slices inside the unified `BspWorld` index buffers.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StageRanges {
+    pub opaque: IndexRange,
+    pub nocull: IndexRange,
+    pub overlays: IndexRange,
+    pub translucent: IndexRange,
+    pub sky_geom: IndexRange,
+}
+
+/// Local-space draw slices for a dynamic BSP brush submodel (`*1`, `*2`, ...).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SubmodelRanges {
+    pub opaque: IndexRange,
+    pub nocull: IndexRange,
+    pub translucent: IndexRange,
+}
+
+/// 16x 3D Skybox camera & fog settings parsed from `sky_camera` in `LUMP_ENTITIES`.
+#[derive(Debug, Clone, Copy)]
+pub struct SkyCameraInfo {
+    pub origin: [f32; 3],
+    pub scale: f32,
+    pub fog_color: [f32; 3],
+    pub fog_start: f32,
+    pub fog_end: f32,
+    pub fog_max_density: f32,
+    pub fog_enable: bool,
+}
+
+impl Default for SkyCameraInfo {
+    fn default() -> Self {
+        Self {
+            origin: [0.0; 3],
+            scale: 16.0,
+            fog_color: [0.32, 0.44, 0.58],
+            fog_start: 500.0,
+            fog_end: 10000.0,
+            fog_max_density: 0.75,
+            fog_enable: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BspNode {
+    plane_normal: [f32; 3],
+    plane_dist: f32,
+    children: [i32; 2],
+}
+
+/// Compact BSP tree for O(depth ~15) point-to-leaf and point-to-PVS-stage lookups.
+#[derive(Debug, Clone, Default)]
+pub struct BspTree {
+    nodes: Vec<BspNode>,
+    leaf_stage: Vec<i16>, // >=0 = playable stage idx, -2 = 3D skybox, -1 = solid/void
+}
+
+impl BspTree {
+    #[inline]
+    pub fn point_leaf(&self, pos: [f32; 3]) -> Option<usize> {
+        if self.nodes.is_empty() {
+            return None;
+        }
+        let mut idx: i32 = 0;
+        let mut guard = 0usize;
+        while idx >= 0 {
+            let n = self.nodes.get(idx as usize)?;
+            let d = pos[0] * n.plane_normal[0]
+                + pos[1] * n.plane_normal[1]
+                + pos[2] * n.plane_normal[2]
+                - n.plane_dist;
+            idx = if d >= 0.0 { n.children[0] } else { n.children[1] };
+            guard += 1;
+            if guard > 4096 {
+                return None;
+            }
+        }
+        let leaf = (-1 - idx) as usize;
+        if leaf < self.leaf_stage.len() {
+            Some(leaf)
+        } else {
+            None
+        }
+    }
+
+    /// Return the playable PVS stage index containing `pos`, or `None` if in void / 3D skybox.
+    #[inline]
+    pub fn stage_for_pos(&self, pos: [f32; 3]) -> Option<usize> {
+        let leaf = self.point_leaf(pos)?;
+        let st = self.leaf_stage[leaf];
+        if st >= 0 {
+            Some(st as usize)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn raw_stage_for_pos(&self, pos: [f32; 3]) -> i16 {
+        self.point_leaf(pos)
+            .map(|l| self.leaf_stage[l])
+            .unwrap_or(STAGE_INVALID)
+    }
 }
 
 /// Map lighting, atmospheric fog, and 6-face skybox bindings parsed from `LUMP_ENTITIES`.
@@ -102,12 +240,17 @@ impl Default for BspEnvironment {
     }
 }
 
-/// Complete GPU-ready map mesh + skybox occlusion mesh + textures + baked lightmap atlas.
+/// Complete GPU-ready map mesh + 3D skybox + per-PVS-stage ranges + submodels + textures + lightmap.
 pub struct BspWorld {
     pub vertices: Vec<WorldVertex>,
     pub indices: Vec<u32>,
     pub sky_vertices: Vec<[f32; 3]>,
     pub sky_indices: Vec<u32>,
+    pub stages: Vec<StageRanges>,
+    pub sky3d: StageRanges,
+    pub sky_camera: Option<SkyCameraInfo>,
+    pub submodels: Vec<SubmodelRanges>,
+    pub bsp_tree: BspTree,
     pub textures: Vec<DecodedVtf>,
     pub lightmap_width: u32,
     pub lightmap_height: u32,
@@ -118,6 +261,7 @@ pub struct BspWorld {
     pub brush_faces: usize,
     pub disp_faces: usize,
     pub static_props: usize,
+    pub overlay_count: usize,
     pub missing_textures: Vec<String>,
 }
 
@@ -130,6 +274,11 @@ impl BspWorld {
             indices: Vec::new(),
             sky_vertices: Vec::new(),
             sky_indices: Vec::new(),
+            stages: vec![StageRanges::default()],
+            sky3d: StageRanges::default(),
+            sky_camera: None,
+            submodels: Vec::new(),
+            bsp_tree: BspTree::default(),
             textures: vec![DecodedVtf {
                 width: 1,
                 height: 1,
@@ -145,20 +294,22 @@ impl BspWorld {
             brush_faces: 0,
             disp_faces: 0,
             static_props: 0,
+            overlay_count: 0,
             missing_textures: Vec::new(),
         }
     }
 }
 
 #[derive(Clone, Copy)]
-struct LumpDir {
-    ofs: usize,
-    len: usize,
+struct Plane {
+    normal: [f32; 3],
+    dist: f32,
 }
 
 #[derive(Clone, Copy)]
-struct Plane {
-    normal: [f32; 3],
+struct LumpDir {
+    ofs: usize,
+    len: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -192,6 +343,8 @@ struct Face {
 
 #[derive(Clone, Copy)]
 struct BspModel {
+    mins: [f32; 3],
+    maxs: [f32; 3],
     first_face: usize,
     num_faces: usize,
 }
@@ -216,8 +369,37 @@ struct ResolvedTex {
     slot: u32,
     slot2: u32,
     tint: [f32; 3],
-    alphatest: bool,
+    alpha: f32,
+    flags: u32, // WORLD_FLAG_*
+    bucket: BucketKind,
     skip: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BucketKind {
+    Opaque,
+    NoCull,
+    Translucent,
+}
+
+#[derive(Default)]
+struct StageIndexBuckets {
+    opaque: Vec<u32>,
+    nocull: Vec<u32>,
+    overlays: Vec<u32>,
+    translucent: Vec<u32>,
+    sky_geom: Vec<u32>,
+}
+
+impl StageIndexBuckets {
+    #[inline]
+    fn bucket_mut(&mut self, kind: BucketKind) -> &mut Vec<u32> {
+        match kind {
+            BucketKind::Opaque => &mut self.opaque,
+            BucketKind::NoCull => &mut self.nocull,
+            BucketKind::Translucent => &mut self.translucent,
+        }
+    }
 }
 
 struct BrushEntityInstance {
@@ -229,6 +411,7 @@ struct BrushEntityInstance {
 struct ParsedEntities {
     skyname: String,
     env: BspEnvironment,
+    sky_cameras: Vec<(String, SkyCameraInfo)>,
     brush_entities: Vec<BrushEntityInstance>,
 }
 
@@ -251,6 +434,15 @@ impl AmbientCube {
             nx2 * fx[1] + ny2 * fy[1] + nz2 * fz[1],
             nx2 * fx[2] + ny2 * fy[2] + nz2 * fz[2],
         ]
+    }
+
+    fn eval_mapped(&self, n: [f32; 3]) -> [f32; 3] {
+        let raw_l = self.eval(n);
+        let map_c = |v: f32| -> f32 {
+            let lin = (v * 1.15).max(0.0);
+            (lin / (1.0 + lin * 0.25)).clamp(0.03, 1.8)
+        };
+        [map_c(raw_l[0]), map_c(raw_l[1]), map_c(raw_l[2])]
     }
 }
 
@@ -351,7 +543,8 @@ impl LightmapAtlas {
     }
 }
 
-/// Load a TF2 `.bsp` map, skybox, brush entities, displacements, and static props.
+/// Load a TF2 `.bsp` map with PVS stage separation, 16x 3D skybox, overlays, translucent/water pass,
+/// dynamic submodels, displacements, and static props.
 pub fn load_bsp(bsp_path: &Path, tf_dir: &Path) -> Result<BspWorld, String> {
     let file = std::fs::read(bsp_path).map_err(|e| format!("read {}: {e}", bsp_path.display()))?;
     if file.len() < 1036 || &file[0..4] != b"VBSP" {
@@ -398,7 +591,7 @@ pub fn load_bsp(bsp_path: &Path, tf_dir: &Path) -> Result<BspWorld, String> {
     };
     let assets = AssetStore::open_tf2(tf_dir, pak_bytes);
 
-    // Parse LUMP_ENTITIES for skybox, sun/ambient, fog, and static brush entities
+    // Parse LUMP_ENTITIES for skybox, sky_camera, sun/ambient, fog, and static brush entities
     let ents_raw = read_lump(LUMP_ENTITIES).unwrap_or_default();
     let mut parsed_ents = parse_entities(&ents_raw);
 
@@ -408,6 +601,7 @@ pub fn load_bsp(bsp_path: &Path, tf_dir: &Path) -> Result<BspWorld, String> {
         .chunks_exact(20)
         .map(|c| Plane {
             normal: [f32_le(c, 0), f32_le(c, 4), f32_le(c, 8)],
+            dist: f32_le(c, 12),
         })
         .collect();
 
@@ -505,6 +699,8 @@ pub fn load_bsp(bsp_path: &Path, tf_dir: &Path) -> Result<BspWorld, String> {
     let bsp_models: Vec<BspModel> = models_raw
         .chunks_exact(48)
         .map(|c| BspModel {
+            mins: [f32_le(c, 0), f32_le(c, 4), f32_le(c, 8)],
+            maxs: [f32_le(c, 12), f32_le(c, 16), f32_le(c, 20)],
             first_face: i32_le(c, 40).max(0) as usize,
             num_faces: i32_le(c, 44).max(0) as usize,
         })
@@ -514,6 +710,22 @@ pub fn load_bsp(bsp_path: &Path, tf_dir: &Path) -> Result<BspWorld, String> {
         .first()
         .map(|m| m.first_face..(m.first_face + m.num_faces).min(faces.len()))
         .unwrap_or(0..faces.len());
+
+    // Build BSP tree + PVS connected-component stages + 3D skybox partitioning!
+    let nodes_raw = read_lump(LUMP_NODES).unwrap_or_default();
+    let leaves_raw = read_lump(LUMP_LEAFS).unwrap_or_default();
+    let leaffaces_raw = read_lump(LUMP_LEAFFACES).unwrap_or_default();
+    let vis_raw = read_lump(LUMP_VISIBILITY).unwrap_or_default();
+
+    let (bsp_tree, num_stages, face_stage, primary_sky_camera) = build_pvs_stages(
+        &planes,
+        &nodes_raw,
+        &leaves_raw,
+        &leaffaces_raw,
+        &vis_raw,
+        faces.len(),
+        &parsed_ents.sky_cameras,
+    );
 
     // Parse displacements (`ddispinfo_t` = 176B, `CDispVert` = 20B including blend alpha!)
     let disp_raw = read_lump(LUMP_DISPINFO)?;
@@ -537,7 +749,7 @@ pub fn load_bsp(bsp_path: &Path, tf_dir: &Path) -> Result<BspWorld, String> {
         })
         .collect();
 
-    // Parse VRAD leaf ambient light cubes for authentic indoor/outdoor static prop lighting!
+    // Parse VRAD leaf ambient light cubes for authentic indoor/outdoor static prop & overlay lighting!
     let leaf_ambient = load_leaf_ambient_cubes(&read_lump, &lumps);
 
     // Deduplicated bindless texture pool (slot 0 = 4x4 white fallback)
@@ -573,7 +785,9 @@ pub fn load_bsp(bsp_path: &Path, tf_dir: &Path) -> Result<BspWorld, String> {
                 slot: 0,
                 slot2: 0,
                 tint: [0.7, 0.7, 0.7],
-                alphatest: false,
+                alpha: 1.0,
+                flags: 0,
+                bucket: BucketKind::Opaque,
                 skip: false,
             };
         };
@@ -589,13 +803,16 @@ pub fn load_bsp(bsp_path: &Path, tf_dir: &Path) -> Result<BspWorld, String> {
             || lower.contains("toolsareaportal")
             || lower.contains("toolsoccluder")
             || lower.contains("toolsblockbullets")
-            || lower.contains("toolsblack");
+            || lower.contains("toolsblack")
+            || lower.contains("toolsfog");
         if skip {
             let entry = ResolvedTex {
                 slot: 0,
                 slot2: 0,
                 tint: [1.0, 1.0, 1.0],
-                alphatest: false,
+                alpha: 1.0,
+                flags: 0,
+                bucket: BucketKind::Opaque,
                 skip: true,
             };
             texdata_to_slot.insert(td_idx, entry);
@@ -618,7 +835,7 @@ pub fn load_bsp(bsp_path: &Path, tf_dir: &Path) -> Result<BspWorld, String> {
             .and_then(|p| load_vtf_cached(&assets, p, &mut textures, &mut vtf_cache))
             .unwrap_or(0);
 
-        if slot == 0 {
+        if slot == 0 && !vmt.is_water && !vmt.is_refract {
             missing_textures.push(name);
         }
 
@@ -627,12 +844,62 @@ pub fn load_bsp(bsp_path: &Path, tf_dir: &Path) -> Result<BspWorld, String> {
             td.reflectivity[1].clamp(0.15, 1.0).powf(1.0 / 2.2),
             td.reflectivity[2].clamp(0.15, 1.0).powf(1.0 / 2.2),
         ];
-        let tint = if slot == 0 { refl } else { vmt.color_tint };
+        let tint = if vmt.is_water {
+            vmt.color_tint
+        } else if vmt.is_refract && slot == 0 {
+            [0.65, 0.78, 0.85]
+        } else if slot == 0 {
+            refl
+        } else {
+            vmt.color_tint
+        };
+
+        let mut flags = 0u32;
+        if vmt.alphatest {
+            flags |= WORLD_FLAG_ALPHATEST;
+        }
+        if vmt.nocull {
+            flags |= WORLD_FLAG_NOCULL;
+        }
+        if vmt.selfillum {
+            flags |= WORLD_FLAG_SELFILLUM;
+        }
+        if vmt.unlit {
+            flags |= WORLD_FLAG_UNLIT;
+        }
+        if vmt.is_water {
+            flags |= WORLD_FLAG_WATER | WORLD_FLAG_TRANSLUCENT;
+        }
+        if vmt.translucent || vmt.is_refract {
+            flags |= WORLD_FLAG_TRANSLUCENT;
+        }
+        if vmt.additive {
+            flags |= WORLD_FLAG_ADDITIVE | WORLD_FLAG_TRANSLUCENT;
+        }
+
+        let alpha = if vmt.is_water {
+            0.78
+        } else if vmt.is_refract && slot == 0 {
+            0.30
+        } else {
+            vmt.alpha
+        };
+
+        let bucket = if vmt.translucent || vmt.is_water || vmt.is_refract || vmt.additive {
+            BucketKind::Translucent
+        } else if vmt.nocull {
+            BucketKind::NoCull
+        } else {
+            BucketKind::Opaque
+        };
+
         let entry = ResolvedTex {
             slot,
             slot2,
             tint,
-            alphatest: vmt.alphatest || vmt.translucent,
+            alpha,
+            flags,
+            bucket,
             skip: false,
         };
         texdata_to_slot.insert(td_idx, entry);
@@ -641,26 +908,36 @@ pub fn load_bsp(bsp_path: &Path, tf_dir: &Path) -> Result<BspWorld, String> {
 
     let mut atlas = LightmapAtlas::new(4096, 4096);
     let mut vertices: Vec<WorldVertex> = Vec::with_capacity(faces.len() * 6);
-    let mut indices: Vec<u32> = Vec::with_capacity(faces.len() * 12);
     let mut sky_vertices: Vec<[f32; 3]> = Vec::with_capacity(2048);
-    let mut sky_indices: Vec<u32> = Vec::with_capacity(4096);
+    let mut stage_buckets: Vec<StageIndexBuckets> =
+        (0..num_stages.max(1)).map(|_| StageIndexBuckets::default()).collect();
+    let mut sky3d_buckets = StageIndexBuckets::default();
+
     let mut bounds_min = [f32::MAX; 3];
     let mut bounds_max = [f32::MIN; 3];
     let mut brush_faces = 0usize;
     let mut disp_faces = 0usize;
 
-    let mut update_bounds = |p: [f32; 3]| {
+    let mut update_bounds = |p: [f32; 3], st: i16| {
+        if st == STAGE_SKY3D {
+            return;
+        }
         for k in 0..3 {
             bounds_min[k] = bounds_min[k].min(p[k]);
             bounds_max[k] = bounds_max[k].max(p[k]);
         }
     };
 
-    // Helper closure to emit a brush face with an optional entity transform `(rot, origin)`
-    let mut emit_brush_face = |face: Face,
-                               rot: Option<[[f32; 3]; 3]>,
-                               offset: [f32; 3],
-                               collect_sky: bool| {
+    // Helper: push a brush face into an explicit target bucket (for worldspawn, static brush ents, or submodels)
+    let mut emit_brush_face_into = |face: Face,
+                                    rot: Option<[[f32; 3]; 3]>,
+                                    offset: [f32; 3],
+                                    st: i16,
+                                    collect_sky: bool,
+                                    out_opaque: &mut Vec<u32>,
+                                    out_nocull: &mut Vec<u32>,
+                                    out_translucent: &mut Vec<u32>,
+                                    out_sky: Option<&mut Vec<u32>>| {
         if face.dispinfo >= 0 || face.numedges < 3 {
             return;
         }
@@ -668,32 +945,33 @@ pub fn load_bsp(bsp_path: &Path, tf_dir: &Path) -> Result<BspWorld, String> {
             return;
         };
 
-        // Emit SURF_SKY / SURF_SKY2D into dedicated skybox occlusion mesh!
-        // This paints the authentic TF2 skybox AND occludes stacked multi-stage maps (e.g. pl_patagonia Stage 3)!
+        // Emit SURF_SKY / SURF_SKY2D into per-stage sky occlusion mesh (skipped inside sky3d itself!)
         if (ti.flags & SKY_SURF_MASK) != 0 {
-            if collect_sky {
-                let base_v = sky_vertices.len() as u32;
-                let mut pv = 0u32;
-                for ei in 0..face.numedges as usize {
-                    let Some(&se) = surfedges.get(face.firstedge as usize + ei) else {
-                        break;
-                    };
-                    let v_idx = if se >= 0 {
-                        edges.get(se as usize).map(|e| e[0])
-                    } else {
-                        edges.get((-se) as usize).map(|e| e[1])
-                    };
-                    let Some(&pos) = v_idx.and_then(|vi| verts.get(vi as usize)) else {
-                        break;
-                    };
-                    sky_vertices.push(pos);
-                    pv += 1;
-                }
-                if pv >= 3 {
-                    for k in 1..(pv - 1) {
-                        sky_indices.push(base_v);
-                        sky_indices.push(base_v + k);
-                        sky_indices.push(base_v + k + 1);
+            if collect_sky && st != STAGE_SKY3D {
+                if let Some(sky_idx) = out_sky {
+                    let base_v = sky_vertices.len() as u32;
+                    let mut pv = 0u32;
+                    for ei in 0..face.numedges as usize {
+                        let Some(&se) = surfedges.get(face.firstedge as usize + ei) else {
+                            break;
+                        };
+                        let v_idx = if se >= 0 {
+                            edges.get(se as usize).map(|e| e[0])
+                        } else {
+                            edges.get((-se) as usize).map(|e| e[1])
+                        };
+                        let Some(&pos) = v_idx.and_then(|vi| verts.get(vi as usize)) else {
+                            break;
+                        };
+                        sky_vertices.push(pos);
+                        pv += 1;
+                    }
+                    if pv >= 3 {
+                        for k in 1..(pv - 1) {
+                            sky_idx.push(base_v);
+                            sky_idx.push(base_v + k);
+                            sky_idx.push(base_v + k + 1);
+                        }
                     }
                 }
             }
@@ -727,7 +1005,8 @@ pub fn load_bsp(bsp_path: &Path, tf_dir: &Path) -> Result<BspWorld, String> {
         let lw = (face.lm_size[0] + 1).max(0) as u32;
         let lh = (face.lm_size[1] + 1).max(0) as u32;
         let lm_rect = atlas.pack_patch(&lighting_raw, face.lightofs, lw, lh);
-        let flags = if rt.alphatest { WORLD_FLAG_ALPHATEST } else { 0 };
+        let alpha16 = (rt.alpha.clamp(0.0, 1.0) * 65535.0).round() as u32;
+        let blend_flags = rt.flags | (alpha16 & 0xffff);
 
         let base_v = vertices.len() as u32;
         let mut poly_verts = 0u32;
@@ -767,7 +1046,7 @@ pub fn load_bsp(bsp_path: &Path, tf_dir: &Path) -> Result<BspWorld, String> {
                     local_pos[2] + offset[2],
                 ]
             };
-            update_bounds(pos);
+            update_bounds(pos, st);
 
             vertices.push(WorldVertex {
                 pos,
@@ -777,41 +1056,121 @@ pub fn load_bsp(bsp_path: &Path, tf_dir: &Path) -> Result<BspWorld, String> {
                 color: rt.tint,
                 tex_id: rt.slot,
                 tex_id2: 0,
-                blend_flags: flags,
+                blend_flags,
             });
             poly_verts += 1;
         }
 
         if poly_verts >= 3 {
+            let dst = match rt.bucket {
+                BucketKind::Opaque => out_opaque,
+                BucketKind::NoCull => out_nocull,
+                BucketKind::Translucent => out_translucent,
+            };
             for k in 1..(poly_verts - 1) {
-                indices.push(base_v);
-                indices.push(base_v + k);
-                indices.push(base_v + k + 1);
+                dst.push(base_v);
+                dst.push(base_v + k);
+                dst.push(base_v + k + 1);
             }
             brush_faces += 1;
         }
     };
 
-    // 1. Worldspawn brush faces (`models[0]`) + SURF_SKY occlusion faces
+    // 1. Worldspawn brush faces (`models[0]`) partitioned by PVS stage + 3D skybox!
     for fi in world_face_range {
-        emit_brush_face(faces[fi], None, [0.0; 3], true);
+        let st = face_stage.get(fi).copied().unwrap_or(0);
+        let b = if st == STAGE_SKY3D {
+            &mut sky3d_buckets
+        } else {
+            let idx = if st >= 0 && (st as usize) < stage_buckets.len() {
+                st as usize
+            } else {
+                0
+            };
+            &mut stage_buckets[idx]
+        };
+        emit_brush_face_into(
+            faces[fi],
+            None,
+            [0.0; 3],
+            st,
+            true,
+            &mut b.opaque,
+            &mut b.nocull,
+            &mut b.translucent,
+            Some(&mut b.sky_geom),
+        );
     }
 
     // 2. Static brush entities (`func_brush`, `func_illusionary`, `func_wall`, `func_breakable`)
+    let sb_len = stage_buckets.len();
     for ent in &parsed_ents.brush_entities {
         let Some(bm) = bsp_models.get(ent.model_idx) else {
             continue;
         };
+        let center = [
+            0.5 * (bm.mins[0] + bm.maxs[0]) + ent.origin[0],
+            0.5 * (bm.mins[1] + bm.maxs[1]) + ent.origin[1],
+            0.5 * (bm.mins[2] + bm.maxs[2]) + ent.origin[2],
+        ];
+        let mut st = bsp_tree.raw_stage_for_pos(center);
+        if st == STAGE_INVALID {
+            st = bsp_tree.raw_stage_for_pos([center[0], center[1], center[2] + 32.0]);
+        }
+        if st == STAGE_INVALID {
+            st = 0;
+        }
         let rot = if ent.angles == [0.0; 3] {
             None
         } else {
             Some(angle_matrix(ent.angles))
         };
+        let b = if st == STAGE_SKY3D {
+            &mut sky3d_buckets
+        } else {
+            &mut stage_buckets[(st as usize).min(sb_len - 1)]
+        };
         let end = (bm.first_face + bm.num_faces).min(faces.len());
         for fi in bm.first_face..end {
-            emit_brush_face(faces[fi], rot, ent.origin, false);
+            emit_brush_face_into(
+                faces[fi],
+                rot,
+                ent.origin,
+                st,
+                false,
+                &mut b.opaque,
+                &mut b.nocull,
+                &mut b.translucent,
+                None,
+            );
         }
     }
+
+    // 2b. Local-space BSP brush submodels (`*1`, `*2`, ...) for live moving doors/trains in demos!
+    let mut submodel_buckets: Vec<(Vec<u32>, Vec<u32>, Vec<u32>)> =
+        Vec::with_capacity(bsp_models.len());
+    submodel_buckets.push((Vec::new(), Vec::new(), Vec::new()));
+    for bm in bsp_models.iter().skip(1) {
+        let mut op = Vec::new();
+        let mut nc = Vec::new();
+        let mut tr = Vec::new();
+        let end = (bm.first_face + bm.num_faces).min(faces.len());
+        for fi in bm.first_face..end {
+            emit_brush_face_into(
+                faces[fi],
+                None,
+                [0.0; 3],
+                STAGE_SKY3D, // don't affect playable bounds
+                false,
+                &mut op,
+                &mut nc,
+                &mut tr,
+                None,
+            );
+        }
+        submodel_buckets.push((op, nc, tr));
+    }
+    drop(emit_brush_face_into);
 
     // 3. Displacement terrain surfaces with 2-texture `WorldVertexTransition` alpha blending!
     for disp in &dispinfos {
@@ -904,7 +1263,6 @@ pub fn load_bsp(bsp_path: &Path, tf_dir: &Path) -> Result<BspWorld, String> {
                     base_p[1] + dv.vec[1] * dv.dist,
                     base_p[2] + dv.vec[2] * dv.dist,
                 ];
-                update_bounds(pos);
                 let idx = row * side + col;
                 grid_pos[idx] = pos;
                 grid_alpha[idx] = dv.alpha;
@@ -936,7 +1294,34 @@ pub fn load_bsp(bsp_path: &Path, tf_dir: &Path) -> Result<BspWorld, String> {
             }
         }
 
-        let base_flags = if rt.alphatest { WORLD_FLAG_ALPHATEST } else { 0 };
+        // Determine PVS stage of this displacement (face_stage -> probe center lifted along normal)
+        let mut st = face_stage
+            .get(disp.map_face as usize)
+            .copied()
+            .unwrap_or(STAGE_INVALID);
+        if st == STAGE_INVALID {
+            let mid = (side / 2) * side + (side / 2);
+            let mp = grid_pos[mid];
+            let mn = grid_n[mid];
+            for step in [8.0f32, 32.0, -8.0, 96.0] {
+                let s = bsp_tree.raw_stage_for_pos([
+                    mp[0] + mn[0] * step,
+                    mp[1] + mn[1] * step,
+                    mp[2] + mn[2] * step,
+                ]);
+                if s != STAGE_INVALID {
+                    st = s;
+                    break;
+                }
+            }
+        }
+        if st == STAGE_INVALID {
+            st = 0;
+        }
+        for &p in &grid_pos {
+            update_bounds(p, st);
+        }
+
         let base_v = vertices.len() as u32;
         for i in 0..(side * side) {
             let a16 = (grid_alpha[i] * 65535.0).round() as u32;
@@ -948,10 +1333,15 @@ pub fn load_bsp(bsp_path: &Path, tf_dir: &Path) -> Result<BspWorld, String> {
                 color: rt.tint,
                 tex_id: rt.slot,
                 tex_id2: rt.slot2,
-                blend_flags: base_flags | (a16 & 0xffff),
+                blend_flags: rt.flags | (a16 & 0xffff),
             });
         }
 
+        let dst = if st == STAGE_SKY3D {
+            sky3d_buckets.bucket_mut(rt.bucket)
+        } else {
+            stage_buckets[(st as usize).min(sb_len - 1)].bucket_mut(rt.bucket)
+        };
         for row in 0..(side - 1) {
             for col in 0..(side - 1) {
                 let i00 = base_v + (row * side + col) as u32;
@@ -959,34 +1349,103 @@ pub fn load_bsp(bsp_path: &Path, tf_dir: &Path) -> Result<BspWorld, String> {
                 let i01 = base_v + ((row + 1) * side + col) as u32;
                 let i11 = base_v + ((row + 1) * side + col + 1) as u32;
                 if ((row + col) & 1) == 0 {
-                    indices.extend_from_slice(&[i00, i01, i10, i10, i01, i11]);
+                    dst.extend_from_slice(&[i00, i01, i10, i10, i01, i11]);
                 } else {
-                    indices.extend_from_slice(&[i00, i01, i11, i00, i11, i10]);
+                    dst.extend_from_slice(&[i00, i01, i11, i00, i11, i10]);
                 }
             }
         }
         disp_faces += 1;
     }
 
-    // 4. Static Props (`LUMP_GAME_LUMP` `sprp`) baked directly into our bindless mesh!
+    // 4. Map Overlays (`LUMP_OVERLAYS`: arrows, point signs, RED/BLU logos, road markings, grime!)
+    let overlays_raw = read_lump(LUMP_OVERLAYS).unwrap_or_default();
+    let overlay_count = bake_overlays(
+        &overlays_raw,
+        &texinfos,
+        &faces,
+        &planes,
+        &verts,
+        &edges,
+        &surfedges,
+        &face_stage,
+        &bsp_tree,
+        &leaf_ambient,
+        &parsed_ents.env,
+        &mut resolve_texdata,
+        &mut vertices,
+        &mut stage_buckets,
+        &mut sky3d_buckets,
+    );
+
+    // 5. Static Props (`LUMP_GAME_LUMP` `sprp`) partitioned cleanly into stages & 3D skybox!
+    drop(resolve_texdata);
     let static_props = bake_static_props(
         &file,
         lumps[LUMP_GAME_LUMP],
         &assets,
+        &bsp_tree,
         &leaf_ambient,
         &parsed_ents.env,
         &mut textures,
         &mut vtf_cache,
         &mut vmt_cache,
         &mut vertices,
-        &mut indices,
+        &mut stage_buckets,
+        &mut sky3d_buckets,
     );
+
+    // 6. Pack all per-stage, sky3d, and submodel index lists into contiguous GPU index buffers!
+    let mut indices: Vec<u32> = Vec::with_capacity(vertices.len() * 2);
+    let mut sky_indices: Vec<u32> = Vec::with_capacity(sky_vertices.len() * 2);
+
+    let push_slice = |dst: &mut Vec<u32>, src: &[u32]| -> IndexRange {
+        let first_index = dst.len() as u32;
+        dst.extend_from_slice(src);
+        IndexRange {
+            first_index,
+            index_count: src.len() as u32,
+        }
+    };
+
+    let mut stages = Vec::with_capacity(stage_buckets.len());
+    for b in &stage_buckets {
+        stages.push(StageRanges {
+            opaque: push_slice(&mut indices, &b.opaque),
+            nocull: push_slice(&mut indices, &b.nocull),
+            overlays: push_slice(&mut indices, &b.overlays),
+            translucent: push_slice(&mut indices, &b.translucent),
+            sky_geom: push_slice(&mut sky_indices, &b.sky_geom),
+        });
+    }
+
+    let sky3d = StageRanges {
+        opaque: push_slice(&mut indices, &sky3d_buckets.opaque),
+        nocull: push_slice(&mut indices, &sky3d_buckets.nocull),
+        overlays: push_slice(&mut indices, &sky3d_buckets.overlays),
+        translucent: push_slice(&mut indices, &sky3d_buckets.translucent),
+        sky_geom: IndexRange::default(),
+    };
+
+    let mut submodels = Vec::with_capacity(submodel_buckets.len());
+    for (op, nc, tr) in &submodel_buckets {
+        submodels.push(SubmodelRanges {
+            opaque: push_slice(&mut indices, op),
+            nocull: push_slice(&mut indices, nc),
+            translucent: push_slice(&mut indices, tr),
+        });
+    }
 
     Ok(BspWorld {
         vertices,
         indices,
         sky_vertices,
         sky_indices,
+        stages,
+        sky3d,
+        sky_camera: primary_sky_camera,
+        submodels,
+        bsp_tree,
         textures,
         lightmap_width: atlas.width,
         lightmap_height: atlas.height,
@@ -997,26 +1456,527 @@ pub fn load_bsp(bsp_path: &Path, tf_dir: &Path) -> Result<BspWorld, String> {
         brush_faces,
         disp_faces,
         static_props,
+        overlay_count,
         missing_textures,
     })
+}
+
+// =============================================================================
+// PVS CONNECTED-COMPONENT STAGE PARTITIONING + 3D SKYBOX DISCOVERY
+// =============================================================================
+
+fn build_pvs_stages(
+    planes: &[Plane],
+    nodes_raw: &[u8],
+    leaves_raw: &[u8],
+    leaffaces_raw: &[u8],
+    vis_raw: &[u8],
+    num_faces: usize,
+    sky_cameras: &[(String, SkyCameraInfo)],
+) -> (BspTree, usize, Vec<i16>, Option<SkyCameraInfo>) {
+    let nodes: Vec<BspNode> = nodes_raw
+        .chunks_exact(32)
+        .map(|c| {
+            let pnum = i32_le(c, 0) as usize;
+            let pl = planes.get(pnum).copied().unwrap_or(Plane {
+                normal: [0.0, 0.0, 1.0],
+                dist: 0.0,
+            });
+            BspNode {
+                plane_normal: pl.normal,
+                plane_dist: pl.dist,
+                children: [i32_le(c, 4), i32_le(c, 8)],
+            }
+        })
+        .collect();
+
+    let num_leaves = leaves_raw.len() / 32;
+    let mut leaf_cluster = vec![-1i16; num_leaves];
+    let mut leaf_first_lf = vec![0u16; num_leaves];
+    let mut leaf_num_lf = vec![0u16; num_leaves];
+    for i in 0..num_leaves {
+        let base = i * 32;
+        leaf_cluster[i] = i16_le(leaves_raw, base + 4);
+        leaf_first_lf[i] = u16_le(leaves_raw, base + 20);
+        leaf_num_lf[i] = u16_le(leaves_raw, base + 22);
+    }
+
+    let leaffaces: Vec<u16> = leaffaces_raw
+        .chunks_exact(2)
+        .map(|c| u16_le(c, 0))
+        .collect();
+
+    let num_clusters = if vis_raw.len() >= 4 {
+        i32_le(vis_raw, 0).max(0) as usize
+    } else {
+        0
+    };
+
+    if nodes.is_empty() || num_leaves == 0 || num_clusters == 0 || vis_raw.len() < 4 + num_clusters * 8
+    {
+        let tree = BspTree {
+            nodes,
+            leaf_stage: vec![0; num_leaves],
+        };
+        let primary_sky = sky_cameras.first().map(|(_, s)| *s);
+        return (tree, 1, vec![0; num_faces], primary_sky);
+    }
+
+    // Union-Find over PVS clusters (`LUMP_VISIBILITY`)
+    let mut parent: Vec<usize> = (0..num_clusters).collect();
+    fn uf_find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+    fn uf_union(parent: &mut [usize], a: usize, b: usize) {
+        let ra = uf_find(parent, a);
+        let rb = uf_find(parent, b);
+        if ra != rb {
+            parent[ra] = rb;
+        }
+    }
+
+    for cl in 0..num_clusters {
+        let ofs = i32_le(vis_raw, 4 + cl * 8);
+        if ofs < 0 || (ofs as usize) >= vis_raw.len() {
+            continue;
+        }
+        let mut i = ofs as usize;
+        let mut c = 0usize;
+        while c < num_clusters && i < vis_raw.len() {
+            let b = vis_raw[i];
+            i += 1;
+            if b == 0 {
+                if i >= vis_raw.len() {
+                    break;
+                }
+                c += (vis_raw[i] as usize) * 8;
+                i += 1;
+            } else {
+                for bit in 0..8 {
+                    if (b & (1 << bit)) != 0 && (c + bit) < num_clusters {
+                        uf_union(&mut parent, cl, c + bit);
+                    }
+                }
+                c += 8;
+            }
+        }
+    }
+
+    // Temporary tree just for locating `sky_camera` leaves
+    let tmp_tree = BspTree {
+        nodes,
+        leaf_stage: vec![0; num_leaves],
+    };
+
+    // Identify all PVS components containing a `sky_camera` entity -> STAGE_SKY3D
+    let mut sky_roots: HashMap<usize, bool> = HashMap::new();
+    let mut primary_sky: Option<SkyCameraInfo> = None;
+    for (tname, sc) in sky_cameras {
+        if let Some(leaf) = tmp_tree.point_leaf(sc.origin) {
+            let cl = leaf_cluster[leaf];
+            if cl >= 0 && (cl as usize) < num_clusters {
+                let root = uf_find(&mut parent, cl as usize);
+                sky_roots.insert(root, true);
+            }
+        }
+        // Prefer the base `sky_camera` (not `_stage2` / `_stage3`) when multiple exist
+        let lower = tname.to_ascii_lowercase();
+        if primary_sky.is_none() || (!lower.contains("stage2") && !lower.contains("stage3")) {
+            primary_sky = Some(*sc);
+        }
+    }
+
+    // Count clusters per non-sky component so stage 0 is always the largest playable area
+    let mut comp_counts: HashMap<usize, usize> = HashMap::new();
+    for cl in 0..num_clusters {
+        let root = uf_find(&mut parent, cl);
+        if !sky_roots.contains_key(&root) {
+            *comp_counts.entry(root).or_insert(0) += 1;
+        }
+    }
+    let mut sorted_comps: Vec<(usize, usize)> = comp_counts.into_iter().collect();
+    sorted_comps.sort_by(|a, b| b.1.cmp(&a.1));
+
+    // Only keep meaningful disjoint stages (>= 16 clusters); tiny sealed utility boxes merge into stage 0
+    let mut root_to_stage: HashMap<usize, i16> = HashMap::new();
+    let mut num_stages = 0usize;
+    for (root, count) in sorted_comps {
+        if num_stages == 0 || count >= 16 {
+            root_to_stage.insert(root, num_stages as i16);
+            num_stages += 1;
+        } else {
+            root_to_stage.insert(root, 0);
+        }
+    }
+    num_stages = num_stages.max(1);
+
+    let mut leaf_stage = vec![STAGE_INVALID; num_leaves];
+    for li in 0..num_leaves {
+        let cl = leaf_cluster[li];
+        if cl >= 0 && (cl as usize) < num_clusters {
+            let root = uf_find(&mut parent, cl as usize);
+            if sky_roots.contains_key(&root) {
+                leaf_stage[li] = STAGE_SKY3D;
+            } else {
+                leaf_stage[li] = *root_to_stage.get(&root).unwrap_or(&0);
+            }
+        }
+    }
+
+    // Tag every world face with the stage of the leaf referencing it
+    let mut face_stage = vec![STAGE_INVALID; num_faces];
+    for li in 0..num_leaves {
+        let st = leaf_stage[li];
+        if st == STAGE_INVALID {
+            continue;
+        }
+        let first = leaf_first_lf[li] as usize;
+        let count = leaf_num_lf[li] as usize;
+        for k in 0..count {
+            if let Some(&fi) = leaffaces.get(first + k) {
+                if (fi as usize) < face_stage.len() && face_stage[fi as usize] == STAGE_INVALID {
+                    face_stage[fi as usize] = st;
+                }
+            }
+        }
+    }
+
+    let bsp_tree = BspTree {
+        nodes: tmp_tree.nodes,
+        leaf_stage,
+    };
+
+    (bsp_tree, num_stages, face_stage, primary_sky)
+}
+
+// =============================================================================
+// MAP OVERLAYS (`LUMP_OVERLAYS`) — ARROWS, POINT SIGNS, LOGOS, WALL DECALS
+// =============================================================================
+
+#[allow(clippy::too_many_arguments)]
+fn bake_overlays<F>(
+    overlays_raw: &[u8],
+    texinfos: &[TexInfo],
+    faces: &[Face],
+    planes: &[Plane],
+    verts: &[[f32; 3]],
+    edges: &[[u16; 2]],
+    surfedges: &[i32],
+    face_stage: &[i16],
+    bsp_tree: &BspTree,
+    leaf_ambient: &[Option<AmbientCube>],
+    env: &BspEnvironment,
+    resolve_texdata: &mut F,
+    vertices: &mut Vec<WorldVertex>,
+    stage_buckets: &mut [StageIndexBuckets],
+    sky3d_buckets: &mut StageIndexBuckets,
+) -> usize
+where
+    F: FnMut(i32) -> ResolvedTex,
+{
+    let mut count = 0usize;
+    for chunk in overlays_raw.chunks_exact(352) {
+        let n_texinfo = i16_le(chunk, 4);
+        let fc_ro = u16_le(chunk, 6);
+        let face_count = (fc_ro & 0x3FFF).min(64) as usize;
+        let Some(ti) = texinfos.get(n_texinfo as usize) else {
+            continue;
+        };
+        let rt = resolve_texdata(ti.texdata);
+        if rt.skip || rt.slot == 0 {
+            continue;
+        }
+
+        let fl_u = [f32_le(chunk, 264), f32_le(chunk, 268)];
+        let fl_v = [f32_le(chunk, 272), f32_le(chunk, 276)];
+        let mut uvp = [[0.0f32; 3]; 4];
+        for k in 0..4 {
+            let o = 280 + k * 12;
+            uvp[k] = [f32_le(chunk, o), f32_le(chunk, o + 4), f32_le(chunk, o + 8)];
+        }
+        let origin = [f32_le(chunk, 328), f32_le(chunk, 332), f32_le(chunk, 336)];
+        let basis_n = norm3([f32_le(chunk, 340), f32_le(chunk, 344), f32_le(chunk, 348)]);
+
+        // Valve packs BasisU in `vecUVPoints[0..3].z` and V-flip flag in `vecUVPoints[3].z`
+        let basis_u = norm3([uvp[0][2], uvp[1][2], uvp[2][2]]);
+        let mut basis_v = norm3(cross3(basis_n, basis_u));
+        if uvp[3][2] != 0.0 {
+            basis_v = [-basis_v[0], -basis_v[1], -basis_v[2]];
+        }
+
+        let q2d: [[f32; 2]; 4] = [
+            [uvp[0][0], uvp[0][1]],
+            [uvp[1][0], uvp[1][1]],
+            [uvp[2][0], uvp[2][1]],
+            [uvp[3][0], uvp[3][1]],
+        ];
+
+        // Determine PVS stage & VRAD ambient cube lighting for this overlay
+        let mut st = STAGE_INVALID;
+        for fi_i in 0..face_count {
+            let fi = i32_le(chunk, 8 + fi_i * 4);
+            if fi >= 0 {
+                if let Some(&s) = face_stage.get(fi as usize) {
+                    if s != STAGE_INVALID {
+                        st = s;
+                        break;
+                    }
+                }
+            }
+        }
+        let probe = [
+            origin[0] + basis_n[0] * 4.0,
+            origin[1] + basis_n[1] * 4.0,
+            origin[2] + basis_n[2] * 4.0,
+        ];
+        let probe_leaf = bsp_tree.point_leaf(probe);
+        if st == STAGE_INVALID {
+            st = probe_leaf
+                .and_then(|l| bsp_tree.leaf_stage.get(l).copied())
+                .unwrap_or(0);
+        }
+
+        let lit_col = probe_leaf
+            .and_then(|l| leaf_ambient.get(l).copied().flatten())
+            .map(|c| c.eval_mapped(basis_n))
+            .unwrap_or_else(|| {
+                let hl = (dot3(basis_n, env.sun_dir) * 0.5 + 0.5).powi(2);
+                [
+                    env.ambient_color[0] * 0.65 + env.sun_color[0] * hl * 0.65,
+                    env.ambient_color[1] * 0.65 + env.sun_color[1] * hl * 0.65,
+                    env.ambient_color[2] * 0.65 + env.sun_color[2] * hl * 0.65,
+                ]
+            });
+        let color = [
+            lit_col[0] * rt.tint[0],
+            lit_col[1] * rt.tint[1],
+            lit_col[2] * rt.tint[2],
+        ];
+        let alpha16 = (rt.alpha.clamp(0.0, 1.0) * 65535.0).round() as u32;
+        let flags = (rt.flags & (WORLD_FLAG_UNLIT | WORLD_FLAG_SELFILLUM | WORLD_FLAG_ADDITIVE))
+            | WORLD_FLAG_OVERLAY
+            | WORLD_FLAG_TRANSLUCENT
+            | (alpha16 & 0xffff);
+
+        let dst = if st == STAGE_SKY3D {
+            &mut sky3d_buckets.overlays
+        } else {
+            let idx = if st >= 0 && (st as usize) < stage_buckets.len() {
+                st as usize
+            } else {
+                0
+            };
+            &mut stage_buckets[idx].overlays
+        };
+
+        // Precompute overlay quad bounding UV frame for fast affine mapping inside `q2d`
+        // `q2d[0]=(u0,v0), q2d[1]=(u0,v1), q2d[2]=(u1,v1), q2d[3]=(u1,v0)`
+        let e_u = [q2d[3][0] - q2d[0][0], q2d[3][1] - q2d[0][1]];
+        let e_v = [q2d[1][0] - q2d[0][0], q2d[1][1] - q2d[0][1]];
+        let det = e_u[0] * e_v[1] - e_u[1] * e_v[0];
+        let map_uv = |p2: [f32; 2]| -> [f32; 2] {
+            if det.abs() < 1e-6 {
+                return [fl_u[0], fl_v[0]];
+            }
+            let rx = p2[0] - q2d[0][0];
+            let ry = p2[1] - q2d[0][1];
+            let s = (rx * e_v[1] - ry * e_v[0]) / det;
+            let t = (e_u[0] * ry - e_u[1] * rx) / det;
+            [
+                fl_u[0] + (fl_u[1] - fl_u[0]) * s,
+                fl_v[0] + (fl_v[1] - fl_v[0]) * t,
+            ]
+        };
+
+        // Clip each target brush face against the 4 overlay edges in overlay 2D `(basis_u, basis_v)` space!
+        let mut emitted_clipped = false;
+        // Winding sign of q2d so half-space clipping accepts interior regardless of CW/CCW
+        let q_area = (q2d[1][0] - q2d[0][0]) * (q2d[2][1] - q2d[0][1])
+            - (q2d[1][1] - q2d[0][1]) * (q2d[2][0] - q2d[0][0]);
+        let clip_sign = if q_area >= 0.0 { 1.0f32 } else { -1.0f32 };
+
+        for fi_i in 0..face_count {
+            let fi = i32_le(chunk, 8 + fi_i * 4);
+            let Some(&face) = faces.get(fi as usize) else {
+                continue;
+            };
+            if face.dispinfo >= 0 || face.numedges < 3 {
+                continue;
+            }
+            let mut fnrm = planes
+                .get(face.planenum as usize)
+                .map(|p| p.normal)
+                .unwrap_or(basis_n);
+            if face.side != 0 {
+                fnrm = [-fnrm[0], -fnrm[1], -fnrm[2]];
+            }
+            if dot3(fnrm, basis_n) < 0.05 {
+                continue;
+            }
+
+            // Build face polygon as `(world_pos, 2d_proj)` pairs
+            let mut poly: Vec<([f32; 3], [f32; 2])> = Vec::with_capacity(face.numedges as usize);
+            for ei in 0..face.numedges as usize {
+                let Some(&se) = surfedges.get(face.firstedge as usize + ei) else {
+                    break;
+                };
+                let v_idx = if se >= 0 {
+                    edges.get(se as usize).map(|e| e[0])
+                } else {
+                    edges.get((-se) as usize).map(|e| e[1])
+                };
+                let Some(&wp) = v_idx.and_then(|vi| verts.get(vi as usize)) else {
+                    break;
+                };
+                let rel = sub3(wp, origin);
+                poly.push((wp, [dot3(rel, basis_u), dot3(rel, basis_v)]));
+            }
+            if poly.len() < 3 {
+                continue;
+            }
+
+            // Sutherland-Hodgman clip `poly` against all 4 edges of `q2d`
+            for edge_i in 0..4 {
+                if poly.len() < 3 {
+                    break;
+                }
+                let a = q2d[edge_i];
+                let b = q2d[(edge_i + 1) & 3];
+                let ex = b[0] - a[0];
+                let ey = b[1] - a[1];
+                let side_val = |p: [f32; 2]| -> f32 {
+                    ((p[0] - a[0]) * ey - (p[1] - a[1]) * ex) * (-clip_sign)
+                };
+
+                let mut next = Vec::with_capacity(poly.len() + 2);
+                let mut prev = *poly.last().unwrap();
+                let mut prev_d = side_val(prev.1);
+                for &curr in &poly {
+                    let curr_d = side_val(curr.1);
+                    let prev_in = prev_d >= -1e-4;
+                    let curr_in = curr_d >= -1e-4;
+                    if prev_in != curr_in {
+                        let denom = prev_d - curr_d;
+                        let t = if denom.abs() > 1e-6 {
+                            (prev_d / denom).clamp(0.0, 1.0)
+                        } else {
+                            0.5
+                        };
+                        let ip3 = lerp3(prev.0, curr.0, t);
+                        let ip2 = [
+                            prev.1[0] + (curr.1[0] - prev.1[0]) * t,
+                            prev.1[1] + (curr.1[1] - prev.1[1]) * t,
+                        ];
+                        next.push((ip3, ip2));
+                    }
+                    if curr_in {
+                        next.push(curr);
+                    }
+                    prev = curr;
+                    prev_d = curr_d;
+                }
+                poly = next;
+            }
+
+            if poly.len() >= 3 {
+                let base_v = vertices.len() as u32;
+                for &(wp, p2) in &poly {
+                    vertices.push(WorldVertex {
+                        pos: [
+                            wp[0] + fnrm[0] * 0.35,
+                            wp[1] + fnrm[1] * 0.35,
+                            wp[2] + fnrm[2] * 0.35,
+                        ],
+                        normal: fnrm,
+                        uv: map_uv(p2),
+                        lm_uv: [0.0, 0.0],
+                        color,
+                        tex_id: rt.slot,
+                        tex_id2: 0,
+                        blend_flags: flags,
+                    });
+                }
+                for k in 1..(poly.len() as u32 - 1) {
+                    dst.push(base_v);
+                    dst.push(base_v + k);
+                    dst.push(base_v + k + 1);
+                }
+                emitted_clipped = true;
+            }
+        }
+
+        // Fallback for displacement-only overlays: emit the overlay quad slightly above `origin`
+        if !emitted_clipped {
+            let base_v = vertices.len() as u32;
+            let uvs = [
+                [fl_u[0], fl_v[0]],
+                [fl_u[0], fl_v[1]],
+                [fl_u[1], fl_v[1]],
+                [fl_u[1], fl_v[0]],
+            ];
+            for k in 0..4 {
+                let wp = [
+                    origin[0] + basis_u[0] * q2d[k][0] + basis_v[0] * q2d[k][1] + basis_n[0] * 0.6,
+                    origin[1] + basis_u[1] * q2d[k][0] + basis_v[1] * q2d[k][1] + basis_n[1] * 0.6,
+                    origin[2] + basis_u[2] * q2d[k][0] + basis_v[2] * q2d[k][1] + basis_n[2] * 0.6,
+                ];
+                vertices.push(WorldVertex {
+                    pos: wp,
+                    normal: basis_n,
+                    uv: uvs[k],
+                    lm_uv: [0.0, 0.0],
+                    color,
+                    tex_id: rt.slot,
+                    tex_id2: 0,
+                    blend_flags: flags,
+                });
+            }
+            dst.extend_from_slice(&[
+                base_v,
+                base_v + 1,
+                base_v + 2,
+                base_v,
+                base_v + 2,
+                base_v + 3,
+            ]);
+        }
+
+        count += 1;
+    }
+    count
 }
 
 // =============================================================================
 // STATIC PROPS (`LUMP_GAME_LUMP` `sprp`) + VRAD LEAF AMBIENT CUBES
 // =============================================================================
 
+#[derive(Clone, Copy)]
+struct PropMatResolved {
+    slot: u32,
+    tint: [f32; 3],
+    alpha: f32,
+    flags: u32,
+    bucket: BucketKind,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn bake_static_props(
     bsp_file: &[u8],
     gl_dir: LumpDir,
     assets: &AssetStore,
+    bsp_tree: &BspTree,
     leaf_ambient: &[Option<AmbientCube>],
     env: &BspEnvironment,
     textures: &mut Vec<DecodedVtf>,
     vtf_cache: &mut HashMap<String, u32>,
     vmt_cache: &mut HashMap<String, VmtInfo>,
     vertices: &mut Vec<WorldVertex>,
-    indices: &mut Vec<u32>,
+    stage_buckets: &mut [StageIndexBuckets],
+    sky3d_buckets: &mut StageIndexBuckets,
 ) -> usize {
     if gl_dir.len < 4 || gl_dir.ofs + gl_dir.len > bsp_file.len() {
         return 0;
@@ -1024,7 +1984,6 @@ fn bake_static_props(
     let gl = &bsp_file[gl_dir.ofs..gl_dir.ofs + gl_dir.len];
     let gl_count = i32_le(gl, 0).max(0) as usize;
 
-    // Locate the `sprp` (little-endian `b"prps"`) game lump
     let mut sprp_bytes: Option<Vec<u8>> = None;
     let mut sprp_version = 0u16;
     for i in 0..gl_count {
@@ -1102,10 +2061,9 @@ fn bake_static_props(
         return 0;
     }
 
-    // Parse unique models once and cache them
     let mut mdl_cache: Vec<Option<ParsedMdl>> = vec![None; dict_count];
     let mut mdl_loaded: Vec<bool> = vec![false; dict_count];
-    let mut skin_mat_cache: HashMap<(usize, i32, usize), (u32, [f32; 3], bool)> =
+    let mut skin_mat_cache: HashMap<(usize, i32, usize), PropMatResolved> =
         HashMap::with_capacity(1024);
 
     let mut baked_count = 0usize;
@@ -1126,7 +2084,6 @@ fn bake_static_props(
         let p_leaf_cnt = u16_le(&raw, o + 28) as usize;
         let skin = i32_le(&raw, o + 32);
 
-        // Optional uniform scale in v11+ (76-byte stride)
         let uniform_scale = if sprp_version >= 11 && stride >= 76 {
             let sc = f32_le(&raw, o + 72);
             if sc.is_finite() && sc > 0.05 && sc < 20.0 {
@@ -1149,22 +2106,41 @@ fn bake_static_props(
             continue;
         };
 
-        // Pick baked VRAD leaf ambient cube from the prop's BSP leaves (average first valid leaf)
+        // Pick PVS stage AND baked VRAD leaf ambient cube from the prop's BSP leaves!
         let mut cube: Option<AmbientCube> = None;
-        for li in 0..p_leaf_cnt.min(4) {
+        let mut prop_stage = STAGE_INVALID;
+        for li in 0..p_leaf_cnt.min(16) {
             if let Some(&leaf_id) = prop_leaves.get(first_leaf + li) {
-                if let Some(Some(c)) = leaf_ambient.get(leaf_id as usize) {
-                    cube = Some(*c);
+                let l_idx = leaf_id as usize;
+                if prop_stage == STAGE_INVALID {
+                    if let Some(&st) = bsp_tree.leaf_stage.get(l_idx) {
+                        if st != STAGE_INVALID {
+                            prop_stage = st;
+                        }
+                    }
+                }
+                if cube.is_none() {
+                    if let Some(Some(c)) = leaf_ambient.get(l_idx) {
+                        cube = Some(*c);
+                    }
+                }
+                if prop_stage != STAGE_INVALID && cube.is_some() {
                     break;
                 }
             }
+        }
+        if prop_stage == STAGE_INVALID {
+            prop_stage = bsp_tree.raw_stage_for_pos(origin);
+        }
+        if prop_stage == STAGE_INVALID {
+            prop_stage = 0;
         }
 
         let rot = angle_matrix(angles);
 
         for sub in &parsed.submeshes {
             let mat_key = (prop_type, skin, sub.material_slot);
-            let (tex_slot, mat_tint, alphatest) = *skin_mat_cache.entry(mat_key).or_insert_with(|| {
+            let pm = *skin_mat_cache.entry(mat_key).or_insert_with(|| {
                 if let Some(mat_path) = parsed.resolve_material(assets, skin, sub.material_slot) {
                     let vmt = vmt_cache
                         .entry(mat_path.clone())
@@ -1175,15 +2151,61 @@ fn bake_static_props(
                         .as_deref()
                         .and_then(|p| load_vtf_cached(assets, p, textures, vtf_cache))
                         .unwrap_or(0);
-                    (slot, vmt.color_tint, vmt.alphatest || vmt.translucent)
+                    let mut flags = WORLD_FLAG_IS_PROP;
+                    if vmt.alphatest {
+                        flags |= WORLD_FLAG_ALPHATEST;
+                    }
+                    if vmt.nocull {
+                        flags |= WORLD_FLAG_NOCULL;
+                    }
+                    if vmt.selfillum {
+                        flags |= WORLD_FLAG_SELFILLUM;
+                    }
+                    if vmt.unlit {
+                        flags |= WORLD_FLAG_UNLIT;
+                    }
+                    if vmt.translucent || vmt.additive {
+                        flags |= WORLD_FLAG_TRANSLUCENT;
+                    }
+                    if vmt.additive {
+                        flags |= WORLD_FLAG_ADDITIVE;
+                    }
+                    let bucket = if vmt.translucent || vmt.additive {
+                        BucketKind::Translucent
+                    } else if vmt.nocull {
+                        BucketKind::NoCull
+                    } else {
+                        BucketKind::Opaque
+                    };
+                    PropMatResolved {
+                        slot,
+                        tint: vmt.color_tint,
+                        alpha: vmt.alpha,
+                        flags,
+                        bucket,
+                    }
                 } else {
-                    (0, [0.75, 0.75, 0.75], false)
+                    PropMatResolved {
+                        slot: 0,
+                        tint: [0.75, 0.75, 0.75],
+                        alpha: 1.0,
+                        flags: WORLD_FLAG_IS_PROP,
+                        bucket: BucketKind::Opaque,
+                    }
                 }
             });
 
-            let flags = WORLD_FLAG_IS_PROP | if alphatest { WORLD_FLAG_ALPHATEST } else { 0 };
+            let alpha16 = (pm.alpha.clamp(0.0, 1.0) * 65535.0).round() as u32;
+            let blend_flags = pm.flags | (alpha16 & 0xffff);
+            let is_nocull = (pm.flags & WORLD_FLAG_NOCULL) != 0;
 
-            // Emit compact local vertices referenced by this submesh
+            let dst = if prop_stage == STAGE_SKY3D {
+                sky3d_buckets.bucket_mut(pm.bucket)
+            } else {
+                stage_buckets[(prop_stage as usize).min(stage_buckets.len() - 1)]
+                    .bucket_mut(pm.bucket)
+            };
+
             let base_v = vertices.len() as u32;
             let mut remap: HashMap<u32, u32> = HashMap::with_capacity(sub.indices.len() / 2);
 
@@ -1198,18 +2220,28 @@ fn bake_static_props(
                     ];
                     let wn = norm3(mul_mat3(rot, mv.normal));
 
-                    // Evaluate baked VRAD 6-sided ambient cube + mild sun directional fill!
+                    // Evaluate baked VRAD 6-sided ambient cube!
+                    // For two-sided foliage/ivy (`$nocull`), average +n and -n so thin leaves
+                    // facing walls never turn pitch black!
                     let baked = if let Some(c) = cube {
-                        let raw_l = c.eval(wn);
-                        // Gentle Reinhard curve matching LightmapAtlas so props match brush lighting seamlessly
-                        let map_c = |v: f32| -> f32 {
-                            let lin = (v * 1.15).max(0.0);
-                            (lin / (1.0 + lin * 0.25)).clamp(0.03, 1.8)
-                        };
-                        [map_c(raw_l[0]), map_c(raw_l[1]), map_c(raw_l[2])]
+                        if is_nocull {
+                            let l_pos = c.eval_mapped(wn);
+                            let l_neg = c.eval_mapped([-wn[0], -wn[1], -wn[2]]);
+                            [
+                                l_pos[0].max(l_neg[0] * 0.85),
+                                l_pos[1].max(l_neg[1] * 0.85),
+                                l_pos[2].max(l_neg[2] * 0.85),
+                            ]
+                        } else {
+                            c.eval_mapped(wn)
+                        }
                     } else {
-                        // Fallback TF2 Half-Lambert hemisphere when leaf has no ambient sample
-                        let hl = (dot3(wn, env.sun_dir) * 0.5 + 0.5).powi(2);
+                        let ndl = if is_nocull {
+                            dot3(wn, env.sun_dir).abs()
+                        } else {
+                            dot3(wn, env.sun_dir)
+                        };
+                        let hl = (ndl * 0.5 + 0.5).powi(2);
                         [
                             env.ambient_color[0] * 0.65 + env.sun_color[0] * hl * 0.65,
                             env.ambient_color[1] * 0.65 + env.sun_color[1] * hl * 0.65,
@@ -1218,9 +2250,9 @@ fn bake_static_props(
                     };
 
                     let color = [
-                        baked[0] * mat_tint[0],
-                        baked[1] * mat_tint[1],
-                        baked[2] * mat_tint[2],
+                        baked[0] * pm.tint[0],
+                        baked[1] * pm.tint[1],
+                        baked[2] * pm.tint[2],
                     ];
 
                     let id = (vertices.len() as u32) - base_v;
@@ -1230,13 +2262,13 @@ fn bake_static_props(
                         uv: mv.uv,
                         lm_uv: [0.0, 0.0],
                         color,
-                        tex_id: tex_slot,
+                        tex_id: pm.slot,
                         tex_id2: 0,
-                        blend_flags: flags,
+                        blend_flags,
                     });
                     id
                 });
-                indices.push(base_v + dst_idx);
+                dst.push(base_v + dst_idx);
             }
         }
         baked_count += 1;
@@ -1275,7 +2307,6 @@ where
             out.push(None);
             continue;
         }
-        // Average up to 4 samples in the leaf for smooth stable prop illumination
         let n = count.min(4).min(sample_count_total - first);
         let mut accum = [[0.0f32; 3]; 6];
         for s in 0..n {
@@ -1306,6 +2337,7 @@ fn parse_entities(raw: &[u8]) -> ParsedEntities {
     let text = String::from_utf8_lossy(raw);
     let mut skyname = String::new();
     let mut env = BspEnvironment::default();
+    let mut sky_cameras = Vec::new();
     let mut brush_entities = Vec::new();
     let mut got_light_env = false;
     let mut got_fog = false;
@@ -1323,6 +2355,49 @@ fn parse_entities(raw: &[u8]) -> ParsedEntities {
                         skyname = sky.clone();
                     }
                 }
+                "sky_camera" => {
+                    let origin = cur
+                        .get("origin")
+                        .and_then(|v| parse_vec3(v))
+                        .unwrap_or([0.0; 3]);
+                    let scale = cur
+                        .get("scale")
+                        .and_then(|v| v.trim().parse::<f32>().ok())
+                        .filter(|&s| s >= 1.0 && s <= 256.0)
+                        .unwrap_or(16.0);
+                    let fog_color = cur
+                        .get("fogcolor")
+                        .and_then(|v| parse_rgb255(v))
+                        .unwrap_or(env.fog_color);
+                    let fog_start = cur
+                        .get("fogstart")
+                        .and_then(|v| v.trim().parse::<f32>().ok())
+                        .unwrap_or(500.0);
+                    let fog_end = cur
+                        .get("fogend")
+                        .and_then(|v| v.trim().parse::<f32>().ok())
+                        .unwrap_or(10000.0)
+                        .max(fog_start + 500.0);
+                    let fog_max_density = cur
+                        .get("fogmaxdensity")
+                        .and_then(|v| v.trim().parse::<f32>().ok())
+                        .unwrap_or(0.8)
+                        .clamp(0.0, 0.92);
+                    let fog_enable = cur.get("fogenable").map(|v| v != "0").unwrap_or(true);
+                    let tname = cur.get("targetname").cloned().unwrap_or_default();
+                    sky_cameras.push((
+                        tname,
+                        SkyCameraInfo {
+                            origin,
+                            scale,
+                            fog_color,
+                            fog_start,
+                            fog_end,
+                            fog_max_density,
+                            fog_enable,
+                        },
+                    ));
+                }
                 "light_environment" if !got_light_env => {
                     got_light_env = true;
                     let angles = cur
@@ -1333,8 +2408,6 @@ fn parse_entities(raw: &[u8]) -> ParsedEntities {
                         .get("pitch")
                         .and_then(|v| v.trim().parse::<f32>().ok())
                         .unwrap_or(angles[0]);
-                    // Source light_environment shines FROM the sun in direction (pitch, yaw);
-                    // sun_dir points TOWARD the sun (negated light direction!)
                     let p = pitch.to_radians();
                     let y = angles[1].to_radians();
                     let shine = [p.cos() * y.cos(), p.cos() * y.sin(), -p.sin()];
@@ -1376,7 +2449,6 @@ fn parse_entities(raw: &[u8]) -> ParsedEntities {
                 | "func_wall"
                 | "func_wall_toggle"
                 | "func_breakable" => {
-                    // Skip invisible / start-disabled brushes (StartDisabled = 1 or rendermode 10)
                     let disabled = cur.get("startdisabled").map(|s| s == "1").unwrap_or(false);
                     let dont_render = cur.get("rendermode").map(|s| s == "10").unwrap_or(false);
                     if !disabled && !dont_render {
@@ -1413,6 +2485,7 @@ fn parse_entities(raw: &[u8]) -> ParsedEntities {
     ParsedEntities {
         skyname,
         env,
+        sky_cameras,
         brush_entities,
     }
 }
@@ -1443,7 +2516,6 @@ fn load_skybox_faces(
                 if let Some(slot) = load_vtf_cached(assets, vtf_path, textures, vtf_cache) {
                     ids[i] = slot;
                     let tex = &textures[slot as usize];
-                    // Side faces in TF2 half-skyboxes (like `sky_tf2_04side`) are 512x256 with scale 1 2!
                     let is_half = i < 4 && (vmt.half_height_sky || tex.height * 2 == tex.width);
                     scales[i] = if is_half { 2.0 } else { 1.0 };
                     loaded += 1;
@@ -1451,7 +2523,6 @@ fn load_skybox_faces(
             }
         }
         if loaded >= 4 {
-            // Fill any missing face (e.g., `dn`) from a loaded neighbor so nothing shows bright white
             let fallback = ids[0].max(ids[3]).max(ids[4]);
             for id in &mut ids {
                 if *id == 0 {
@@ -1497,7 +2568,6 @@ pub fn angle_matrix(angles_deg: [f32; 3]) -> [[f32; 3]; 3] {
     let srcy = sr * cy;
     let srsy = sr * sy;
 
-    // Row-major 3x3 matching `matrix[row][col]`
     [
         [cp * cy, sp * srcy - crsy, sp * crcy + srsy],
         [cp * sy, sp * srsy + crcy, sp * crsy - srcy],
@@ -1536,7 +2606,6 @@ fn parse_vec3(s: &str) -> Option<[f32; 3]> {
 
 fn parse_rgb255(s: &str) -> Option<[f32; 3]> {
     let v = parse_vec3(s)?;
-    // Convert sRGB 0..255 into linear RGB for our sRGB swapchain!
     Some([
         (v[0] / 255.0).clamp(0.0, 1.0).powf(2.2),
         (v[1] / 255.0).clamp(0.0, 1.0).powf(2.2),

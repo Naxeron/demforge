@@ -1,8 +1,9 @@
 use demforge::analyzer::{analyze_file, AnalyzerConfig, HighlightKind, ScanMode};
+use demforge::anim::{mat3x4_to_col_major_mat4, mul_mat3x4};
 use demforge::browser::{
     auto_detect_tf_dir, default_demo_dir, scan_demo_dir, sort_demos, DemoSort, SequenceClip,
 };
-use demforge::bsp::{load_bsp, BspWorld};
+use demforge::bsp::{angle_matrix, load_bsp, BspWorld};
 use demforge::export::{render_json, render_sequence_json, render_sequence_vdm, render_vdm};
 use demforge::gui::{
     build_ui, configure_style, CameraMode, GuiState, LeftTab, LoadedMapStats, RightTab, SPEEDS,
@@ -11,7 +12,8 @@ use demforge::math::{cross3, len3, source_angles_forward, source_angles_right, M
 use demforge::models::ClassModelPack;
 use demforge::timeline::{DemoTimeline, SampledFrame};
 use demforge::vk_renderer::{
-    EguiDrawData, EntityInstance, HudVertex, ModelDraw, SkyCamBasis, VkRenderer,
+    EguiDrawData, EntityInstance, HudVertex, ModelDraw, Sky3dView, SkyCamBasis, SubmodelDraw,
+    VkRenderer,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -131,6 +133,7 @@ struct AsyncLoadResult {
     path: PathBuf,
     timeline: Result<DemoTimeline, String>,
     bsp: Option<(String, Result<BspWorld, String>)>,
+    models: Option<ClassModelPack>,
     elapsed_ms: f64,
     jump_to_tick: Option<i32>,
 }
@@ -146,6 +149,7 @@ struct ViewerApp {
     timeline: Option<DemoTimeline>,
     initial_bsp: Option<BspWorld>,
     initial_class_models: Option<ClassModelPack>,
+    model_pack: ClassModelPack,
 
     // IMPORTANT: `renderer` MUST be declared before `window` so Vulkan destroys
     // its swapchain & VkSurfaceKHR BEFORE winit destroys the underlying wl_surface!
@@ -185,7 +189,9 @@ struct ViewerApp {
     keys: HashSet<KeyCode>,
 
     // Reusable per-frame geometry buffers
+    submodel_draws: Vec<SubmodelDraw>,
     model_draws: Vec<ModelDraw>,
+    bone_mats: Vec<[[f32; 4]; 4]>,
     instances: Vec<EntityInstance>,
     hud_verts: Vec<HudVertex>,
 
@@ -343,6 +349,7 @@ impl ViewerApp {
             timeline: initial_timeline,
             initial_bsp: Some(initial_bsp),
             initial_class_models,
+            model_pack: ClassModelPack::empty(),
             renderer: None,
             egui_ctx,
             egui_state: None,
@@ -370,7 +377,9 @@ impl ViewerApp {
             cursor_pos_points: None,
             last_viewport_rect: None,
             keys: HashSet::new(),
-            model_draws: Vec::with_capacity(64),
+            submodel_draws: Vec::with_capacity(64),
+            model_draws: Vec::with_capacity(256),
+            bone_mats: Vec::with_capacity(2048),
             instances: Vec::with_capacity(512),
             hud_verts: Vec::new(),
             last_frame: Instant::now(),
@@ -450,31 +459,37 @@ impl ViewerApp {
         std::thread::spawn(move || {
             let t0 = Instant::now();
             let tl_res = DemoTimeline::load(&path, pov_only).map_err(|e| e.to_string());
-            let bsp_res = match &tl_res {
+            let (bsp_res, models) = match &tl_res {
                 Ok(tl) => {
                     let map_name = tl.header.map_name.clone();
-                    if map_name == cur_loaded_map && !cur_loaded_map.is_empty() {
+                    let bsp_path = map_override.or_else(|| {
+                        tf_dir
+                            .as_ref()
+                            .map(|tf| tf.join("maps").join(format!("{map_name}.bsp")))
+                    });
+                    let bsp_out = if map_name == cur_loaded_map && !cur_loaded_map.is_empty() {
                         None // already resident on GPU!
                     } else {
-                        let bsp_path = map_override.or_else(|| {
-                            tf_dir
-                                .as_ref()
-                                .map(|tf| tf.join("maps").join(format!("{map_name}.bsp")))
-                        });
-                        match (bsp_path, tf_dir.as_ref()) {
+                        match (&bsp_path, tf_dir.as_ref()) {
                             (Some(bp), Some(tf)) if bp.exists() => {
-                                Some((map_name, load_bsp(&bp, tf)))
+                                Some((map_name, load_bsp(bp, tf)))
                             }
                             _ => Some((map_name, Err("BSP file not found".into()))),
                         }
-                    }
+                    };
+                    let mods = tf_dir.as_deref().map(|tf| {
+                        let bp_ref = bsp_path.as_deref().filter(|p| p.exists());
+                        ClassModelPack::load_for_demo(tf, bp_ref, Some(tl))
+                    });
+                    (bsp_out, mods)
                 }
-                Err(_) => None,
+                Err(_) => (None, None),
             };
             let _ = tx.send(AsyncLoadResult {
                 path,
                 timeline: tl_res,
                 bsp: bsp_res,
+                models,
                 elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
                 jump_to_tick,
             });
@@ -524,6 +539,17 @@ impl ViewerApp {
                                     missing_textures: 0,
                                 };
                             }
+                        }
+                    }
+
+                    if let Some(pack) = res.models {
+                        if pack.has_models() {
+                            if let Some(r) = self.renderer.as_mut() {
+                                if let Err(e) = r.upload_class_models(&pack) {
+                                    eprintln!("demo model pack upload error: {e}");
+                                }
+                            }
+                            self.model_pack = pack;
                         }
                     }
 
@@ -591,12 +617,13 @@ impl ViewerApp {
         let models_done = self.models_rx.as_ref().and_then(|rx| rx.try_recv().ok());
         if let Some(pack) = models_done {
             self.models_rx = None;
-            if pack.has_models() {
+            if pack.has_models() && !self.model_pack.has_models() {
                 if let Some(r) = self.renderer.as_mut() {
                     if let Err(e) = r.upload_class_models(&pack) {
                         eprintln!("class model upload error: {e}");
                     }
                 }
+                self.model_pack = pack;
             }
         }
 
@@ -1257,10 +1284,33 @@ impl ViewerApp {
             ],
         };
 
-        // Build real TF2 class/rocket models + optional tactical boxes/sightlines
+        let sky3d_view = renderer.sky_camera().map(|sc| {
+            let inv_s = 1.0 / sc.scale.max(1.0);
+            let sky_cam_pos = [
+                sc.origin[0] + cam_pos[0] * inv_s,
+                sc.origin[1] + cam_pos[1] * inv_s,
+                sc.origin[2] + cam_pos[2] * inv_s,
+            ];
+            let s_view = Mat4::look_from_source_angles(sky_cam_pos, cam_pitch, cam_yaw);
+            let s_proj = Mat4::perspective_reverse_z_vk(self.gui.fov_deg, aspect, 1.0);
+            Sky3dView {
+                view_proj: s_proj.mul(s_view),
+                cam_pos: sky_cam_pos,
+            }
+        });
+
+        // Build animated TF2 mercenary models + held weapons + live dynamic props/buildings/payload + projectiles
+        self.submodel_draws.clear();
         self.model_draws.clear();
+        self.bone_mats.clear();
         self.instances.clear();
         if render_scene {
+            let time_secs = self
+                .timeline
+                .as_ref()
+                .map(|tl| (self.cur_tick * tl.tick_interval as f64) as f32)
+                .unwrap_or(0.0);
+
             for p in &self.sampled.players {
                 if !p.is_alive() {
                     continue;
@@ -1277,6 +1327,8 @@ impl ViewerApp {
                         continue;
                     }
                 }
+                let cid = (p.class_id as usize).clamp(1, 9);
+                let team_slot = if p.team == 3 { 1usize } else { 0usize };
                 let yaw_rad = p.yaw.to_radians();
                 let pitch_rad = p.pitch.to_radians();
                 let airborne = p.is_airborne();
@@ -1289,17 +1341,76 @@ impl ViewerApp {
                 };
 
                 if class_slice.index_count > 0 {
-                    // Authentic TF2 mercenary class mesh (RED/BLU skin + Half-Lambert & Rim lighting!)
-                    let tilt = if airborne { -0.14 } else { 0.0 };
-                    self.model_draws.push(ModelDraw {
-                        slice: class_slice,
-                        pos: p.origin,
-                        yaw_rad,
-                        pitch_rad: tilt,
-                        scale: [1.0, 1.0, 1.0],
-                        tint: [1.0, 1.0, 1.0],
-                        uber_glow: if uber_ready { 1.0 } else { 0.0 },
-                    });
+                    // World transform for this player (yaw around Z + translate to feet origin)
+                    let world_p_3x4 = transform_3x4(p.origin, [0.0, p.yaw, 0.0], 1.0);
+                    let world_p_mat4 = mat3x4_to_col_major_mat4(world_p_3x4);
+
+                    if let Some(anim) = &self.model_pack.class_anims[cid] {
+                        if self.bone_mats.len() + anim.mesh_bones.len() <= 4096 {
+                            let (bone_offset, weap_r, weap_l) = anim.evaluate_pose(
+                                time_secs,
+                                p.vel,
+                                p.yaw,
+                                p.pitch,
+                                airborne,
+                                p.is_ducking(),
+                                &mut self.bone_mats,
+                            );
+                            self.model_draws.push(ModelDraw {
+                                slice: class_slice,
+                                model_mat: world_p_mat4,
+                                tint: [1.0, 1.0, 1.0],
+                                uber_glow: if uber_ready { 1.0 } else { 0.0 },
+                                bone_offset,
+                            });
+
+                            // Bone-merge the player's active TF2 weapon (or stock primary) into their animated hand!
+                            let weap_opt = self
+                                .model_pack
+                                .precache_weapons
+                                .get(&p.weapon_model_index)
+                                .or_else(|| self.model_pack.class_default_weapons[cid].as_ref());
+                            if let Some(wm) = weap_opt {
+                                let hand_m = if wm.use_left_hand {
+                                    weap_l.or(weap_r)
+                                } else {
+                                    weap_r.or(weap_l)
+                                };
+                                if let Some(hm) = hand_m {
+                                    let weap_local = mul_mat3x4(hm, wm.root_pose_to_bone);
+                                    let weap_world = mul_mat3x4(world_p_3x4, weap_local);
+                                    let weap_slice = wm.skins[team_slot];
+                                    if !weap_slice.is_empty() {
+                                        self.model_draws.push(ModelDraw {
+                                            slice: weap_slice,
+                                            model_mat: mat3x4_to_col_major_mat4(weap_world),
+                                            tint: [1.0, 1.0, 1.0],
+                                            uber_glow: if uber_ready { 0.7 } else { 0.0 },
+                                            bone_offset: u32::MAX,
+                                        });
+                                    }
+                                }
+                            }
+                        } else {
+                            self.model_draws.push(ModelDraw {
+                                slice: class_slice,
+                                model_mat: world_p_mat4,
+                                tint: [1.0, 1.0, 1.0],
+                                uber_glow: if uber_ready { 1.0 } else { 0.0 },
+                                bone_offset: u32::MAX,
+                            });
+                        }
+                    } else {
+                        let tilt_deg = if airborne { -8.0 } else { 0.0 };
+                        let m = transform_3x4(p.origin, [tilt_deg, p.yaw, 0.0], 1.0);
+                        self.model_draws.push(ModelDraw {
+                            slice: class_slice,
+                            model_mat: mat3x4_to_col_major_mat4(m),
+                            tint: [1.0, 1.0, 1.0],
+                            uber_glow: if uber_ready { 1.0 } else { 0.0 },
+                            bone_offset: u32::MAX,
+                        });
+                    }
                 } else {
                     // Tactical hitbox fallback when class models aren't available or disabled
                     let base_col: [f32; 3] = match p.team {
@@ -1355,33 +1466,55 @@ impl ViewerApp {
                 }
             }
 
-            let rocket_slice = if self.gui.show_class_models {
+            // Live TF2 projectiles (rockets, pipes, stickies, arrows, flares, syringes!)
+            let fallback_rocket = if self.gui.show_class_models {
                 renderer.rocket_mesh()
             } else {
                 Default::default()
             };
             for pr in &self.sampled.projectiles {
-                if rocket_slice.index_count > 0 {
+                let skin = if pr.team == 3 { 1 } else { 0 };
+                let dyn_entry = if self.gui.show_class_models {
+                    self.model_pack
+                        .precache_props
+                        .get(&(pr.model_index, skin))
+                        .or_else(|| self.model_pack.precache_props.get(&(pr.model_index, 0)))
+                        .copied()
+                } else {
+                    None
+                };
+
+                let (slice, use_dir_orient) = if let Some(de) = dyn_entry {
+                    (de.slice, de.is_y_aligned_proj || pr.angles == [0.0; 3])
+                } else {
+                    (fallback_rocket, true)
+                };
+
+                if slice.index_count > 0 {
                     let tint = if pr.critical {
-                        [1.4, 1.25, 0.45]
+                        [1.45, 1.25, 0.45]
                     } else if pr.team == 2 {
-                        [1.3, 0.85, 0.75]
+                        [1.2, 0.9, 0.85]
                     } else if pr.team == 3 {
-                        [0.75, 1.05, 1.4]
+                        [0.85, 1.05, 1.3]
                     } else {
                         [1.0, 1.0, 1.0]
                     };
-                    let pr_yaw = pr.dir[1].atan2(pr.dir[0]);
-                    let pr_horiz = (pr.dir[0] * pr.dir[0] + pr.dir[1] * pr.dir[1]).sqrt();
-                    let pr_pitch = (-pr.dir[2]).atan2(pr_horiz);
+                    let angles_deg = if use_dir_orient {
+                        let pr_yaw = pr.dir[1].atan2(pr.dir[0]).to_degrees();
+                        let pr_horiz = (pr.dir[0] * pr.dir[0] + pr.dir[1] * pr.dir[1]).sqrt();
+                        let pr_pitch = (-pr.dir[2]).atan2(pr_horiz).to_degrees();
+                        [pr_pitch, pr_yaw, 0.0]
+                    } else {
+                        pr.angles
+                    };
+                    let m = transform_3x4(pr.origin, angles_deg, 1.1);
                     self.model_draws.push(ModelDraw {
-                        slice: rocket_slice,
-                        pos: pr.origin,
-                        yaw_rad: pr_yaw,
-                        pitch_rad: pr_pitch,
-                        scale: [1.15, 1.15, 1.15],
+                        slice,
+                        model_mat: mat3x4_to_col_major_mat4(m),
                         tint,
-                        uber_glow: if pr.critical { 1.0 } else { 0.45 },
+                        uber_glow: if pr.critical { 1.0 } else { 0.35 },
+                        bone_offset: u32::MAX,
                     });
                 } else {
                     let col = if pr.critical {
@@ -1398,6 +1531,45 @@ impl ViewerApp {
                         scale_pad: [11.0, 11.0, 11.0, 0.0],
                         color: col,
                     });
+                }
+            }
+
+            // Live dynamic map & gameplay entities: Payload Cart, Sentries, Dispensers, Teleporters,
+            // moving spawn doors (`*N`), health/ammo kits, resupply cabinets, & map `prop_dynamic`s!
+            if let Some(tl) = &self.timeline {
+                for dp in &self.sampled.dynamic_props {
+                    let Some(mpath) = tl.model_precache.get(dp.model_index as usize) else {
+                        continue;
+                    };
+                    if let Some(sub_str) = mpath.strip_prefix('*') {
+                        if let Ok(model_idx) = sub_str.parse::<usize>() {
+                            if model_idx > 0 {
+                                let m = transform_3x4(dp.origin, dp.angles, dp.scale);
+                                self.submodel_draws.push(SubmodelDraw {
+                                    model_idx,
+                                    model_mat: mat3x4_to_col_major_mat4(m),
+                                });
+                            }
+                        }
+                    } else if self.gui.show_class_models {
+                        let entry = self
+                            .model_pack
+                            .precache_props
+                            .get(&(dp.model_index, dp.skin as i32))
+                            .or_else(|| self.model_pack.precache_props.get(&(dp.model_index, 0)));
+                        if let Some(de) = entry {
+                            if !de.slice.is_empty() {
+                                let m = transform_3x4(dp.origin, dp.angles, dp.scale);
+                                self.model_draws.push(ModelDraw {
+                                    slice: de.slice,
+                                    model_mat: mat3x4_to_col_major_mat4(m),
+                                    tint: [1.0, 1.0, 1.0],
+                                    uber_glow: 0.0,
+                                    bone_offset: u32::MAX,
+                                });
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1419,7 +1591,10 @@ impl ViewerApp {
                     view_proj,
                     cam_pos,
                     sky_basis,
+                    sky3d_view,
+                    &self.submodel_draws,
                     &self.model_draws,
+                    &self.bone_mats,
                     &self.instances,
                     &self.hud_verts,
                     egui_draw.as_ref(),
@@ -1444,7 +1619,10 @@ impl ViewerApp {
             view_proj,
             cam_pos,
             sky_basis,
+            sky3d_view,
+            &self.submodel_draws,
             &self.model_draws,
+            &self.bone_mats,
             &self.instances,
             &self.hud_verts,
             egui_draw.as_ref(),
@@ -1486,7 +1664,10 @@ impl ViewerApp {
                             view_proj,
                             cam_pos,
                             sky_basis,
+                            sky3d_view,
+                            &self.submodel_draws,
                             &self.model_draws,
+                            &self.bone_mats,
                             &self.instances,
                             &self.hud_verts,
                             egui_draw.as_ref(),
@@ -1563,6 +1744,7 @@ impl ApplicationHandler for ViewerApp {
             if let Err(e) = renderer.upload_class_models(&pack) {
                 eprintln!("class model upload error: {e}");
             }
+            self.model_pack = pack;
         }
         self.egui_state = Some(egui_state);
         self.window = Some(window);
@@ -1827,6 +2009,16 @@ impl ApplicationHandler for ViewerApp {
     }
 }
 
+#[inline]
+fn transform_3x4(origin: [f32; 3], angles_deg: [f32; 3], scale: f32) -> [[f32; 4]; 3] {
+    let r = angle_matrix(angles_deg);
+    [
+        [r[0][0] * scale, r[0][1] * scale, r[0][2] * scale, origin[0]],
+        [r[1][0] * scale, r[1][1] * scale, r[1][2] * scale, origin[1]],
+        [r[2][0] * scale, r[2][1] * scale, r[2][2] * scale, origin[2]],
+    ]
+}
+
 fn write_ppm(path: &Path, w: u32, h: u32, rgba: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let mut f = std::fs::File::create(path)?;
@@ -1865,8 +2057,8 @@ fn main() {
                 .as_ref()
                 .map(|tf| tf.join("maps").join(format!("{}.bsp", tl.header.map_name)))
         });
-        let (bsp, has_bsp) = match (bsp_path, opts.tf_dir.as_ref()) {
-            (Some(bp), Some(tf)) if bp.exists() => match load_bsp(&bp, tf) {
+        let (bsp, has_bsp) = match (&bsp_path, opts.tf_dir.as_ref()) {
+            (Some(bp), Some(tf)) if bp.exists() => match load_bsp(bp, tf) {
                 Ok(w) => (w, true),
                 Err(e) => {
                     eprintln!("Warning: BSP load failed ({e}), continuing without map geometry");
@@ -1875,17 +2067,25 @@ fn main() {
             },
             _ => (BspWorld::empty(), false),
         };
-        let class_models = opts
-            .tf_dir
-            .as_deref()
-            .map(ClassModelPack::load_from_tf_dir);
+        let class_models = opts.tf_dir.as_deref().map(|tf| {
+            let bp_ref = bsp_path.as_deref().filter(|p| p.exists());
+            ClassModelPack::load_for_demo(tf, bp_ref, Some(&tl))
+        });
+        let dyn_mod_count = class_models
+            .as_ref()
+            .map(|m| m.loaded_dynamic_models)
+            .unwrap_or(0);
         println!(
-            "Loaded BSP ({} brushes + {} disps + {} static props -> {} tris, {} textures, skybox={})",
+            "Loaded BSP ({} brushes + {} disps + {} static props + {} overlays, {} PVS stage(s), sky3d={} -> {} tris, {} tex, {} dyn models, skybox={})",
             bsp.brush_faces,
             bsp.disp_faces,
             bsp.static_props,
+            bsp.overlay_count,
+            bsp.stages.len(),
+            bsp.sky_camera.is_some(),
             bsp.indices.len() / 3,
             bsp.textures.len(),
+            dyn_mod_count,
             bsp.env.has_skybox
         );
         (Some(tl), bsp, has_bsp, class_models)

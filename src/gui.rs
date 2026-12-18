@@ -1831,6 +1831,7 @@ fn draw_nle_timeline(
     }
 
     // Track S1: Auto Clip Windows (subtle amber) + User Sequence Clips (bright emerald/orange)
+    let mut last_lbl_right = f32::NEG_INFINITY;
     for c in &tl.clips {
         let x0 = tick_to_x(c.start_tick as f64).clamp(track_rect.left(), track_rect.right());
         let x1 = tick_to_x(c.end_tick as f64).clamp(track_rect.left(), track_rect.right());
@@ -1852,7 +1853,7 @@ fn draw_nle_timeline(
             Stroke::new(1.0, Color32::from_rgba_unmultiplied(242, 160, 40, 165)),
             StrokeKind::Inside,
         );
-        if cr.width() > 48.0 {
+        if cr.width() > 54.0 && cr.left() >= last_lbl_right + 4.0 {
             let lbl = c.labels.first().map(|s| s.as_str()).unwrap_or("Auto");
             let clip_painter = ui.painter_at(cr.shrink2(Vec2::new(3.0, 0.0)));
             clip_painter.text(
@@ -1862,6 +1863,7 @@ fn draw_nle_timeline(
                 FontId::proportional(10.0),
                 Color32::from_rgb(255, 224, 165),
             );
+            last_lbl_right = cr.right();
         }
     }
 
@@ -2345,30 +2347,77 @@ fn paint_killfeed_overlay(ui: &egui::Ui, monitor: Rect, tl: &DemoTimeline, cur_t
         return;
     }
 
+    let team_col = |team: u8, pov_highlight: bool| -> Color32 {
+        match (team, pov_highlight) {
+            (2, true) => Color32::from_rgb(198, 48, 42),
+            (3, true) => Color32::from_rgb(44, 108, 184),
+            (2, false) => Color32::from_rgb(240, 108, 98),
+            (3, false) => Color32::from_rgb(112, 182, 248),
+            (_, true) => Color32::from_rgb(30, 34, 42),
+            _ => TEXT_PRIMARY,
+        }
+    };
+
     let painter = ui.painter_at(monitor);
+    let font = FontId::proportional(11.5);
     let mut y = monitor.top() + 10.0;
     for k in recent {
+        let is_pov_involved = tl.pov_entity_id.map_or(false, |pe| {
+            pe as u8 == k.attacker_entity || pe as u8 == k.victim_entity
+        });
         let atk = sanitize_display_name(&k.attacker);
         let vic = sanitize_display_name(&k.victim);
-        let text = format!("{atk}   [{}]   {vic}", k.weapon);
-        let galley = painter.layout_no_wrap(text, FontId::proportional(11.5), TEXT_PRIMARY);
+        let weap = format!("[{}]", k.weapon);
+
+        let atk_col = team_col(k.attacker_team, is_pov_involved);
+        let vic_col = team_col(k.victim_team, is_pov_involved);
+        let weap_col = if is_pov_involved {
+            Color32::from_rgb(48, 52, 60)
+        } else {
+            Color32::from_rgb(218, 224, 234)
+        };
+
+        // Paint attacker, [weapon], and victim as 3 separate galleys so RTL-script Steam names
+        // can NEVER reverse the weapon name or the opponent's name!
+        let g_atk = painter.layout_no_wrap(atk, font.clone(), atk_col);
+        let g_weap = painter.layout_no_wrap(weap, font.clone(), weap_col);
+        let g_vic = painter.layout_no_wrap(vic, font.clone(), vic_col);
+
+        let gap = 7.0;
         let pad_x = 9.0;
         let pad_y = 4.0;
-        let w = galley.size().x + pad_x * 2.0;
-        let h = galley.size().y + pad_y * 2.0;
+        let content_w = g_atk.size().x + gap + g_weap.size().x + gap + g_vic.size().x;
+        let content_h = g_atk.size().y.max(g_weap.size().y).max(g_vic.size().y);
+        let w = content_w + pad_x * 2.0;
+        let h = content_h + pad_y * 2.0;
         let r = Rect::from_min_size(Pos2::new(monitor.right() - w - 10.0, y), Vec2::new(w, h));
-        painter.rect_filled(
-            r,
-            CornerRadius::same(4),
-            Color32::from_rgba_unmultiplied(12, 16, 23, 200),
-        );
-        painter.rect_stroke(
-            r,
-            CornerRadius::same(4),
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(70, 88, 114, 110)),
-            StrokeKind::Inside,
-        );
-        painter.galley(Pos2::new(r.left() + pad_x, r.top() + pad_y), galley, TEXT_PRIMARY);
+
+        let (bg, border) = if is_pov_involved {
+            // Authentic TF2 cream-white killfeed highlight when POV player gets/takes a kill!
+            (
+                Color32::from_rgba_unmultiplied(235, 228, 212, 232),
+                Color32::from_rgba_unmultiplied(180, 165, 138, 210),
+            )
+        } else {
+            (
+                Color32::from_rgba_unmultiplied(18, 21, 28, 210),
+                Color32::from_rgba_unmultiplied(70, 84, 108, 120),
+            )
+        };
+
+        painter.rect_filled(r, CornerRadius::same(4), bg);
+        painter.rect_stroke(r, CornerRadius::same(4), Stroke::new(1.0, border), StrokeKind::Inside);
+
+        let mut x = r.left() + pad_x;
+        let ty = r.top() + pad_y;
+        let atk_w = g_atk.size().x;
+        let weap_w = g_weap.size().x;
+        painter.galley(Pos2::new(x, ty), g_atk, atk_col);
+        x += atk_w + gap;
+        painter.galley(Pos2::new(x, ty), g_weap, weap_col);
+        x += weap_w + gap;
+        painter.galley(Pos2::new(x, ty), g_vic, vic_col);
+
         y += h + 4.0;
     }
 }

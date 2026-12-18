@@ -70,6 +70,11 @@ impl PlayerEntityState {
         self.has_flags && (self.flags & FL_ONGROUND) == 0 && (self.flags & FL_INWATER) == 0
     }
 
+    #[inline]
+    pub fn is_ducking(&self) -> bool {
+        (self.flags & FL_DUCKING) != 0
+    }
+
     /// Vertical rise above launch Z (peak of current airborne arc).
     #[inline]
     pub fn arc_rise(&self) -> f32 {
@@ -91,15 +96,56 @@ pub struct MedigunState {
     pub charge_level: f32,
 }
 
-/// Tracked live projectile state (rockets, pipes, arrows, flares, etc.).
+/// Tracked live weapon world-model index (links from player `m_hActiveWeapon`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WeaponState {
+    pub active: bool,
+    pub world_model_index: u16,
+    pub model_index: u16,
+}
+
+/// Tracked live dynamic map/gameplay entity (payload cart, sentries, dispensers, doors, ammo/health).
+#[derive(Debug, Clone, Copy)]
+pub struct DynamicPropState {
+    pub active: bool,
+    pub model_index: u16,
+    pub origin: [f32; 3],
+    pub angles: [f32; 3],
+    pub skin: i8,
+    pub scale: f32,
+    pub effects: u16,
+    pub move_parent: u16, // 0 = none, else 1..2047
+    pub team: u8,
+}
+
+impl Default for DynamicPropState {
+    fn default() -> Self {
+        Self {
+            active: false,
+            model_index: 0,
+            origin: [0.0; 3],
+            angles: [0.0; 3],
+            skin: 0,
+            scale: 1.0,
+            effects: 0,
+            move_parent: 0,
+            team: 0,
+        }
+    }
+}
+
+/// Tracked live projectile state (rockets, pipes, stickies, arrows, flares, etc.).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ProjectileState {
     pub active: bool,
     pub class_id: u16,
+    pub model_index: u16,
     pub owner_entity: u16,
+    pub team: u8,
     pub spawn_tick: i32,
     pub spawn_origin: [f32; 3],
     pub origin: [f32; 3],
+    pub angles: [f32; 3],
     pub initial_vel: [f32; 3],
     pub critical: bool,
 }
@@ -124,8 +170,12 @@ pub struct EntityWorld {
     pub players: Vec<PlayerEntityState>,
     /// Active mediguns indexed by entity index (`0..MAX_EDICTS`).
     pub mediguns: Vec<Option<MedigunState>>,
+    /// Active weapons indexed by entity index (`0..MAX_EDICTS`).
+    pub weapons: Vec<WeaponState>,
     /// Active projectiles indexed by entity index (`0..MAX_EDICTS`).
     pub projectiles: Vec<ProjectileState>,
+    /// Active dynamic props / buildings / doors / payload carts (`0..MAX_EDICTS`).
+    pub dynamic_props: Vec<DynamicPropState>,
     /// Static baselines per `(baseline_slot 0|1, entity_id)` for `update_baseline`.
     pub entities_decoded: u64,
     pub props_decoded: u64,
@@ -143,10 +193,70 @@ impl EntityWorld {
             slots: vec![EntitySlot::default(); MAX_EDICTS],
             players: vec![PlayerEntityState::default(); 128],
             mediguns: vec![None; MAX_EDICTS],
+            weapons: vec![WeaponState::default(); MAX_EDICTS],
             projectiles: vec![ProjectileState::default(); MAX_EDICTS],
+            dynamic_props: vec![DynamicPropState::default(); MAX_EDICTS],
             entities_decoded: 0,
             props_decoded: 0,
         }
+    }
+
+    /// Resolve a player's active weapon `modelprecache` index (prefers `m_iWorldModelIndex`).
+    pub fn player_weapon_model_index(&self, player_entity: usize) -> u16 {
+        let Some(p) = self.players.get(player_entity) else {
+            return 0;
+        };
+        if p.active_weapon_ehandle == 0 || p.active_weapon_ehandle == 0x1F_FFFF {
+            return 0;
+        }
+        let weid = (p.active_weapon_ehandle & 0x7FF) as usize;
+        if let Some(w) = self.weapons.get(weid) {
+            if w.world_model_index != 0 {
+                return w.world_model_index;
+            }
+            if w.model_index != 0 {
+                return w.model_index;
+            }
+        }
+        0
+    }
+
+    /// Resolve world-space `(origin, angles_deg)` for a dynamic prop, walking `moveparent` chains
+    /// (e.g., TF2 Payload Bomb Cart `CDynamicProp` parented to `CFuncTrackTrain`).
+    pub fn resolve_dynamic_prop_world(&self, eid: usize) -> Option<([f32; 3], [f32; 3])> {
+        let dp = self.dynamic_props.get(eid)?;
+        if !dp.active {
+            return None;
+        }
+        let mut origin = dp.origin;
+        let mut angles = dp.angles;
+        let mut parent = dp.move_parent as usize;
+        let mut depth = 0;
+        while parent > 0 && parent < MAX_EDICTS && depth < 4 {
+            depth += 1;
+            let (p_orig, p_ang, next_parent) = if parent < self.players.len() && self.players[parent].in_pvs {
+                let pl = &self.players[parent];
+                (pl.origin, [0.0, pl.eye_yaw, 0.0], 0)
+            } else if self.dynamic_props[parent].active {
+                let pd = &self.dynamic_props[parent];
+                (pd.origin, pd.angles, pd.move_parent as usize)
+            } else {
+                break;
+            };
+            let rot = entity_angle_matrix(p_ang);
+            origin = [
+                p_orig[0] + rot[0][0] * origin[0] + rot[0][1] * origin[1] + rot[0][2] * origin[2],
+                p_orig[1] + rot[1][0] * origin[0] + rot[1][1] * origin[1] + rot[1][2] * origin[2],
+                p_orig[2] + rot[2][0] * origin[0] + rot[2][1] * origin[1] + rot[2][2] * origin[2],
+            ];
+            angles = [
+                angles[0] + p_ang[0],
+                angles[1] + p_ang[1],
+                angles[2] + p_ang[2],
+            ];
+            parent = next_parent;
+        }
+        Some((origin, angles))
     }
 
     /// Look up the highest medigun charge owned by a given player entity index.
@@ -289,17 +399,38 @@ impl EntityWorld {
             }
             ClassKind::Medigun => {
                 self.mediguns[eid] = Some(MedigunState::default());
+                self.weapons[eid] = WeaponState {
+                    active: true,
+                    world_model_index: 0,
+                    model_index: 0,
+                };
+            }
+            ClassKind::Weapon => {
+                self.weapons[eid] = WeaponState {
+                    active: true,
+                    world_model_index: 0,
+                    model_index: 0,
+                };
             }
             ClassKind::Projectile => {
                 self.projectiles[eid] = ProjectileState {
                     active: true,
                     class_id,
+                    model_index: 0,
                     owner_entity: 0,
+                    team: 0,
                     spawn_tick: tick,
                     spawn_origin: [0.0; 3],
                     origin: [0.0; 3],
+                    angles: [0.0; 3],
                     initial_vel: [0.0; 3],
                     critical: false,
+                };
+            }
+            ClassKind::DynamicProp => {
+                self.dynamic_props[eid] = DynamicPropState {
+                    active: true,
+                    ..DynamicPropState::default()
                 };
             }
             _ => {}
@@ -323,10 +454,19 @@ impl EntityWorld {
             ClassKind::Medigun => {
                 if delete {
                     self.mediguns[eid] = None;
+                    self.weapons[eid].active = false;
+                }
+            }
+            ClassKind::Weapon => {
+                if delete {
+                    self.weapons[eid].active = false;
                 }
             }
             ClassKind::Projectile => {
                 self.projectiles[eid].active = false;
+            }
+            ClassKind::DynamicProp => {
+                self.dynamic_props[eid].active = false;
             }
             _ => {}
         }
@@ -428,6 +568,32 @@ impl EntityWorld {
                     (TrackSlot::HealingTarget, DecodedValue::Int(h)) => {
                         m.healing_target = (h as u32 & 0x7FF) as u16;
                     }
+                    (TrackSlot::WorldModelIndex, DecodedValue::Int(mi)) => {
+                        if mi > 0 {
+                            self.weapons[eid].world_model_index = mi as u16;
+                        }
+                    }
+                    (TrackSlot::ModelIndex, DecodedValue::Int(mi)) => {
+                        if mi > 0 {
+                            self.weapons[eid].model_index = mi as u16;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ClassKind::Weapon => {
+                let w = &mut self.weapons[eid];
+                match (slot, val) {
+                    (TrackSlot::WorldModelIndex, DecodedValue::Int(mi)) => {
+                        if mi > 0 {
+                            w.world_model_index = mi as u16;
+                        }
+                    }
+                    (TrackSlot::ModelIndex, DecodedValue::Int(mi)) => {
+                        if mi > 0 {
+                            w.model_index = mi as u16;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -449,12 +615,73 @@ impl EntityWorld {
                         pr.owner_entity = (h as u32 & 0x7FF) as u16;
                     }
                     (TrackSlot::Critical, DecodedValue::Int(c)) => pr.critical = c != 0,
+                    (TrackSlot::ModelIndex, DecodedValue::Int(mi)) => {
+                        if mi > 0 {
+                            pr.model_index = mi as u16;
+                        }
+                    }
+                    (TrackSlot::Angles, DecodedValue::Vec3(a)) => pr.angles = a,
+                    (TrackSlot::TeamNum, DecodedValue::Int(t)) => pr.team = t.clamp(0, 255) as u8,
+                    _ => {}
+                }
+            }
+            ClassKind::DynamicProp => {
+                let dp = &mut self.dynamic_props[eid];
+                match (slot, val) {
+                    (TrackSlot::OriginVec3, DecodedValue::Vec3(v)) => dp.origin = v,
+                    (TrackSlot::OriginXY, DecodedValue::Vec2([x, y])) => {
+                        dp.origin[0] = x;
+                        dp.origin[1] = y;
+                    }
+                    (TrackSlot::OriginZ, DecodedValue::Float(z)) => dp.origin[2] = z,
+                    (TrackSlot::Angles, DecodedValue::Vec3(a)) => dp.angles = a,
+                    (TrackSlot::ModelIndex, DecodedValue::Int(mi)) => {
+                        if mi >= 0 {
+                            dp.model_index = mi as u16;
+                        }
+                    }
+                    (TrackSlot::Skin, DecodedValue::Int(s)) => {
+                        dp.skin = s.clamp(-128, 127) as i8;
+                    }
+                    (TrackSlot::ModelScale, DecodedValue::Float(sc)) => {
+                        if sc.is_finite() && sc > 0.05 && sc < 20.0 {
+                            dp.scale = sc;
+                        }
+                    }
+                    (TrackSlot::Effects, DecodedValue::Int(ef)) => {
+                        dp.effects = (ef as u32 & 0xFFFF) as u16;
+                    }
+                    (TrackSlot::MoveParent, DecodedValue::Int(h)) => {
+                        let u = h as u32;
+                        dp.move_parent = if u == 0 || u == 0x1F_FFFF || (u & 0x7FF) == 0x7FF {
+                            0
+                        } else {
+                            (u & 0x7FF) as u16
+                        };
+                    }
+                    (TrackSlot::TeamNum, DecodedValue::Int(t)) => dp.team = t.clamp(0, 255) as u8,
                     _ => {}
                 }
             }
             _ => {}
         }
     }
+}
+
+#[inline]
+fn entity_angle_matrix(angles_deg: [f32; 3]) -> [[f32; 3]; 3] {
+    let (sp, cp) = angles_deg[0].to_radians().sin_cos();
+    let (sy, cy) = angles_deg[1].to_radians().sin_cos();
+    let (sr, cr) = angles_deg[2].to_radians().sin_cos();
+    let crcy = cr * cy;
+    let crsy = cr * sy;
+    let srcy = sr * cy;
+    let srsy = sr * sy;
+    [
+        [cp * cy, sp * srcy - crsy, sp * crcy + srsy],
+        [cp * sy, sp * srsy + crcy, sp * crsy - srcy],
+        [-sp, sr * cp, cr * cp],
+    ]
 }
 
 /// Source Engine TF2 protocol 24 `CDeltaBitsReader::ReadNextPropIndex`:

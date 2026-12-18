@@ -1,15 +1,18 @@
-//! GPU-ready pack of real Team Fortress 2 mercenary class models (all 9 classes × RED/BLU)
-//! and projectile models loaded directly from TF2's VPKs via `src/mdl.rs`.
+//! GPU-ready pack of real Team Fortress 2 animated mercenary class models (all 9 classes x RED/BLU),
+//! bone-merged active weapons, projectiles, Engineer buildings, payload carts, and live demo dynamic props
+//! loaded directly from TF2's VPKs & BSP pakfiles via `src/mdl.rs` + `src/anim.rs`.
 
-use crate::mdl::load_mdl;
+use crate::anim::{ClassAnimSet, IDENTITY_3X4};
+use crate::mdl::{load_mdl, ParsedMdl};
+use crate::timeline::DemoTimeline;
 use crate::vpk::AssetStore;
 use crate::vtf::{decode_vtf, DecodedVtf, GpuTexFormat};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-pub const MAX_CHAR_TEXTURES: usize = 256;
+pub const MAX_CHAR_TEXTURES: usize = 1024;
 
-/// Compact 40-byte vertex for dynamic TF2 character & projectile models.
+/// Compact 48-byte vertex for GPU-skinned TF2 characters, weapons, buildings, & dynamic props.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct ModelVertex {
@@ -17,7 +20,9 @@ pub struct ModelVertex {
     pub normal: [f32; 3],
     pub uv: [f32; 2],
     pub tex_id: u32,
-    pub flags: u32, // bit 0 = alphatest
+    pub flags: u32,            // bit0 = alphatest, bit1 = selfillum, bit2 = nocull
+    pub bone_ids: [u8; 4],     // up to 3 StudioMDL bone indices
+    pub bone_weights: [u8; 4], // UNORM [0..255] skinning weights
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -26,14 +31,46 @@ pub struct MeshSlice {
     pub index_count: u32,
 }
 
-/// Complete packed geometry & textures for all 9 TF2 classes (RED & BLU) + rocket.
+impl MeshSlice {
+    #[inline]
+    pub fn is_empty(self) -> bool {
+        self.index_count == 0
+    }
+}
+
+/// Bone-merged TF2 weapon mesh (`c_model` / `w_model`) with exact `weapon_bone` inverse bind matrix.
+#[derive(Debug, Clone, Copy)]
+pub struct WeaponMesh {
+    pub skins: [MeshSlice; 2], // 0 = RED/default, 1 = BLU
+    pub root_pose_to_bone: [[f32; 4]; 3],
+    pub use_left_hand: bool,
+}
+
+/// Dynamic demo entity or projectile mesh loaded from `modelprecache`.
+#[derive(Debug, Clone, Copy)]
+pub struct DynamicModelEntry {
+    pub slice: MeshSlice,
+    pub is_y_aligned_proj: bool,
+}
+
+/// Complete packed geometry, textures, skeletal animation sets, weapons, and live demo models.
 pub struct ClassModelPack {
     pub vertices: Vec<ModelVertex>,
     pub indices: Vec<u32>,
     pub textures: Vec<DecodedVtf>,
     /// Indexed by `[class_id (1..=9)][team_slot (0 = RED, 1 = BLU)]`.
     pub class_meshes: [[MeshSlice; 2]; 10],
+    /// Skeletal animation sets per class (`1..=9`). When `Some`, class mesh uses GPU skinning!
+    pub class_anims: [Option<ClassAnimSet>; 10],
+    /// Fallback stock primary weapons per class (`1..=9`).
+    pub class_default_weapons: [Option<WeaponMesh>; 10],
+    /// Live active weapons indexed by demo `modelprecache` index.
+    pub precache_weapons: HashMap<u16, WeaponMesh>,
+    /// Live dynamic props & projectiles indexed by `(model_index, skin)`.
+    pub precache_props: HashMap<(u16, i32), DynamicModelEntry>,
+    /// Fallback rocket mesh when `model_index == 0`.
     pub rocket_mesh: MeshSlice,
+    pub loaded_dynamic_models: usize,
 }
 
 impl ClassModelPack {
@@ -48,7 +85,12 @@ impl ClassModelPack {
                 data: vec![255u8; 4 * 4 * 4],
             }],
             class_meshes: [[MeshSlice::default(); 2]; 10],
+            class_anims: std::array::from_fn(|_| None),
+            class_default_weapons: [None; 10],
+            precache_weapons: HashMap::new(),
+            precache_props: HashMap::new(),
             rocket_mesh: MeshSlice::default(),
+            loaded_dynamic_models: 0,
         }
     }
 
@@ -56,40 +98,57 @@ impl ClassModelPack {
         !self.indices.is_empty()
     }
 
-    /// Load all 9 TF2 classes (RED skin 0 & BLU skin 1) + rocket model from `tf_dir`.
+    /// Load the 9 animated TF2 classes + stock weapons + rocket (for initial startup).
     pub fn load_from_tf_dir(tf_dir: &Path) -> Self {
-        let assets = AssetStore::open_tf2(tf_dir, None);
-        if assets.vpks.is_empty() {
+        Self::load_for_demo(tf_dir, None, None)
+    }
+
+    /// Load the 9 animated TF2 classes + stock weapons + ALL live weapons, projectiles, buildings,
+    /// payload carts, and dynamic props referenced by `timeline` (also mounting `bsp_path`'s pakfile!).
+    pub fn load_for_demo(
+        tf_dir: &Path,
+        bsp_path: Option<&Path>,
+        timeline: Option<&DemoTimeline>,
+    ) -> Self {
+        let pak_bytes = bsp_path.and_then(extract_bsp_pakfile);
+        let assets = AssetStore::open_tf2(tf_dir, pak_bytes);
+        if assets.vpks.is_empty() && assets.pak.is_none() {
             return Self::empty();
         }
 
         let mut pack = Self::empty();
-        let mut vtf_cache: HashMap<String, u32> = HashMap::with_capacity(128);
+        let mut vtf_cache: HashMap<String, u32> = HashMap::with_capacity(256);
 
         // TF2 `TFClass_*` enum order (1..=9):
-        const CLASS_MODELS: [(usize, &str); 9] = [
-            (1, "models/player/scout.mdl"),
-            (2, "models/player/sniper.mdl"),
-            (3, "models/player/soldier.mdl"),
-            (4, "models/player/demo.mdl"),
-            (5, "models/player/medic.mdl"),
-            (6, "models/player/heavy.mdl"),
-            (7, "models/player/pyro.mdl"),
-            (8, "models/player/spy.mdl"),
-            (9, "models/player/engineer.mdl"),
+        const CLASS_INFO: [(usize, &str, &str); 9] = [
+            (1, "scout", "models/weapons/c_models/c_scattergun.mdl"),
+            (2, "sniper", "models/weapons/c_models/c_sniperrifle/c_sniperrifle.mdl"),
+            (3, "soldier", "models/weapons/c_models/c_rocketlauncher/c_rocketlauncher.mdl"),
+            (4, "demo", "models/weapons/c_models/c_grenadelauncher/c_grenadelauncher.mdl"),
+            (5, "medic", "models/weapons/c_models/c_medigun/c_medigun.mdl"),
+            (6, "heavy", "models/weapons/c_models/c_minigun/c_minigun.mdl"),
+            (7, "pyro", "models/weapons/c_models/c_flamethrower/c_flamethrower.mdl"),
+            (8, "spy", "models/weapons/c_models/c_revolver/c_revolver.mdl"),
+            (9, "engineer", "models/weapons/c_models/c_shotgun/c_shotgun.mdl"),
         ];
 
-        for (cls_id, path) in CLASS_MODELS {
-            let Some(mut parsed) = load_mdl(&assets, path) else {
+        for (cls_id, slug, default_weap_path) in CLASS_INFO {
+            let mdl_path = format!("models/player/{slug}.mdl");
+            let Some(mut parsed) = load_mdl(&assets, &mdl_path) else {
                 continue;
             };
-            // All 9 TF2 player models are compiled in Maya Y-up (`+Y up, +Z front`).
-            // Convert once to Source Z-up (`+X forward, +Y left, +Z up`)!
-            parsed.convert_maya_yup_to_source_zup();
+
+            // Load real skeletal animations from `models/player/<slug>_animations.mdl`.
+            // IMPORTANT: When GPU-skinned, `.vvd` vertices stay in native Maya Y-up bind space
+            // because `M_skin = G_anim_zup[b] * poseToBone[b]` transforms them straight to Z-up!
+            let anim_set = ClassAnimSet::load(&assets, slug, parsed.bones.clone());
+            if anim_set.is_none() {
+                parsed.convert_maya_yup_to_source_zup();
+            }
+            pack.class_anims[cls_id] = anim_set;
 
             for (team_slot, skin) in [(0usize, 0i32), (1usize, 1i32)] {
-                let first_index = pack.indices.len() as u32;
-                append_mdl_skin(
+                let slice = append_mdl_skin(
                     &assets,
                     &parsed,
                     skin,
@@ -98,22 +157,26 @@ impl ClassModelPack {
                     &mut pack.textures,
                     &mut vtf_cache,
                 );
-                let index_count = (pack.indices.len() as u32) - first_index;
-                pack.class_meshes[cls_id][team_slot] = MeshSlice {
-                    first_index,
-                    index_count,
-                };
+                pack.class_meshes[cls_id][team_slot] = slice;
+            }
+
+            // Load default stock primary weapon for this class
+            if let Some(wm) = load_weapon_mesh(
+                &assets,
+                default_weap_path,
+                &mut pack.vertices,
+                &mut pack.indices,
+                &mut pack.textures,
+                &mut vtf_cache,
+            ) {
+                pack.class_default_weapons[cls_id] = Some(wm);
             }
         }
 
-        // Rocket projectile model (already Z/Y oriented; remap Y-forward to +X forward)
+        // Fallback rocket projectile model
         if let Some(mut rocket) = load_mdl(&assets, "models/weapons/w_models/w_rocket.mdl") {
-            for v in &mut rocket.vertices {
-                v.pos = [v.pos[1], -v.pos[0], v.pos[2]];
-                v.normal = [v.normal[1], -v.normal[0], v.normal[2]];
-            }
-            let first_index = pack.indices.len() as u32;
-            append_mdl_skin(
+            rotate_y_forward_to_x(&mut rocket);
+            pack.rocket_mesh = append_mdl_skin(
                 &assets,
                 &rocket,
                 0,
@@ -122,27 +185,245 @@ impl ClassModelPack {
                 &mut pack.textures,
                 &mut vtf_cache,
             );
-            pack.rocket_mesh = MeshSlice {
-                first_index,
-                index_count: (pack.indices.len() as u32) - first_index,
-            };
+        }
+
+        // Load all live weapons, projectiles, buildings, payload carts, and dynamic props used in this demo!
+        if let Some(tl) = timeline {
+            let mut used_weapons: HashSet<u16> = HashSet::new();
+            let mut used_projs: HashSet<(u16, i32)> = HashSet::new();
+            let mut used_props: HashSet<(u16, i32)> = HashSet::new();
+
+            for p in &tl.players_flat {
+                if p.weapon_model_index != 0 {
+                    used_weapons.insert(p.weapon_model_index);
+                }
+            }
+            for pr in &tl.projectiles_flat {
+                if pr.model_index != 0 {
+                    let skin = if pr.team == 3 { 1 } else { 0 };
+                    used_projs.insert((pr.model_index, skin));
+                    used_projs.insert((pr.model_index, 0));
+                }
+            }
+            for dp in &tl.props_flat {
+                if dp.model_index != 0 {
+                    used_props.insert((dp.model_index, dp.skin as i32));
+                }
+            }
+
+            // 1. Live active weapons (bone-merged onto `weapon_bone` / `weapon_bone_L`)
+            for weap_mi in used_weapons {
+                let Some(path) = tl.model_precache.get(weap_mi as usize) else {
+                    continue;
+                };
+                if !path.ends_with(".mdl") || path.starts_with('*') {
+                    continue;
+                }
+                if let Some(wm) = load_weapon_mesh(
+                    &assets,
+                    path,
+                    &mut pack.vertices,
+                    &mut pack.indices,
+                    &mut pack.textures,
+                    &mut vtf_cache,
+                ) {
+                    pack.precache_weapons.insert(weap_mi, wm);
+                    pack.loaded_dynamic_models += 1;
+                }
+            }
+
+            // Cache parsed MDLs by model_index so multi-skin props parse only once
+            let mut parsed_cache: HashMap<u16, Option<(ParsedMdl, bool)>> = HashMap::new();
+
+            // 2. Live projectiles (rockets, pipes, stickies, arrows, flares, syringes)
+            for (mi, skin) in used_projs {
+                let Some(path) = tl.model_precache.get(mi as usize) else {
+                    continue;
+                };
+                if !path.ends_with(".mdl") || path.starts_with('*') {
+                    continue;
+                }
+                let entry = parsed_cache.entry(mi).or_insert_with(|| {
+                    let mut p = load_mdl(&assets, path)?;
+                    let y_aligned = is_longer_along_y(&p);
+                    if y_aligned {
+                        rotate_y_forward_to_x(&mut p);
+                    }
+                    Some((p, y_aligned))
+                });
+                if let Some((parsed, y_aligned)) = entry {
+                    let slice = append_mdl_skin(
+                        &assets,
+                        parsed,
+                        skin,
+                        &mut pack.vertices,
+                        &mut pack.indices,
+                        &mut pack.textures,
+                        &mut vtf_cache,
+                    );
+                    if !slice.is_empty() {
+                        pack.precache_props.insert(
+                            (mi, skin),
+                            DynamicModelEntry {
+                                slice,
+                                is_y_aligned_proj: *y_aligned,
+                            },
+                        );
+                        pack.loaded_dynamic_models += 1;
+                    }
+                }
+            }
+
+            // 3. Live dynamic props (payload bomb cart, Engineer sentries/dispensers/teleporters,
+            //    health & ammo packs, resupply lockers, control point holograms, etc.)
+            for (mi, skin) in used_props {
+                if pack.precache_props.contains_key(&(mi, skin)) {
+                    continue;
+                }
+                let Some(path) = tl.model_precache.get(mi as usize) else {
+                    continue;
+                };
+                if !path.ends_with(".mdl") || path.starts_with('*') {
+                    continue;
+                }
+                let lower = path.to_ascii_lowercase();
+                // Skip player/gib/viewmodel meshes if referenced on misc entities
+                if lower.contains("models/player/") || lower.contains("v_models/") {
+                    continue;
+                }
+                let entry = parsed_cache.entry(mi).or_insert_with(|| {
+                    let mut p = load_mdl(&assets, path)?;
+                    // TF2 Engineer buildings (`sentry1..3`, `dispenser`, `teleporter`) are Maya Y-up!
+                    if lower.contains("/buildables/") {
+                        p.convert_maya_yup_to_source_zup();
+                    }
+                    Some((p, false))
+                });
+                if let Some((parsed, _)) = entry {
+                    let slice = append_mdl_skin(
+                        &assets,
+                        parsed,
+                        skin,
+                        &mut pack.vertices,
+                        &mut pack.indices,
+                        &mut pack.textures,
+                        &mut vtf_cache,
+                    );
+                    if !slice.is_empty() {
+                        pack.precache_props.insert(
+                            (mi, skin),
+                            DynamicModelEntry {
+                                slice,
+                                is_y_aligned_proj: false,
+                            },
+                        );
+                        pack.loaded_dynamic_models += 1;
+                    }
+                }
+            }
         }
 
         pack
     }
 }
 
+fn load_weapon_mesh(
+    assets: &AssetStore,
+    path: &str,
+    vertices: &mut Vec<ModelVertex>,
+    indices: &mut Vec<u32>,
+    textures: &mut Vec<DecodedVtf>,
+    vtf_cache: &mut HashMap<String, u32>,
+) -> Option<WeaponMesh> {
+    let parsed = load_mdl(assets, path)?;
+    // Find the weapon's root attachment bone (`weapon_bone` or `weapon_bone_L` or bone 0)
+    let (root_pose_to_bone, use_left_hand) = if let Some(b) = parsed
+        .bones
+        .iter()
+        .find(|b| b.name.eq_ignore_ascii_case("weapon_bone"))
+    {
+        (b.pose_to_bone, false)
+    } else if let Some(b) = parsed
+        .bones
+        .iter()
+        .find(|b| b.name.eq_ignore_ascii_case("weapon_bone_l"))
+    {
+        (b.pose_to_bone, true)
+    } else if let Some(b) = parsed.bones.first() {
+        (b.pose_to_bone, b.name.to_ascii_lowercase().contains("_l"))
+    } else {
+        (IDENTITY_3X4, false)
+    };
+
+    let s0 = append_mdl_skin(assets, &parsed, 0, vertices, indices, textures, vtf_cache);
+    if s0.is_empty() {
+        return None;
+    }
+    let s1 = if parsed.num_skinfamilies > 1 {
+        let s = append_mdl_skin(assets, &parsed, 1, vertices, indices, textures, vtf_cache);
+        if s.is_empty() { s0 } else { s }
+    } else {
+        s0
+    };
+
+    Some(WeaponMesh {
+        skins: [s0, s1],
+        root_pose_to_bone,
+        use_left_hand,
+    })
+}
+
+fn is_longer_along_y(p: &ParsedMdl) -> bool {
+    let mut min_x = f32::MAX;
+    let mut max_x = f32::MIN;
+    let mut min_y = f32::MAX;
+    let mut max_y = f32::MIN;
+    for v in &p.vertices {
+        min_x = min_x.min(v.pos[0]);
+        max_x = max_x.max(v.pos[0]);
+        min_y = min_y.min(v.pos[1]);
+        max_y = max_y.max(v.pos[1]);
+    }
+    let dx = (max_x - min_x).max(0.1);
+    let dy = (max_y - min_y).max(0.1);
+    dy > dx * 1.45
+}
+
+fn rotate_y_forward_to_x(p: &mut ParsedMdl) {
+    for v in &mut p.vertices {
+        v.pos = [v.pos[1], -v.pos[0], v.pos[2]];
+        v.normal = [v.normal[1], -v.normal[0], v.normal[2]];
+    }
+}
+
+fn extract_bsp_pakfile(bsp_path: &Path) -> Option<Vec<u8>> {
+    let file = std::fs::read(bsp_path).ok()?;
+    if file.len() < 1036 || &file[0..4] != b"VBSP" {
+        return None;
+    }
+    // LUMP_PAKFILE = 40
+    let base = 8 + 40 * 16;
+    let ofs = u32::from_le_bytes(file[base..base + 4].try_into().ok()?) as usize;
+    let len = u32::from_le_bytes(file[base + 4..base + 8].try_into().ok()?) as usize;
+    if len > 0 && ofs + len <= file.len() {
+        Some(file[ofs..ofs + len].to_vec())
+    } else {
+        None
+    }
+}
+
 fn append_mdl_skin(
     assets: &AssetStore,
-    parsed: &crate::mdl::ParsedMdl,
+    parsed: &ParsedMdl,
     skin: i32,
     vertices: &mut Vec<ModelVertex>,
     indices: &mut Vec<u32>,
     textures: &mut Vec<DecodedVtf>,
     vtf_cache: &mut HashMap<String, u32>,
-) {
+) -> MeshSlice {
+    let first_index = indices.len() as u32;
     for sub in &parsed.submeshes {
-        let (tex_id, alphatest) = if let Some(mat_path) =
+        let (tex_id, flags) = if let Some(mat_path) =
             parsed.resolve_material(assets, skin, sub.material_slot)
         {
             let vmt = assets.resolve_vmt(&mat_path);
@@ -164,12 +445,21 @@ fn append_mdl_skin(
                     Some(id)
                 })
                 .unwrap_or(0);
-            (slot, vmt.alphatest || vmt.translucent)
+            let mut f = 0u32;
+            if vmt.alphatest || vmt.translucent {
+                f |= 1;
+            }
+            if vmt.selfillum || vmt.unlit {
+                f |= 2;
+            }
+            if vmt.nocull {
+                f |= 4;
+            }
+            (slot, f)
         } else {
-            (0, false)
+            (0, 0)
         };
 
-        let flags = if alphatest { 1u32 } else { 0u32 };
         let base_v = vertices.len() as u32;
         let mut remap: HashMap<u32, u32> = HashMap::with_capacity(sub.indices.len() / 2);
 
@@ -177,16 +467,28 @@ fn append_mdl_skin(
             let local = *remap.entry(src_idx).or_insert_with(|| {
                 let mv = parsed.vertices[src_idx as usize];
                 let id = (vertices.len() as u32) - base_v;
+                let bw = [
+                    (mv.bone_weights[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (mv.bone_weights[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (mv.bone_weights[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (mv.bone_weights[3].clamp(0.0, 1.0) * 255.0).round() as u8,
+                ];
                 vertices.push(ModelVertex {
                     pos: mv.pos,
                     normal: mv.normal,
                     uv: mv.uv,
                     tex_id,
                     flags,
+                    bone_ids: mv.bone_ids,
+                    bone_weights: bw,
                 });
                 id
             });
             indices.push(base_v + local);
         }
+    }
+    MeshSlice {
+        first_index,
+        index_count: (indices.len() as u32) - first_index,
     }
 }

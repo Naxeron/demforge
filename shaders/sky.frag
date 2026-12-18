@@ -13,6 +13,7 @@ layout(set = 0, binding = 3) uniform SceneUniforms {
     vec4 sky_vscale_0;         // rt, bk, lf, ft
     vec4 sky_vscale_1;         // up, dn, 0, 0
     vec4 cam_pos_pad;
+    mat4 view_proj;
 } u_scene;
 
 layout(set = 0, binding = 4) uniform sampler u_clamp_sampler;

@@ -39,6 +39,8 @@ pub struct StringTableStore {
     pub players_by_entity: HashMap<u16, PlayerInfo>,
     /// `instancebaseline` raw packed entity bitstreams keyed by `class_id`.
     pub instance_baselines: HashMap<u16, PaddedBuf>,
+    /// `modelprecache` model paths indexed by `m_nModelIndex` (`.mdl` or `*N` BSP submodels).
+    pub model_precache: Vec<String>,
 }
 
 impl StringTableStore {
@@ -50,14 +52,16 @@ impl StringTableStore {
             let name = r.read_cstring()?;
             let is_userinfo = name == "userinfo";
             let is_baseline = name == "instancebaseline";
+            let is_models = name == "modelprecache";
+            let keep = is_userinfo || is_baseline || is_models;
             let num_entries = r.read_u16()? as usize;
-            let mut entries = if is_userinfo || is_baseline {
+            let mut entries = if keep {
                 Vec::with_capacity(num_entries)
             } else {
                 Vec::new()
             };
             for slot in 0..num_entries {
-                let key = if is_userinfo || is_baseline {
+                let key = if keep {
                     r.read_cstring()?
                 } else {
                     r.skip_cstring()?;
@@ -84,8 +88,13 @@ impl StringTableStore {
                         self.instance_baselines
                             .insert(class_id, PaddedBuf::from_vec(data.clone()));
                     }
+                } else if is_models {
+                    if slot >= self.model_precache.len() {
+                        self.model_precache.resize(slot + 1, String::new());
+                    }
+                    self.model_precache[slot] = key.clone();
                 }
-                if is_userinfo || is_baseline {
+                if keep {
                     entries.push((key, data));
                 }
             }
@@ -123,7 +132,7 @@ impl StringTableStore {
         is_compressed: bool,
         mut data: BitReader<'_>,
     ) -> Result<(), DemoError> {
-        let track = name == "userinfo" || name == "instancebaseline";
+        let track = name == "userinfo" || name == "instancebaseline" || name == "modelprecache";
         let table_id = self.tables.len();
         self.tables.push(StringTable {
             name,
@@ -158,7 +167,7 @@ impl StringTableStore {
         let Some(table) = self.tables.get(table_id as usize) else {
             return Ok(());
         };
-        if table.name != "userinfo" && table.name != "instancebaseline" {
+        if table.name != "userinfo" && table.name != "instancebaseline" && table.name != "modelprecache" {
             return Ok(());
         }
         let mut peek = data;
@@ -180,7 +189,7 @@ impl StringTableStore {
         num_entries: usize,
         r: &mut BitReader<'_>,
     ) -> Result<(), DemoError> {
-        let (max_entries, fixed, fixed_size_bits, is_userinfo, is_baseline) = {
+        let (max_entries, fixed, fixed_size_bits, is_userinfo, is_baseline, is_models) = {
             let t = &self.tables[table_id];
             (
                 t.max_entries,
@@ -188,6 +197,7 @@ impl StringTableStore {
                 t.user_data_size_bits as usize,
                 t.name == "userinfo",
                 t.name == "instancebaseline",
+                t.name == "modelprecache",
             )
         };
         let entry_bits = if max_entries <= 1 {
@@ -277,6 +287,11 @@ impl StringTableStore {
                     self.instance_baselines
                         .insert(class_id, PaddedBuf::from_vec(entry_data));
                 }
+            } else if is_models && !entry_key.is_empty() {
+                if idx >= self.model_precache.len() {
+                    self.model_precache.resize(idx + 1, String::new());
+                }
+                self.model_precache[idx] = entry_key;
             }
         }
         Ok(())

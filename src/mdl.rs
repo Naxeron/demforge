@@ -10,6 +10,7 @@
 
 use crate::vpk::AssetStore;
 
+const MSTUDIO_BONE_SIZE: usize = 216;
 const MSTUDIO_VERTEX_SIZE: usize = 48;
 const MSTUDIO_TEXTURE_SIZE: usize = 64;
 const MSTUDIO_BODYPART_SIZE: usize = 16;
@@ -32,6 +33,21 @@ pub struct MdlVertex {
     pub pos: [f32; 3],
     pub normal: [f32; 3],
     pub uv: [f32; 2],
+    pub bone_ids: [u8; 4],
+    pub bone_weights: [f32; 4],
+}
+
+/// Decoded `mstudiobone_t` (216 bytes) skeleton joint + inverse bind matrix (`poseToBone`).
+#[derive(Debug, Clone)]
+pub struct MdlBone {
+    pub name: String,
+    pub parent: i32,
+    pub pos: [f32; 3],
+    pub quat: [f32; 4],
+    pub rot: [f32; 3],
+    pub pos_scale: [f32; 3],
+    pub rot_scale: [f32; 3],
+    pub pose_to_bone: [[f32; 4]; 3],
 }
 
 #[derive(Debug, Clone)]
@@ -41,11 +57,12 @@ pub struct MdlSubmesh {
 }
 
 /// Decoded StudioMDL mesh at LOD 0, ready to stamp out static prop instances
-/// or upload directly as a dynamic TF2 class/weapon model.
+/// or upload directly as a dynamic / GPU-skinned TF2 class/weapon model.
 #[derive(Debug, Clone)]
 pub struct ParsedMdl {
     pub vertices: Vec<MdlVertex>,
     pub submeshes: Vec<MdlSubmesh>,
+    pub bones: Vec<MdlBone>,
     pub texture_names: Vec<String>,
     pub cd_textures: Vec<String>,
     pub skin_table: Vec<i16>,
@@ -404,15 +421,80 @@ pub fn parse_mdl_buffers(mdl: &[u8], vvd: &[u8], vtx: &[u8]) -> Option<ParsedMdl
         return None;
     }
 
+    let bones = parse_mdl_bones(mdl);
+
     Some(ParsedMdl {
         vertices: vvd_verts,
         submeshes,
+        bones,
         texture_names,
         cd_textures,
         skin_table,
         num_skinref,
         num_skinfamilies,
     })
+}
+
+/// Parse the `mstudiobone_t` skeleton hierarchy from a raw `.mdl` buffer.
+pub fn parse_mdl_bones(mdl: &[u8]) -> Vec<MdlBone> {
+    if mdl.len() < 164 || &mdl[0..4] != b"IDST" {
+        return Vec::new();
+    }
+    let num_bones = i32_le(mdl, 156).max(0) as usize;
+    let bone_index = i32_le(mdl, 160).max(0) as usize;
+    let mut bones = Vec::with_capacity(num_bones.min(256));
+    for i in 0..num_bones.min(256) {
+        let base = bone_index + i * MSTUDIO_BONE_SIZE;
+        if base + MSTUDIO_BONE_SIZE > mdl.len() {
+            break;
+        }
+        let name_off = i32_le(mdl, base);
+        let name = read_cstr_rel(mdl, base, name_off).unwrap_or_default();
+        let parent = i32_le(mdl, base + 4);
+        let pos = [
+            f32_le(mdl, base + 32),
+            f32_le(mdl, base + 36),
+            f32_le(mdl, base + 40),
+        ];
+        let quat = [
+            f32_le(mdl, base + 44),
+            f32_le(mdl, base + 48),
+            f32_le(mdl, base + 52),
+            f32_le(mdl, base + 56),
+        ];
+        let rot = [
+            f32_le(mdl, base + 60),
+            f32_le(mdl, base + 64),
+            f32_le(mdl, base + 68),
+        ];
+        let pos_scale = [
+            f32_le(mdl, base + 72),
+            f32_le(mdl, base + 76),
+            f32_le(mdl, base + 80),
+        ];
+        let rot_scale = [
+            f32_le(mdl, base + 84),
+            f32_le(mdl, base + 88),
+            f32_le(mdl, base + 92),
+        ];
+        let mut pose_to_bone = [[0.0f32; 4]; 3];
+        for r in 0..3 {
+            for c in 0..4 {
+                pose_to_bone[r][c] = f32_le(mdl, base + 96 + (r * 4 + c) * 4);
+            }
+        }
+        bones.push(MdlBone {
+            name,
+            parent,
+            pos,
+            quat,
+            rot,
+            pos_scale,
+            rot_scale,
+            pose_to_bone,
+        });
+    }
+    bones
 }
 
 fn parse_vvd_lod0(vvd: &[u8]) -> Option<Vec<MdlVertex>> {
@@ -429,10 +511,31 @@ fn parse_vvd_lod0(vvd: &[u8]) -> Option<Vec<MdlVertex>> {
         if o + MSTUDIO_VERTEX_SIZE > vvd.len() {
             return None;
         }
+        let num_bones = (vvd[o + 15] as usize).min(3);
+        let mut bone_ids = [0u8; 4];
+        let mut bone_weights = [0.0f32; 4];
+        let mut w_sum = 0.0f32;
+        for k in 0..num_bones {
+            let b = vvd[o + 12 + k];
+            let w = f32_le(vvd, o + k * 4).clamp(0.0, 1.0);
+            bone_ids[k] = b;
+            bone_weights[k] = w;
+            w_sum += w;
+        }
+        if w_sum > 1e-4 {
+            let inv = 1.0 / w_sum;
+            for w in &mut bone_weights {
+                *w *= inv;
+            }
+        } else {
+            bone_weights[0] = 1.0;
+        }
         Some(MdlVertex {
             pos: [f32_le(vvd, o + 16), f32_le(vvd, o + 20), f32_le(vvd, o + 24)],
             normal: [f32_le(vvd, o + 28), f32_le(vvd, o + 32), f32_le(vvd, o + 36)],
             uv: [f32_le(vvd, o + 40), f32_le(vvd, o + 44)],
+            bone_ids,
+            bone_weights,
         })
     };
 

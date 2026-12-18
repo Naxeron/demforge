@@ -84,6 +84,8 @@ pub enum ClassKind {
     Medigun,
     Projectile,
     PlayerResource,
+    Weapon,
+    DynamicProp,
 }
 
 /// Selective field tag assigned at SendTable compile time.
@@ -92,28 +94,35 @@ pub enum ClassKind {
 pub enum TrackSlot {
     None,
     // Player fields
-    OriginXY,      // DT_TFLocalPlayerExclusive / DT_TFNonLocalPlayerExclusive m_vecOrigin (VectorXY)
-    OriginZ,       // m_vecOrigin[2] (Float)
-    OriginVec3,    // Generic m_vecOrigin (Vector) for projectiles / fallback
-    VelX,          // m_vecVelocity[0]
-    VelY,          // m_vecVelocity[1]
-    VelZ,          // m_vecVelocity[2]
-    Flags,         // m_fFlags (FL_ONGROUND = bit 0)
-    Health,        // m_iHealth
-    LifeState,     // m_lifeState (0 = alive)
-    TeamNum,       // m_iTeamNum
-    PlayerClass,   // m_iClass
-    EyePitch,      // m_angEyeAngles[0]
-    EyeYaw,        // m_angEyeAngles[1]
-    ViewOffsetZ,   // m_vecViewOffset[2]
-    ActiveWeapon,  // m_hActiveWeapon
-    // Medigun fields
-    ChargeLevel,   // m_flChargeLevel
-    OwnerEntity,   // m_hOwnerEntity / m_hOwner / m_hThrower
-    HealingTarget, // m_hHealingTarget
-    // Projectile fields
-    InitialVel,    // m_vInitialVelocity
-    Critical,      // m_bCritical
+    OriginXY,        // DT_TFLocalPlayerExclusive / DT_TFNonLocalPlayerExclusive m_vecOrigin (VectorXY)
+    OriginZ,         // m_vecOrigin[2] (Float)
+    OriginVec3,      // Generic m_vecOrigin (Vector) for projectiles / dynamic props
+    VelX,            // m_vecVelocity[0]
+    VelY,            // m_vecVelocity[1]
+    VelZ,            // m_vecVelocity[2]
+    Flags,           // m_fFlags (FL_ONGROUND = bit 0, FL_DUCKING = bit 1)
+    Health,          // m_iHealth
+    LifeState,       // m_lifeState (0 = alive)
+    TeamNum,         // m_iTeamNum
+    PlayerClass,     // m_iClass
+    EyePitch,        // m_angEyeAngles[0]
+    EyeYaw,          // m_angEyeAngles[1]
+    ViewOffsetZ,     // m_vecViewOffset[2]
+    ActiveWeapon,    // m_hActiveWeapon
+    // Medigun & weapon fields
+    ChargeLevel,     // m_flChargeLevel
+    OwnerEntity,     // m_hOwnerEntity / m_hOwner / m_hThrower
+    HealingTarget,   // m_hHealingTarget
+    WorldModelIndex, // m_iWorldModelIndex (weapons)
+    // Projectile & dynamic prop fields
+    InitialVel,      // m_vInitialVelocity
+    Critical,        // m_bCritical
+    ModelIndex,      // m_nModelIndex
+    Angles,          // m_angRotation (Vector / QAngle)
+    Skin,            // m_nSkin
+    ModelScale,      // m_flModelScale
+    Effects,         // m_fEffects (EF_NODRAW = 0x20, EF_BONEMERGE = 0x01)
+    MoveParent,      // moveparent (EHandle)
 }
 
 /// Pre-decoded float encoding strategy.
@@ -575,8 +584,14 @@ pub struct DataTables {
 }
 
 impl DataTables {
-    /// Parse a `dem_datatables` frame and flatten/compile all server classes.
+    /// Parse a `dem_datatables` frame and flatten/compile all server classes (analyzer fast path).
     pub fn parse(r: &mut BitReader<'_>) -> Result<Self, DemoError> {
+        Self::parse_with_scene(r, false)
+    }
+
+    /// Parse a `dem_datatables` frame; when `track_scene` is true, also track dynamic map props,
+    /// Engineer buildings, moving doors/payload carts, and player active weapon world models.
+    pub fn parse_with_scene(r: &mut BitReader<'_>, track_scene: bool) -> Result<Self, DemoError> {
         let mut raw_tables: HashMap<String, RawSendTable> = HashMap::with_capacity(256);
 
         while r.read_bit()? {
@@ -664,7 +679,7 @@ impl DataTables {
         ];
 
         for info in class_infos {
-            let kind = classify_server_class(&info.class_name);
+            let kind = classify_server_class(&info.class_name, &raw_tables, &info.dt_name, track_scene);
             let flat = flatten_send_table(&raw_tables, &info.dt_name, kind)?;
             let tracked_class = kind != ClassKind::Other;
             let fast_props = flat
@@ -694,13 +709,75 @@ impl DataTables {
     }
 }
 
-fn classify_server_class(name: &str) -> ClassKind {
+fn send_table_inherits(
+    tables: &HashMap<String, RawSendTable>,
+    dt_name: &str,
+    target_dt: &str,
+    depth: usize,
+) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    if dt_name == target_dt {
+        return true;
+    }
+    let Some(t) = tables.get(dt_name) else {
+        return false;
+    };
+    for p in &t.props {
+        if p.ty == SendPropType::DataTable
+            && send_table_inherits(tables, &p.exclude_or_dt_name, target_dt, depth + 1)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn classify_server_class(
+    name: &str,
+    tables: &HashMap<String, RawSendTable>,
+    dt_name: &str,
+    track_scene: bool,
+) -> ClassKind {
     match name {
         "CTFPlayer" => ClassKind::Player,
         "CWeaponMedigun" => ClassKind::Medigun,
         "CTFPlayerResource" => ClassKind::PlayerResource,
         _ if name.starts_with("CTFProjectile_") || name == "CTFGrenadePipebombProjectile" => {
             ClassKind::Projectile
+        }
+        _ if track_scene => {
+            if send_table_inherits(tables, dt_name, "DT_BaseCombatWeapon", 0) {
+                ClassKind::Weapon
+            } else if matches!(
+                name,
+                "CDynamicProp"
+                    | "CBaseAnimating"
+                    | "CBasePropDoor"
+                    | "CObjectSentrygun"
+                    | "CObjectDispenser"
+                    | "CObjectTeleporter"
+                    | "CBaseObject"
+                    | "CFuncTrackTrain"
+                    | "CFuncDoor"
+                    | "CFuncDoorRotating"
+                    | "CBaseDoor"
+                    | "CFuncMoveLinear"
+                    | "CFuncRotating"
+                    | "CTFAmmoPack"
+                    | "CItem"
+                    | "CHealthKit"
+                    | "CTFCaptureFlag"
+                    | "CPhysicsProp"
+                    | "CPhysicsPropMultiplayer"
+                    | "CTFDroppedWeapon"
+                    | "CCaptureFlag"
+            ) {
+                ClassKind::DynamicProp
+            } else {
+                ClassKind::Other
+            }
         }
         _ => ClassKind::Other,
     }
@@ -730,6 +807,14 @@ fn classify_track_slot(kind: ClassKind, table: &str, prop: &str, ty: SendPropTyp
             "m_flChargeLevel" => TrackSlot::ChargeLevel,
             "m_hOwnerEntity" | "m_hOwner" => TrackSlot::OwnerEntity,
             "m_hHealingTarget" => TrackSlot::HealingTarget,
+            "m_iWorldModelIndex" => TrackSlot::WorldModelIndex,
+            "m_nModelIndex" => TrackSlot::ModelIndex,
+            _ => TrackSlot::None,
+        },
+        ClassKind::Weapon => match prop {
+            "m_iWorldModelIndex" => TrackSlot::WorldModelIndex,
+            "m_nModelIndex" => TrackSlot::ModelIndex,
+            "m_hOwnerEntity" | "m_hOwner" => TrackSlot::OwnerEntity,
             _ => TrackSlot::None,
         },
         ClassKind::Projectile => match (prop, ty) {
@@ -738,6 +823,22 @@ fn classify_track_slot(kind: ClassKind, table: &str, prop: &str, ty: SendPropTyp
             ("m_vInitialVelocity", SendPropType::Vector) => TrackSlot::InitialVel,
             ("m_hOwnerEntity" | "m_hThrower" | "m_hLauncher", _) => TrackSlot::OwnerEntity,
             ("m_bCritical", _) => TrackSlot::Critical,
+            ("m_nModelIndex", _) => TrackSlot::ModelIndex,
+            ("m_angRotation", SendPropType::Vector) => TrackSlot::Angles,
+            ("m_iTeamNum", _) => TrackSlot::TeamNum,
+            _ => TrackSlot::None,
+        },
+        ClassKind::DynamicProp => match (prop, ty) {
+            ("m_vecOrigin", SendPropType::Vector) => TrackSlot::OriginVec3,
+            ("m_vecOrigin", SendPropType::VectorXy) => TrackSlot::OriginXY,
+            ("m_vecOrigin[2]", SendPropType::Float) => TrackSlot::OriginZ,
+            ("m_angRotation", SendPropType::Vector) => TrackSlot::Angles,
+            ("m_nModelIndex", _) => TrackSlot::ModelIndex,
+            ("m_nSkin", _) => TrackSlot::Skin,
+            ("m_flModelScale", _) => TrackSlot::ModelScale,
+            ("m_fEffects", _) => TrackSlot::Effects,
+            ("moveparent", _) => TrackSlot::MoveParent,
+            ("m_iTeamNum", _) => TrackSlot::TeamNum,
             _ => TrackSlot::None,
         },
         _ => TrackSlot::None,
