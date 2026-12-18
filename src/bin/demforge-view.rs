@@ -1354,7 +1354,7 @@ impl ViewerApp {
             let bsp_env = *renderer.bsp_env();
 
             for p in &self.sampled.players {
-                if !p.is_alive() {
+                if !p.is_alive() || (p.team != 2 && p.team != 3) {
                     continue;
                 }
                 if self.cam_mode == CameraMode::Pov {

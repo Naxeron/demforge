@@ -285,7 +285,9 @@ pub fn analyze_buffer(
                         }
                         NetMessage::PacketEntities {
                             is_delta,
+                            baseline,
                             updated_entries,
+                            update_baseline,
                             mut data,
                             ..
                         } => {
@@ -293,6 +295,8 @@ pub fn analyze_buffer(
                                 world.apply_packet_entities(
                                     tick,
                                     is_delta,
+                                    baseline,
+                                    update_baseline,
                                     updated_entries,
                                     &dt,
                                     &st,

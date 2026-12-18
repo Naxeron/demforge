@@ -232,7 +232,31 @@ pub struct WearableVmState {
 struct EntitySlot {
     active: bool,
     class_id: u16,
+    serial: u16,
     kind: ClassKind,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PlayerBaseline {
+    class_id: u16,
+    state: PlayerEntityState,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum OtherBaselinePayload {
+    Medigun(MedigunState, WeaponState),
+    Weapon(WeaponState),
+    Projectile(ProjectileState),
+    DynamicProp(DynamicPropState),
+    Wearable(WearableState),
+    ViewModel(ViewModelState),
+    WearableVm(WearableVmState),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct OtherBaseline {
+    class_id: u16,
+    payload: OtherBaselinePayload,
 }
 
 impl Default for ClassKind {
@@ -244,7 +268,7 @@ impl Default for ClassKind {
 /// Lightweight world state updated tick-by-tick from `svc_PacketEntities`.
 pub struct EntityWorld {
     slots: Vec<EntitySlot>,
-    /// Player states indexed by 1-based entity index (`0..=128`).
+    /// Player states indexed by 1-based entity index (`0..=127`).
     pub players: Vec<PlayerEntityState>,
     /// Active mediguns indexed by entity index (`0..MAX_EDICTS`).
     pub mediguns: Vec<Option<MedigunState>>,
@@ -260,7 +284,14 @@ pub struct EntityWorld {
     pub viewmodels: Vec<ViewModelState>,
     /// Active first-person viewmodel weapon attachments (`CTFWearableVM`, `0..MAX_EDICTS`).
     pub wearable_vms: Vec<WearableVmState>,
-    /// Static baselines per `(baseline_slot 0|1, entity_id)` for `update_baseline`.
+    /// Double-buffered Source Engine per-entity static baselines (`baseline` 0|1, `update_baseline`).
+    /// Without these, any entity re-entering PVS gets reset to class `instancebaseline`
+    /// (which for `CTFPlayer` sets `m_lifeState=2`, `m_iTeamNum=0`, `m_iClass=0`).
+    player_baselines: [Vec<Option<PlayerBaseline>>; 2],
+    max_player_bl: usize,
+    other_baselines: [Vec<Option<OtherBaseline>>; 2],
+    other_bl_known: [u64; MAX_EDICTS / 64],
+    other_bl_eids: Vec<u16>,
     pub entities_decoded: u64,
     pub props_decoded: u64,
 }
@@ -283,6 +314,11 @@ impl EntityWorld {
             wearables: vec![WearableState::default(); MAX_EDICTS],
             viewmodels: vec![ViewModelState::default(); MAX_EDICTS],
             wearable_vms: vec![WearableVmState::default(); MAX_EDICTS],
+            player_baselines: [vec![None; 128], vec![None; 128]],
+            max_player_bl: 0,
+            other_baselines: [vec![None; MAX_EDICTS], vec![None; MAX_EDICTS]],
+            other_bl_known: [0u64; MAX_EDICTS / 64],
+            other_bl_eids: Vec::with_capacity(256),
             entities_decoded: 0,
             props_decoded: 0,
         }
@@ -430,11 +466,39 @@ impl EntityWorld {
         &mut self,
         tick: i32,
         is_delta: bool,
+        baseline: u8,
+        update_baseline: bool,
         updated_entries: u16,
         dt: &DataTables,
         st: &StringTableStore,
         r: &mut BitReader<'_>,
     ) -> Result<(), DemoError> {
+        let bl_idx = (baseline & 1) as usize;
+        let upd_idx = 1 - bl_idx;
+
+        // Exact Valve `CBaseClientState::CopyEntityBaseline(m_nBaseline, nUpdateBaseline)`:
+        // before processing entries, duplicate the active baseline table into the alternating slot
+        // so EnterPVS updates in this packet can overwrite only the entities that entered.
+        if update_baseline {
+            let n = self.max_player_bl.min(self.players.len());
+            for eid in 0..n {
+                self.player_baselines[upd_idx][eid] = self.player_baselines[bl_idx][eid];
+            }
+            for &eid in &self.other_bl_eids {
+                let e = eid as usize;
+                self.other_baselines[upd_idx][e] = self.other_baselines[bl_idx][e];
+            }
+        }
+
+        // Non-delta full snapshot: entities omitted from this packet are no longer in PVS.
+        if !is_delta {
+            for eid in 0..MAX_EDICTS {
+                if self.slots[eid].active {
+                    self.leave_or_delete(eid, false);
+                }
+            }
+        }
+
         let mut entity_id: i32 = -1;
 
         for _ in 0..updated_entries {
@@ -453,45 +517,110 @@ impl EntityWorld {
                 let enter_pvs = r.read_bit()?;
                 if enter_pvs {
                     let class_id = r.read_u32(dt.class_bits)? as u16;
-                    let _serial = r.read_u32(10)?;
+                    let serial = r.read_u32(10)? as u16;
                     let class = dt.get_class(class_id).ok_or_else(|| {
                         DemoError::Protocol(format!("unknown class_id {class_id} at tick {tick}"))
                     })?;
 
+                    let prev_slot = self.slots[eid];
+                    let was_in_pvs = prev_slot.active && self.is_entity_in_pvs(eid, prev_slot.kind);
+                    let prev_player_air = if class.kind == ClassKind::Player && eid < self.players.len() {
+                        let p = &self.players[eid];
+                        Some((p.airborne_ticks, p.launch_z, p.peak_z))
+                    } else {
+                        None
+                    };
+                    let prev_vm_timing = if class.kind == ClassKind::ViewModel {
+                        let vm = self.viewmodels[eid];
+                        Some((vm.sequence, vm.new_seq_parity, vm.anim_parity, vm.seq_start_tick))
+                    } else {
+                        None
+                    };
+                    let prev_proj_spawn = if class.kind == ClassKind::Projectile
+                        && prev_slot.active
+                        && prev_slot.class_id == class_id
+                        && prev_slot.serial == serial
+                    {
+                        let pr = self.projectiles[eid];
+                        Some((pr.spawn_tick, pr.spawn_origin))
+                    } else {
+                        None
+                    };
+
                     self.slots[eid] = EntitySlot {
                         active: true,
                         class_id,
+                        serial,
                         kind: class.kind,
                     };
 
-                    // Initialize entity from `instancebaseline` if tracked!
+                    // Valve `CL_CopyNewEntity`: prefer the entity's static baseline in slot `baseline`
+                    // when its class matches, otherwise fall back to class-wide `instancebaseline`!
                     if class.kind != ClassKind::Other {
-                        self.init_tracked_entity(eid, class_id, class.kind, tick);
-                        if let Some(base_buf) = st.instance_baselines.get(&class_id) {
-                            let mut br = base_buf.bit_reader();
-                            self.decode_prop_list(eid, class, tick, &mut br)?;
+                        if !self.restore_static_baseline(bl_idx, eid, class_id, class.kind, tick) {
+                            self.init_tracked_entity(eid, class_id, class.kind, tick);
+                            if let Some(base_buf) = st.instance_baselines.get(&class_id) {
+                                let mut br = base_buf.bit_reader();
+                                self.decode_prop_list(eid, class, tick, &mut br)?;
+                            }
                         }
                     }
 
                     // Decode delta props on top of baseline
                     self.decode_prop_list(eid, class, tick, r)?;
-                    // Reset airborne baseline cleanly after EnterPVS so re-entering on
-                    // high ground never looks like a +600 HU jump from an old launch_z!
+
+                    // Keep derived airborne/animation/spawn baselines smooth across RTT-repeated
+                    // EnterPVS frames, while resetting cleanly on genuine PVS re-entry.
                     if class.kind == ClassKind::Player && eid < self.players.len() {
                         let p = &mut self.players[eid];
-                        p.airborne_ticks = 0;
-                        p.launch_z = p.origin[2];
-                        p.peak_z = p.origin[2];
+                        p.in_pvs = true;
+                        if was_in_pvs {
+                            if let Some((air_t, lz, pz)) = prev_player_air {
+                                p.airborne_ticks = air_t;
+                                p.launch_z = lz;
+                                p.peak_z = pz;
+                            }
+                        } else {
+                            p.airborne_ticks = 0;
+                            p.launch_z = p.origin[2];
+                            p.peak_z = p.origin[2];
+                        }
+                    } else if class.kind == ClassKind::ViewModel {
+                        if was_in_pvs {
+                            if let Some((seq, nsp, ap, start_t)) = prev_vm_timing {
+                                let vm = &mut self.viewmodels[eid];
+                                if vm.sequence == seq
+                                    && vm.new_seq_parity == nsp
+                                    && vm.anim_parity == ap
+                                {
+                                    vm.seq_start_tick = start_t;
+                                }
+                            }
+                        }
+                    } else if class.kind == ClassKind::Projectile {
+                        if let Some((st_t, st_orig)) = prev_proj_spawn {
+                            self.projectiles[eid].spawn_tick = st_t;
+                            if st_orig != [0.0; 3] {
+                                self.projectiles[eid].spawn_origin = st_orig;
+                            }
+                        }
+                    }
+
+                    // Valve `SetEntityBaseline(nUpdateBaseline, iClass, eid, ...)` on EnterPVS!
+                    if update_baseline && class.kind != ClassKind::Other {
+                        self.save_static_baseline(upd_idx, eid, class_id, class.kind);
                     }
                     self.entities_decoded += 1;
                 } else {
-                    // Delta update on existing entity
+                    // Delta update on existing entity (also marks in-PVS in case an earlier
+                    // RTT-window LeavePVS cleared `in_pvs` right before a delta from `delta_from`)
                     let slot = self.slots[eid];
                     if !slot.active {
                         return Err(DemoError::Protocol(format!(
                             "delta update for inactive entity {eid} at tick {tick}"
                         )));
                     }
+                    self.mark_in_pvs(eid, slot.kind);
                     let class = dt.get_class(slot.class_id).ok_or_else(|| {
                         DemoError::Protocol(format!("missing class {}", slot.class_id))
                     })?;
@@ -544,12 +673,172 @@ impl EntityWorld {
         Ok(())
     }
 
-    fn init_tracked_entity(&mut self, eid: usize, class_id: u16, kind: ClassKind, tick: i32) {
+    #[inline]
+    fn is_entity_in_pvs(&self, eid: usize, kind: ClassKind) -> bool {
+        match kind {
+            ClassKind::Player => eid < self.players.len() && self.players[eid].in_pvs,
+            ClassKind::Medigun | ClassKind::Weapon => self.weapons[eid].active,
+            ClassKind::Projectile => self.projectiles[eid].active,
+            ClassKind::DynamicProp => self.dynamic_props[eid].active,
+            ClassKind::Wearable => self.wearables[eid].active,
+            ClassKind::ViewModel => self.viewmodels[eid].active,
+            ClassKind::WearableVm => self.wearable_vms[eid].active,
+            _ => false,
+        }
+    }
+
+    #[inline]
+    fn mark_in_pvs(&mut self, eid: usize, kind: ClassKind) {
         match kind {
             ClassKind::Player => {
                 if eid < self.players.len() {
                     self.players[eid].in_pvs = true;
-                    self.players[eid].last_update_tick = tick;
+                }
+            }
+            ClassKind::Medigun => {
+                self.mediguns[eid].get_or_insert_with(MedigunState::default);
+                self.weapons[eid].active = true;
+            }
+            ClassKind::Weapon => {
+                self.weapons[eid].active = true;
+            }
+            ClassKind::Projectile => {
+                self.projectiles[eid].active = true;
+            }
+            ClassKind::DynamicProp => {
+                self.dynamic_props[eid].active = true;
+            }
+            ClassKind::Wearable => {
+                self.wearables[eid].active = true;
+            }
+            ClassKind::ViewModel => {
+                self.viewmodels[eid].active = true;
+            }
+            ClassKind::WearableVm => {
+                self.wearable_vms[eid].active = true;
+            }
+            _ => {}
+        }
+    }
+
+    #[inline]
+    fn restore_static_baseline(
+        &mut self,
+        bl_idx: usize,
+        eid: usize,
+        class_id: u16,
+        kind: ClassKind,
+        tick: i32,
+    ) -> bool {
+        if kind == ClassKind::Player {
+            if eid < self.players.len() {
+                if let Some(bl) = self.player_baselines[bl_idx][eid] {
+                    if bl.class_id == class_id {
+                        let mut st = bl.state;
+                        st.in_pvs = true;
+                        st.last_update_tick = tick;
+                        self.players[eid] = st;
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        let Some(bl) = self.other_baselines[bl_idx][eid] else {
+            return false;
+        };
+        if bl.class_id != class_id {
+            return false;
+        }
+        match (kind, bl.payload) {
+            (ClassKind::Medigun, OtherBaselinePayload::Medigun(m, mut w)) => {
+                w.active = true;
+                self.mediguns[eid] = Some(m);
+                self.weapons[eid] = w;
+                true
+            }
+            (ClassKind::Weapon, OtherBaselinePayload::Weapon(mut w)) => {
+                w.active = true;
+                self.weapons[eid] = w;
+                true
+            }
+            (ClassKind::Projectile, OtherBaselinePayload::Projectile(mut pr)) => {
+                pr.active = true;
+                pr.spawn_tick = tick;
+                pr.spawn_origin = [0.0; 3];
+                self.projectiles[eid] = pr;
+                true
+            }
+            (ClassKind::DynamicProp, OtherBaselinePayload::DynamicProp(mut dp)) => {
+                dp.active = true;
+                self.dynamic_props[eid] = dp;
+                true
+            }
+            (ClassKind::Wearable, OtherBaselinePayload::Wearable(mut wr)) => {
+                wr.active = true;
+                self.wearables[eid] = wr;
+                true
+            }
+            (ClassKind::ViewModel, OtherBaselinePayload::ViewModel(mut vm)) => {
+                vm.active = true;
+                vm.seq_start_tick = tick;
+                self.viewmodels[eid] = vm;
+                true
+            }
+            (ClassKind::WearableVm, OtherBaselinePayload::WearableVm(mut wvm)) => {
+                wvm.active = true;
+                self.wearable_vms[eid] = wvm;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    #[inline]
+    fn save_static_baseline(&mut self, upd_idx: usize, eid: usize, class_id: u16, kind: ClassKind) {
+        if kind == ClassKind::Player {
+            if eid < self.players.len() {
+                self.player_baselines[upd_idx][eid] = Some(PlayerBaseline {
+                    class_id,
+                    state: self.players[eid],
+                });
+                if eid + 1 > self.max_player_bl {
+                    self.max_player_bl = eid + 1;
+                }
+            }
+            return;
+        }
+        let payload = match kind {
+            ClassKind::Medigun => OtherBaselinePayload::Medigun(
+                self.mediguns[eid].unwrap_or_default(),
+                self.weapons[eid],
+            ),
+            ClassKind::Weapon => OtherBaselinePayload::Weapon(self.weapons[eid]),
+            ClassKind::Projectile => OtherBaselinePayload::Projectile(self.projectiles[eid]),
+            ClassKind::DynamicProp => OtherBaselinePayload::DynamicProp(self.dynamic_props[eid]),
+            ClassKind::Wearable => OtherBaselinePayload::Wearable(self.wearables[eid]),
+            ClassKind::ViewModel => OtherBaselinePayload::ViewModel(self.viewmodels[eid]),
+            ClassKind::WearableVm => OtherBaselinePayload::WearableVm(self.wearable_vms[eid]),
+            _ => return,
+        };
+        self.other_baselines[upd_idx][eid] = Some(OtherBaseline { class_id, payload });
+        let word = eid >> 6;
+        let bit = 1u64 << (eid & 63);
+        if (self.other_bl_known[word] & bit) == 0 {
+            self.other_bl_known[word] |= bit;
+            self.other_bl_eids.push(eid as u16);
+        }
+    }
+
+    fn init_tracked_entity(&mut self, eid: usize, class_id: u16, kind: ClassKind, tick: i32) {
+        match kind {
+            ClassKind::Player => {
+                if eid < self.players.len() {
+                    self.players[eid] = PlayerEntityState {
+                        in_pvs: true,
+                        last_update_tick: tick,
+                        ..PlayerEntityState::default()
+                    };
                 }
             }
             ClassKind::Medigun => {
@@ -762,14 +1051,10 @@ impl EntityWorld {
                         m.healing_target = (h as u32 & 0x7FF) as u16;
                     }
                     (TrackSlot::WorldModelIndex, DecodedValue::Int(mi)) => {
-                        if mi > 0 {
-                            self.weapons[eid].world_model_index = mi as u16;
-                        }
+                        self.weapons[eid].world_model_index = if mi > 0 { mi as u16 } else { 0 };
                     }
                     (TrackSlot::ModelIndex, DecodedValue::Int(mi)) => {
-                        if mi > 0 {
-                            self.weapons[eid].model_index = mi as u16;
-                        }
+                        self.weapons[eid].model_index = if mi > 0 { mi as u16 } else { 0 };
                     }
                     (TrackSlot::WeaponClip1, DecodedValue::Int(c)) => {
                         self.weapons[eid].clip1 = c.clamp(-1, 999) as i16;
@@ -781,14 +1066,10 @@ impl EntityWorld {
                 let w = &mut self.weapons[eid];
                 match (slot, val) {
                     (TrackSlot::WorldModelIndex, DecodedValue::Int(mi)) => {
-                        if mi > 0 {
-                            w.world_model_index = mi as u16;
-                        }
+                        w.world_model_index = if mi > 0 { mi as u16 } else { 0 };
                     }
                     (TrackSlot::ModelIndex, DecodedValue::Int(mi)) => {
-                        if mi > 0 {
-                            w.model_index = mi as u16;
-                        }
+                        w.model_index = if mi > 0 { mi as u16 } else { 0 };
                     }
                     (TrackSlot::WeaponClip1, DecodedValue::Int(c)) => {
                         w.clip1 = c.clamp(-1, 999) as i16;
@@ -815,9 +1096,7 @@ impl EntityWorld {
                     }
                     (TrackSlot::Critical, DecodedValue::Int(c)) => pr.critical = c != 0,
                     (TrackSlot::ModelIndex, DecodedValue::Int(mi)) => {
-                        if mi > 0 {
-                            pr.model_index = mi as u16;
-                        }
+                        pr.model_index = if mi > 0 { mi as u16 } else { 0 };
                     }
                     (TrackSlot::Angles, DecodedValue::Vec3(a)) => pr.angles = a,
                     (TrackSlot::TeamNum, DecodedValue::Int(t)) => pr.team = t.clamp(0, 255) as u8,
@@ -835,9 +1114,7 @@ impl EntityWorld {
                     (TrackSlot::OriginZ, DecodedValue::Float(z)) => dp.origin[2] = z,
                     (TrackSlot::Angles, DecodedValue::Vec3(a)) => dp.angles = a,
                     (TrackSlot::ModelIndex, DecodedValue::Int(mi)) => {
-                        if mi >= 0 {
-                            dp.model_index = mi as u16;
-                        }
+                        dp.model_index = if mi > 0 { mi as u16 } else { 0 };
                     }
                     (TrackSlot::Skin, DecodedValue::Int(s)) => {
                         dp.skin = s.clamp(-128, 127) as i8;
@@ -869,9 +1146,7 @@ impl EntityWorld {
                 let wr = &mut self.wearables[eid];
                 match (slot, val) {
                     (TrackSlot::ModelIndex, DecodedValue::Int(mi)) => {
-                        if mi >= 0 {
-                            wr.model_index = mi as u16;
-                        }
+                        wr.model_index = if mi > 0 { mi as u16 } else { 0 };
                     }
                     (TrackSlot::Skin, DecodedValue::Int(s)) => {
                         wr.skin = s.clamp(-128, 127) as i8;
@@ -906,9 +1181,7 @@ impl EntityWorld {
                 let vm = &mut self.viewmodels[eid];
                 match (slot, val) {
                     (TrackSlot::ModelIndex, DecodedValue::Int(mi)) => {
-                        if mi >= 0 {
-                            vm.model_index = mi as u16;
-                        }
+                        vm.model_index = if mi > 0 { mi as u16 } else { 0 };
                     }
                     (TrackSlot::Skin, DecodedValue::Int(s)) => {
                         vm.skin = s.clamp(-128, 127) as i8;
@@ -963,9 +1236,7 @@ impl EntityWorld {
                 let wvm = &mut self.wearable_vms[eid];
                 match (slot, val) {
                     (TrackSlot::ModelIndex, DecodedValue::Int(mi)) => {
-                        if mi >= 0 {
-                            wvm.model_index = mi as u16;
-                        }
+                        wvm.model_index = if mi > 0 { mi as u16 } else { 0 };
                     }
                     (TrackSlot::Skin, DecodedValue::Int(s)) => {
                         wvm.skin = s.clamp(-128, 127) as i8;

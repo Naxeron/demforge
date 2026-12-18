@@ -493,7 +493,11 @@ pub fn build_ui(
                     {
                         gui.right_tab = RightTab::Sequence;
                     }
-                    let alive_cnt = sampled.players.iter().filter(|p| p.is_alive()).count();
+                    let alive_cnt = sampled
+                        .players
+                        .iter()
+                        .filter(|p| p.is_alive() && (p.team == 2 || p.team == 3))
+                        .count();
                     if ui
                         .selectable_label(
                             gui.right_tab == RightTab::Players,

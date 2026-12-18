@@ -321,7 +321,9 @@ impl DemoTimeline {
                             }
                             NetMessage::PacketEntities {
                                 is_delta,
+                                baseline,
                                 updated_entries,
+                                update_baseline,
                                 mut data,
                                 ..
                             } => {
@@ -329,6 +331,8 @@ impl DemoTimeline {
                                     world.apply_packet_entities(
                                         tick,
                                         is_delta,
+                                        baseline,
+                                        update_baseline,
                                         updated_entries,
                                         &dt,
                                         &st,
