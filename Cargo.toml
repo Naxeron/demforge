@@ -2,7 +2,28 @@
 name = "demforge"
 version = "0.1.0"
 edition = "2024"
-description = "Zero-copy, from-scratch Team Fortress 2 (.dem) bitstream parser and highlight analyzer"
+description = "Zero-copy, from-scratch Team Fortress 2 (.dem) bitstream parser, highlight analyzer, and 3D Vulkan previewer"
+
+[features]
+default = []
+viewer = ["dep:ash", "dep:ash-window", "dep:raw-window-handle", "dep:winit", "dep:lzma-rs", "dep:miniz_oxide"]
+
+[[bin]]
+name = "demforge"
+path = "src/main.rs"
+
+[[bin]]
+name = "demforge-view"
+path = "src/bin/demforge-view.rs"
+required-features = ["viewer"]
+
+[dependencies]
+ash = { version = "0.38", optional = true }
+ash-window = { version = "0.13", optional = true }
+raw-window-handle = { version = "0.6", optional = true }
+winit = { version = "0.30", optional = true }
+lzma-rs = { version = "0.3", optional = true }
+miniz_oxide = { version = "0.8", optional = true }
 
 [profile.release]
 opt-level = 3

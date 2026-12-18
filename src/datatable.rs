@@ -105,6 +105,7 @@ pub enum TrackSlot {
     PlayerClass,   // m_iClass
     EyePitch,      // m_angEyeAngles[0]
     EyeYaw,        // m_angEyeAngles[1]
+    ViewOffsetZ,   // m_vecViewOffset[2]
     ActiveWeapon,  // m_hActiveWeapon
     // Medigun fields
     ChargeLevel,   // m_flChargeLevel
@@ -721,6 +722,7 @@ fn classify_track_slot(kind: ClassKind, table: &str, prop: &str, ty: SendPropTyp
             (_, "m_iClass", _) => TrackSlot::PlayerClass,
             (_, "m_angEyeAngles[0]", _) => TrackSlot::EyePitch,
             (_, "m_angEyeAngles[1]", _) => TrackSlot::EyeYaw,
+            (_, "m_vecViewOffset[2]", _) => TrackSlot::ViewOffsetZ,
             (_, "m_hActiveWeapon", _) => TrackSlot::ActiveWeapon,
             _ => TrackSlot::None,
         },

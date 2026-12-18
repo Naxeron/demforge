@@ -22,6 +22,7 @@ pub struct PlayerEntityState {
     pub velocity: [f32; 3],
     pub eye_pitch: f32,
     pub eye_yaw: f32,
+    pub view_offset_z: f32,
     pub flags: i32,
     pub health: i32,
     pub life_state: i32,
@@ -47,6 +48,7 @@ impl Default for PlayerEntityState {
             velocity: [0.0; 3],
             eye_pitch: 0.0,
             eye_yaw: 0.0,
+            view_offset_z: 68.0,
             // Assume grounded until `m_fFlags` is actually received
             flags: FL_ONGROUND,
             health: 0,
@@ -405,6 +407,11 @@ impl EntityWorld {
                     (TrackSlot::PlayerClass, DecodedValue::Int(c)) => p.class_id = c,
                     (TrackSlot::EyePitch, DecodedValue::Float(a)) => p.eye_pitch = a,
                     (TrackSlot::EyeYaw, DecodedValue::Float(a)) => p.eye_yaw = a,
+                    (TrackSlot::ViewOffsetZ, DecodedValue::Float(z)) => {
+                        if z > 8.0 && z < 128.0 {
+                            p.view_offset_z = z;
+                        }
+                    }
                     (TrackSlot::ActiveWeapon, DecodedValue::Int(h)) => {
                         p.active_weapon_ehandle = h as u32;
                     }

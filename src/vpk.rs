@@ -1,0 +1,476 @@
+//! From-scratch Valve VPK (v1/v2) reader, embedded BSP pakfile (ZIP) reader,
+//! and VMT `$basetexture` resolver.
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+
+const VPK_SIGNATURE: u32 = 0x55aa_1234;
+
+#[derive(Debug, Clone)]
+struct VpkEntry {
+    archive_index: u16,
+    entry_offset: u32,
+    entry_length: u32,
+    preload: Vec<u8>,
+}
+
+pub struct VpkArchive {
+    dir_path: PathBuf,
+    prefix: PathBuf,
+    data_section_offset: u64,
+    entries: HashMap<String, VpkEntry>,
+}
+
+impl VpkArchive {
+    /// Open and index a `*_dir.vpk` archive.
+    pub fn open(dir_path: &Path) -> std::io::Result<Self> {
+        let data = std::fs::read(dir_path)?;
+        if data.len() < 12 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "VPK too small",
+            ));
+        }
+        let sig = u32::from_le_bytes(data[0..4].try_into().unwrap());
+        if sig != VPK_SIGNATURE {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("bad VPK signature {sig:#x}"),
+            ));
+        }
+        let version = u32::from_le_bytes(data[4..8].try_into().unwrap());
+        let tree_size = u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
+        let header_size = match version {
+            1 => 12usize,
+            2 => 28usize,
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("unsupported VPK version {version}"),
+                ))
+            }
+        };
+        if header_size + tree_size > data.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "truncated VPK tree",
+            ));
+        }
+
+        let mut entries = HashMap::with_capacity(16384);
+        let mut pos = header_size;
+        let tree_end = header_size + tree_size;
+
+        let read_cstr = |buf: &[u8], p: &mut usize| -> Option<String> {
+            let start = *p;
+            let rel = buf[start..].iter().position(|&b| b == 0)?;
+            *p = start + rel + 1;
+            Some(String::from_utf8_lossy(&buf[start..start + rel]).into_owned())
+        };
+
+        while pos < tree_end {
+            let Some(ext) = read_cstr(&data, &mut pos) else {
+                break;
+            };
+            if ext.is_empty() {
+                break;
+            }
+            loop {
+                let Some(dir) = read_cstr(&data, &mut pos) else {
+                    break;
+                };
+                if dir.is_empty() {
+                    break;
+                }
+                loop {
+                    let Some(name) = read_cstr(&data, &mut pos) else {
+                        break;
+                    };
+                    if name.is_empty() {
+                        break;
+                    }
+                    if pos + 18 > tree_end {
+                        break;
+                    }
+                    let _crc = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
+                    let preload_bytes =
+                        u16::from_le_bytes(data[pos + 4..pos + 6].try_into().unwrap()) as usize;
+                    let archive_index =
+                        u16::from_le_bytes(data[pos + 6..pos + 8].try_into().unwrap());
+                    let entry_offset =
+                        u32::from_le_bytes(data[pos + 8..pos + 12].try_into().unwrap());
+                    let entry_length =
+                        u32::from_le_bytes(data[pos + 12..pos + 16].try_into().unwrap());
+                    let _term = u16::from_le_bytes(data[pos + 16..pos + 18].try_into().unwrap());
+                    pos += 18;
+                    if pos + preload_bytes > tree_end {
+                        break;
+                    }
+                    let preload = if preload_bytes > 0 {
+                        data[pos..pos + preload_bytes].to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    pos += preload_bytes;
+
+                    // Only index materials (VMT/VTF) to keep lookup table fast & tiny
+                    if ext.eq_ignore_ascii_case("vmt") || ext.eq_ignore_ascii_case("vtf") {
+                        let full = if dir == " " {
+                            format!("{name}.{ext}").to_ascii_lowercase()
+                        } else {
+                            format!("{dir}/{name}.{ext}").to_ascii_lowercase()
+                        };
+                        entries.insert(
+                            full,
+                            VpkEntry {
+                                archive_index,
+                                entry_offset,
+                                entry_length,
+                                preload,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        let dir_str = dir_path.to_string_lossy();
+        let prefix_str = dir_str
+            .strip_suffix("_dir.vpk")
+            .unwrap_or(&dir_str)
+            .to_string();
+
+        Ok(Self {
+            dir_path: dir_path.to_path_buf(),
+            prefix: PathBuf::from(prefix_str),
+            data_section_offset: (header_size + tree_size) as u64,
+            entries,
+        })
+    }
+
+    pub fn read_file(&self, normalized_path: &str) -> Option<Vec<u8>> {
+        let e = self.entries.get(normalized_path)?;
+        let mut out = Vec::with_capacity(e.preload.len() + e.entry_length as usize);
+        out.extend_from_slice(&e.preload);
+        if e.entry_length > 0 {
+            let (archive_path, seek_off) = if e.archive_index == 0x7fff {
+                (
+                    self.dir_path.clone(),
+                    self.data_section_offset + e.entry_offset as u64,
+                )
+            } else {
+                (
+                    PathBuf::from(format!(
+                        "{}_{:03}.vpk",
+                        self.prefix.to_string_lossy(),
+                        e.archive_index
+                    )),
+                    e.entry_offset as u64,
+                )
+            };
+            let mut f = File::open(archive_path).ok()?;
+            f.seek(SeekFrom::Start(seek_off)).ok()?;
+            let start = out.len();
+            out.resize(start + e.entry_length as usize, 0);
+            f.read_exact(&mut out[start..]).ok()?;
+        }
+        Some(out)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ZipEntry {
+    local_header_off: usize,
+    comp_size: usize,
+    uncomp_size: usize,
+    method: u16,
+}
+
+/// Read-only index over a BSP's embedded `LUMP_PAKFILE` (standard ZIP archive).
+pub struct ZipPak {
+    data: Vec<u8>,
+    entries: HashMap<String, ZipEntry>,
+}
+
+impl ZipPak {
+    pub fn from_bytes(data: Vec<u8>) -> Self {
+        let mut entries = HashMap::new();
+        if let Some(eocd) = find_eocd(&data) {
+            let cd_size = u32::from_le_bytes(data[eocd + 12..eocd + 16].try_into().unwrap()) as usize;
+            let cd_off = u32::from_le_bytes(data[eocd + 16..eocd + 20].try_into().unwrap()) as usize;
+            let mut pos = cd_off;
+            let end = (cd_off + cd_size).min(data.len());
+            while pos + 46 <= end && &data[pos..pos + 4] == b"PK\x01\x02" {
+                let method = u16::from_le_bytes(data[pos + 10..pos + 12].try_into().unwrap());
+                let comp_size =
+                    u32::from_le_bytes(data[pos + 20..pos + 24].try_into().unwrap()) as usize;
+                let uncomp_size =
+                    u32::from_le_bytes(data[pos + 24..pos + 28].try_into().unwrap()) as usize;
+                let name_len =
+                    u16::from_le_bytes(data[pos + 28..pos + 30].try_into().unwrap()) as usize;
+                let extra_len =
+                    u16::from_le_bytes(data[pos + 30..pos + 32].try_into().unwrap()) as usize;
+                let comment_len =
+                    u16::from_le_bytes(data[pos + 32..pos + 34].try_into().unwrap()) as usize;
+                let local_header_off =
+                    u32::from_le_bytes(data[pos + 42..pos + 46].try_into().unwrap()) as usize;
+                let name_start = pos + 46;
+                let name_end = (name_start + name_len).min(end);
+                let name = String::from_utf8_lossy(&data[name_start..name_end])
+                    .replace('\\', "/")
+                    .to_ascii_lowercase();
+                if name.ends_with(".vmt") || name.ends_with(".vtf") {
+                    entries.insert(
+                        name,
+                        ZipEntry {
+                            local_header_off,
+                            comp_size,
+                            uncomp_size,
+                            method,
+                        },
+                    );
+                }
+                pos = name_end + extra_len + comment_len;
+            }
+        }
+        Self { data, entries }
+    }
+
+    pub fn read_file(&self, normalized_path: &str) -> Option<Vec<u8>> {
+        let e = self.entries.get(normalized_path)?;
+        let lh = e.local_header_off;
+        if lh + 30 > self.data.len() || &self.data[lh..lh + 4] != b"PK\x03\x04" {
+            return None;
+        }
+        let name_len = u16::from_le_bytes(self.data[lh + 26..lh + 28].try_into().ok()?) as usize;
+        let extra_len = u16::from_le_bytes(self.data[lh + 28..lh + 30].try_into().ok()?) as usize;
+        let start = lh + 30 + name_len + extra_len;
+        let end = start + e.comp_size;
+        if end > self.data.len() {
+            return None;
+        }
+        let slice = &self.data[start..end];
+        match e.method {
+            0 => Some(slice.to_vec()),
+            8 => miniz_oxide::inflate::decompress_to_vec_with_limit(
+                slice,
+                e.uncomp_size.max(16 * 1024 * 1024),
+            )
+            .ok(),
+            // ZIP method 14: LZMA (used by Valve's `bsp_repack` on modern TF2 maps!)
+            // Format: 2B LZMA SDK version + 2B props_size (5) + 5B props + raw LZMA stream
+            14 => {
+                if slice.len() < 9 {
+                    return None;
+                }
+                let props_len = u16::from_le_bytes([slice[2], slice[3]]) as usize;
+                if props_len != 5 || slice.len() < 4 + props_len {
+                    return None;
+                }
+                let mut std_lzma = Vec::with_capacity(13 + (slice.len() - 9));
+                std_lzma.extend_from_slice(&slice[4..9]);
+                std_lzma.extend_from_slice(&(e.uncomp_size as u64).to_le_bytes());
+                std_lzma.extend_from_slice(&slice[9..]);
+                let mut out = Vec::with_capacity(e.uncomp_size);
+                let mut cur = std::io::Cursor::new(&std_lzma);
+                lzma_rs::lzma_decompress(&mut cur, &mut out).ok()?;
+                Some(out)
+            }
+            _ => None,
+        }
+    }
+}
+
+fn find_eocd(data: &[u8]) -> Option<usize> {
+    if data.len() < 22 {
+        return None;
+    }
+    let min_pos = data.len().saturating_sub(65557);
+    let mut pos = data.len() - 22;
+    loop {
+        if &data[pos..pos + 4] == b"PK\x05\x06" {
+            return Some(pos);
+        }
+        if pos == min_pos {
+            break;
+        }
+        pos -= 1;
+    }
+    None
+}
+
+/// Combined TF2 asset filesystem (embedded BSP pakfile first, then VPKs).
+pub struct AssetStore {
+    pub pak: Option<ZipPak>,
+    pub vpks: Vec<VpkArchive>,
+}
+
+impl AssetStore {
+    pub fn open_tf2(tf_dir: &Path, bsp_pak: Option<Vec<u8>>) -> Self {
+        let mut vpks = Vec::new();
+        for name in ["tf2_misc_dir.vpk", "tf2_textures_dir.vpk"] {
+            let p = tf_dir.join(name);
+            if let Ok(vpk) = VpkArchive::open(&p) {
+                vpks.push(vpk);
+            }
+        }
+        // Also check sibling hl2 VPKs if present
+        if let Some(parent) = tf_dir.parent() {
+            for name in ["hl2/hl2_misc_dir.vpk", "hl2/hl2_textures_dir.vpk"] {
+                let p = parent.join(name);
+                if let Ok(vpk) = VpkArchive::open(&p) {
+                    vpks.push(vpk);
+                }
+            }
+        }
+        let pak = bsp_pak.map(ZipPak::from_bytes);
+        Self { pak, vpks }
+    }
+
+    pub fn read_file(&self, path: &str) -> Option<Vec<u8>> {
+        let norm = path
+            .replace('\\', "/")
+            .trim_start_matches('/')
+            .to_ascii_lowercase();
+        if let Some(pak) = &self.pak {
+            if let Some(bytes) = pak.read_file(&norm) {
+                return Some(bytes);
+            }
+        }
+        for vpk in &self.vpks {
+            if let Some(bytes) = vpk.read_file(&norm) {
+                return Some(bytes);
+            }
+        }
+        None
+    }
+
+    /// Resolve a BSP material name (e.g. `concrete/concretewall001a` or
+    /// `maps/pl_patagonia/concrete/...`) into its `$basetexture` `.vtf` bytes.
+    pub fn load_material_vtf(&self, mat_name: &str) -> Option<Vec<u8>> {
+        let clean = normalize_mat_path(mat_name);
+        if let Some(vtf_path) = self.resolve_vmt_basetexture(&clean, 0) {
+            if let Some(bytes) = self.read_file(&vtf_path) {
+                return Some(bytes);
+            }
+        }
+        // Direct fallback: try materials/<clean>.vtf
+        let direct = format!("materials/{clean}.vtf");
+        self.read_file(&direct)
+    }
+
+    fn resolve_vmt_basetexture(&self, mat_clean: &str, depth: usize) -> Option<String> {
+        if depth > 4 {
+            return None;
+        }
+        let vmt_path = if mat_clean.ends_with(".vmt") {
+            if mat_clean.starts_with("materials/") {
+                mat_clean.to_string()
+            } else {
+                format!("materials/{mat_clean}")
+            }
+        } else {
+            format!("materials/{mat_clean}.vmt")
+        };
+        let bytes = self.read_file(&vmt_path)?;
+        let text = String::from_utf8_lossy(&bytes);
+
+        let mut include_target: Option<String> = None;
+        let mut basetex: Option<String> = None;
+
+        for raw_line in text.lines() {
+            let line = strip_vmt_comment(raw_line).trim();
+            if line.is_empty() || line.starts_with('{') || line.starts_with('}') {
+                continue;
+            }
+            if let Some((k, v)) = parse_kv(line) {
+                let kl = k.to_ascii_lowercase();
+                if kl == "$basetexture" && basetex.is_none() {
+                    basetex = Some(v);
+                } else if kl == "include" && include_target.is_none() {
+                    include_target = Some(v);
+                }
+            }
+        }
+
+        if let Some(bt) = basetex {
+            let bt = bt
+                .replace('\\', "/")
+                .trim_start_matches('/')
+                .to_ascii_lowercase();
+            let bt = bt.strip_suffix(".vtf").unwrap_or(&bt);
+            return Some(format!("materials/{bt}.vtf"));
+        }
+        if let Some(inc) = include_target {
+            return self.resolve_vmt_basetexture(&normalize_mat_path(&inc), depth + 1);
+        }
+        None
+    }
+}
+
+/// Strip `maps/<mapname>/..._<x>_<y>_<z>` cubemap patch prefixes if needed.
+fn normalize_mat_path(raw: &str) -> String {
+    let mut s = raw
+        .replace('\\', "/")
+        .trim_start_matches('/')
+        .to_ascii_lowercase();
+    if let Some(rest) = s.strip_prefix("materials/") {
+        s = rest.to_string();
+    }
+    s
+}
+
+fn strip_vmt_comment(line: &str) -> &str {
+    let mut in_quotes = false;
+    let bytes = line.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] == b'"' {
+            in_quotes = !in_quotes;
+        } else if !in_quotes && bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            return &line[..i];
+        }
+    }
+    line
+}
+
+fn parse_kv(line: &str) -> Option<(String, String)> {
+    let mut tokens = Vec::with_capacity(2);
+    let mut chars = line.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        if c.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        if c == '"' {
+            chars.next();
+            let mut tok = String::new();
+            while let Some(ch) = chars.next() {
+                if ch == '"' {
+                    break;
+                }
+                tok.push(ch);
+            }
+            tokens.push(tok);
+        } else {
+            let mut tok = String::new();
+            while let Some(&ch) = chars.peek() {
+                if ch.is_whitespace() || ch == '"' {
+                    break;
+                }
+                tok.push(ch);
+                chars.next();
+            }
+            tokens.push(tok);
+        }
+        if tokens.len() >= 2 {
+            break;
+        }
+    }
+    if tokens.len() >= 2 {
+        Some((tokens[0].clone(), tokens[1].clone()))
+    } else {
+        None
+    }
+}

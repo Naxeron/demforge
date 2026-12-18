@@ -7,3 +7,15 @@ pub mod export;
 pub mod gameevent;
 pub mod netmsg;
 pub mod stringtable;
+pub mod timeline;
+
+#[cfg(feature = "viewer")]
+pub mod bsp;
+#[cfg(feature = "viewer")]
+pub mod math;
+#[cfg(feature = "viewer")]
+pub mod vk_renderer;
+#[cfg(feature = "viewer")]
+pub mod vpk;
+#[cfg(feature = "viewer")]
+pub mod vtf;
