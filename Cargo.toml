@@ -1,0 +1,12 @@
+[package]
+name = "demforge"
+version = "0.1.0"
+edition = "2024"
+description = "Zero-copy, from-scratch Team Fortress 2 (.dem) bitstream parser and highlight analyzer"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = false

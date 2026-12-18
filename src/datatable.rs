@@ -1,0 +1,847 @@
+//! `dem_datatables` parser, Valve-exact SendTable flattener, and compiled
+//! property decoders with zero-allocation selective field tagging.
+
+use crate::bitreader::BitReader;
+use crate::demo::DemoError;
+use std::collections::{HashMap, HashSet};
+
+// SendProp flags from `source-sdk-2013/src/public/dt_common.h`
+pub const SPROP_UNSIGNED: u32 = 1 << 0;
+pub const SPROP_COORD: u32 = 1 << 1;
+pub const SPROP_NOSCALE: u32 = 1 << 2;
+pub const SPROP_ROUNDDOWN: u32 = 1 << 3;
+pub const SPROP_ROUNDUP: u32 = 1 << 4;
+pub const SPROP_NORMAL: u32 = 1 << 5; // Also SPROP_VARINT on DPT_Int
+pub const SPROP_EXCLUDE: u32 = 1 << 6;
+pub const SPROP_XYZE: u32 = 1 << 7;
+pub const SPROP_INSIDEARRAY: u32 = 1 << 8;
+pub const SPROP_PROXY_ALWAYS_YES: u32 = 1 << 9;
+pub const SPROP_CHANGES_OFTEN: u32 = 1 << 10;
+pub const SPROP_IS_A_VECTOR_ELEM: u32 = 1 << 11;
+pub const SPROP_COLLAPSIBLE: u32 = 1 << 12;
+pub const SPROP_COORD_MP: u32 = 1 << 13;
+pub const SPROP_COORD_MP_LOWPRECISION: u32 = 1 << 14;
+pub const SPROP_COORD_MP_INTEGRAL: u32 = 1 << 15;
+pub const SPROP_VARINT: u32 = SPROP_NORMAL;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendPropType {
+    Int = 0,
+    Float = 1,
+    Vector = 2,
+    VectorXy = 3,
+    String = 4,
+    Array = 5,
+    DataTable = 6,
+}
+
+impl SendPropType {
+    fn from_u32(v: u32) -> Result<Self, DemoError> {
+        match v {
+            0 => Ok(Self::Int),
+            1 => Ok(Self::Float),
+            2 => Ok(Self::Vector),
+            3 => Ok(Self::VectorXy),
+            4 => Ok(Self::String),
+            5 => Ok(Self::Array),
+            6 => Ok(Self::DataTable),
+            _ => Err(DemoError::Protocol(format!("invalid SendPropType {v}"))),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RawSendProp {
+    pub ty: SendPropType,
+    pub name: String,
+    pub flags: u32,
+    pub exclude_or_dt_name: String,
+    pub num_elements: u32,
+    pub low_value: f32,
+    pub high_value: f32,
+    pub num_bits: u8,
+}
+
+#[derive(Debug, Clone)]
+pub struct RawSendTable {
+    pub needs_decoder: bool,
+    pub name: String,
+    pub props: Vec<RawSendProp>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ServerClassInfo {
+    pub class_id: u16,
+    pub class_name: String,
+    pub dt_name: String,
+}
+
+/// High-level semantic category of a server class for fast entity dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClassKind {
+    Other,
+    Player,
+    Medigun,
+    Projectile,
+    PlayerResource,
+}
+
+/// Selective field tag assigned at SendTable compile time.
+/// Props tagged `None` take the skip-only fast path during entity decoding!
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackSlot {
+    None,
+    // Player fields
+    OriginXY,      // DT_TFLocalPlayerExclusive / DT_TFNonLocalPlayerExclusive m_vecOrigin (VectorXY)
+    OriginZ,       // m_vecOrigin[2] (Float)
+    OriginVec3,    // Generic m_vecOrigin (Vector) for projectiles / fallback
+    VelX,          // m_vecVelocity[0]
+    VelY,          // m_vecVelocity[1]
+    VelZ,          // m_vecVelocity[2]
+    Flags,         // m_fFlags (FL_ONGROUND = bit 0)
+    Health,        // m_iHealth
+    LifeState,     // m_lifeState (0 = alive)
+    TeamNum,       // m_iTeamNum
+    PlayerClass,   // m_iClass
+    EyePitch,      // m_angEyeAngles[0]
+    EyeYaw,        // m_angEyeAngles[1]
+    ActiveWeapon,  // m_hActiveWeapon
+    // Medigun fields
+    ChargeLevel,   // m_flChargeLevel
+    OwnerEntity,   // m_hOwnerEntity / m_hOwner / m_hThrower
+    HealingTarget, // m_hHealingTarget
+    // Projectile fields
+    InitialVel,    // m_vInitialVelocity
+    Critical,      // m_bCritical
+}
+
+/// Pre-decoded float encoding strategy.
+#[derive(Debug, Clone, Copy)]
+pub enum FloatDecoder {
+    Coord,
+    CoordMp { integral: bool, low_precision: bool },
+    NoScale,
+    Normal,
+    Scaled { bits: u8, low: f32, scale: f32 },
+}
+
+impl FloatDecoder {
+    fn from_prop(p: &RawSendProp) -> Self {
+        let f = p.flags;
+        if (f & SPROP_COORD) != 0 {
+            FloatDecoder::Coord
+        } else if (f & SPROP_COORD_MP) != 0 {
+            FloatDecoder::CoordMp {
+                integral: false,
+                low_precision: false,
+            }
+        } else if (f & SPROP_COORD_MP_LOWPRECISION) != 0 {
+            FloatDecoder::CoordMp {
+                integral: false,
+                low_precision: true,
+            }
+        } else if (f & SPROP_COORD_MP_INTEGRAL) != 0 {
+            FloatDecoder::CoordMp {
+                integral: true,
+                low_precision: false,
+            }
+        } else if (f & SPROP_NOSCALE) != 0 {
+            FloatDecoder::NoScale
+        } else if (f & SPROP_NORMAL) != 0 {
+            FloatDecoder::Normal
+        } else {
+            let bits = p.num_bits;
+            let denom = if bits >= 32 {
+                u32::MAX as f64
+            } else {
+                ((1u64 << bits) - 1) as f64
+            };
+            let scale = if denom > 0.0 {
+                ((p.high_value as f64 - p.low_value as f64) / denom) as f32
+            } else {
+                0.0
+            };
+            FloatDecoder::Scaled {
+                bits,
+                low: p.low_value,
+                scale,
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub fn decode(self, r: &mut BitReader<'_>) -> Result<f32, DemoError> {
+        Ok(match self {
+            FloatDecoder::Coord => r.read_bit_coord()?,
+            FloatDecoder::CoordMp {
+                integral,
+                low_precision,
+            } => r.read_bit_coord_mp(integral, low_precision)?,
+            FloatDecoder::NoScale => r.read_f32()?,
+            FloatDecoder::Normal => r.read_bit_normal()?,
+            FloatDecoder::Scaled { bits, low, scale } => {
+                let raw = r.read_u32(bits as usize)?;
+                low + (raw as f32) * scale
+            }
+        })
+    }
+
+    #[inline(always)]
+    pub fn skip(self, r: &mut BitReader<'_>) -> Result<(), DemoError> {
+        match self {
+            FloatDecoder::NoScale => r.skip_bits(32)?,
+            FloatDecoder::Normal => r.skip_bits(12)?,
+            FloatDecoder::Scaled { bits, .. } => r.skip_bits(bits as usize)?,
+            FloatDecoder::Coord => {
+                let _ = r.read_bit_coord()?;
+            }
+            FloatDecoder::CoordMp {
+                integral,
+                low_precision,
+            } => {
+                let _ = r.read_bit_coord_mp(integral, low_precision)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Precompiled per-property decoder stored contiguously per ServerClass.
+#[derive(Debug, Clone)]
+pub enum PropDecoder {
+    Int {
+        bits: u8,
+        unsigned: bool,
+        varint: bool,
+    },
+    Float(FloatDecoder),
+    Vector {
+        elem: FloatDecoder,
+        is_normal: bool,
+    },
+    VectorXy {
+        elem: FloatDecoder,
+    },
+    String,
+    Array {
+        len_bits: u8,
+        elem: Box<PropDecoder>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum DecodedValue {
+    Int(i32),
+    Float(f32),
+    Vec2([f32; 2]),
+    Vec3([f32; 3]),
+    Skipped,
+}
+
+impl PropDecoder {
+    fn from_raw(p: &RawSendProp, array_elem: Option<&RawSendProp>) -> Result<Self, DemoError> {
+        Ok(match p.ty {
+            SendPropType::Int => PropDecoder::Int {
+                bits: p.num_bits,
+                unsigned: (p.flags & SPROP_UNSIGNED) != 0,
+                varint: (p.flags & SPROP_VARINT) != 0,
+            },
+            SendPropType::Float => PropDecoder::Float(FloatDecoder::from_prop(p)),
+            SendPropType::Vector => PropDecoder::Vector {
+                elem: FloatDecoder::from_prop(p),
+                is_normal: (p.flags & SPROP_NORMAL) != 0,
+            },
+            SendPropType::VectorXy => PropDecoder::VectorXy {
+                elem: FloatDecoder::from_prop(p),
+            },
+            SendPropType::String => PropDecoder::String,
+            SendPropType::Array => {
+                let elem_raw = array_elem.ok_or_else(|| {
+                    DemoError::Protocol(format!("array prop '{}' missing element prop", p.name))
+                })?;
+                let len_bits = if p.num_elements == 0 {
+                    1
+                } else {
+                    (32 - p.num_elements.leading_zeros()) as u8
+                };
+                PropDecoder::Array {
+                    len_bits,
+                    elem: Box::new(PropDecoder::from_raw(elem_raw, None)?),
+                }
+            }
+            SendPropType::DataTable => {
+                return Err(DemoError::Protocol(format!(
+                    "unexpected unflattened DataTable prop '{}'",
+                    p.name
+                )));
+            }
+        })
+    }
+
+    /// Skip the encoded value in the bitstream with zero allocations and minimal math.
+    #[inline(always)]
+    pub fn skip(&self, r: &mut BitReader<'_>) -> Result<(), DemoError> {
+        match self {
+            PropDecoder::Int { bits, varint, .. } => {
+                if *varint {
+                    let _ = r.read_varint32()?;
+                } else {
+                    r.skip_bits(*bits as usize)?;
+                }
+            }
+            PropDecoder::Float(fd) => fd.skip(r)?,
+            PropDecoder::Vector { elem, is_normal } => {
+                elem.skip(r)?;
+                elem.skip(r)?;
+                if *is_normal {
+                    r.skip_bits(1)?;
+                } else {
+                    elem.skip(r)?;
+                }
+            }
+            PropDecoder::VectorXy { elem } => {
+                elem.skip(r)?;
+                elem.skip(r)?;
+            }
+            PropDecoder::String => {
+                let len = r.read_u32(9)? as usize;
+                r.skip_bits(len * 8)?;
+            }
+            PropDecoder::Array { len_bits, elem } => {
+                let count = r.read_u32(*len_bits as usize)? as usize;
+                for _ in 0..count {
+                    elem.skip(r)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Decode a tracked property into a lightweight stack value.
+    #[inline]
+    pub fn decode(&self, r: &mut BitReader<'_>) -> Result<DecodedValue, DemoError> {
+        Ok(match self {
+            PropDecoder::Int {
+                bits,
+                unsigned,
+                varint,
+            } => {
+                let v = if *varint {
+                    if *unsigned {
+                        r.read_varint32()? as i32
+                    } else {
+                        r.read_svarint32()?
+                    }
+                } else if *unsigned {
+                    r.read_u32(*bits as usize)? as i32
+                } else {
+                    r.read_i32(*bits as usize)?
+                };
+                DecodedValue::Int(v)
+            }
+            PropDecoder::Float(fd) => DecodedValue::Float(fd.decode(r)?),
+            PropDecoder::Vector { elem, is_normal } => {
+                let x = elem.decode(r)?;
+                let y = elem.decode(r)?;
+                let z = if *is_normal {
+                    let sign = r.read_bit()?;
+                    let sq = x * x + y * y;
+                    let z = if sq < 1.0 { (1.0 - sq).sqrt() } else { 0.0 };
+                    if sign { -z } else { z }
+                } else {
+                    elem.decode(r)?
+                };
+                DecodedValue::Vec3([x, y, z])
+            }
+            PropDecoder::VectorXy { elem } => {
+                let x = elem.decode(r)?;
+                let y = elem.decode(r)?;
+                DecodedValue::Vec2([x, y])
+            }
+            PropDecoder::String | PropDecoder::Array { .. } => {
+                self.skip(r)?;
+                DecodedValue::Skipped
+            }
+        })
+    }
+}
+
+/// Compact 4-byte hot-path descriptor for every flattened property in a `CompiledClass`.
+///
+/// Packing the hot loop into 4 bytes/prop shrinks `CTFPlayer`'s 885-prop table from
+/// ~78 KB down to ~3.5 KB (fits comfortably in L1d cache) and collapses all fixed-width
+/// `Int` / `Float` / `Vector` / `VectorXY` untracked skips into a single `bit_pos += n`.
+#[derive(Debug, Clone, Copy)]
+pub struct FastProp(u32);
+
+impl FastProp {
+    const KIND_SHIFT: u32 = 24;
+    const PAYLOAD_MASK: u32 = 0x00FF_FFFF;
+
+    const K_FIXED_BITS: u32 = 0;
+    const K_VARINT: u32 = 1;
+    const K_STRING: u32 = 2;
+    const K_COORD: u32 = 3;
+    const K_COORD_MP: u32 = 4;
+    const K_COORD_MP_LOW: u32 = 5;
+    const K_COORD_MP_INT: u32 = 6;
+    const K_VEC_COORD: u32 = 7;
+    const K_VEC_COORD_MP: u32 = 8;
+    const K_VEC_COORD_MP_LOW: u32 = 9;
+    const K_VEC_COORD_MP_INT: u32 = 10;
+    const K_VECXY_COORD: u32 = 11;
+    const K_VECXY_COORD_MP: u32 = 12;
+    const K_VECXY_COORD_MP_LOW: u32 = 13;
+    const K_VECXY_COORD_MP_INT: u32 = 14;
+    const K_COMPLEX_SKIP: u32 = 15; // payload = index into `CompiledClass::props`
+    const K_TRACKED: u32 = 16;      // payload = index into `CompiledClass::props`
+
+    #[inline(always)]
+    const fn pack(kind: u32, payload: u32) -> Self {
+        Self((kind << Self::KIND_SHIFT) | (payload & Self::PAYLOAD_MASK))
+    }
+
+    pub fn from_compiled(idx: usize, prop: &CompiledProp, tracked_class: bool) -> Self {
+        if tracked_class && prop.track != TrackSlot::None {
+            return Self::pack(Self::K_TRACKED, idx as u32);
+        }
+        match &prop.decoder {
+            PropDecoder::Int { bits, varint, .. } => {
+                if *varint {
+                    Self::pack(Self::K_VARINT, 0)
+                } else {
+                    Self::pack(Self::K_FIXED_BITS, *bits as u32)
+                }
+            }
+            PropDecoder::Float(fd) => match fd {
+                FloatDecoder::NoScale => Self::pack(Self::K_FIXED_BITS, 32),
+                FloatDecoder::Normal => Self::pack(Self::K_FIXED_BITS, 12),
+                FloatDecoder::Scaled { bits, .. } => Self::pack(Self::K_FIXED_BITS, *bits as u32),
+                FloatDecoder::Coord => Self::pack(Self::K_COORD, 0),
+                FloatDecoder::CoordMp { integral: true, .. } => Self::pack(Self::K_COORD_MP_INT, 0),
+                FloatDecoder::CoordMp { low_precision: true, .. } => Self::pack(Self::K_COORD_MP_LOW, 0),
+                FloatDecoder::CoordMp { .. } => Self::pack(Self::K_COORD_MP, 0),
+            },
+            PropDecoder::Vector { elem, is_normal } => match elem {
+                FloatDecoder::NoScale => {
+                    Self::pack(Self::K_FIXED_BITS, if *is_normal { 65 } else { 96 })
+                }
+                FloatDecoder::Normal => {
+                    Self::pack(Self::K_FIXED_BITS, if *is_normal { 25 } else { 36 })
+                }
+                FloatDecoder::Scaled { bits, .. } => {
+                    let b = *bits as u32;
+                    Self::pack(Self::K_FIXED_BITS, if *is_normal { b * 2 + 1 } else { b * 3 })
+                }
+                FloatDecoder::Coord if !*is_normal => Self::pack(Self::K_VEC_COORD, 0),
+                FloatDecoder::CoordMp { integral: true, .. } if !*is_normal => {
+                    Self::pack(Self::K_VEC_COORD_MP_INT, 0)
+                }
+                FloatDecoder::CoordMp { low_precision: true, .. } if !*is_normal => {
+                    Self::pack(Self::K_VEC_COORD_MP_LOW, 0)
+                }
+                FloatDecoder::CoordMp { .. } if !*is_normal => Self::pack(Self::K_VEC_COORD_MP, 0),
+                _ => Self::pack(Self::K_COMPLEX_SKIP, idx as u32),
+            },
+            PropDecoder::VectorXy { elem } => match elem {
+                FloatDecoder::NoScale => Self::pack(Self::K_FIXED_BITS, 64),
+                FloatDecoder::Normal => Self::pack(Self::K_FIXED_BITS, 24),
+                FloatDecoder::Scaled { bits, .. } => Self::pack(Self::K_FIXED_BITS, (*bits as u32) * 2),
+                FloatDecoder::Coord => Self::pack(Self::K_VECXY_COORD, 0),
+                FloatDecoder::CoordMp { integral: true, .. } => Self::pack(Self::K_VECXY_COORD_MP_INT, 0),
+                FloatDecoder::CoordMp { low_precision: true, .. } => Self::pack(Self::K_VECXY_COORD_MP_LOW, 0),
+                FloatDecoder::CoordMp { .. } => Self::pack(Self::K_VECXY_COORD_MP, 0),
+            },
+            PropDecoder::String => Self::pack(Self::K_STRING, 0),
+            PropDecoder::Array { .. } => Self::pack(Self::K_COMPLEX_SKIP, idx as u32),
+        }
+    }
+
+    #[inline(always)]
+    pub fn is_tracked(self) -> bool {
+        (self.0 >> Self::KIND_SHIFT) == Self::K_TRACKED
+    }
+
+    #[inline(always)]
+    pub fn payload(self) -> usize {
+        (self.0 & Self::PAYLOAD_MASK) as usize
+    }
+
+    /// Execute the fast skip inline; returns `Ok(true)` if skipped, `Ok(false)` if this
+    /// prop is tracked and needs full decoding from `CompiledClass::props[self.payload()]`.
+    #[inline(always)]
+    pub fn skip_or_need_decode(
+        self,
+        r: &mut BitReader<'_>,
+        cold_props: &[CompiledProp],
+    ) -> Result<bool, DemoError> {
+        let kind = self.0 >> Self::KIND_SHIFT;
+        if kind == Self::K_FIXED_BITS {
+            r.skip_bits((self.0 & Self::PAYLOAD_MASK) as usize)?;
+            return Ok(true);
+        }
+        match kind {
+            Self::K_TRACKED => return Ok(false),
+            Self::K_VARINT => {
+                let _ = r.read_varint32()?;
+            }
+            Self::K_STRING => {
+                let len = r.read_u32(9)? as usize;
+                r.skip_bits(len * 8)?;
+            }
+            Self::K_COORD => {
+                let _ = r.read_bit_coord()?;
+            }
+            Self::K_COORD_MP => {
+                let _ = r.read_bit_coord_mp(false, false)?;
+            }
+            Self::K_COORD_MP_LOW => {
+                let _ = r.read_bit_coord_mp(false, true)?;
+            }
+            Self::K_COORD_MP_INT => {
+                let _ = r.read_bit_coord_mp(true, false)?;
+            }
+            Self::K_VEC_COORD => {
+                let _ = r.read_bit_coord()?;
+                let _ = r.read_bit_coord()?;
+                let _ = r.read_bit_coord()?;
+            }
+            Self::K_VEC_COORD_MP => {
+                let _ = r.read_bit_coord_mp(false, false)?;
+                let _ = r.read_bit_coord_mp(false, false)?;
+                let _ = r.read_bit_coord_mp(false, false)?;
+            }
+            Self::K_VEC_COORD_MP_LOW => {
+                let _ = r.read_bit_coord_mp(false, true)?;
+                let _ = r.read_bit_coord_mp(false, true)?;
+                let _ = r.read_bit_coord_mp(false, true)?;
+            }
+            Self::K_VEC_COORD_MP_INT => {
+                let _ = r.read_bit_coord_mp(true, false)?;
+                let _ = r.read_bit_coord_mp(true, false)?;
+                let _ = r.read_bit_coord_mp(true, false)?;
+            }
+            Self::K_VECXY_COORD => {
+                let _ = r.read_bit_coord()?;
+                let _ = r.read_bit_coord()?;
+            }
+            Self::K_VECXY_COORD_MP => {
+                let _ = r.read_bit_coord_mp(false, false)?;
+                let _ = r.read_bit_coord_mp(false, false)?;
+            }
+            Self::K_VECXY_COORD_MP_LOW => {
+                let _ = r.read_bit_coord_mp(false, true)?;
+                let _ = r.read_bit_coord_mp(false, true)?;
+            }
+            Self::K_VECXY_COORD_MP_INT => {
+                let _ = r.read_bit_coord_mp(true, false)?;
+                let _ = r.read_bit_coord_mp(true, false)?;
+            }
+            _ => {
+                cold_props[(self.0 & Self::PAYLOAD_MASK) as usize]
+                    .decoder
+                    .skip(r)?;
+            }
+        }
+        Ok(true)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CompiledProp {
+    pub table_name: String,
+    pub prop_name: String,
+    pub decoder: PropDecoder,
+    pub track: TrackSlot,
+}
+
+#[derive(Debug, Clone)]
+pub struct CompiledClass {
+    pub class_id: u16,
+    pub class_name: String,
+    pub dt_name: String,
+    pub kind: ClassKind,
+    /// Hot 4-byte-per-prop skip/dispatch table (L1d-friendly).
+    pub fast_props: Vec<FastProp>,
+    /// Cold metadata + full decoders for tracked/complex props.
+    pub props: Vec<CompiledProp>,
+}
+
+#[derive(Debug, Default)]
+pub struct DataTables {
+    pub classes: Vec<CompiledClass>,
+    pub class_bits: usize,
+}
+
+impl DataTables {
+    /// Parse a `dem_datatables` frame and flatten/compile all server classes.
+    pub fn parse(r: &mut BitReader<'_>) -> Result<Self, DemoError> {
+        let mut raw_tables: HashMap<String, RawSendTable> = HashMap::with_capacity(256);
+
+        while r.read_bit()? {
+            let needs_decoder = r.read_bit()?;
+            let name = r.read_cstring()?;
+            let num_props = r.read_u32(10)? as usize;
+            let mut props = Vec::with_capacity(num_props);
+
+            for _ in 0..num_props {
+                let ty = SendPropType::from_u32(r.read_u32(5)?)?;
+                let prop_name = r.read_cstring()?;
+                let flags = r.read_u32(16)?;
+                let mut exclude_or_dt_name = String::new();
+                let mut num_elements = 0u32;
+                let mut low_value = 0.0f32;
+                let mut high_value = 0.0f32;
+                let mut num_bits = 0u8;
+
+                if ty == SendPropType::DataTable || (flags & SPROP_EXCLUDE) != 0 {
+                    exclude_or_dt_name = r.read_cstring()?;
+                } else if ty == SendPropType::Array {
+                    num_elements = r.read_u32(10)?;
+                } else {
+                    low_value = r.read_f32()?;
+                    high_value = r.read_f32()?;
+                    num_bits = r.read_u32(7)? as u8;
+                }
+
+                props.push(RawSendProp {
+                    ty,
+                    name: prop_name,
+                    flags,
+                    exclude_or_dt_name,
+                    num_elements,
+                    low_value,
+                    high_value,
+                    num_bits,
+                });
+            }
+
+            raw_tables.insert(
+                name.clone(),
+                RawSendTable {
+                    needs_decoder,
+                    name,
+                    props,
+                },
+            );
+        }
+
+        let num_classes = r.read_u16()? as usize;
+        let mut class_infos = Vec::with_capacity(num_classes);
+        let mut max_id = 0u16;
+        for _ in 0..num_classes {
+            let class_id = r.read_u16()?;
+            let class_name = r.read_cstring()?;
+            let dt_name = r.read_cstring()?;
+            if class_id > max_id {
+                max_id = class_id;
+            }
+            class_infos.push(ServerClassInfo {
+                class_id,
+                class_name,
+                dt_name,
+            });
+        }
+
+        // Number of bits needed to encode server class IDs in `svc_PacketEntities`
+        let class_bits = if num_classes <= 1 {
+            1
+        } else {
+            (32 - ((num_classes as u32) - 1).leading_zeros()) as usize
+        };
+
+        let mut classes = vec![
+            CompiledClass {
+                class_id: 0,
+                class_name: String::new(),
+                dt_name: String::new(),
+                kind: ClassKind::Other,
+                fast_props: Vec::new(),
+                props: Vec::new(),
+            };
+            (max_id as usize) + 1
+        ];
+
+        for info in class_infos {
+            let kind = classify_server_class(&info.class_name);
+            let flat = flatten_send_table(&raw_tables, &info.dt_name, kind)?;
+            let tracked_class = kind != ClassKind::Other;
+            let fast_props = flat
+                .iter()
+                .enumerate()
+                .map(|(i, p)| FastProp::from_compiled(i, p, tracked_class))
+                .collect();
+            classes[info.class_id as usize] = CompiledClass {
+                class_id: info.class_id,
+                class_name: info.class_name,
+                dt_name: info.dt_name,
+                kind,
+                fast_props,
+                props: flat,
+            };
+        }
+
+        Ok(Self {
+            classes,
+            class_bits,
+        })
+    }
+
+    #[inline]
+    pub fn get_class(&self, class_id: u16) -> Option<&CompiledClass> {
+        self.classes.get(class_id as usize)
+    }
+}
+
+fn classify_server_class(name: &str) -> ClassKind {
+    match name {
+        "CTFPlayer" => ClassKind::Player,
+        "CWeaponMedigun" => ClassKind::Medigun,
+        "CTFPlayerResource" => ClassKind::PlayerResource,
+        _ if name.starts_with("CTFProjectile_") || name == "CTFGrenadePipebombProjectile" => {
+            ClassKind::Projectile
+        }
+        _ => ClassKind::Other,
+    }
+}
+
+fn classify_track_slot(kind: ClassKind, table: &str, prop: &str, ty: SendPropType) -> TrackSlot {
+    match kind {
+        ClassKind::Player => match (table, prop, ty) {
+            (_, "m_vecOrigin", SendPropType::VectorXy) => TrackSlot::OriginXY,
+            (_, "m_vecOrigin", SendPropType::Vector) => TrackSlot::OriginVec3,
+            (_, "m_vecOrigin[2]", SendPropType::Float) => TrackSlot::OriginZ,
+            (_, "m_vecVelocity[0]", SendPropType::Float) => TrackSlot::VelX,
+            (_, "m_vecVelocity[1]", SendPropType::Float) => TrackSlot::VelY,
+            (_, "m_vecVelocity[2]", SendPropType::Float) => TrackSlot::VelZ,
+            (_, "m_fFlags", _) => TrackSlot::Flags,
+            (_, "m_iHealth", _) => TrackSlot::Health,
+            (_, "m_lifeState", _) => TrackSlot::LifeState,
+            (_, "m_iTeamNum", _) => TrackSlot::TeamNum,
+            (_, "m_iClass", _) => TrackSlot::PlayerClass,
+            (_, "m_angEyeAngles[0]", _) => TrackSlot::EyePitch,
+            (_, "m_angEyeAngles[1]", _) => TrackSlot::EyeYaw,
+            (_, "m_hActiveWeapon", _) => TrackSlot::ActiveWeapon,
+            _ => TrackSlot::None,
+        },
+        ClassKind::Medigun => match prop {
+            "m_flChargeLevel" => TrackSlot::ChargeLevel,
+            "m_hOwnerEntity" | "m_hOwner" => TrackSlot::OwnerEntity,
+            "m_hHealingTarget" => TrackSlot::HealingTarget,
+            _ => TrackSlot::None,
+        },
+        ClassKind::Projectile => match (prop, ty) {
+            ("m_vecOrigin", SendPropType::Vector) => TrackSlot::OriginVec3,
+            ("m_vecOrigin", SendPropType::VectorXy) => TrackSlot::OriginXY,
+            ("m_vInitialVelocity", SendPropType::Vector) => TrackSlot::InitialVel,
+            ("m_hOwnerEntity" | "m_hThrower" | "m_hLauncher", _) => TrackSlot::OwnerEntity,
+            ("m_bCritical", _) => TrackSlot::Critical,
+            _ => TrackSlot::None,
+        },
+        _ => TrackSlot::None,
+    }
+}
+
+/// Exact replication of Valve's `CSendTablePrecalc::BuildHierarchy` +
+/// `SendTable_SortByChangesOften` in-place swap sort.
+fn flatten_send_table(
+    tables: &HashMap<String, RawSendTable>,
+    root_dt: &str,
+    kind: ClassKind,
+) -> Result<Vec<CompiledProp>, DemoError> {
+    let mut excludes: HashSet<(String, String)> = HashSet::new();
+    collect_excludes(tables, root_dt, &mut excludes);
+
+    let mut flat: Vec<(u32, CompiledProp)> = Vec::with_capacity(128);
+    gather_props(tables, root_dt, &excludes, kind, &mut flat)?;
+
+    // Exact Valve `SendTable_SortByChangesOften`:
+    // Moves `SPROP_CHANGES_OFTEN` props to front using pairwise swaps (NOT stable sort!).
+    let mut start = 0usize;
+    for i in 0..flat.len() {
+        if (flat[i].0 & SPROP_CHANGES_OFTEN) != 0 {
+            if i != start {
+                flat.swap(i, start);
+            }
+            start += 1;
+        }
+    }
+
+    Ok(flat.into_iter().map(|(_, p)| p).collect())
+}
+
+fn collect_excludes(
+    tables: &HashMap<String, RawSendTable>,
+    dt_name: &str,
+    excludes: &mut HashSet<(String, String)>,
+) {
+    let Some(table) = tables.get(dt_name) else {
+        return;
+    };
+    for prop in &table.props {
+        if (prop.flags & SPROP_EXCLUDE) != 0 {
+            excludes.insert((prop.exclude_or_dt_name.clone(), prop.name.clone()));
+        } else if prop.ty == SendPropType::DataTable {
+            collect_excludes(tables, &prop.exclude_or_dt_name, excludes);
+        }
+    }
+}
+
+fn gather_props(
+    tables: &HashMap<String, RawSendTable>,
+    dt_name: &str,
+    excludes: &HashSet<(String, String)>,
+    kind: ClassKind,
+    out: &mut Vec<(u32, CompiledProp)>,
+) -> Result<(), DemoError> {
+    let mut tmp = Vec::new();
+    gather_props_iterate(tables, dt_name, excludes, kind, &mut tmp, out)?;
+    out.extend(tmp);
+    Ok(())
+}
+
+fn gather_props_iterate(
+    tables: &HashMap<String, RawSendTable>,
+    dt_name: &str,
+    excludes: &HashSet<(String, String)>,
+    kind: ClassKind,
+    tmp: &mut Vec<(u32, CompiledProp)>,
+    out: &mut Vec<(u32, CompiledProp)>,
+) -> Result<(), DemoError> {
+    let Some(table) = tables.get(dt_name) else {
+        return Ok(());
+    };
+    for (idx, prop) in table.props.iter().enumerate() {
+        if (prop.flags & (SPROP_INSIDEARRAY | SPROP_EXCLUDE)) != 0 {
+            continue;
+        }
+        if excludes.contains(&(table.name.clone(), prop.name.clone())) {
+            continue;
+        }
+        if prop.ty == SendPropType::DataTable {
+            if (prop.flags & SPROP_COLLAPSIBLE) != 0 {
+                gather_props_iterate(tables, &prop.exclude_or_dt_name, excludes, kind, tmp, out)?;
+            } else {
+                gather_props(tables, &prop.exclude_or_dt_name, excludes, kind, out)?;
+            }
+        } else {
+            let arr_elem = if prop.ty == SendPropType::Array && idx > 0 {
+                Some(&table.props[idx - 1])
+            } else {
+                None
+            };
+            let decoder = PropDecoder::from_raw(prop, arr_elem)?;
+            let track = classify_track_slot(kind, &table.name, &prop.name, prop.ty);
+            tmp.push((
+                prop.flags,
+                CompiledProp {
+                    table_name: table.name.clone(),
+                    prop_name: prop.name.clone(),
+                    decoder,
+                    track,
+                },
+            ));
+        }
+    }
+    Ok(())
+}

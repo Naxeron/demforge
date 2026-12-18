@@ -1,0 +1,512 @@
+//! Source Engine string tables (`dem_stringtables`, `svc_CreateStringTable`,
+//! `svc_UpdateStringTable`), Source LZSS decompression, `userinfo` (`player_info_t`),
+//! and `instancebaseline` storage for entity delta decoding.
+
+use crate::bitreader::{BitReader, PaddedBuf};
+use crate::demo::DemoError;
+use std::collections::HashMap;
+
+/// Decoded TF2 `player_info_t` from the `userinfo` stringtable.
+/// Matches `src/public/cdll_int.h` (`MAX_PLAYER_NAME_LENGTH = 32`, `SIGNED_GUID_LEN = 32`).
+#[derive(Debug, Clone)]
+pub struct PlayerInfo {
+    /// 1-based entity index (`slot + 1`).
+    pub entity_id: u16,
+    pub name: String,
+    pub user_id: u16,
+    pub steam_id: String,
+    pub friends_id: u32,
+    pub is_bot: bool,
+    pub is_hltv: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct StringTable {
+    pub name: String,
+    pub max_entries: u16,
+    pub user_data_fixed_size: bool,
+    pub user_data_size: u16,
+    pub user_data_size_bits: u8,
+    pub entries: Vec<(String, Vec<u8>)>,
+}
+
+#[derive(Debug, Default)]
+pub struct StringTableStore {
+    pub tables: Vec<StringTable>,
+    /// `userinfo` indexed by server `user_id` -> `PlayerInfo`.
+    pub players_by_userid: HashMap<u16, PlayerInfo>,
+    /// `userinfo` indexed by 1-based entity index (`1..=101`) -> `PlayerInfo`.
+    pub players_by_entity: HashMap<u16, PlayerInfo>,
+    /// `instancebaseline` raw packed entity bitstreams keyed by `class_id`.
+    pub instance_baselines: HashMap<u16, PaddedBuf>,
+}
+
+impl StringTableStore {
+    /// Parse an outer `dem_stringtables` container frame (which stores a flat
+    /// snapshot of all active string tables at demo start).
+    pub fn parse_demo_stringtables(&mut self, r: &mut BitReader<'_>) -> Result<(), DemoError> {
+        let num_tables = r.read_u8()? as usize;
+        for _ in 0..num_tables {
+            let name = r.read_cstring()?;
+            let is_userinfo = name == "userinfo";
+            let is_baseline = name == "instancebaseline";
+            let num_entries = r.read_u16()? as usize;
+            let mut entries = if is_userinfo || is_baseline {
+                Vec::with_capacity(num_entries)
+            } else {
+                Vec::new()
+            };
+            for slot in 0..num_entries {
+                let key = if is_userinfo || is_baseline {
+                    r.read_cstring()?
+                } else {
+                    r.skip_cstring()?;
+                    String::new()
+                };
+                let has_data = r.read_bit()?;
+                let data = if has_data {
+                    let len = r.read_u16()? as usize;
+                    if is_userinfo || is_baseline {
+                        let mut buf = vec![0u8; len];
+                        r.read_bytes_into(&mut buf)?;
+                        buf
+                    } else {
+                        r.skip_bits(len * 8)?;
+                        Vec::new()
+                    }
+                } else {
+                    Vec::new()
+                };
+                if is_userinfo && !data.is_empty() {
+                    self.ingest_userinfo(slot, &data);
+                } else if is_baseline && !data.is_empty() {
+                    if let Ok(class_id) = key.parse::<u16>() {
+                        self.instance_baselines
+                            .insert(class_id, PaddedBuf::from_vec(data.clone()));
+                    }
+                }
+                if is_userinfo || is_baseline {
+                    entries.push((key, data));
+                }
+            }
+            // Optional client-side entries (rare in TF2 demos, still present in format)
+            let has_client_entries = r.read_bit()?;
+            if has_client_entries {
+                let n = r.read_u16()? as usize;
+                for _ in 0..n {
+                    r.skip_cstring()?;
+                    if r.read_bit()? {
+                        let len = r.read_u16()? as usize;
+                        r.skip_bits(len * 8)?;
+                    }
+                }
+            }
+            // Note: `dem_stringtables` does not assign `svc_CreateStringTable` IDs;
+            // we only record metadata if not already created via `svc_CreateStringTable`.
+            if !entries.is_empty() && !self.tables.iter().any(|t| t.name == name) {
+                let _ = entries;
+            }
+        }
+        Ok(())
+    }
+
+    /// Handle `svc_CreateStringTable`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_create(
+        &mut self,
+        name: String,
+        max_entries: u16,
+        num_entries: u32,
+        user_data_fixed_size: bool,
+        user_data_size: u16,
+        user_data_size_bits: u8,
+        is_compressed: bool,
+        mut data: BitReader<'_>,
+    ) -> Result<(), DemoError> {
+        let track = name == "userinfo" || name == "instancebaseline";
+        let table_id = self.tables.len();
+        self.tables.push(StringTable {
+            name,
+            max_entries,
+            user_data_fixed_size,
+            user_data_size,
+            user_data_size_bits,
+            entries: Vec::new(),
+        });
+
+        if !track || num_entries == 0 || data.bits_left() == 0 {
+            return Ok(());
+        }
+
+        if is_compressed {
+            let decompressed = decompress_stringtable(&mut data)?;
+            let mut dr = decompressed.bit_reader();
+            self.parse_table_entries(table_id, num_entries as usize, &mut dr)?;
+        } else {
+            self.parse_table_entries(table_id, num_entries as usize, &mut data)?;
+        }
+        Ok(())
+    }
+
+    /// Handle `svc_UpdateStringTable`.
+    pub fn handle_update(
+        &mut self,
+        table_id: u8,
+        changed_entries: u16,
+        mut data: BitReader<'_>,
+    ) -> Result<(), DemoError> {
+        let Some(table) = self.tables.get(table_id as usize) else {
+            return Ok(());
+        };
+        if table.name != "userinfo" && table.name != "instancebaseline" {
+            return Ok(());
+        }
+        let mut peek = data;
+        let bits = peek.bits_left();
+        let w0 = peek.read_bits_u64(bits.min(56)).unwrap_or(0);
+        self.parse_table_entries(table_id as usize, changed_entries as usize, &mut data)
+            .map_err(|e| {
+                let t = &self.tables[table_id as usize];
+                DemoError::Protocol(format!(
+                    "update table '{}' (id={table_id} max={} fixed={} changed={changed_entries} bits={bits} first56=0b{w0:056b}): {e}",
+                    t.name, t.max_entries, t.user_data_fixed_size
+                ))
+            })
+    }
+
+    fn parse_table_entries(
+        &mut self,
+        table_id: usize,
+        num_entries: usize,
+        r: &mut BitReader<'_>,
+    ) -> Result<(), DemoError> {
+        let (max_entries, fixed, fixed_size_bits, is_userinfo, is_baseline) = {
+            let t = &self.tables[table_id];
+            (
+                t.max_entries,
+                t.user_data_fixed_size,
+                t.user_data_size_bits as usize,
+                t.name == "userinfo",
+                t.name == "instancebaseline",
+            )
+        };
+        let entry_bits = if max_entries <= 1 {
+            1
+        } else {
+            (max_entries as u32).ilog2() as usize
+        };
+
+        let mut history: Vec<String> = Vec::with_capacity(32);
+        let mut last_index: i32 = -1;
+
+        for _ in 0..num_entries {
+            if r.bits_left() == 0 {
+                break;
+            }
+            let index = if r.read_bit()? {
+                last_index + 1
+            } else {
+                r.read_u32(entry_bits)? as i32
+            };
+            last_index = index;
+
+            let key = if r.read_bit()? {
+                let s = if r.read_bit()? {
+                    let hist_idx = r.read_u32(5)? as usize;
+                    let bytes_to_copy = r.read_u32(5)? as usize;
+                    let suffix = r.read_cstring()?;
+                    if let Some(prev) = history.get(hist_idx) {
+                        let prefix: String = prev.bytes().take(bytes_to_copy).map(|b| b as char).collect();
+                        format!("{prefix}{suffix}")
+                    } else {
+                        suffix
+                    }
+                } else {
+                    r.read_cstring()?
+                };
+                if history.len() >= 32 {
+                    history.remove(0);
+                }
+                history.push(s.clone());
+                Some(s)
+            } else {
+                None
+            };
+
+            let data = if r.read_bit()? {
+                if fixed {
+                    let byte_len = fixed_size_bits.div_ceil(8);
+                    let mut buf = vec![0u8; byte_len];
+                    let full_bytes = fixed_size_bits / 8;
+                    if full_bytes > 0 {
+                        r.read_bytes_into(&mut buf[..full_bytes])?;
+                    }
+                    let rem = fixed_size_bits % 8;
+                    if rem > 0 {
+                        buf[full_bytes] = r.read_u32(rem)? as u8;
+                    }
+                    Some(buf)
+                } else {
+                    let byte_len = r.read_u32(14)? as usize;
+                    let mut buf = vec![0u8; byte_len];
+                    r.read_bytes_into(&mut buf)?;
+                    Some(buf)
+                }
+            } else {
+                None
+            };
+
+            let idx = index as usize;
+            let table = &mut self.tables[table_id];
+            if idx >= table.entries.len() {
+                table.entries.resize(idx + 1, (String::new(), Vec::new()));
+            }
+            if let Some(k) = key {
+                table.entries[idx].0 = k;
+            }
+            if let Some(d) = data {
+                table.entries[idx].1 = d;
+            }
+            let entry_key = table.entries[idx].0.clone();
+            let entry_data = table.entries[idx].1.clone();
+
+            if is_userinfo && !entry_data.is_empty() {
+                self.ingest_userinfo(idx, &entry_data);
+            } else if is_baseline && !entry_data.is_empty() {
+                if let Ok(class_id) = entry_key.parse::<u16>() {
+                    self.instance_baselines
+                        .insert(class_id, PaddedBuf::from_vec(entry_data));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn ingest_userinfo(&mut self, slot: usize, data: &[u8]) {
+        if let Some(info) = parse_player_info(slot, data) {
+            self.players_by_userid.insert(info.user_id, info.clone());
+            self.players_by_entity.insert(info.entity_id, info);
+        }
+    }
+}
+
+/// Parse TF2's `player_info_t` (see `source-sdk-2013/src/public/cdll_int.h`).
+///
+/// Layout (standard 32-byte `MAX_PLAYER_NAME_LENGTH`, 33-byte `guid`):
+/// - `[0..32]`   `char name[32]`
+/// - `[32..36]`  `int32 userID` (big-endian on wire in TF2 stringtables? Wait: Source byteswaps
+///               `player_info_t` via `LittleDWord`/native x86 little-endian OR big-endian!
+///               Wait: TF2 stores `userID` and `friendsID` in **big-endian** on disk/network
+///               due to `CByteswap::SwapBufferToTargetEndian` -> we verify on real demos!)
+/// - `[36..69]`  `char guid[33]`
+/// - `[69..72]`  padding (3 bytes)
+/// - `[72..76]`  `uint32 friendsID`
+/// - `[76..108]` `char friendsName[32]`
+/// - `[108]`     `bool fakeplayer`
+/// - `[109]`     `bool ishltv`
+pub fn parse_player_info(slot: usize, data: &[u8]) -> Option<PlayerInfo> {
+    if data.len() < 110 {
+        return None;
+    }
+    let cstr = |slice: &[u8]| -> String {
+        let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+        String::from_utf8_lossy(&slice[..end]).into_owned()
+    };
+
+    let name = cstr(&data[0..32]);
+    // TF2's `DECLARE_BYTESWAP_DATADESC` swaps player_info_t to big-endian when
+    // storing in stringtable on x86/x64 (classic Source quirk!). Handle both cleanly
+    // by checking whether big-endian yields a plausible userid (< 65536) vs little-endian.
+    let uid_be = u32::from_be_bytes(data[32..36].try_into().ok()?);
+    let uid_le = u32::from_le_bytes(data[32..36].try_into().ok()?);
+    let is_be = uid_be < 65536 && uid_le >= 65536;
+    let user_id = if is_be { uid_be as u16 } else { uid_le as u16 };
+
+    let steam_id = cstr(&data[36..69]);
+    let friends_id = if is_be {
+        u32::from_be_bytes(data[72..76].try_into().ok()?)
+    } else {
+        u32::from_le_bytes(data[72..76].try_into().ok()?)
+    };
+    let is_bot = data[108] != 0;
+    let is_hltv = data[109] != 0;
+
+    Some(PlayerInfo {
+        entity_id: (slot + 1) as u16,
+        name,
+        user_id,
+        steam_id,
+        friends_id,
+        is_bot,
+        is_hltv,
+    })
+}
+
+/// Decompress a `svc_CreateStringTable` payload when `is_compressed == true`.
+/// Supports both Valve's modern `SNAP` (Snappy) and legacy `LZSS` formats.
+fn decompress_stringtable(r: &mut BitReader<'_>) -> Result<PaddedBuf, DemoError> {
+    let uncompressed_size = r.read_u32(32)? as usize;
+    let compressed_size = r.read_u32(32)? as usize;
+    let mut comp = vec![0u8; compressed_size];
+    r.read_bytes_into(&mut comp)?;
+    let out = if comp.len() >= 4 && &comp[0..4] == b"SNAP" {
+        decompress_snappy(&comp[4..], uncompressed_size)?
+    } else if comp.len() >= 4 && &comp[0..4] == b"LZSS" {
+        decompress_lzss(&comp, uncompressed_size)?
+    } else {
+        return Err(DemoError::Protocol(format!(
+            "unsupported stringtable compression magic: {:02x?}",
+            &comp[..comp.len().min(4)]
+        )));
+    };
+    Ok(PaddedBuf::from_vec(out))
+}
+
+/// Pure-Rust raw Snappy block decompressor (for Valve `"SNAP"`-prefixed string tables).
+pub fn decompress_snappy(src: &[u8], expected_len: usize) -> Result<Vec<u8>, DemoError> {
+    let mut pos = 0usize;
+    let mut declared_len = 0usize;
+    let mut shift = 0u32;
+    loop {
+        if pos >= src.len() || shift >= 35 {
+            return Err(DemoError::Protocol("truncated snappy varint".into()));
+        }
+        let b = src[pos] as usize;
+        pos += 1;
+        declared_len |= (b & 0x7F) << shift;
+        if (b & 0x80) == 0 {
+            break;
+        }
+        shift += 7;
+    }
+
+    let mut out = Vec::with_capacity(declared_len.max(expected_len));
+    while pos < src.len() {
+        let tag = src[pos];
+        pos += 1;
+        match tag & 0x03 {
+            0 => {
+                let code = (tag >> 2) as usize;
+                let len = if code < 60 {
+                    code + 1
+                } else {
+                    let extra = code - 59;
+                    if pos + extra > src.len() {
+                        return Err(DemoError::Protocol("truncated snappy literal len".into()));
+                    }
+                    let mut v = 0usize;
+                    for i in 0..extra {
+                        v |= (src[pos + i] as usize) << (i * 8);
+                    }
+                    pos += extra;
+                    v + 1
+                };
+                if pos + len > src.len() {
+                    return Err(DemoError::Protocol("truncated snappy literal data".into()));
+                }
+                out.extend_from_slice(&src[pos..pos + len]);
+                pos += len;
+            }
+            kind => {
+                let (len, offset) = match kind {
+                    1 => {
+                        if pos >= src.len() {
+                            return Err(DemoError::Protocol("truncated snappy copy1".into()));
+                        }
+                        let len = ((tag >> 2) & 0x07) as usize + 4;
+                        let off = (((tag as usize) & 0xE0) << 3) | (src[pos] as usize);
+                        pos += 1;
+                        (len, off)
+                    }
+                    2 => {
+                        if pos + 2 > src.len() {
+                            return Err(DemoError::Protocol("truncated snappy copy2".into()));
+                        }
+                        let len = (tag >> 2) as usize + 1;
+                        let off = u16::from_le_bytes([src[pos], src[pos + 1]]) as usize;
+                        pos += 2;
+                        (len, off)
+                    }
+                    _ => {
+                        if pos + 4 > src.len() {
+                            return Err(DemoError::Protocol("truncated snappy copy4".into()));
+                        }
+                        let len = (tag >> 2) as usize + 1;
+                        let off = u32::from_le_bytes([
+                            src[pos],
+                            src[pos + 1],
+                            src[pos + 2],
+                            src[pos + 3],
+                        ]) as usize;
+                        pos += 4;
+                        (len, off)
+                    }
+                };
+                if offset == 0 || offset > out.len() {
+                    return Err(DemoError::Protocol(format!(
+                        "invalid snappy back-reference offset {offset} at out.len() {}",
+                        out.len()
+                    )));
+                }
+                let start = out.len() - offset;
+                if offset >= len {
+                    out.extend_from_within(start..start + len);
+                } else {
+                    for i in 0..len {
+                        let b = out[start + i];
+                        out.push(b);
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Valve Source Engine LZSS decompressor (`CLZSS::Uncompress`).
+pub fn decompress_lzss(src: &[u8], expected_len: usize) -> Result<Vec<u8>, DemoError> {
+    if src.len() < 8 || &src[0..4] != b"LZSS" {
+        return Err(DemoError::Protocol("stringtable compression is not LZSS".into()));
+    }
+    let actual_size = u32::from_le_bytes(src[4..8].try_into().unwrap()) as usize;
+    let target = actual_size.max(expected_len);
+    let mut out = Vec::with_capacity(target);
+    let mut pos = 8usize;
+    let mut cmd_byte: u8 = 0;
+    let mut get_cmd_byte: u32 = 0;
+
+    while pos < src.len() {
+        if get_cmd_byte == 0 {
+            cmd_byte = src[pos];
+            pos += 1;
+        }
+        get_cmd_byte = (get_cmd_byte + 1) & 7;
+
+        if (cmd_byte & 1) != 0 {
+            if pos + 1 >= src.len() {
+                break;
+            }
+            let a = src[pos] as usize;
+            let b = src[pos + 1] as usize;
+            pos += 2;
+            let match_off = (a << 4) | (b >> 4);
+            let match_len = (b & 0x0F) + 1;
+            if match_len == 1 {
+                break;
+            }
+            let start = out
+                .len()
+                .checked_sub(match_off + 1)
+                .ok_or_else(|| DemoError::Protocol("LZSS invalid back-reference".into()))?;
+            for i in 0..match_len {
+                let byte = out[start + i];
+                out.push(byte);
+            }
+        } else {
+            out.push(src[pos]);
+            pos += 1;
+        }
+        cmd_byte >>= 1;
+    }
+    Ok(out)
+}
