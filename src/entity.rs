@@ -150,6 +150,66 @@ pub struct ProjectileState {
     pub critical: bool,
 }
 
+/// Tracked player cosmetic / hat / shield / backpack (`CTFWearable` with bone-merge).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WearableState {
+    pub active: bool,
+    pub owner_entity: u16,
+    pub move_parent: u16,
+    pub model_index: u16,
+    pub skin: i8,
+    pub team: u8,
+    pub effects: u16,
+    pub disguise_wearable: bool,
+}
+
+/// Tracked first-person POV viewmodel (`CTFViewModel` — arms + active animation sequence).
+#[derive(Debug, Clone, Copy)]
+pub struct ViewModelState {
+    pub active: bool,
+    pub owner_entity: u16,
+    pub weapon_ehandle: u32,
+    pub model_index: u16,
+    pub skin: i8,
+    pub vm_index: u8,
+    pub sequence: u16,
+    pub playback_rate: f32,
+    pub new_seq_parity: u8,
+    pub anim_parity: u8,
+    pub seq_start_tick: i32,
+    pub effects: u16,
+}
+
+impl Default for ViewModelState {
+    fn default() -> Self {
+        Self {
+            active: false,
+            owner_entity: 0,
+            weapon_ehandle: 0,
+            model_index: 0,
+            skin: 0,
+            vm_index: 0,
+            sequence: 0,
+            playback_rate: 1.0,
+            new_seq_parity: 0,
+            anim_parity: 0,
+            seq_start_tick: 0,
+            effects: 0,
+        }
+    }
+}
+
+/// Tracked first-person viewmodel weapon attachment (`CTFWearableVM` bone-merged onto `CTFViewModel`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WearableVmState {
+    pub active: bool,
+    pub owner_entity: u16,
+    pub move_parent: u16,
+    pub model_index: u16,
+    pub skin: i8,
+    pub effects: u16,
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct EntitySlot {
     active: bool,
@@ -176,6 +236,12 @@ pub struct EntityWorld {
     pub projectiles: Vec<ProjectileState>,
     /// Active dynamic props / buildings / doors / payload carts (`0..MAX_EDICTS`).
     pub dynamic_props: Vec<DynamicPropState>,
+    /// Active player cosmetics & wearables (`0..MAX_EDICTS`).
+    pub wearables: Vec<WearableState>,
+    /// Active first-person viewmodels (`0..MAX_EDICTS`).
+    pub viewmodels: Vec<ViewModelState>,
+    /// Active first-person viewmodel weapon attachments (`CTFWearableVM`, `0..MAX_EDICTS`).
+    pub wearable_vms: Vec<WearableVmState>,
     /// Static baselines per `(baseline_slot 0|1, entity_id)` for `update_baseline`.
     pub entities_decoded: u64,
     pub props_decoded: u64,
@@ -196,6 +262,9 @@ impl EntityWorld {
             weapons: vec![WeaponState::default(); MAX_EDICTS],
             projectiles: vec![ProjectileState::default(); MAX_EDICTS],
             dynamic_props: vec![DynamicPropState::default(); MAX_EDICTS],
+            wearables: vec![WearableState::default(); MAX_EDICTS],
+            viewmodels: vec![ViewModelState::default(); MAX_EDICTS],
+            wearable_vms: vec![WearableVmState::default(); MAX_EDICTS],
             entities_decoded: 0,
             props_decoded: 0,
         }
@@ -257,6 +326,58 @@ impl EntityWorld {
             parent = next_parent;
         }
         Some((origin, angles))
+    }
+
+    /// Resolve the active primary first-person viewmodel (`vm_index == 0`) and its attached
+    /// `CTFWearableVM` (or active weapon) model index for `pov_entity`.
+    pub fn resolve_pov_viewmodel(
+        &self,
+        pov_entity: u16,
+    ) -> Option<(usize, &ViewModelState, u16)> {
+        const EF_NODRAW: u16 = 0x0020;
+        let mut best: Option<(usize, &ViewModelState)> = None;
+        for (eid, vm) in self.viewmodels.iter().enumerate() {
+            if !vm.active || vm.vm_index != 0 || (vm.effects & EF_NODRAW) != 0 {
+                continue;
+            }
+            if vm.owner_entity == pov_entity {
+                best = Some((eid, vm));
+                break;
+            }
+            if best.is_none() && vm.model_index != 0 {
+                best = Some((eid, vm));
+            }
+        }
+        let (vm_eid, vm) = best?;
+
+        // 1. Prefer live `CTFWearableVM` parented directly to this `CTFViewModel` (exact c_model weapon!)
+        let mut weapon_mi = 0u16;
+        for wvm in &self.wearable_vms {
+            if !wvm.active || wvm.model_index == 0 || (wvm.effects & EF_NODRAW) != 0 {
+                continue;
+            }
+            if wvm.move_parent as usize == vm_eid
+                || (wvm.owner_entity == pov_entity && wvm.move_parent == 0)
+            {
+                weapon_mi = wvm.model_index;
+                break;
+            }
+        }
+        // 2. Fallback: look up weapon entity from `vm.weapon_ehandle` or player's `active_weapon_ehandle`
+        if weapon_mi == 0 && vm.weapon_ehandle != 0 && vm.weapon_ehandle != 0x1F_FFFF {
+            let weid = (vm.weapon_ehandle & 0x7FF) as usize;
+            if let Some(w) = self.weapons.get(weid) {
+                weapon_mi = if w.world_model_index != 0 {
+                    w.world_model_index
+                } else {
+                    w.model_index
+                };
+            }
+        }
+        if weapon_mi == 0 {
+            weapon_mi = self.player_weapon_model_index(pov_entity as usize);
+        }
+        Some((vm_eid, vm, weapon_mi))
     }
 
     /// Look up the highest medigun charge owned by a given player entity index.
@@ -433,6 +554,25 @@ impl EntityWorld {
                     ..DynamicPropState::default()
                 };
             }
+            ClassKind::Wearable => {
+                self.wearables[eid] = WearableState {
+                    active: true,
+                    ..WearableState::default()
+                };
+            }
+            ClassKind::ViewModel => {
+                self.viewmodels[eid] = ViewModelState {
+                    active: true,
+                    seq_start_tick: tick,
+                    ..ViewModelState::default()
+                };
+            }
+            ClassKind::WearableVm => {
+                self.wearable_vms[eid] = WearableVmState {
+                    active: true,
+                    ..WearableVmState::default()
+                };
+            }
             _ => {}
         }
     }
@@ -467,6 +607,17 @@ impl EntityWorld {
             }
             ClassKind::DynamicProp => {
                 self.dynamic_props[eid].active = false;
+            }
+            ClassKind::Wearable => {
+                self.wearables[eid].active = false;
+            }
+            ClassKind::ViewModel => {
+                if delete {
+                    self.viewmodels[eid].active = false;
+                }
+            }
+            ClassKind::WearableVm => {
+                self.wearable_vms[eid].active = false;
             }
             _ => {}
         }
@@ -660,6 +811,133 @@ impl EntityWorld {
                         };
                     }
                     (TrackSlot::TeamNum, DecodedValue::Int(t)) => dp.team = t.clamp(0, 255) as u8,
+                    _ => {}
+                }
+            }
+            ClassKind::Wearable => {
+                let wr = &mut self.wearables[eid];
+                match (slot, val) {
+                    (TrackSlot::ModelIndex, DecodedValue::Int(mi)) => {
+                        if mi >= 0 {
+                            wr.model_index = mi as u16;
+                        }
+                    }
+                    (TrackSlot::Skin, DecodedValue::Int(s)) => {
+                        wr.skin = s.clamp(-128, 127) as i8;
+                    }
+                    (TrackSlot::Effects, DecodedValue::Int(ef)) => {
+                        wr.effects = (ef as u32 & 0xFFFF) as u16;
+                    }
+                    (TrackSlot::OwnerEntity, DecodedValue::Int(h)) => {
+                        let u = h as u32;
+                        wr.owner_entity = if u == 0 || u == 0x1F_FFFF || (u & 0x7FF) == 0x7FF {
+                            0
+                        } else {
+                            (u & 0x7FF) as u16
+                        };
+                    }
+                    (TrackSlot::MoveParent, DecodedValue::Int(h)) => {
+                        let u = h as u32;
+                        wr.move_parent = if u == 0 || u == 0x1F_FFFF || (u & 0x7FF) == 0x7FF {
+                            0
+                        } else {
+                            (u & 0x7FF) as u16
+                        };
+                    }
+                    (TrackSlot::TeamNum, DecodedValue::Int(t)) => wr.team = t.clamp(0, 255) as u8,
+                    (TrackSlot::DisguiseWearable, DecodedValue::Int(d)) => {
+                        wr.disguise_wearable = d != 0;
+                    }
+                    _ => {}
+                }
+            }
+            ClassKind::ViewModel => {
+                let vm = &mut self.viewmodels[eid];
+                match (slot, val) {
+                    (TrackSlot::ModelIndex, DecodedValue::Int(mi)) => {
+                        if mi >= 0 {
+                            vm.model_index = mi as u16;
+                        }
+                    }
+                    (TrackSlot::Skin, DecodedValue::Int(s)) => {
+                        vm.skin = s.clamp(-128, 127) as i8;
+                    }
+                    (TrackSlot::Sequence, DecodedValue::Int(seq)) => {
+                        let s = seq.clamp(0, 65535) as u16;
+                        if s != vm.sequence {
+                            vm.sequence = s;
+                            vm.seq_start_tick = tick;
+                        }
+                    }
+                    (TrackSlot::PlaybackRate, DecodedValue::Float(r)) => {
+                        if r.is_finite() && r > 0.01 && r < 8.0 {
+                            vm.playback_rate = r;
+                        }
+                    }
+                    (TrackSlot::Effects, DecodedValue::Int(ef)) => {
+                        vm.effects = (ef as u32 & 0xFFFF) as u16;
+                    }
+                    (TrackSlot::NewSeqParity, DecodedValue::Int(p)) => {
+                        let pv = (p as u32 & 0xFF) as u8;
+                        if pv != vm.new_seq_parity {
+                            vm.new_seq_parity = pv;
+                            vm.seq_start_tick = tick;
+                        }
+                    }
+                    (TrackSlot::AnimParity, DecodedValue::Int(p)) => {
+                        let pv = (p as u32 & 0xFF) as u8;
+                        if pv != vm.anim_parity {
+                            vm.anim_parity = pv;
+                            vm.seq_start_tick = tick;
+                        }
+                    }
+                    (TrackSlot::ViewModelIndex, DecodedValue::Int(idx)) => {
+                        vm.vm_index = idx.clamp(0, 255) as u8;
+                    }
+                    (TrackSlot::ViewModelWeapon, DecodedValue::Int(h)) => {
+                        vm.weapon_ehandle = h as u32;
+                    }
+                    (TrackSlot::OwnerEntity, DecodedValue::Int(h)) => {
+                        let u = h as u32;
+                        vm.owner_entity = if u == 0 || u == 0x1F_FFFF || (u & 0x7FF) == 0x7FF {
+                            0
+                        } else {
+                            (u & 0x7FF) as u16
+                        };
+                    }
+                    _ => {}
+                }
+            }
+            ClassKind::WearableVm => {
+                let wvm = &mut self.wearable_vms[eid];
+                match (slot, val) {
+                    (TrackSlot::ModelIndex, DecodedValue::Int(mi)) => {
+                        if mi >= 0 {
+                            wvm.model_index = mi as u16;
+                        }
+                    }
+                    (TrackSlot::Skin, DecodedValue::Int(s)) => {
+                        wvm.skin = s.clamp(-128, 127) as i8;
+                    }
+                    (TrackSlot::Effects, DecodedValue::Int(ef)) => {
+                        wvm.effects = (ef as u32 & 0xFFFF) as u16;
+                    }
+                    (TrackSlot::OwnerEntity, DecodedValue::Int(h)) => {
+                        let u = h as u32;
+                        wvm.owner_entity = if u == 0 || u == 0x1F_FFFF || (u & 0x7FF) == 0x7FF {
+                            0
+                        } else {
+                            (u & 0x7FF) as u16
+                        };
+                    }
+                    (TrackSlot::MoveParent, DecodedValue::Int(h)) => {
+                        let u = h as u32;
+                        wvm.move_parent = if u == 0 || u == 0x1F_FFFF || (u & 0x7FF) == 0x7FF {
+                            0
+                        } else {
+                            (u & 0x7FF) as u16
+                        };
+                    }
                     _ => {}
                 }
             }

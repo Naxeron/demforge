@@ -322,15 +322,27 @@ pub struct AssetStore {
 pub struct VmtInfo {
     pub basetexture: Option<String>,
     pub basetexture2: Option<String>,
+    pub bumpmap: Option<String>,
+    pub ssbump: bool,
+    pub phong: bool,
+    pub phong_exponent: f32,
+    pub phong_boost: f32,
+    pub basemap_alpha_phong_mask: bool,
+    pub envmap: bool,
+    pub rimlight: bool,
     pub alphatest: bool,
     pub translucent: bool,
     pub additive: bool,
+    pub decal_modulate: bool,
     pub nocull: bool,
     pub selfillum: bool,
     pub unlit: bool,
     pub is_water: bool,
     pub is_refract: bool,
     pub half_height_sky: bool,
+    pub has_scroll: bool,
+    pub blend_tint_by_base_alpha: bool,
+    pub colortint_base: Option<[f32; 3]>,
     pub color_tint: [f32; 3],
     pub alpha: f32,
 }
@@ -465,6 +477,9 @@ impl AssetStore {
                 } else if sh == "refract" {
                     out.is_refract = true;
                     out.translucent = true;
+                } else if sh == "decalmodulate" {
+                    out.decal_modulate = true;
+                    out.translucent = true;
                 }
                 continue;
             }
@@ -479,6 +494,62 @@ impl AssetStore {
                     }
                     "$basetexture2" if out.basetexture2.is_none() => {
                         out.basetexture2 = Some(normalize_vtf_path(&v));
+                    }
+                    "$bumpmap" if out.bumpmap.is_none() => {
+                        out.bumpmap = Some(normalize_vtf_path(&v));
+                    }
+                    "$ssbump" => {
+                        if parse_vmt_bool(&v) {
+                            out.ssbump = true;
+                        }
+                    }
+                    "$phong" => {
+                        if parse_vmt_bool(&v) {
+                            out.phong = true;
+                        }
+                    }
+                    "$phongexponent" => {
+                        if let Ok(e) = v.trim().parse::<f32>() {
+                            out.phong_exponent = e.clamp(1.0, 256.0);
+                        }
+                    }
+                    "$phongboost" => {
+                        if let Ok(b) = v.trim().parse::<f32>() {
+                            out.phong_boost = b.clamp(0.0, 16.0);
+                        }
+                    }
+                    "$basemapalphaphongmask" => {
+                        if parse_vmt_bool(&v) {
+                            out.basemap_alpha_phong_mask = true;
+                        }
+                    }
+                    "$envmap" => {
+                        let vt = v.trim();
+                        if !vt.is_empty() && vt != "0" && !vt.eq_ignore_ascii_case("none") {
+                            out.envmap = true;
+                        }
+                    }
+                    "$rimlight" => {
+                        if parse_vmt_bool(&v) {
+                            out.rimlight = true;
+                        }
+                    }
+                    "$blendtintbybasealpha" => {
+                        if parse_vmt_bool(&v) {
+                            out.blend_tint_by_base_alpha = true;
+                        }
+                    }
+                    "$colortint_base" => {
+                        if let Some(c) = parse_vmt_color(&v) {
+                            out.colortint_base = Some(c);
+                        }
+                    }
+                    "texturescrollrate" => {
+                        if let Ok(r) = v.trim().parse::<f32>() {
+                            if r.abs() > 0.01 {
+                                out.has_scroll = true;
+                            }
+                        }
                     }
                     "$alphatest" => {
                         if parse_vmt_bool(&v) {

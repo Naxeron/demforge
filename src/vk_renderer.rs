@@ -21,7 +21,8 @@ use winit::window::Window;
 
 const FRAMES_IN_FLIGHT: usize = 2;
 const MAX_BINDLESS_TEXTURES: u32 = 4096;
-const MAX_BONE_MATRICES: usize = 4096;
+pub const MAX_BONE_MATRICES: usize = 16384;
+const MAX_FX_VERTS: usize = 32768;
 const MAX_ENTITY_INSTANCES: usize = 2048;
 const MAX_HUD_VERTS: usize = 16384;
 const MAX_EGUI_VERTS: usize = 65536;
@@ -44,14 +45,27 @@ pub struct Sky3dView {
     pub cam_pos: [f32; 3],
 }
 
-/// Dynamic TF2 character, weapon, building, payload cart, or projectile model draw call.
+/// Dynamic TF2 character, wearable/hat, viewmodel, weapon, building, payload cart, or projectile draw call.
 #[derive(Debug, Clone, Copy)]
 pub struct ModelDraw {
     pub slice: MeshSlice,
     pub model_mat: [[f32; 4]; 4], // column-major 4x4 transform
     pub tint: [f32; 3],
     pub uber_glow: f32,
-    pub bone_offset: u32, // u32::MAX = rigid unskinned model
+    pub amb_top: [f32; 3], // baked VRAD leaf upper ambient
+    pub sun_vis: f32,      // baked VRAD leaf sun visibility [0..1]
+    pub amb_bot: [f32; 3], // baked VRAD leaf lower ambient
+    pub bone_offset: u32,  // u32::MAX = rigid unskinned model
+}
+
+/// Dynamic 3D combat FX billboard / beam / ribbon vertex (40B, premultiplied/additive single-pass).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct FxVertex {
+    pub pos: [f32; 3],
+    pub uv: [f32; 2],
+    pub color: [f32; 4], // rgb = linear HDR color, a = opacity (0.0 = pure additive glow!)
+    pub kind: u32,       // 0 = glow/spark, 1 = billowing puff, 2 = medigun beam, 3 = tracer/smoke ribbon
 }
 
 /// Dynamic BSP brush submodel draw call (`*1`, `*2`, ... for live moving doors/trains).
@@ -131,6 +145,8 @@ struct SkyBgPush {
 struct ModelPush {
     model: [[f32; 4]; 4],
     tint_uber: [f32; 4],
+    amb_top_sun: [f32; 4],
+    amb_bot_pad: [f32; 4],
     bone_offset: u32,
     _pad: [u32; 3],
 }
@@ -151,7 +167,7 @@ struct SceneUniforms {
 }
 
 impl SceneUniforms {
-    fn from_env(env: &BspEnvironment, cam_pos: [f32; 3], view_proj: Mat4) -> Self {
+    fn from_env(env: &BspEnvironment, cam_pos: [f32; 3], view_proj: Mat4, time_secs: f32) -> Self {
         Self {
             sun_dir_has_sky: [
                 env.sun_dir[0],
@@ -191,13 +207,19 @@ impl SceneUniforms {
                 env.sky_v_scale[3],
             ],
             sky_vscale_1: [env.sky_v_scale[4], env.sky_v_scale[5], 1.0, 1.0],
-            cam_pos_pad: [cam_pos[0], cam_pos[1], cam_pos[2], 1.0],
+            cam_pos_pad: [cam_pos[0], cam_pos[1], cam_pos[2], time_secs],
             view_proj: view_proj.0,
         }
     }
 
-    fn for_sky3d(env: &BspEnvironment, sc: &SkyCameraInfo, sky3d_cam_pos: [f32; 3], sky3d_vp: Mat4) -> Self {
-        let mut u = Self::from_env(env, sky3d_cam_pos, sky3d_vp);
+    fn for_sky3d(
+        env: &BspEnvironment,
+        sc: &SkyCameraInfo,
+        sky3d_cam_pos: [f32; 3],
+        sky3d_vp: Mat4,
+        time_secs: f32,
+    ) -> Self {
+        let mut u = Self::from_env(env, sky3d_cam_pos, sky3d_vp, time_secs);
         let inv_scale = 1.0 / sc.scale.max(1.0);
         if sc.fog_enable {
             u.sun_color_fog_start[3] = sc.fog_start * inv_scale;
@@ -242,6 +264,7 @@ struct FrameSync {
     inst_buf: GpuBuffer,
     hud_buf: GpuBuffer,
     bone_buf: GpuBuffer,
+    fx_buf: GpuBuffer,
     egui_vb: GpuBuffer,
     egui_ib: GpuBuffer,
 }
@@ -296,6 +319,7 @@ pub struct VkRenderer {
     desc_pool: vk::DescriptorPool,
     desc_set: vk::DescriptorSet,
     sky3d_desc_set: vk::DescriptorSet,
+    vm_desc_set: vk::DescriptorSet,
 
     world_pipe_layout: vk::PipelineLayout,
     world_pipeline: vk::Pipeline,
@@ -304,6 +328,8 @@ pub struct VkRenderer {
     sky_geom_pipeline: vk::Pipeline,
     sky_bg_pipe_layout: vk::PipelineLayout,
     sky_bg_pipeline: vk::Pipeline,
+    fx_pipe_layout: vk::PipelineLayout,
+    fx_pipeline: vk::Pipeline,
     entity_pipe_layout: vk::PipelineLayout,
     entity_pipeline: vk::Pipeline,
     hud_pipe_layout: vk::PipelineLayout,
@@ -502,6 +528,14 @@ impl VkRenderer {
                     vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
                     true,
                 )?;
+                let fx_buf = create_buffer(
+                    &device,
+                    &mem_props,
+                    (MAX_FX_VERTS * size_of::<FxVertex>()) as u64,
+                    vk::BufferUsageFlags::VERTEX_BUFFER,
+                    vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                    true,
+                )?;
                 let egui_vb = create_buffer(
                     &device,
                     &mem_props,
@@ -526,6 +560,7 @@ impl VkRenderer {
                     inst_buf,
                     hud_buf,
                     bone_buf,
+                    fx_buf,
                     egui_vb,
                     egui_ib,
                 });
@@ -568,7 +603,7 @@ impl VkRenderer {
             let scene_ubo = create_buffer(
                 &device,
                 &mem_props,
-                SCENE_UBO_STRIDE * 2,
+                SCENE_UBO_STRIDE * 3,
                 vk::BufferUsageFlags::UNIFORM_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
                 vk::MemoryPropertyFlags::DEVICE_LOCAL,
                 false,
@@ -668,42 +703,44 @@ impl VkRenderer {
                 )
                 .map_err(|e| format!("descriptor set layout: {e}"))?;
 
-            // Allocate TWO Set 0 descriptor sets: [0] = main camera UBO (offset 0), [1] = sky3d UBO (offset 256)
+            // Allocate THREE Set 0 descriptor sets:
+            // [0] = main camera UBO (offset 0), [1] = sky3d UBO (offset 256), [2] = viewmodel UBO (offset 512)
             let pool_sizes = [
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::SAMPLER)
-                    .descriptor_count(4),
+                    .descriptor_count(6),
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .descriptor_count(2),
+                    .descriptor_count(3),
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::SAMPLED_IMAGE)
-                    .descriptor_count(MAX_BINDLESS_TEXTURES * 2),
+                    .descriptor_count(MAX_BINDLESS_TEXTURES * 3),
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::UNIFORM_BUFFER)
-                    .descriptor_count(2),
+                    .descriptor_count(3),
             ];
             let desc_pool = device
                 .create_descriptor_pool(
                     &vk::DescriptorPoolCreateInfo::default()
-                        .max_sets(2)
+                        .max_sets(3)
                         .pool_sizes(&pool_sizes),
                     None,
                 )
                 .map_err(|e| format!("descriptor pool: {e}"))?;
 
-            let set_layouts_2 = [desc_layout, desc_layout];
+            let set_layouts_3 = [desc_layout, desc_layout, desc_layout];
             let desc_sets = device
                 .allocate_descriptor_sets(
                     &vk::DescriptorSetAllocateInfo::default()
                         .descriptor_pool(desc_pool)
-                        .set_layouts(&set_layouts_2),
+                        .set_layouts(&set_layouts_3),
                 )
                 .map_err(|e| format!("alloc descriptor sets: {e}"))?;
             let desc_set = desc_sets[0];
             let sky3d_desc_set = desc_sets[1];
+            let vm_desc_set = desc_sets[2];
 
-            // Write descriptors for both main world and 16x 3D skybox sets
+            // Write descriptors for main world, 16x 3D skybox, and POV viewmodel sets
             let sampler_info = [vk::DescriptorImageInfo::default().sampler(world_sampler)];
             let clamp_sampler_info = [vk::DescriptorImageInfo::default().sampler(lm_sampler)];
             let lm_info = [vk::DescriptorImageInfo::default()
@@ -726,8 +763,16 @@ impl VkRenderer {
                 .buffer(scene_ubo.buffer)
                 .offset(SCENE_UBO_STRIDE)
                 .range(size_of::<SceneUniforms>() as u64)];
+            let ubo_vm_info = [vk::DescriptorBufferInfo::default()
+                .buffer(scene_ubo.buffer)
+                .offset(SCENE_UBO_STRIDE * 2)
+                .range(size_of::<SceneUniforms>() as u64)];
 
-            for (ds, ubo_inf) in [(desc_set, &ubo_main_info), (sky3d_desc_set, &ubo_sky3d_info)] {
+            for (ds, ubo_inf) in [
+                (desc_set, &ubo_main_info),
+                (sky3d_desc_set, &ubo_sky3d_info),
+                (vm_desc_set, &ubo_vm_info),
+            ] {
                 let writes = [
                     vk::WriteDescriptorSet::default()
                         .dst_set(ds)
@@ -872,6 +917,8 @@ impl VkRenderer {
                 create_sky_bg_pipeline(&device, desc_layout, swapchain_format)?;
             let (model_pipe_layout, model_pipeline) =
                 create_model_pipeline(&device, desc_layout, char_desc_layout, swapchain_format)?;
+            let (fx_pipe_layout, fx_pipeline) =
+                create_fx_pipeline(&device, desc_layout, swapchain_format)?;
             let (entity_pipe_layout, entity_pipeline) =
                 create_entity_pipeline(&device, swapchain_format)?;
             let (hud_pipe_layout, hud_pipeline) =
@@ -949,6 +996,7 @@ impl VkRenderer {
                 desc_pool,
                 desc_set,
                 sky3d_desc_set,
+                vm_desc_set,
                 world_pipe_layout,
                 world_pipeline,
                 world_translucent_pipeline,
@@ -956,6 +1004,8 @@ impl VkRenderer {
                 sky_geom_pipeline,
                 sky_bg_pipe_layout,
                 sky_bg_pipeline,
+                fx_pipe_layout,
+                fx_pipeline,
                 entity_pipe_layout,
                 entity_pipeline,
                 hud_pipe_layout,
@@ -1102,6 +1152,14 @@ impl VkRenderer {
         self.sky_camera
     }
 
+    pub fn bsp_tree(&self) -> &BspTree {
+        &self.bsp_tree
+    }
+
+    pub fn bsp_env(&self) -> &BspEnvironment {
+        &self.bsp_env
+    }
+
     pub fn class_mesh(&self, class_id: u8, team: u8) -> MeshSlice {
         let cid = (class_id as usize).clamp(1, 9);
         let tslot = if team == 3 { 1 } else { 0 };
@@ -1186,7 +1244,7 @@ impl VkRenderer {
                         .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
                 })
                 .collect();
-            for ds in [self.desc_set, self.sky3d_desc_set] {
+            for ds in [self.desc_set, self.sky3d_desc_set, self.vm_desc_set] {
                 let writes = [
                     vk::WriteDescriptorSet::default()
                         .dst_set(ds)
@@ -1374,11 +1432,15 @@ impl VkRenderer {
         &mut self,
         view_proj: Mat4,
         cam_pos: [f32; 3],
+        time_secs: f32,
         sky_basis: SkyCamBasis,
         sky3d_view: Option<Sky3dView>,
+        vm_view_proj: Option<Mat4>,
         submodel_draws: &[SubmodelDraw],
         model_draws: &[ModelDraw],
+        viewmodel_draws: &[ModelDraw],
         bone_mats: &[[[f32; 4]; 4]],
+        fx_verts: &[FxVertex],
         instances: &[EntityInstance],
         hud_verts: &[HudVertex],
         egui_data: Option<&EguiDrawData<'_>>,
@@ -1430,6 +1492,14 @@ impl VkRenderer {
                     bone_count * size_of::<[[f32; 4]; 4]>(),
                 );
             }
+            let fx_count = fx_verts.len().min(MAX_FX_VERTS);
+            if fx_count > 0 {
+                std::ptr::copy_nonoverlapping(
+                    fx_verts.as_ptr() as *const u8,
+                    frame.fx_buf.mapped,
+                    fx_count * size_of::<FxVertex>(),
+                );
+            }
             let inst_count = instances.len().min(MAX_ENTITY_INSTANCES);
             if inst_count > 0 {
                 std::ptr::copy_nonoverlapping(
@@ -1470,10 +1540,14 @@ impl VkRenderer {
                 color_view,
                 view_proj,
                 cam_pos,
+                time_secs,
                 sky_basis,
                 sky3d_view,
+                vm_view_proj,
                 submodel_draws,
                 model_draws,
+                viewmodel_draws,
+                fx_count,
                 inst_count,
                 hud_count,
                 &egui_calls,
@@ -1532,10 +1606,14 @@ impl VkRenderer {
         color_view: vk::ImageView,
         view_proj: Mat4,
         cam_pos: [f32; 3],
+        time_secs: f32,
         sky_basis: SkyCamBasis,
         sky3d_view: Option<Sky3dView>,
+        vm_view_proj: Option<Mat4>,
         submodel_draws: &[SubmodelDraw],
         model_draws: &[ModelDraw],
+        viewmodel_draws: &[ModelDraw],
+        fx_count: usize,
         inst_count: usize,
         hud_count: usize,
         egui_calls: &[EguiDrawCall],
@@ -1548,9 +1626,9 @@ impl VkRenderer {
             let fi = self.frame_idx;
             let frame = &self.frames[fi];
 
-            // Update both SceneUniforms inline before starting dynamic rendering:
-            // [0..256) = main world camera, [256..512) = 16x 3D skybox camera
-            let main_ubo = SceneUniforms::from_env(&self.bsp_env, cam_pos, view_proj);
+            // Update SceneUniforms slots inline before starting dynamic rendering:
+            // [0..256) = main camera, [256..512) = 16x 3D skybox, [512..768) = POV viewmodel camera
+            let main_ubo = SceneUniforms::from_env(&self.bsp_env, cam_pos, view_proj, time_secs);
             let main_bytes = std::slice::from_raw_parts(
                 &main_ubo as *const SceneUniforms as *const u8,
                 size_of::<SceneUniforms>(),
@@ -1559,13 +1637,28 @@ impl VkRenderer {
                 .cmd_update_buffer(cmd, self.scene_ubo.buffer, 0, main_bytes);
 
             if let (Some(sc), Some(sv)) = (self.sky_camera.as_ref(), sky3d_view) {
-                let sky_ubo = SceneUniforms::for_sky3d(&self.bsp_env, sc, sv.cam_pos, sv.view_proj);
+                let sky_ubo =
+                    SceneUniforms::for_sky3d(&self.bsp_env, sc, sv.cam_pos, sv.view_proj, time_secs);
                 let sky_bytes = std::slice::from_raw_parts(
                     &sky_ubo as *const SceneUniforms as *const u8,
                     size_of::<SceneUniforms>(),
                 );
                 self.device
                     .cmd_update_buffer(cmd, self.scene_ubo.buffer, SCENE_UBO_STRIDE, sky_bytes);
+            }
+
+            if let Some(vm_vp) = vm_view_proj {
+                let vm_ubo = SceneUniforms::from_env(&self.bsp_env, cam_pos, vm_vp, time_secs);
+                let vm_bytes = std::slice::from_raw_parts(
+                    &vm_ubo as *const SceneUniforms as *const u8,
+                    size_of::<SceneUniforms>(),
+                );
+                self.device.cmd_update_buffer(
+                    cmd,
+                    self.scene_ubo.buffer,
+                    SCENE_UBO_STRIDE * 2,
+                    vm_bytes,
+                );
             }
 
             let ubo_barrier = [vk::BufferMemoryBarrier2::default()
@@ -1577,7 +1670,7 @@ impl VkRenderer {
                 .dst_access_mask(vk::AccessFlags2::UNIFORM_READ)
                 .buffer(self.scene_ubo.buffer)
                 .offset(0)
-                .size(SCENE_UBO_STRIDE * 2)];
+                .size(SCENE_UBO_STRIDE * 3)];
             let barrier_to_color = [vk::ImageMemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
                 .src_access_mask(vk::AccessFlags2::NONE)
@@ -2036,6 +2129,8 @@ impl VkRenderer {
                             let mp = ModelPush {
                                 model: md.model_mat,
                                 tint_uber: [md.tint[0], md.tint[1], md.tint[2], md.uber_glow],
+                                amb_top_sun: [md.amb_top[0], md.amb_top[1], md.amb_top[2], md.sun_vis],
+                                amb_bot_pad: [md.amb_bot[0], md.amb_bot[1], md.amb_bot[2], 0.0],
                                 bone_offset: md.bone_offset,
                                 _pad: [0; 3],
                             };
@@ -2152,7 +2247,27 @@ impl VkRenderer {
                         }
                     }
 
-                    // 8. Instanced boxes / player aim sightlines / fallback projectiles
+                    // 8. Real-time TF2 Combat FX pass (Medigun beams, rocket trails, crit sparks, explosions, tracers!)
+                    if fx_count > 0 {
+                        self.device.cmd_bind_pipeline(
+                            cmd,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            self.fx_pipeline,
+                        );
+                        self.device.cmd_bind_descriptor_sets(
+                            cmd,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            self.fx_pipe_layout,
+                            0,
+                            std::slice::from_ref(&self.desc_set),
+                            &[],
+                        );
+                        self.device
+                            .cmd_bind_vertex_buffers(cmd, 0, &[frame.fx_buf.buffer], &[0]);
+                        self.device.cmd_draw(cmd, fx_count as u32, 1, 0, 0);
+                    }
+
+                    // 9. Instanced boxes / player aim sightlines / fallback projectiles
                     if inst_count > 0 {
                         self.device.cmd_bind_pipeline(
                             cmd,
@@ -2180,6 +2295,88 @@ impl VkRenderer {
                         );
                         self.device
                             .cmd_draw_indexed(cmd, 36, inst_count as u32, 0, 0, 0);
+                    }
+
+                    // 10. First-person POV Viewmodel pass (`c_arms` + bone-merged active weapon with VM FOV!)
+                    //     Clears ONLY depth so arms/gun never clip through nearby walls — exact Source behavior!
+                    if !viewmodel_draws.is_empty() && vm_view_proj.is_some() {
+                        let clear_att = [vk::ClearAttachment {
+                            aspect_mask: vk::ImageAspectFlags::DEPTH,
+                            color_attachment: 0,
+                            clear_value: vk::ClearValue {
+                                depth_stencil: vk::ClearDepthStencilValue {
+                                    depth: 0.0,
+                                    stencil: 0,
+                                },
+                            },
+                        }];
+                        let clear_rect = [vk::ClearRect {
+                            rect: scissor[0],
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        }];
+                        self.device
+                            .cmd_clear_attachments(cmd, &clear_att, &clear_rect);
+
+                        self.device.cmd_bind_pipeline(
+                            cmd,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            self.model_pipeline,
+                        );
+                        let sets = [self.vm_desc_set, self.char_desc_sets[fi]];
+                        self.device.cmd_bind_descriptor_sets(
+                            cmd,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            self.model_pipe_layout,
+                            0,
+                            &sets,
+                            &[],
+                        );
+                        self.device
+                            .cmd_bind_vertex_buffers(cmd, 0, &[self.char_vb.buffer], &[0]);
+                        self.device.cmd_bind_index_buffer(
+                            cmd,
+                            self.char_ib.buffer,
+                            0,
+                            vk::IndexType::UINT32,
+                        );
+                        for md in viewmodel_draws {
+                            if md.slice.index_count == 0 {
+                                continue;
+                            }
+                            let mp = ModelPush {
+                                model: md.model_mat,
+                                tint_uber: [md.tint[0], md.tint[1], md.tint[2], md.uber_glow],
+                                amb_top_sun: [
+                                    md.amb_top[0],
+                                    md.amb_top[1],
+                                    md.amb_top[2],
+                                    md.sun_vis,
+                                ],
+                                amb_bot_pad: [md.amb_bot[0], md.amb_bot[1], md.amb_bot[2], 0.0],
+                                bone_offset: md.bone_offset,
+                                _pad: [0; 3],
+                            };
+                            let mp_bytes = std::slice::from_raw_parts(
+                                &mp as *const ModelPush as *const u8,
+                                size_of::<ModelPush>(),
+                            );
+                            self.device.cmd_push_constants(
+                                cmd,
+                                self.model_pipe_layout,
+                                vk::ShaderStageFlags::VERTEX,
+                                0,
+                                mp_bytes,
+                            );
+                            self.device.cmd_draw_indexed(
+                                cmd,
+                                md.slice.index_count,
+                                1,
+                                md.slice.first_index,
+                                0,
+                                0,
+                            );
+                        }
                     }
 
                     if hud_count > 0 {
@@ -2316,17 +2513,22 @@ impl VkRenderer {
         }
     }
 
-    /// Render a single frame (2D+3D skybox + active PVS stage + GPU-skinned TF2 models + overlays/water + egui).
+    /// Render a single frame (2D+3D skybox + active PVS stage + GPU-skinned TF2 models +
+    /// overlays/water + combat FX + first-person POV viewmodel + egui).
     #[allow(clippy::too_many_arguments)]
     pub fn draw_frame(
         &mut self,
         view_proj: Mat4,
         cam_pos: [f32; 3],
+        time_secs: f32,
         sky_basis: SkyCamBasis,
         sky3d_view: Option<Sky3dView>,
+        vm_view_proj: Option<Mat4>,
         submodel_draws: &[SubmodelDraw],
         model_draws: &[ModelDraw],
+        viewmodel_draws: &[ModelDraw],
         bone_mats: &[[[f32; 4]; 4]],
+        fx_verts: &[FxVertex],
         instances: &[EntityInstance],
         hud_verts: &[HudVertex],
         egui_data: Option<&EguiDrawData<'_>>,
@@ -2375,6 +2577,14 @@ impl VkRenderer {
                     bone_count * size_of::<[[f32; 4]; 4]>(),
                 );
             }
+            let fx_count = fx_verts.len().min(MAX_FX_VERTS);
+            if fx_count > 0 {
+                std::ptr::copy_nonoverlapping(
+                    fx_verts.as_ptr() as *const u8,
+                    frame.fx_buf.mapped,
+                    fx_count * size_of::<FxVertex>(),
+                );
+            }
             let inst_count = instances.len().min(MAX_ENTITY_INSTANCES);
             if inst_count > 0 {
                 std::ptr::copy_nonoverlapping(
@@ -2414,10 +2624,14 @@ impl VkRenderer {
                 color_view,
                 view_proj,
                 cam_pos,
+                time_secs,
                 sky_basis,
                 sky3d_view,
+                vm_view_proj,
                 submodel_draws,
                 model_draws,
+                viewmodel_draws,
+                fx_count,
                 inst_count,
                 hud_count,
                 &egui_calls,
@@ -2477,6 +2691,7 @@ impl Drop for VkRenderer {
                 destroy_buffer(&self.device, &f.inst_buf);
                 destroy_buffer(&self.device, &f.hud_buf);
                 destroy_buffer(&self.device, &f.bone_buf);
+                destroy_buffer(&self.device, &f.fx_buf);
                 destroy_buffer(&self.device, &f.egui_vb);
                 destroy_buffer(&self.device, &f.egui_ib);
             }
@@ -2496,6 +2711,8 @@ impl Drop for VkRenderer {
             self.device.destroy_pipeline_layout(self.sky_bg_pipe_layout, None);
             self.device.destroy_pipeline(self.model_pipeline, None);
             self.device.destroy_pipeline_layout(self.model_pipe_layout, None);
+            self.device.destroy_pipeline(self.fx_pipeline, None);
+            self.device.destroy_pipeline_layout(self.fx_pipe_layout, None);
             self.device.destroy_pipeline(self.entity_pipeline, None);
             self.device.destroy_pipeline_layout(self.entity_pipe_layout, None);
             self.device.destroy_pipeline(self.hud_pipeline, None);
@@ -2755,6 +2972,10 @@ unsafe fn upload_all_textures(
                 GpuTexFormat::Bc1RgbaSrgb => vk::Format::BC1_RGBA_SRGB_BLOCK,
                 GpuTexFormat::Bc2Srgb => vk::Format::BC2_SRGB_BLOCK,
                 GpuTexFormat::Bc3Srgb => vk::Format::BC3_SRGB_BLOCK,
+                GpuTexFormat::Rgba8Unorm => vk::Format::R8G8B8A8_UNORM,
+                GpuTexFormat::Bc1RgbaUnorm => vk::Format::BC1_RGBA_UNORM_BLOCK,
+                GpuTexFormat::Bc2Unorm => vk::Format::BC2_UNORM_BLOCK,
+                GpuTexFormat::Bc3Unorm => vk::Format::BC3_UNORM_BLOCK,
             };
             let img = create_sampled_image(device, mem_props, t.width, t.height, vk_fmt)?;
             std::ptr::copy_nonoverlapping(
@@ -2960,6 +3181,10 @@ unsafe fn upload_texture_list(
                 GpuTexFormat::Bc1RgbaSrgb => vk::Format::BC1_RGBA_SRGB_BLOCK,
                 GpuTexFormat::Bc2Srgb => vk::Format::BC2_SRGB_BLOCK,
                 GpuTexFormat::Bc3Srgb => vk::Format::BC3_SRGB_BLOCK,
+                GpuTexFormat::Rgba8Unorm => vk::Format::R8G8B8A8_UNORM,
+                GpuTexFormat::Bc1RgbaUnorm => vk::Format::BC1_RGBA_UNORM_BLOCK,
+                GpuTexFormat::Bc2Unorm => vk::Format::BC2_UNORM_BLOCK,
+                GpuTexFormat::Bc3Unorm => vk::Format::BC3_UNORM_BLOCK,
             };
             let img = create_sampled_image(device, mem_props, t.width, t.height, vk_fmt)?;
             std::ptr::copy_nonoverlapping(t.data.as_ptr(), staging.mapped.add(offset as usize), t.data.len());
@@ -3319,6 +3544,73 @@ unsafe fn create_model_pipeline(
             color_format,
             true,
             BlendMode::None,
+        )?;
+        device.destroy_shader_module(vert, None);
+        device.destroy_shader_module(frag, None);
+        Ok((layout, pipe))
+    }
+}
+
+unsafe fn create_fx_pipeline(
+    device: &ash::Device,
+    world_desc_layout: vk::DescriptorSetLayout,
+    color_format: vk::Format,
+) -> Result<(vk::PipelineLayout, vk::Pipeline), String> {
+    unsafe {
+        let vert = load_shader_module(device, include_bytes!(concat!(env!("OUT_DIR"), "/fx.vert.spv")))?;
+        let frag = load_shader_module(device, include_bytes!(concat!(env!("OUT_DIR"), "/fx.frag.spv")))?;
+        let layout = device
+            .create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default()
+                    .set_layouts(std::slice::from_ref(&world_desc_layout)),
+                None,
+            )
+            .map_err(|e| format!("fx pipe layout: {e}"))?;
+        let binding = [vk::VertexInputBindingDescription {
+            binding: 0,
+            stride: size_of::<FxVertex>() as u32,
+            input_rate: vk::VertexInputRate::VERTEX,
+        }];
+        let attrs = [
+            vk::VertexInputAttributeDescription {
+                location: 0,
+                binding: 0,
+                format: vk::Format::R32G32B32_SFLOAT,
+                offset: 0,
+            },
+            vk::VertexInputAttributeDescription {
+                location: 1,
+                binding: 0,
+                format: vk::Format::R32G32_SFLOAT,
+                offset: 12,
+            },
+            vk::VertexInputAttributeDescription {
+                location: 2,
+                binding: 0,
+                format: vk::Format::R32G32B32A32_SFLOAT,
+                offset: 20,
+            },
+            vk::VertexInputAttributeDescription {
+                location: 3,
+                binding: 0,
+                format: vk::Format::R32_UINT,
+                offset: 36,
+            },
+        ];
+        // Depth-tested against world/characters, NO depth write, Premultiplied blend (handles BOTH additive glow + smoke!)
+        let pipe = build_graphics_pipeline_ex(
+            device,
+            layout,
+            vert,
+            frag,
+            &binding,
+            &attrs,
+            color_format,
+            true,
+            false,
+            vk::CullModeFlags::NONE,
+            vk::FrontFace::COUNTER_CLOCKWISE,
+            BlendMode::Premultiplied,
         )?;
         device.destroy_shader_module(vert, None);
         device.destroy_shader_module(frag, None);

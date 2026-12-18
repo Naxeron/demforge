@@ -14,7 +14,7 @@
 
 use crate::mdl::{load_mdl, ParsedMdl};
 use crate::vpk::{AssetStore, VmtInfo};
-use crate::vtf::{decode_vtf, DecodedVtf, GpuTexFormat};
+use crate::vtf::{decode_vtf, decode_vtf_linear, DecodedVtf, GpuTexFormat};
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::Path;
@@ -70,6 +70,10 @@ pub const WORLD_FLAG_WATER: u32 = 1 << 21;
 pub const WORLD_FLAG_TRANSLUCENT: u32 = 1 << 22;
 pub const WORLD_FLAG_OVERLAY: u32 = 1 << 23;
 pub const WORLD_FLAG_ADDITIVE: u32 = 1 << 24;
+pub const WORLD_FLAG_SSBUMP: u32 = 1 << 25;
+pub const WORLD_FLAG_PHONG: u32 = 1 << 26;
+pub const WORLD_FLAG_ENVMAP: u32 = 1 << 27;
+pub const WORLD_FLAG_SCROLL: u32 = 1 << 28;
 
 const STAGE_INVALID: i16 = -1;
 const STAGE_SKY3D: i16 = -2;
@@ -153,11 +157,12 @@ struct BspNode {
     children: [i32; 2],
 }
 
-/// Compact BSP tree for O(depth ~15) point-to-leaf and point-to-PVS-stage lookups.
+/// Compact BSP tree for O(depth ~15) point-to-leaf, PVS-stage, and VRAD ambient cube lookups.
 #[derive(Debug, Clone, Default)]
 pub struct BspTree {
     nodes: Vec<BspNode>,
     leaf_stage: Vec<i16>, // >=0 = playable stage idx, -2 = 3D skybox, -1 = solid/void
+    leaf_ambient: Vec<Option<AmbientCube>>,
 }
 
 impl BspTree {
@@ -197,6 +202,59 @@ impl BspTree {
             Some(st as usize)
         } else {
             None
+        }
+    }
+
+    /// Sample baked VRAD 6-sided ambient lighting at `pos`, returning `(amb_top, amb_bot, sun_vis)`
+    /// so dynamic players, cosmetics, weapons, and POV viewmodels blend naturally between outdoor
+    /// sunlight and indoor room shadows!
+    pub fn sample_entity_lighting(
+        &self,
+        pos: [f32; 3],
+        env: &BspEnvironment,
+    ) -> ([f32; 3], [f32; 3], f32) {
+        let cube = self
+            .point_leaf(pos)
+            .and_then(|l| self.leaf_ambient.get(l).copied().flatten())
+            .or_else(|| {
+                self.point_leaf([pos[0], pos[1], pos[2] + 32.0])
+                    .and_then(|l| self.leaf_ambient.get(l).copied().flatten())
+            });
+        if let Some(c) = cube {
+            let up = c.eval_mapped([0.0, 0.0, 1.0]);
+            let dn = c.eval_mapped([0.0, 0.0, -1.0]);
+            let sx = c.eval_mapped([1.0, 0.0, 0.0]);
+            let nx = c.eval_mapped([-1.0, 0.0, 0.0]);
+            let sy = c.eval_mapped([0.0, 1.0, 0.0]);
+            let ny = c.eval_mapped([0.0, -1.0, 0.0]);
+            let side_avg = [
+                (sx[0] + nx[0] + sy[0] + ny[0]) * 0.25,
+                (sx[1] + nx[1] + sy[1] + ny[1]) * 0.25,
+                (sx[2] + nx[2] + sy[2] + ny[2]) * 0.25,
+            ];
+            let amb_top = [
+                (up[0] * 0.65 + side_avg[0] * 0.35).clamp(0.06, 1.6),
+                (up[1] * 0.65 + side_avg[1] * 0.35).clamp(0.06, 1.6),
+                (up[2] * 0.65 + side_avg[2] * 0.35).clamp(0.06, 1.6),
+            ];
+            let amb_bot = [
+                (dn[0] * 0.70 + side_avg[0] * 0.30).clamp(0.04, 1.3),
+                (dn[1] * 0.70 + side_avg[1] * 0.30).clamp(0.04, 1.3),
+                (dn[2] * 0.70 + side_avg[2] * 0.30).clamp(0.04, 1.3),
+            ];
+            let sun_sample = c.eval_mapped(env.sun_dir);
+            let sun_luma =
+                sun_sample[0] * 0.299 + sun_sample[1] * 0.587 + sun_sample[2] * 0.114;
+            let sun_vis = ((sun_luma - 0.12) / 0.55).clamp(0.18, 1.0);
+            (amb_top, amb_bot, sun_vis)
+        } else {
+            let amb_top = [
+                env.ambient_color[0].max(0.28),
+                env.ambient_color[1].max(0.32),
+                env.ambient_color[2].max(0.40),
+            ];
+            let amb_bot = [amb_top[0] * 0.6, amb_top[1] * 0.6, amb_top[2] * 0.6];
+            (amb_top, amb_bot, 0.85)
         }
     }
 
@@ -416,8 +474,8 @@ struct ParsedEntities {
 }
 
 /// 6-sided VRAD ambient light cube decoded to linear RGB (`+X, -X, +Y, -Y, +Z, -Z`).
-#[derive(Clone, Copy)]
-struct AmbientCube {
+#[derive(Debug, Clone, Copy)]
+pub struct AmbientCube {
     faces: [[f32; 3]; 6],
 }
 
@@ -824,18 +882,27 @@ pub fn load_bsp(bsp_path: &Path, tf_dir: &Path) -> Result<BspWorld, String> {
             .or_insert_with(|| assets.resolve_vmt(&name))
             .clone();
 
-        let slot = vmt
+        let albedo_slot = vmt
             .basetexture
             .as_deref()
             .and_then(|p| load_vtf_cached(&assets, p, &mut textures, &mut vtf_cache))
             .unwrap_or(0);
+        let bump_slot = if albedo_slot != 0 && !vmt.is_water {
+            vmt.bumpmap
+                .as_deref()
+                .and_then(|p| load_vtf_linear_cached(&assets, p, &mut textures, &mut vtf_cache))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let slot = (albedo_slot & 0xFFFF) | ((bump_slot & 0xFFFF) << 16);
         let slot2 = vmt
             .basetexture2
             .as_deref()
             .and_then(|p| load_vtf_cached(&assets, p, &mut textures, &mut vtf_cache))
             .unwrap_or(0);
 
-        if slot == 0 && !vmt.is_water && !vmt.is_refract {
+        if albedo_slot == 0 && !vmt.is_water && !vmt.is_refract {
             missing_textures.push(name);
         }
 
@@ -846,9 +913,9 @@ pub fn load_bsp(bsp_path: &Path, tf_dir: &Path) -> Result<BspWorld, String> {
         ];
         let tint = if vmt.is_water {
             vmt.color_tint
-        } else if vmt.is_refract && slot == 0 {
+        } else if vmt.is_refract && albedo_slot == 0 {
             [0.65, 0.78, 0.85]
-        } else if slot == 0 {
+        } else if albedo_slot == 0 {
             refl
         } else {
             vmt.color_tint
@@ -870,22 +937,41 @@ pub fn load_bsp(bsp_path: &Path, tf_dir: &Path) -> Result<BspWorld, String> {
         if vmt.is_water {
             flags |= WORLD_FLAG_WATER | WORLD_FLAG_TRANSLUCENT;
         }
-        if vmt.translucent || vmt.is_refract {
+        if vmt.translucent || vmt.is_refract || vmt.decal_modulate {
             flags |= WORLD_FLAG_TRANSLUCENT;
         }
-        if vmt.additive {
+        if vmt.additive || vmt.decal_modulate {
             flags |= WORLD_FLAG_ADDITIVE | WORLD_FLAG_TRANSLUCENT;
+        }
+        if vmt.ssbump {
+            flags |= WORLD_FLAG_SSBUMP;
+        }
+        if vmt.phong {
+            flags |= WORLD_FLAG_PHONG;
+        }
+        if vmt.envmap {
+            flags |= WORLD_FLAG_ENVMAP;
+        }
+        if vmt.has_scroll {
+            flags |= WORLD_FLAG_SCROLL;
         }
 
         let alpha = if vmt.is_water {
             0.78
-        } else if vmt.is_refract && slot == 0 {
+        } else if vmt.decal_modulate {
+            0.22
+        } else if vmt.is_refract && albedo_slot == 0 {
             0.30
         } else {
             vmt.alpha
         };
 
-        let bucket = if vmt.translucent || vmt.is_water || vmt.is_refract || vmt.additive {
+        let bucket = if vmt.translucent
+            || vmt.is_water
+            || vmt.is_refract
+            || vmt.additive
+            || vmt.decal_modulate
+        {
             BucketKind::Translucent
         } else if vmt.nocull {
             BucketKind::NoCull
@@ -1436,6 +1522,10 @@ pub fn load_bsp(bsp_path: &Path, tf_dir: &Path) -> Result<BspWorld, String> {
         });
     }
 
+    // Attach baked VRAD leaf ambient cubes to `bsp_tree` for runtime entity/viewmodel lighting!
+    let mut bsp_tree = bsp_tree;
+    bsp_tree.leaf_ambient = leaf_ambient;
+
     Ok(BspWorld {
         vertices,
         indices,
@@ -1517,6 +1607,7 @@ fn build_pvs_stages(
         let tree = BspTree {
             nodes,
             leaf_stage: vec![0; num_leaves],
+            leaf_ambient: Vec::new(),
         };
         let primary_sky = sky_cameras.first().map(|(_, s)| *s);
         return (tree, 1, vec![0; num_faces], primary_sky);
@@ -1570,6 +1661,7 @@ fn build_pvs_stages(
     let tmp_tree = BspTree {
         nodes,
         leaf_stage: vec![0; num_leaves],
+        leaf_ambient: Vec::new(),
     };
 
     // Identify all PVS components containing a `sky_camera` entity -> STAGE_SKY3D
@@ -1648,6 +1740,7 @@ fn build_pvs_stages(
     let bsp_tree = BspTree {
         nodes: tmp_tree.nodes,
         leaf_stage,
+        leaf_ambient: Vec::new(),
     };
 
     (bsp_tree, num_stages, face_stage, primary_sky)
@@ -2146,11 +2239,20 @@ fn bake_static_props(
                         .entry(mat_path.clone())
                         .or_insert_with(|| assets.resolve_vmt(&mat_path))
                         .clone();
-                    let slot = vmt
+                    let albedo_slot = vmt
                         .basetexture
                         .as_deref()
                         .and_then(|p| load_vtf_cached(assets, p, textures, vtf_cache))
                         .unwrap_or(0);
+                    let bump_slot = if albedo_slot != 0 {
+                        vmt.bumpmap
+                            .as_deref()
+                            .and_then(|p| load_vtf_linear_cached(assets, p, textures, vtf_cache))
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    let slot = (albedo_slot & 0xFFFF) | ((bump_slot & 0xFFFF) << 16);
                     let mut flags = WORLD_FLAG_IS_PROP;
                     if vmt.alphatest {
                         flags |= WORLD_FLAG_ALPHATEST;
@@ -2169,6 +2271,15 @@ fn bake_static_props(
                     }
                     if vmt.additive {
                         flags |= WORLD_FLAG_ADDITIVE;
+                    }
+                    if vmt.phong {
+                        flags |= WORLD_FLAG_PHONG;
+                    }
+                    if vmt.envmap {
+                        flags |= WORLD_FLAG_ENVMAP;
+                    }
+                    if vmt.ssbump {
+                        flags |= WORLD_FLAG_SSBUMP;
                     }
                     let bucket = if vmt.translucent || vmt.additive {
                         BucketKind::Translucent
@@ -2554,6 +2665,27 @@ fn load_vtf_cached(
     let slot = textures.len() as u32;
     textures.push(decoded);
     vtf_cache.insert(vtf_path.to_string(), slot);
+    Some(slot)
+}
+
+fn load_vtf_linear_cached(
+    assets: &AssetStore,
+    vtf_path: &str,
+    textures: &mut Vec<DecodedVtf>,
+    vtf_cache: &mut HashMap<String, u32>,
+) -> Option<u32> {
+    let key = format!("L:{vtf_path}");
+    if let Some(&slot) = vtf_cache.get(&key) {
+        return Some(slot);
+    }
+    if textures.len() >= MAX_WORLD_TEXTURES {
+        return None;
+    }
+    let bytes = assets.read_file(vtf_path)?;
+    let decoded = decode_vtf_linear(&bytes)?;
+    let slot = textures.len() as u32;
+    textures.push(decoded);
+    vtf_cache.insert(key, slot);
     Some(slot)
 }
 

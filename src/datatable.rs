@@ -86,6 +86,9 @@ pub enum ClassKind {
     PlayerResource,
     Weapon,
     DynamicProp,
+    Wearable,
+    ViewModel,
+    WearableVm,
 }
 
 /// Selective field tag assigned at SendTable compile time.
@@ -121,8 +124,16 @@ pub enum TrackSlot {
     Angles,          // m_angRotation (Vector / QAngle)
     Skin,            // m_nSkin
     ModelScale,      // m_flModelScale
-    Effects,         // m_fEffects (EF_NODRAW = 0x20, EF_BONEMERGE = 0x01)
-    MoveParent,      // moveparent (EHandle)
+    Effects,          // m_fEffects (EF_NODRAW = 0x20, EF_BONEMERGE = 0x01)
+    MoveParent,       // moveparent (EHandle)
+    // Viewmodel & wearable fields
+    Sequence,         // m_nSequence
+    PlaybackRate,     // m_flPlaybackRate
+    NewSeqParity,     // m_nNewSequenceParity
+    AnimParity,       // m_nAnimationParity
+    ViewModelIndex,   // m_nViewModelIndex
+    ViewModelWeapon,  // m_hWeapon
+    DisguiseWearable, // m_bDisguiseWearable
 }
 
 /// Pre-decoded float encoding strategy.
@@ -748,7 +759,16 @@ fn classify_server_class(
             ClassKind::Projectile
         }
         _ if track_scene => {
-            if send_table_inherits(tables, dt_name, "DT_BaseCombatWeapon", 0) {
+            if name == "CTFViewModel" || name == "CBaseViewModel" {
+                ClassKind::ViewModel
+            } else if name == "CTFWearableVM" {
+                ClassKind::WearableVm
+            } else if name.starts_with("CTFWearable")
+                || name == "CEconWearable"
+                || send_table_inherits(tables, dt_name, "DT_WearableItem", 0)
+            {
+                ClassKind::Wearable
+            } else if send_table_inherits(tables, dt_name, "DT_BaseCombatWeapon", 0) {
                 ClassKind::Weapon
             } else if matches!(
                 name,
@@ -839,6 +859,37 @@ fn classify_track_slot(kind: ClassKind, table: &str, prop: &str, ty: SendPropTyp
             ("m_fEffects", _) => TrackSlot::Effects,
             ("moveparent", _) => TrackSlot::MoveParent,
             ("m_iTeamNum", _) => TrackSlot::TeamNum,
+            _ => TrackSlot::None,
+        },
+        ClassKind::Wearable => match prop {
+            "m_nModelIndex" => TrackSlot::ModelIndex,
+            "m_nSkin" => TrackSlot::Skin,
+            "m_fEffects" => TrackSlot::Effects,
+            "m_hOwnerEntity" | "m_hOwner" => TrackSlot::OwnerEntity,
+            "moveparent" => TrackSlot::MoveParent,
+            "m_iTeamNum" => TrackSlot::TeamNum,
+            "m_bDisguiseWearable" => TrackSlot::DisguiseWearable,
+            _ => TrackSlot::None,
+        },
+        ClassKind::ViewModel => match prop {
+            "m_nModelIndex" => TrackSlot::ModelIndex,
+            "m_nSkin" => TrackSlot::Skin,
+            "m_nSequence" => TrackSlot::Sequence,
+            "m_flPlaybackRate" => TrackSlot::PlaybackRate,
+            "m_fEffects" => TrackSlot::Effects,
+            "m_nNewSequenceParity" => TrackSlot::NewSeqParity,
+            "m_nAnimationParity" => TrackSlot::AnimParity,
+            "m_nViewModelIndex" => TrackSlot::ViewModelIndex,
+            "m_hWeapon" => TrackSlot::ViewModelWeapon,
+            "m_hOwner" | "m_hOwnerEntity" => TrackSlot::OwnerEntity,
+            _ => TrackSlot::None,
+        },
+        ClassKind::WearableVm => match prop {
+            "m_nModelIndex" => TrackSlot::ModelIndex,
+            "m_nSkin" => TrackSlot::Skin,
+            "m_fEffects" => TrackSlot::Effects,
+            "m_hOwnerEntity" | "m_hOwner" => TrackSlot::OwnerEntity,
+            "moveparent" => TrackSlot::MoveParent,
             _ => TrackSlot::None,
         },
         _ => TrackSlot::None,

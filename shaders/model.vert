@@ -26,10 +26,15 @@ layout(set = 1, binding = 1, std430) readonly buffer BoneMatrices {
 };
 
 layout(push_constant) uniform ModelPush {
-    mat4 model;
-    vec4 tint_uber;   // rgb = tint multiplier, a = uber/crit glow [0..1]
-    uint bone_offset; // 0xFFFFFFFF = rigid unskinned model, else index into u_bones[]
-} pc;
+    mat4 model;        // 64B
+    vec4 tint_uber;    // 16B: rgb = tint multiplier, a = uber/crit glow [0..1]
+    vec4 amb_top_sun;  // 16B: rgb = VRAD leaf upper ambient, a = sun visibility [0..1]
+    vec4 amb_bot_pad;  // 16B: rgb = VRAD leaf lower ambient, a = unused
+    uint bone_offset;  // 4B:  0xFFFFFFFF = rigid unskinned model, else index into u_bones[]
+    uint _p0;
+    uint _p1;
+    uint _p2;
+} pc; // 128B exact Vulkan guaranteed push constant budget
 
 layout(location = 0) out vec3 v_world_pos;
 layout(location = 1) out vec3 v_normal;
@@ -37,6 +42,8 @@ layout(location = 2) out vec2 v_uv;
 layout(location = 3) out flat uint v_tex_id;
 layout(location = 4) out flat uint v_flags;
 layout(location = 5) out vec4 v_tint_uber;
+layout(location = 6) out vec4 v_amb_top_sun;
+layout(location = 7) out vec3 v_amb_bot;
 
 void main() {
     vec3 local_pos = in_pos;
@@ -58,4 +65,6 @@ void main() {
     v_tex_id = in_tex_id;
     v_flags = in_flags;
     v_tint_uber = pc.tint_uber;
+    v_amb_top_sun = pc.amb_top_sun;
+    v_amb_bot = pc.amb_bot_pad.rgb;
 }

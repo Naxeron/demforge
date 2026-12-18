@@ -1,26 +1,36 @@
 //! GPU-ready pack of real Team Fortress 2 animated mercenary class models (all 9 classes x RED/BLU),
+//! multi-bone cosmetics/hats (`CTFWearable`), first-person POV viewmodels (`c_arms`),
 //! bone-merged active weapons, projectiles, Engineer buildings, payload carts, and live demo dynamic props
 //! loaded directly from TF2's VPKs & BSP pakfiles via `src/mdl.rs` + `src/anim.rs`.
 
-use crate::anim::{ClassAnimSet, IDENTITY_3X4};
-use crate::mdl::{load_mdl, ParsedMdl};
+use crate::anim::{ClassAnimSet, ViewModelAnimSet, IDENTITY_3X4};
+use crate::mdl::{load_mdl, MdlBone, ParsedMdl};
 use crate::timeline::DemoTimeline;
 use crate::vpk::AssetStore;
-use crate::vtf::{decode_vtf, DecodedVtf, GpuTexFormat};
+use crate::vtf::{decode_vtf, decode_vtf_linear, DecodedVtf, GpuTexFormat};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-pub const MAX_CHAR_TEXTURES: usize = 1024;
+pub const MAX_CHAR_TEXTURES: usize = 2048;
 
-/// Compact 48-byte vertex for GPU-skinned TF2 characters, weapons, buildings, & dynamic props.
+pub const MODEL_FLAG_ALPHATEST: u32 = 1 << 0;
+pub const MODEL_FLAG_SELFILLUM: u32 = 1 << 1;
+pub const MODEL_FLAG_NOCULL: u32 = 1 << 2;
+pub const MODEL_FLAG_PHONG: u32 = 1 << 3;
+pub const MODEL_FLAG_BASEMAP_ALPHA_PHONG: u32 = 1 << 4;
+pub const MODEL_FLAG_RIMLIGHT: u32 = 1 << 5;
+pub const MODEL_FLAG_ENVMAP: u32 = 1 << 6;
+pub const MODEL_FLAG_BLEND_TINT_ALPHA: u32 = 1 << 7;
+
+/// Compact 48-byte vertex for GPU-skinned TF2 characters, hats, viewmodels, weapons, buildings, & props.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct ModelVertex {
     pub pos: [f32; 3],
     pub normal: [f32; 3],
     pub uv: [f32; 2],
-    pub tex_id: u32,
-    pub flags: u32,            // bit0 = alphatest, bit1 = selfillum, bit2 = nocull
+    pub tex_id: u32,           // low 16 bits = albedo slot, high 16 bits = linear $bumpmap slot (0 = none)
+    pub flags: u32,            // MODEL_FLAG_*
     pub bone_ids: [u8; 4],     // up to 3 StudioMDL bone indices
     pub bone_weights: [u8; 4], // UNORM [0..255] skinning weights
 }
@@ -38,12 +48,28 @@ impl MeshSlice {
     }
 }
 
-/// Bone-merged TF2 weapon mesh (`c_model` / `w_model`) with exact `weapon_bone` inverse bind matrix.
-#[derive(Debug, Clone, Copy)]
+/// Bone-merged TF2 weapon mesh (`c_model` / `w_model`) with full bone hierarchy & root inverse bind.
+#[derive(Debug, Clone)]
 pub struct WeaponMesh {
     pub skins: [MeshSlice; 2], // 0 = RED/default, 1 = BLU
+    pub bones: Vec<MdlBone>,
     pub root_pose_to_bone: [[f32; 4]; 3],
     pub use_left_hand: bool,
+}
+
+/// Bone-merged TF2 player cosmetic / hat / coat / backpack / shield (`CTFWearable`).
+#[derive(Debug, Clone)]
+pub struct WearableMesh {
+    pub skins: [MeshSlice; 2], // 0 = RED/default, 1 = BLU
+    pub bones: Vec<MdlBone>,
+    pub default_tint: [f32; 3],
+}
+
+/// First-person POV viewmodel arms (`models/weapons/c_models/c_<class>_arms.mdl`) + sequence decoder.
+#[derive(Debug, Clone)]
+pub struct ViewModelArmPack {
+    pub skins: [MeshSlice; 2], // 0 = RED, 1 = BLU
+    pub anim: ViewModelAnimSet,
 }
 
 /// Dynamic demo entity or projectile mesh loaded from `modelprecache`.
@@ -53,7 +79,7 @@ pub struct DynamicModelEntry {
     pub is_y_aligned_proj: bool,
 }
 
-/// Complete packed geometry, textures, skeletal animation sets, weapons, and live demo models.
+/// Complete packed geometry, textures, skeletal animation sets, cosmetics, viewmodels, weapons, and live demo models.
 pub struct ClassModelPack {
     pub vertices: Vec<ModelVertex>,
     pub indices: Vec<u32>,
@@ -62,15 +88,22 @@ pub struct ClassModelPack {
     pub class_meshes: [[MeshSlice; 2]; 10],
     /// Skeletal animation sets per class (`1..=9`). When `Some`, class mesh uses GPU skinning!
     pub class_anims: [Option<ClassAnimSet>; 10],
+    /// First-person POV viewmodel arms per class (`1..=9`).
+    pub viewmodel_arms_by_class: [Option<ViewModelArmPack>; 10],
+    /// First-person POV viewmodel arms indexed directly by demo `modelprecache` index.
+    pub precache_vm_arms: HashMap<u16, ViewModelArmPack>,
     /// Fallback stock primary weapons per class (`1..=9`).
     pub class_default_weapons: [Option<WeaponMesh>; 10],
     /// Live active weapons indexed by demo `modelprecache` index.
     pub precache_weapons: HashMap<u16, WeaponMesh>,
+    /// Live player cosmetics / hats / shields indexed by demo `modelprecache` index.
+    pub precache_wearables: HashMap<u16, WearableMesh>,
     /// Live dynamic props & projectiles indexed by `(model_index, skin)`.
     pub precache_props: HashMap<(u16, i32), DynamicModelEntry>,
     /// Fallback rocket mesh when `model_index == 0`.
     pub rocket_mesh: MeshSlice,
     pub loaded_dynamic_models: usize,
+    pub loaded_wearables: usize,
 }
 
 impl ClassModelPack {
@@ -86,11 +119,15 @@ impl ClassModelPack {
             }],
             class_meshes: [[MeshSlice::default(); 2]; 10],
             class_anims: std::array::from_fn(|_| None),
-            class_default_weapons: [None; 10],
+            viewmodel_arms_by_class: std::array::from_fn(|_| None),
+            precache_vm_arms: HashMap::new(),
+            class_default_weapons: std::array::from_fn(|_| None),
             precache_weapons: HashMap::new(),
+            precache_wearables: HashMap::new(),
             precache_props: HashMap::new(),
             rocket_mesh: MeshSlice::default(),
             loaded_dynamic_models: 0,
+            loaded_wearables: 0,
         }
     }
 
@@ -187,15 +224,40 @@ impl ClassModelPack {
             );
         }
 
-        // Load all live weapons, projectiles, buildings, payload carts, and dynamic props used in this demo!
+        // Load all live weapons, cosmetics/hats, POV viewmodel arms, projectiles, buildings,
+        // payload carts, and dynamic props used in this demo!
         if let Some(tl) = timeline {
             let mut used_weapons: HashSet<u16> = HashSet::new();
+            let mut used_wearables: HashSet<u16> = HashSet::new();
             let mut used_projs: HashSet<(u16, i32)> = HashSet::new();
             let mut used_props: HashSet<(u16, i32)> = HashSet::new();
+            let mut vm_seqs_by_arm_mi: HashMap<u16, Vec<u16>> = HashMap::new();
+            let mut pov_classes: HashSet<usize> = HashSet::new();
 
             for p in &tl.players_flat {
                 if p.weapon_model_index != 0 {
                     used_weapons.insert(p.weapon_model_index);
+                }
+                if p.is_pov() && p.class_id >= 1 && p.class_id <= 9 {
+                    pov_classes.insert(p.class_id as usize);
+                }
+            }
+            for tk in &tl.ticks {
+                if tk.vm.visible {
+                    if tk.vm.weapon_model_index != 0 {
+                        used_weapons.insert(tk.vm.weapon_model_index);
+                    }
+                    if tk.vm.arms_model_index != 0 {
+                        let list = vm_seqs_by_arm_mi.entry(tk.vm.arms_model_index).or_default();
+                        if !list.contains(&tk.vm.sequence) {
+                            list.push(tk.vm.sequence);
+                        }
+                    }
+                }
+            }
+            for wr in &tl.wearables_flat {
+                if wr.model_index != 0 {
+                    used_wearables.insert(wr.model_index);
                 }
             }
             for pr in &tl.projectiles_flat {
@@ -211,7 +273,54 @@ impl ClassModelPack {
                 }
             }
 
-            // 1. Live active weapons (bone-merged onto `weapon_bone` / `weapon_bone_L`)
+            // 0. First-person POV viewmodel arms (`c_<class>_arms.mdl` + `c_<class>_animations.mdl`)
+            for (&arm_mi, seqs) in &vm_seqs_by_arm_mi {
+                let Some(path) = tl.model_precache.get(arm_mi as usize) else {
+                    continue;
+                };
+                let lower = path.to_ascii_lowercase();
+                if !lower.ends_with(".mdl") || lower.starts_with('*') {
+                    continue;
+                }
+                if let Some(vp) = load_viewmodel_arm_pack(
+                    &assets,
+                    &lower,
+                    seqs,
+                    &mut pack.vertices,
+                    &mut pack.indices,
+                    &mut pack.textures,
+                    &mut vtf_cache,
+                ) {
+                    // Also register under its matching TF2 class slot if it's a standard c_<class>_arms
+                    for (cls_id, slug, _) in CLASS_INFO {
+                        if lower.contains(&format!("c_{slug}_arms")) {
+                            pack.viewmodel_arms_by_class[cls_id] = Some(vp.clone());
+                        }
+                    }
+                    pack.precache_vm_arms.insert(arm_mi, vp);
+                }
+            }
+            // Fallback class arms for any POV class whose `CTFViewModel` wasn't caught directly
+            for cls_id in pov_classes {
+                if pack.viewmodel_arms_by_class[cls_id].is_none() {
+                    if let Some(&(_, slug, _)) = CLASS_INFO.iter().find(|c| c.0 == cls_id) {
+                        let arm_path = format!("models/weapons/c_models/c_{slug}_arms.mdl");
+                        if let Some(vp) = load_viewmodel_arm_pack(
+                            &assets,
+                            &arm_path,
+                            &[],
+                            &mut pack.vertices,
+                            &mut pack.indices,
+                            &mut pack.textures,
+                            &mut vtf_cache,
+                        ) {
+                            pack.viewmodel_arms_by_class[cls_id] = Some(vp);
+                        }
+                    }
+                }
+            }
+
+            // 1. Live active weapons (bone-merged onto third-person hands AND first-person `c_arms`!)
             for weap_mi in used_weapons {
                 let Some(path) = tl.model_precache.get(weap_mi as usize) else {
                     continue;
@@ -229,6 +338,32 @@ impl ClassModelPack {
                 ) {
                     pack.precache_weapons.insert(weap_mi, wm);
                     pack.loaded_dynamic_models += 1;
+                }
+            }
+
+            // 1b. Live player cosmetics, hats, coats, backpacks, & shields (`CTFWearable`)
+            for wr_mi in used_wearables {
+                let Some(path) = tl.model_precache.get(wr_mi as usize) else {
+                    continue;
+                };
+                let lower = path.to_ascii_lowercase();
+                if !lower.ends_with(".mdl")
+                    || lower.starts_with('*')
+                    || lower.contains("v_models/")
+                    || lower.contains("/gibs/")
+                {
+                    continue;
+                }
+                if let Some(wm) = load_wearable_mesh(
+                    &assets,
+                    path,
+                    &mut pack.vertices,
+                    &mut pack.indices,
+                    &mut pack.textures,
+                    &mut vtf_cache,
+                ) {
+                    pack.precache_wearables.insert(wr_mi, wm);
+                    pack.loaded_wearables += 1;
                 }
             }
 
@@ -368,8 +503,75 @@ fn load_weapon_mesh(
 
     Some(WeaponMesh {
         skins: [s0, s1],
+        bones: parsed.bones,
         root_pose_to_bone,
         use_left_hand,
+    })
+}
+
+fn load_wearable_mesh(
+    assets: &AssetStore,
+    path: &str,
+    vertices: &mut Vec<ModelVertex>,
+    indices: &mut Vec<u32>,
+    textures: &mut Vec<DecodedVtf>,
+    vtf_cache: &mut HashMap<String, u32>,
+) -> Option<WearableMesh> {
+    let parsed = load_mdl(assets, path)?;
+    if parsed.bones.is_empty() {
+        return None;
+    }
+    // Check if the cosmetic's primary VMT defines a `$colortint_base` for paintable hats!
+    let default_tint = parsed
+        .submeshes
+        .first()
+        .and_then(|sub| parsed.resolve_material(assets, 0, sub.material_slot))
+        .map(|mp| assets.resolve_vmt(&mp))
+        .and_then(|vmt| vmt.colortint_base)
+        .unwrap_or([1.0, 1.0, 1.0]);
+
+    let s0 = append_mdl_skin(assets, &parsed, 0, vertices, indices, textures, vtf_cache);
+    if s0.is_empty() {
+        return None;
+    }
+    let s1 = if parsed.num_skinfamilies > 1 {
+        let s = append_mdl_skin(assets, &parsed, 1, vertices, indices, textures, vtf_cache);
+        if s.is_empty() { s0 } else { s }
+    } else {
+        s0
+    };
+
+    Some(WearableMesh {
+        skins: [s0, s1],
+        bones: parsed.bones,
+        default_tint,
+    })
+}
+
+fn load_viewmodel_arm_pack(
+    assets: &AssetStore,
+    arm_mdl_path: &str,
+    needed_seqs: &[u16],
+    vertices: &mut Vec<ModelVertex>,
+    indices: &mut Vec<u32>,
+    textures: &mut Vec<DecodedVtf>,
+    vtf_cache: &mut HashMap<String, u32>,
+) -> Option<ViewModelArmPack> {
+    let parsed = load_mdl(assets, arm_mdl_path)?;
+    let anim = ViewModelAnimSet::load(assets, arm_mdl_path, parsed.bones.clone(), needed_seqs)?;
+    let s0 = append_mdl_skin(assets, &parsed, 0, vertices, indices, textures, vtf_cache);
+    if s0.is_empty() {
+        return None;
+    }
+    let s1 = if parsed.num_skinfamilies > 1 {
+        let s = append_mdl_skin(assets, &parsed, 1, vertices, indices, textures, vtf_cache);
+        if s.is_empty() { s0 } else { s }
+    } else {
+        s0
+    };
+    Some(ViewModelArmPack {
+        skins: [s0, s1],
+        anim,
     })
 }
 
@@ -427,7 +629,7 @@ fn append_mdl_skin(
             parsed.resolve_material(assets, skin, sub.material_slot)
         {
             let vmt = assets.resolve_vmt(&mat_path);
-            let slot = vmt
+            let albedo_slot = vmt
                 .basetexture
                 .as_deref()
                 .and_then(|vtf_path| {
@@ -445,17 +647,53 @@ fn append_mdl_skin(
                     Some(id)
                 })
                 .unwrap_or(0);
+            let bump_slot = vmt
+                .bumpmap
+                .as_deref()
+                .and_then(|vtf_path| {
+                    let key = format!("L:{vtf_path}");
+                    if let Some(&id) = vtf_cache.get(&key) {
+                        return Some(id);
+                    }
+                    if textures.len() >= MAX_CHAR_TEXTURES - 1 {
+                        return None;
+                    }
+                    let bytes = assets.read_file(vtf_path)?;
+                    let dec = decode_vtf_linear(&bytes)?;
+                    let id = textures.len() as u32;
+                    textures.push(dec);
+                    vtf_cache.insert(key, id);
+                    Some(id)
+                })
+                .unwrap_or(0);
+
             let mut f = 0u32;
             if vmt.alphatest || vmt.translucent {
-                f |= 1;
+                f |= MODEL_FLAG_ALPHATEST;
             }
             if vmt.selfillum || vmt.unlit {
-                f |= 2;
+                f |= MODEL_FLAG_SELFILLUM;
             }
             if vmt.nocull {
-                f |= 4;
+                f |= MODEL_FLAG_NOCULL;
             }
-            (slot, f)
+            if vmt.phong {
+                f |= MODEL_FLAG_PHONG;
+            }
+            if vmt.basemap_alpha_phong_mask {
+                f |= MODEL_FLAG_BASEMAP_ALPHA_PHONG;
+            }
+            if vmt.rimlight {
+                f |= MODEL_FLAG_RIMLIGHT;
+            }
+            if vmt.envmap {
+                f |= MODEL_FLAG_ENVMAP;
+            }
+            if vmt.blend_tint_by_base_alpha {
+                f |= MODEL_FLAG_BLEND_TINT_ALPHA;
+            }
+            let packed_tex = (albedo_slot & 0xFFFF) | ((bump_slot & 0xFFFF) << 16);
+            (packed_tex, f)
         } else {
             (0, 0)
         };

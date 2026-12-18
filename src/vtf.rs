@@ -7,6 +7,10 @@ pub enum GpuTexFormat {
     Bc1RgbaSrgb,
     Bc2Srgb,
     Bc3Srgb,
+    Rgba8Unorm,
+    Bc1RgbaUnorm,
+    Bc2Unorm,
+    Bc3Unorm,
 }
 
 #[derive(Debug, Clone)]
@@ -34,8 +38,17 @@ const FMT_DXT1_ONEBITALPHA: i32 = 20;
 
 const TEXTUREFLAGS_ENVMAP: u32 = 0x0000_4000;
 
-/// Decode mip 0 (frame 0, face 0) of a VTF file into a Vulkan-uploadable texture.
+/// Decode mip 0 (frame 0, face 0) of a VTF file into a Vulkan-uploadable sRGB color texture.
 pub fn decode_vtf(bytes: &[u8]) -> Option<DecodedVtf> {
+    decode_vtf_with_srgb(bytes, true)
+}
+
+/// Decode a VTF file into a linear (UNORM) texture for `$bumpmap` / `$ssbump` normal maps.
+pub fn decode_vtf_linear(bytes: &[u8]) -> Option<DecodedVtf> {
+    decode_vtf_with_srgb(bytes, false)
+}
+
+fn decode_vtf_with_srgb(bytes: &[u8], srgb: bool) -> Option<DecodedVtf> {
     if bytes.len() < 64 || &bytes[0..4] != b"VTF\0" {
         return None;
     }
@@ -131,10 +144,13 @@ pub fn decode_vtf(bytes: &[u8]) -> Option<DecodedVtf> {
         FMT_DXT1 | FMT_DXT1_ONEBITALPHA | FMT_DXT3 | FMT_DXT5
     );
     if is_bc && w >= 4 && h >= 4 && (w % 4 == 0) && (h % 4 == 0) {
-        let format = match image_fmt {
-            FMT_DXT1 | FMT_DXT1_ONEBITALPHA => GpuTexFormat::Bc1RgbaSrgb,
-            FMT_DXT3 => GpuTexFormat::Bc2Srgb,
-            FMT_DXT5 => GpuTexFormat::Bc3Srgb,
+        let format = match (image_fmt, srgb) {
+            (FMT_DXT1 | FMT_DXT1_ONEBITALPHA, true) => GpuTexFormat::Bc1RgbaSrgb,
+            (FMT_DXT3, true) => GpuTexFormat::Bc2Srgb,
+            (FMT_DXT5, true) => GpuTexFormat::Bc3Srgb,
+            (FMT_DXT1 | FMT_DXT1_ONEBITALPHA, false) => GpuTexFormat::Bc1RgbaUnorm,
+            (FMT_DXT3, false) => GpuTexFormat::Bc2Unorm,
+            (FMT_DXT5, false) => GpuTexFormat::Bc3Unorm,
             _ => unreachable!(),
         };
         return Some(DecodedVtf {
@@ -191,7 +207,11 @@ pub fn decode_vtf(bytes: &[u8]) -> Option<DecodedVtf> {
     Some(DecodedVtf {
         width: w,
         height: h,
-        format: GpuTexFormat::Rgba8Srgb,
+        format: if srgb {
+            GpuTexFormat::Rgba8Srgb
+        } else {
+            GpuTexFormat::Rgba8Unorm
+        },
         data: rgba,
     })
 }

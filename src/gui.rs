@@ -106,8 +106,13 @@ pub struct GuiState {
     // Highlight & viewport preferences
     pub pov_highlights_only: bool,
     pub fov_deg: f32,
+    pub vm_fov_deg: f32,
     pub fly_speed: f32,
     pub show_class_models: bool,
+    pub show_viewmodel: bool,
+    pub min_viewmodels: bool,
+    pub show_wearables: bool,
+    pub show_combat_fx: bool,
     pub show_killfeed: bool,
     pub show_sightlines: bool,
 
@@ -1107,12 +1112,21 @@ fn draw_inspector_tab(
                 });
                 ui.add_space(4.0);
                 ui.add(egui::Slider::new(&mut gui.fov_deg, 50.0..=120.0).text("FOV °"));
+                ui.add(egui::Slider::new(&mut gui.vm_fov_deg, 54.0..=95.0).text("VM FOV °"));
                 ui.add(
                     egui::Slider::new(&mut gui.fly_speed, 200.0..=2200.0)
                         .step_by(50.0)
                         .text("Fly Speed"),
                 );
                 ui.checkbox(&mut gui.show_class_models, "TF2 Class Models (3D)");
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut gui.show_viewmodel, "POV Viewmodel");
+                    ui.checkbox(&mut gui.min_viewmodels, "Min");
+                });
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut gui.show_wearables, "Cosmetics / Hats");
+                    ui.checkbox(&mut gui.show_combat_fx, "Combat FX");
+                });
                 ui.checkbox(&mut gui.show_killfeed, "Live Killfeed Overlay");
                 ui.checkbox(&mut gui.show_sightlines, "Player Aim Sightlines");
                 if timeline.is_some() && ui.button("Snap Free-Cam to POV").clicked() {

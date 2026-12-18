@@ -14,16 +14,19 @@ const STUDIO_ANIM_ANIMPOS: u8 = 0x04;
 const STUDIO_ANIM_ANIMROT: u8 = 0x08;
 const STUDIO_ANIM_DELTA: u8 = 0x10;
 const STUDIO_ANIM_RAWROT2: u8 = 0x20;
+const STUDIO_LOOPING: i32 = 0x0001;
+const STUDIO_OVERRIDE: i32 = 0x0800;
 
 const MSTUDIO_ANIMDESC_SIZE: usize = 100;
 const MSTUDIO_SEQDESC_SIZE: usize = 212;
 
-/// One pre-decoded skeletal animation clip mapped onto the target player mesh's bone indices.
+/// One pre-decoded skeletal animation clip mapped onto the target mesh's bone indices.
 #[derive(Debug, Clone)]
 pub struct AnimClip {
     pub fps: f32,
     pub num_frames: usize,
     pub num_bones: usize,
+    pub looping: bool,
     /// Flat `[frame * num_bones + bone]` local translation.
     pub pos: Vec<[f32; 3]>,
     /// Flat `[frame * num_bones + bone]` local unit quaternion `(x, y, z, w)`.
@@ -34,6 +37,8 @@ pub struct AnimClip {
 #[derive(Debug, Clone)]
 pub struct ClassAnimSet {
     pub mesh_bones: Vec<MdlBone>,
+    pub bone_name_to_idx: HashMap<String, usize>,
+    pub head_bone_idx: Option<usize>,
     pub weapon_bone_idx: Option<usize>,
     pub weapon_bone_l_idx: Option<usize>,
     pub spine_pivot_idx: Option<usize>,
@@ -45,6 +50,29 @@ pub struct ClassAnimSet {
     pub run_s: AnimClip,
     pub run_w: AnimClip,
     pub run_e: AnimClip,
+}
+
+/// Result of bone-merging a cosmetic/hat or weapon onto an animated parent skeleton.
+#[derive(Debug, Clone, Copy)]
+pub enum BoneMergeResult {
+    /// Single-bone (or rigid) attachment in parent-local Source Z-up space (uses 0 GPU bone slots!).
+    Rigid([[f32; 4]; 3]),
+    /// Multi-bone GPU-skinned attachment starting at `bone_offset` inside the frame bone SSBO.
+    Skinned(u32),
+}
+
+/// First-person POV viewmodel (`c_<class>_arms.mdl` + `c_<class>_animations.mdl`) animation set
+/// using Valve's exact `virtualmodel_t::AppendSequences` sequence table indexing.
+#[derive(Debug, Clone)]
+pub struct ViewModelAnimSet {
+    pub mesh_bones: Vec<MdlBone>,
+    pub bone_name_to_idx: HashMap<String, usize>,
+    pub weapon_bone_idx: Option<usize>,
+    pub weapon_bone_l_idx: Option<usize>,
+    /// Decoded clips indexed by Valve virtual sequence ID (`CTFViewModel::m_nSequence`).
+    pub seq_clips: HashMap<u16, AnimClip>,
+    /// Default fallback idle clip when `m_nSequence` isn't present or zero.
+    pub fallback_idle: AnimClip,
 }
 
 impl ClassAnimSet {
@@ -221,8 +249,20 @@ impl ClassAnimSet {
         let run_e = decode_anim_clip(&anim_mdl, &anim_bones, &mesh_bones, &mesh_to_anim, run_e_id)
             .unwrap_or_else(|| run_n.clone());
 
+        let mut bone_name_to_idx: HashMap<String, usize> = HashMap::with_capacity(mesh_bones.len());
+        for (i, b) in mesh_bones.iter().enumerate() {
+            bone_name_to_idx.insert(b.name.to_ascii_lowercase(), i);
+        }
+        let head_bone_idx = bone_name_to_idx
+            .get("bip_head")
+            .or_else(|| bone_name_to_idx.get("prp_helmet"))
+            .or_else(|| bone_name_to_idx.get("bip_spine_3"))
+            .copied();
+
         Some(Self {
             mesh_bones,
+            bone_name_to_idx,
+            head_bone_idx,
             weapon_bone_idx,
             weapon_bone_l_idx,
             spine_pivot_idx,
@@ -238,8 +278,10 @@ impl ClassAnimSet {
     }
 
     /// Evaluate animated Source Z-up GPU skinning matrices (`mat4`, column-major) for a live player,
-    /// appending `self.mesh_bones.len()` matrices into `out_gpu_mats`.
+    /// appending `self.mesh_bones.len()` matrices into `out_gpu_mats` and writing player-local
+    /// global bone transforms `G[0..nb]` into `out_globals` for multi-bone wearable/weapon bone-merge!
     /// Returns `(bone_offset, weapon_bone_R_mat, weapon_bone_L_mat)` in player-local Source Z-up space.
+    #[allow(clippy::too_many_arguments)]
     pub fn evaluate_pose(
         &self,
         time_secs: f32,
@@ -249,6 +291,7 @@ impl ClassAnimSet {
         is_airborne: bool,
         is_ducking: bool,
         out_gpu_mats: &mut Vec<[[f32; 4]; 4]>,
+        out_globals: &mut Vec<[[f32; 4]; 3]>,
     ) -> (u32, Option<[[f32; 4]; 3]>, Option<[[f32; 4]; 3]>) {
         let nb = self.mesh_bones.len();
         let bone_offset = out_gpu_mats.len() as u32;
@@ -296,7 +339,8 @@ impl ClassAnimSet {
         let base1 = f1 * nb;
 
         // Build global Z-up bone transforms `G[i]`
-        let mut globals = vec![IDENTITY_3X4; nb];
+        out_globals.clear();
+        out_globals.resize(nb, IDENTITY_3X4);
         for i in 0..nb {
             let p0 = clip.pos[base0 + i];
             let p1 = clip.pos[base1 + i];
@@ -311,8 +355,8 @@ impl ClassAnimSet {
             let lq = nlerp_quat(q0, q1, frac);
             let local_m = quat_pos_to_mat3x4(lq, lp);
             let par = self.mesh_bones[i].parent;
-            globals[i] = if par >= 0 && (par as usize) < i {
-                mul_mat3x4(globals[par as usize], local_m)
+            out_globals[i] = if par >= 0 && (par as usize) < i {
+                mul_mat3x4(out_globals[par as usize], local_m)
             } else {
                 local_m
             };
@@ -323,11 +367,11 @@ impl ClassAnimSet {
         let clamped_pitch = pitch_deg.clamp(-65.0, 65.0);
         if clamped_pitch.abs() > 1.5 {
             if let Some(sp) = self.spine_pivot_idx {
-                let pivot = [globals[sp][0][3], globals[sp][1][3], globals[sp][2][3]];
+                let pivot = [out_globals[sp][0][3], out_globals[sp][1][3], out_globals[sp][2][3]];
                 let pitch_m = pitch_around_pivot(pivot, (clamped_pitch * 0.65).to_radians());
                 for i in 0..nb {
                     if self.upper_body_mask[i] {
-                        globals[i] = mul_mat3x4(pitch_m, globals[i]);
+                        out_globals[i] = mul_mat3x4(pitch_m, out_globals[i]);
                     }
                 }
             }
@@ -336,13 +380,345 @@ impl ClassAnimSet {
         // Emit GPU skinning matrices: `M_skin[i] = G[i] * poseToBone[i]` in column-major `mat4`
         out_gpu_mats.reserve(nb);
         for i in 0..nb {
-            let skin = mul_mat3x4(globals[i], self.mesh_bones[i].pose_to_bone);
+            let skin = mul_mat3x4(out_globals[i], self.mesh_bones[i].pose_to_bone);
             out_gpu_mats.push(mat3x4_to_col_major_mat4(skin));
         }
 
-        let weapon_r = self.weapon_bone_idx.map(|wi| globals[wi]);
-        let weapon_l = self.weapon_bone_l_idx.map(|wi| globals[wi]);
+        let weapon_r = self.weapon_bone_idx.map(|wi| out_globals[wi]);
+        let weapon_l = self.weapon_bone_l_idx.map(|wi| out_globals[wi]);
         (bone_offset, weapon_r, weapon_l)
+    }
+}
+
+/// True Valve `EF_BONEMERGE` solver (`C_BaseAnimating::BuildTransformations`) for hats,
+/// multi-bone coats/capes/shields, third-person weapons, and first-person POV viewmodel weapons!
+///
+/// Matches each child bone by lowercase name against `parent_name_to_idx`; unmatched child bones
+/// (e.g. hat jigglebones or extra weapon parts) inherit smoothly from their local parent bone!
+pub fn bonemerge_onto_skeleton(
+    parent_globals: &[[[f32; 4]; 3]],
+    parent_name_to_idx: &HashMap<String, usize>,
+    fallback_parent_bone: Option<usize>,
+    child_bones: &[MdlBone],
+    max_bone_mats: usize,
+    out_gpu_mats: &mut Vec<[[f32; 4]; 4]>,
+) -> Option<BoneMergeResult> {
+    if child_bones.is_empty() || parent_globals.is_empty() {
+        return None;
+    }
+
+    // Fast path: 1-bone cosmetic or weapon (most hats & weapons!) uses 0 GPU SSBO bone slots!
+    if child_bones.len() == 1 {
+        let cb = &child_bones[0];
+        let p_idx = parent_name_to_idx
+            .get(&cb.name.to_ascii_lowercase())
+            .copied()
+            .or(fallback_parent_bone)?;
+        let pg = *parent_globals.get(p_idx)?;
+        let local_m = mul_mat3x4(pg, cb.pose_to_bone);
+        return Some(BoneMergeResult::Rigid(local_m));
+    }
+
+    // Multi-bone wearable or multi-bone weapon (coats, capes, shields, reloadable rocket launchers)
+    let nb = child_bones.len();
+    if out_gpu_mats.len() + nb > max_bone_mats {
+        return None;
+    }
+    let mut c_globals = vec![IDENTITY_3X4; nb];
+    let mut matched_any = false;
+    for (i, cb) in child_bones.iter().enumerate() {
+        let lname = cb.name.to_ascii_lowercase();
+        if let Some(&pi) = parent_name_to_idx.get(&lname) {
+            if let Some(&pg) = parent_globals.get(pi) {
+                c_globals[i] = pg;
+                matched_any = true;
+                continue;
+            }
+        }
+        if cb.parent >= 0 && (cb.parent as usize) < i {
+            let local_bind = quat_pos_to_mat3x4(cb.quat, cb.pos);
+            c_globals[i] = mul_mat3x4(c_globals[cb.parent as usize], local_bind);
+        } else if let Some(fb) = fallback_parent_bone.and_then(|idx| parent_globals.get(idx)) {
+            c_globals[i] = *fb;
+            matched_any = true;
+        }
+    }
+    if !matched_any {
+        return None;
+    }
+    let bone_offset = out_gpu_mats.len() as u32;
+    out_gpu_mats.reserve(nb);
+    for (i, cb) in child_bones.iter().enumerate() {
+        let skin = mul_mat3x4(c_globals[i], cb.pose_to_bone);
+        out_gpu_mats.push(mat3x4_to_col_major_mat4(skin));
+    }
+    Some(BoneMergeResult::Skinned(bone_offset))
+}
+
+impl ViewModelAnimSet {
+    /// Load a first-person viewmodel (`c_<class>_arms.mdl`) and its `$includemodel`
+    /// (`c_<class>_animations.mdl`), replicating Valve's `virtualmodel_t::AppendSequences`
+    /// so `CTFViewModel::m_nSequence` resolves bit-for-bit to the exact animation clip!
+    pub fn load(
+        assets: &AssetStore,
+        arms_mdl_path: &str,
+        mesh_bones: Vec<MdlBone>,
+        needed_seqs: &[u16],
+    ) -> Option<Self> {
+        if mesh_bones.is_empty() {
+            return None;
+        }
+        let arms_bytes = assets.read_file(arms_mdl_path)?;
+        if arms_bytes.len() < 344 || &arms_bytes[0..4] != b"IDST" {
+            return None;
+        }
+
+        // Gather include model paths (`numincludemodels` @ 336, `includemodelindex` @ 340)
+        let num_inc = i32_le(&arms_bytes, 336).max(0).min(16) as usize;
+        let inc_idx = i32_le(&arms_bytes, 340).max(0) as usize;
+        let mut group_mdls: Vec<Vec<u8>> = vec![arms_bytes];
+        for i in 0..num_inc {
+            let io = inc_idx + i * 8;
+            if io + 8 > group_mdls[0].len() {
+                break;
+            }
+            let name_rel = i32_le(&group_mdls[0], io + 4);
+            if let Some(inc_path) = read_cstr_rel(&group_mdls[0], io, name_rel) {
+                let norm = inc_path.replace('\\', "/").to_ascii_lowercase();
+                if let Some(bytes) = assets.read_file(&norm) {
+                    if bytes.len() >= 200 && &bytes[0..4] == b"IDST" {
+                        group_mdls.push(bytes);
+                    }
+                }
+            }
+        }
+
+        // Exact Valve `virtualmodel_t::AppendSequences` merge across group 0 + includes!
+        #[derive(Clone)]
+        struct VirtSeq {
+            name_lower: String,
+            group: usize,
+            local_seq_idx: usize,
+            flags: i32,
+            anim_id: usize,
+        }
+        let mut vseqs: Vec<VirtSeq> = Vec::with_capacity(128);
+        for (g, mdl) in group_mdls.iter().enumerate() {
+            let num_check = vseqs.len();
+            let num_seq = i32_le(mdl, 188).max(0) as usize;
+            let seq_idx = i32_le(mdl, 192).max(0) as usize;
+            for j in 0..num_seq {
+                let so = seq_idx + j * MSTUDIO_SEQDESC_SIZE;
+                if so + MSTUDIO_SEQDESC_SIZE > mdl.len() {
+                    break;
+                }
+                let lbl_off = i32_le(mdl, so + 4);
+                let Some(lbl) = read_cstr_rel(mdl, so, lbl_off) else {
+                    continue;
+                };
+                let flags = i32_le(mdl, so + 12);
+                let anim_idx_off = i32_le(mdl, so + 60);
+                let aid = checked_rel(so, anim_idx_off, mdl.len(), 2)
+                    .map(|o| i16_le(mdl, o).max(0) as usize)
+                    .unwrap_or(0);
+                let lname = lbl.to_ascii_lowercase();
+                let mut found = None;
+                for k in 0..num_check {
+                    if vseqs[k].name_lower == lname {
+                        found = Some(k);
+                        break;
+                    }
+                }
+                match found {
+                    None => {
+                        vseqs.push(VirtSeq {
+                            name_lower: lname,
+                            group: g,
+                            local_seq_idx: j,
+                            flags,
+                            anim_id: aid,
+                        });
+                    }
+                    Some(k) => {
+                        if (vseqs[k].flags & STUDIO_OVERRIDE) != 0 {
+                            vseqs[k] = VirtSeq {
+                                name_lower: lname,
+                                group: g,
+                                local_seq_idx: j,
+                                flags,
+                                anim_id: aid,
+                            };
+                        }
+                    }
+                }
+            }
+        }
+        if vseqs.is_empty() {
+            return None;
+        }
+
+        // Precompute per-group bone tables & mesh-to-anim bone index maps
+        let mut group_bones: Vec<(Vec<MdlBone>, Vec<Option<usize>>)> = Vec::with_capacity(group_mdls.len());
+        for mdl in &group_mdls {
+            let abones = parse_mdl_bones(mdl);
+            let mut by_name: HashMap<String, usize> = HashMap::with_capacity(abones.len());
+            for (i, b) in abones.iter().enumerate() {
+                by_name.insert(b.name.to_ascii_lowercase(), i);
+            }
+            let m2a: Vec<Option<usize>> = mesh_bones
+                .iter()
+                .map(|b| by_name.get(&b.name.to_ascii_lowercase()).copied())
+                .collect();
+            group_bones.push((abones, m2a));
+        }
+
+        let decode_vseq = |seq_idx: usize| -> Option<AnimClip> {
+            let vs = vseqs.get(seq_idx)?;
+            if (vs.flags & STUDIO_OVERRIDE) != 0 {
+                return None;
+            }
+            let mdl = &group_mdls[vs.group];
+            let (abones, m2a) = &group_bones[vs.group];
+            let _ = vs.local_seq_idx;
+            let mut clip = decode_anim_clip(mdl, abones, &mesh_bones, m2a, vs.anim_id)?;
+            if (vs.flags & STUDIO_LOOPING) != 0 {
+                clip.looping = true;
+            }
+            Some(clip)
+        };
+
+        // Pick a good fallback idle sequence (prefers `*_idle` / `idle`)
+        let fallback_seq_idx = vseqs
+            .iter()
+            .position(|v| {
+                (v.flags & STUDIO_OVERRIDE) == 0
+                    && (v.name_lower == "idle"
+                        || v.name_lower == "dh_idle"
+                        || v.name_lower == "sg_idle"
+                        || v.name_lower == "rl_idle"
+                        || v.name_lower.ends_with("_idle"))
+            })
+            .or_else(|| vseqs.iter().position(|v| (v.flags & STUDIO_OVERRIDE) == 0 && v.group > 0))
+            .unwrap_or(0);
+        let fallback_idle = decode_vseq(fallback_seq_idx).or_else(|| {
+            for i in 0..vseqs.len() {
+                if let Some(c) = decode_vseq(i) {
+                    return Some(c);
+                }
+            }
+            None
+        })?;
+
+        // Decode all sequence indices observed in the demo timeline (typically 5..30 clips, <2ms!)
+        let mut seq_clips: HashMap<u16, AnimClip> = HashMap::new();
+        for &sid in needed_seqs {
+            if seq_clips.contains_key(&sid) {
+                continue;
+            }
+            if let Some(clip) = decode_vseq(sid as usize) {
+                seq_clips.insert(sid, clip);
+            }
+        }
+        // Also decode common idle sequences so switching/fallbacks always look crisp
+        for (idx, vs) in vseqs.iter().enumerate() {
+            if vs.name_lower.ends_with("_idle") || vs.name_lower == "idle" {
+                let sid = idx as u16;
+                if !seq_clips.contains_key(&sid) {
+                    if let Some(clip) = decode_vseq(idx) {
+                        seq_clips.insert(sid, clip);
+                    }
+                }
+            }
+        }
+
+        let mut bone_name_to_idx: HashMap<String, usize> = HashMap::with_capacity(mesh_bones.len());
+        for (i, b) in mesh_bones.iter().enumerate() {
+            bone_name_to_idx.insert(b.name.to_ascii_lowercase(), i);
+        }
+        let weapon_bone_idx = bone_name_to_idx
+            .get("weapon_bone")
+            .or_else(|| bone_name_to_idx.get("vm_weapon_bone"))
+            .or_else(|| bone_name_to_idx.get("bip_hand_r"))
+            .copied();
+        let weapon_bone_l_idx = bone_name_to_idx
+            .get("weapon_bone_l")
+            .or_else(|| bone_name_to_idx.get("vm_weapon_bone_l"))
+            .or_else(|| bone_name_to_idx.get("bip_hand_l"))
+            .copied();
+
+        Some(Self {
+            mesh_bones,
+            bone_name_to_idx,
+            weapon_bone_idx,
+            weapon_bone_l_idx,
+            seq_clips,
+            fallback_idle,
+        })
+    }
+
+    /// Evaluate a live first-person viewmodel animation sequence into `out_gpu_mats` and `out_globals`.
+    pub fn evaluate_sequence(
+        &self,
+        sequence: u16,
+        elapsed_secs: f32,
+        playback_rate: f32,
+        out_gpu_mats: &mut Vec<[[f32; 4]; 4]>,
+        out_globals: &mut Vec<[[f32; 4]; 3]>,
+    ) -> u32 {
+        let nb = self.mesh_bones.len();
+        let bone_offset = out_gpu_mats.len() as u32;
+        let clip = self.seq_clips.get(&sequence).unwrap_or(&self.fallback_idle);
+
+        let total_frames = clip.num_frames.max(1);
+        let rate = playback_rate.clamp(0.1, 4.0);
+        let raw_f = elapsed_secs.max(0.0) * clip.fps * rate;
+        let (f0, f1, frac) = if total_frames <= 1 {
+            (0usize, 0usize, 0.0f32)
+        } else if clip.looping {
+            let wrapped = raw_f % (total_frames as f32);
+            let i0 = (wrapped.floor() as usize) % total_frames;
+            let i1 = (i0 + 1) % total_frames;
+            (i0, i1, wrapped - wrapped.floor())
+        } else {
+            let max_f = (total_frames - 1) as f32;
+            let clamped = raw_f.clamp(0.0, max_f);
+            let i0 = (clamped.floor() as usize).min(total_frames - 1);
+            let i1 = (i0 + 1).min(total_frames - 1);
+            (i0, i1, clamped - clamped.floor())
+        };
+
+        let base0 = f0 * nb;
+        let base1 = f1 * nb;
+
+        out_globals.clear();
+        out_globals.resize(nb, IDENTITY_3X4);
+        for i in 0..nb {
+            let p0 = clip.pos[base0 + i];
+            let p1 = clip.pos[base1 + i];
+            let q0 = clip.quat[base0 + i];
+            let q1 = clip.quat[base1 + i];
+            let lp = [
+                p0[0] + (p1[0] - p0[0]) * frac,
+                p0[1] + (p1[1] - p0[1]) * frac,
+                p0[2] + (p1[2] - p0[2]) * frac,
+            ];
+            let lq = nlerp_quat(q0, q1, frac);
+            let local_m = quat_pos_to_mat3x4(lq, lp);
+            let par = self.mesh_bones[i].parent;
+            out_globals[i] = if par >= 0 && (par as usize) < i {
+                mul_mat3x4(out_globals[par as usize], local_m)
+            } else {
+                local_m
+            };
+        }
+
+        out_gpu_mats.reserve(nb);
+        for i in 0..nb {
+            let skin = mul_mat3x4(out_globals[i], self.mesh_bones[i].pose_to_bone);
+            out_gpu_mats.push(mat3x4_to_col_major_mat4(skin));
+        }
+
+        bone_offset
     }
 }
 
@@ -416,32 +792,63 @@ fn decode_anim_clip(
         return None;
     }
     let fps = f32_le(mdl, ao + 8).clamp(1.0, 120.0);
+    let anim_flags = i32_le(mdl, ao + 12);
+    let looping = (anim_flags & STUDIO_LOOPING) != 0;
     let num_frames = (i32_le(mdl, ao + 16).max(1) as usize).min(240);
     let anim_block = i32_le(mdl, ao + 52);
     let anim_data_rel = i32_le(mdl, ao + 56);
-    if anim_block != 0 || anim_data_rel == 0 {
+    let sec_idx_rel = i32_le(mdl, ao + 80);
+    let sec_frames = i32_le(mdl, ao + 84).max(0) as usize;
+    if anim_block != 0 {
         return None;
     }
-    let start_off = checked_rel(ao, anim_data_rel, mdl.len(), 4)?;
 
-    // Walk `mstudioanim_t` linked list once to map `anim_bone_idx -> track_offset`
-    let mut track_offs: Vec<Option<usize>> = vec![None; anim_bones.len()];
-    let mut p = start_off;
-    let mut guard = 0usize;
-    while p + 4 <= mdl.len() && guard < 512 {
-        let bone = mdl[p] as usize;
-        let next = i16_le(mdl, p + 2);
-        if bone < anim_bones.len() {
-            track_offs[bone] = Some(p);
+    let walk_tracks = |start_off: usize| -> Vec<Option<usize>> {
+        let mut track_offs: Vec<Option<usize>> = vec![None; anim_bones.len()];
+        let mut p = start_off;
+        let mut guard = 0usize;
+        while p + 4 <= mdl.len() && guard < 512 {
+            let bone = mdl[p] as usize;
+            let next = i16_le(mdl, p + 2);
+            if bone < anim_bones.len() {
+                track_offs[bone] = Some(p);
+            }
+            if next == 0 {
+                break;
+            }
+            let Some(np) = checked_rel(p, next as i32, mdl.len(), 4) else {
+                break;
+            };
+            p = np;
+            guard += 1;
         }
-        if next == 0 {
-            break;
+        track_offs
+    };
+
+    // Resolve either a single inline track table OR multi-section `mstudioanimsections_t` tables!
+    let mut section_tables: Vec<Vec<Option<usize>>> = Vec::new();
+    let use_sections = sec_idx_rel != 0 && sec_frames > 0;
+    if use_sections {
+        let num_secs = ((num_frames.saturating_sub(1)) / sec_frames) + 1;
+        let sec_base = checked_rel(ao, sec_idx_rel, mdl.len(), num_secs * 8)?;
+        for s in 0..num_secs {
+            let so = sec_base + s * 8;
+            let s_blk = i32_le(mdl, so);
+            let s_idx = i32_le(mdl, so + 4);
+            if s_blk != 0 || s_idx == 0 {
+                section_tables.push(vec![None; anim_bones.len()]);
+            } else if let Some(off) = checked_rel(ao, s_idx, mdl.len(), 4) {
+                section_tables.push(walk_tracks(off));
+            } else {
+                section_tables.push(vec![None; anim_bones.len()]);
+            }
         }
-        let Some(np) = checked_rel(p, next as i32, mdl.len(), 4) else {
-            break;
-        };
-        p = np;
-        guard += 1;
+    } else {
+        if anim_data_rel == 0 {
+            return None;
+        }
+        let start_off = checked_rel(ao, anim_data_rel, mdl.len(), 4)?;
+        section_tables.push(walk_tracks(start_off));
     }
 
     let nb = mesh_bones.len();
@@ -449,12 +856,18 @@ fn decode_anim_clip(
     let mut out_quat = vec![[0.0f32, 0.0, 0.0, 1.0]; num_frames * nb];
 
     for frame in 0..num_frames {
+        let (track_offs, local_frame) = if use_sections {
+            let s = (frame / sec_frames).min(section_tables.len() - 1);
+            (&section_tables[s], frame - s * sec_frames)
+        } else {
+            (&section_tables[0], frame)
+        };
         let fbase = frame * nb;
         for (mi, mb) in mesh_bones.iter().enumerate() {
             if let Some(ai) = mesh_to_anim[mi] {
                 let ab = &anim_bones[ai];
                 if let Some(track_p) = track_offs[ai] {
-                    let (pos, quat) = eval_bone_track(mdl, track_p, ab, frame);
+                    let (pos, quat) = eval_bone_track(mdl, track_p, ab, local_frame);
                     out_pos[fbase + mi] = pos;
                     out_quat[fbase + mi] = quat;
                 } else {
@@ -472,6 +885,7 @@ fn decode_anim_clip(
         fps,
         num_frames,
         num_bones: nb,
+        looping,
         pos: out_pos,
         quat: out_quat,
     })

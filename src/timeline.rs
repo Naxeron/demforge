@@ -6,7 +6,7 @@ use crate::bitreader::PaddedBuf;
 use crate::datatable::{ClassKind, DataTables};
 use crate::demo::{parse_header, DemoError, DemoFrame, DemoHeader, FrameIter};
 use crate::entity::EntityWorld;
-use crate::gameevent::{parse_player_death, GameEventSchema, KnownEventKind};
+use crate::gameevent::{parse_player_death, parse_player_hurt, GameEventSchema, KnownEventKind};
 use crate::netmsg::{read_net_message_fast, NetMessage};
 use crate::stringtable::StringTableStore;
 use std::path::Path;
@@ -76,6 +76,57 @@ pub struct DynamicPropSnapshot {
     pub angles: [f32; 3],
 }
 
+/// Compact player cosmetic / hat / shield / backpack snapshot (`CTFWearable` bone-merged onto player).
+#[derive(Debug, Clone, Copy)]
+pub struct WearableSnapshot {
+    pub owner_entity: u8,
+    pub team: u8,
+    pub skin: i8,
+    pub model_index: u16,
+}
+
+/// Active Medigun healing beam connecting a Medic to their healing target.
+#[derive(Debug, Clone, Copy)]
+pub struct MediBeamSnapshot {
+    pub healer_entity: u8,
+    pub target_entity: u8,
+    pub team: u8,
+    pub uber_pct: u8,
+}
+
+/// First-person POV viewmodel state captured directly from `CTFViewModel` + `CTFWearableVM`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PovViewModelSnapshot {
+    pub arms_model_index: u16,
+    pub weapon_model_index: u16,
+    pub sequence: u16,
+    pub skin: i8,
+    pub visible: bool,
+    pub seq_start_tick: i32,
+    pub playback_rate: f32,
+}
+
+/// Recorded projectile detonation for deterministic explosion fireball/smoke FX.
+#[derive(Debug, Clone, Copy)]
+pub struct ExplosionEvent {
+    pub tick: i32,
+    pub pos: [f32; 3],
+    pub team: u8,
+    pub is_crit: bool,
+    pub radius_scale: f32,
+}
+
+/// Recorded damage/kill shot for deterministic bullet tracer & hit-spark FX.
+#[derive(Debug, Clone, Copy)]
+pub struct TracerEvent {
+    pub tick: i32,
+    pub start_pos: [f32; 3],
+    pub end_pos: [f32; 3],
+    pub team: u8,
+    pub is_crit: bool,
+    pub damage: i16,
+}
+
 /// Kill event indexed along the timeline for killfeed / marker rendering.
 #[derive(Debug, Clone)]
 pub struct KillMarker {
@@ -100,6 +151,11 @@ pub struct TimelineTick {
     pub proj_len: u16,
     pub prop_start: u32,
     pub prop_len: u16,
+    pub wearable_start: u32,
+    pub wearable_len: u16,
+    pub beam_start: u32,
+    pub beam_len: u16,
+    pub vm: PovViewModelSnapshot,
 }
 
 /// Interpolated scene state sampled at an arbitrary continuous demo tick `f64`.
@@ -109,9 +165,12 @@ pub struct SampledFrame {
     pub tick: i32,
     pub pov_origin: [f32; 3],
     pub pov_angles: [f32; 3],
+    pub pov_viewmodel: PovViewModelSnapshot,
     pub players: Vec<PlayerSnapshot>,
     pub projectiles: Vec<ProjectileSnapshot>,
     pub dynamic_props: Vec<DynamicPropSnapshot>,
+    pub wearables: Vec<WearableSnapshot>,
+    pub medibeams: Vec<MediBeamSnapshot>,
 }
 
 pub struct DemoTimeline {
@@ -125,6 +184,10 @@ pub struct DemoTimeline {
     pub players_flat: Vec<PlayerSnapshot>,
     pub projectiles_flat: Vec<ProjectileSnapshot>,
     pub props_flat: Vec<DynamicPropSnapshot>,
+    pub wearables_flat: Vec<WearableSnapshot>,
+    pub medibeams_flat: Vec<MediBeamSnapshot>,
+    pub explosions: Vec<ExplosionEvent>,
+    pub tracers: Vec<TracerEvent>,
     pub kills: Vec<KillMarker>,
     pub highlights: Vec<Highlight>,
     pub clips: Vec<ClipWindow>,
@@ -157,6 +220,11 @@ impl DemoTimeline {
         let mut players_flat: Vec<PlayerSnapshot> = Vec::with_capacity(est_ticks * 16);
         let mut projectiles_flat: Vec<ProjectileSnapshot> = Vec::with_capacity(est_ticks * 2);
         let mut props_flat: Vec<DynamicPropSnapshot> = Vec::with_capacity(est_ticks * 8);
+        let mut wearables_flat: Vec<WearableSnapshot> = Vec::with_capacity(est_ticks * 16);
+        let mut medibeams_flat: Vec<MediBeamSnapshot> = Vec::with_capacity(est_ticks);
+        let mut explosions: Vec<ExplosionEvent> = Vec::with_capacity(256);
+        let mut tracers: Vec<TracerEvent> = Vec::with_capacity(1024);
+        let mut prev_projs: Vec<(u16, [f32; 3], u8, bool, u16)> = Vec::with_capacity(16);
         let mut kills: Vec<KillMarker> = Vec::with_capacity(report.total_kills as usize);
 
         while let Some(frame) = iter.next_frame()? {
@@ -240,7 +308,50 @@ impl DemoTimeline {
                             }
                             NetMessage::GameEvent { mut data } => {
                                 if let Some((desc, vals)) = schema.decode_event(&mut data, false)? {
-                                    if desc.kind == KnownEventKind::PlayerDeath {
+                                    if desc.kind == KnownEventKind::PlayerHurt {
+                                        let ev = parse_player_hurt(tick, desc, &vals);
+                                        if ev.attacker != 0 && ev.attacker != ev.userid && ev.damage > 0 {
+                                            if let (Some(ai), Some(vi)) = (
+                                                st.players_by_userid.get(&ev.attacker),
+                                                st.players_by_userid.get(&ev.userid),
+                                            ) {
+                                                let aeid = ai.entity_id as usize;
+                                                let veid = vi.entity_id as usize;
+                                                if let (Some(ap), Some(vp)) = (
+                                                    world.players.get(aeid),
+                                                    world.players.get(veid),
+                                                ) {
+                                                    if ap.in_pvs
+                                                        && vp.in_pvs
+                                                        && ap.origin != [0.0; 3]
+                                                        && vp.origin != [0.0; 3]
+                                                    {
+                                                        let s_pos = [
+                                                            ap.origin[0],
+                                                            ap.origin[1],
+                                                            ap.origin[2] + ap.view_offset_z.clamp(32.0, 74.0) - 4.0,
+                                                        ];
+                                                        let e_pos = [
+                                                            vp.origin[0],
+                                                            vp.origin[1],
+                                                            vp.origin[2] + 44.0,
+                                                        ];
+                                                        let dsq = dist3_sq(s_pos, e_pos);
+                                                        if dsq > 24.0 * 24.0 && dsq < 4200.0 * 4200.0 {
+                                                            tracers.push(TracerEvent {
+                                                                tick,
+                                                                start_pos: s_pos,
+                                                                end_pos: e_pos,
+                                                                team: ap.team as u8,
+                                                                is_crit: ev.crit || ev.minicrit,
+                                                                damage: ev.damage,
+                                                            });
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    } else if desc.kind == KnownEventKind::PlayerDeath {
                                         let ev = parse_player_death(tick, desc, &vals);
                                         if (ev.death_flags & 32) == 0 {
                                             let atk_info = st.players_by_userid.get(&ev.attacker);
@@ -389,6 +500,149 @@ impl DemoTimeline {
                         }
                         let prop_len = (props_flat.len() as u32 - prop_start) as u16;
 
+                        // Snapshot active player cosmetics & hats (`CTFWearable`)
+                        let wearable_start = wearables_flat.len() as u32;
+                        for wr in &world.wearables {
+                            if !wr.active
+                                || wr.model_index == 0
+                                || wr.disguise_wearable
+                                || (wr.effects & EF_NODRAW) != 0
+                            {
+                                continue;
+                            }
+                            let owner = if wr.owner_entity >= 1 && (wr.owner_entity as usize) < world.players.len() {
+                                wr.owner_entity as usize
+                            } else if wr.move_parent >= 1 && (wr.move_parent as usize) < world.players.len() {
+                                wr.move_parent as usize
+                            } else {
+                                continue;
+                            };
+                            let pl = &world.players[owner];
+                            if !pl.in_pvs || pl.life_state != 0 {
+                                continue;
+                            }
+                            let team = if wr.team != 0 { wr.team } else { pl.team as u8 };
+                            wearables_flat.push(WearableSnapshot {
+                                owner_entity: owner as u8,
+                                team,
+                                skin: wr.skin,
+                                model_index: wr.model_index,
+                            });
+                        }
+                        let wearable_len = (wearables_flat.len() as u32 - wearable_start) as u16;
+
+                        // Snapshot active Medigun healing beams (`CWeaponMedigun::m_hHealingTarget`)
+                        let beam_start = medibeams_flat.len() as u32;
+                        for m in world.mediguns.iter().flatten() {
+                            let h = m.owner_entity as usize;
+                            let t = m.healing_target as usize;
+                            if h >= 1
+                                && h < world.players.len()
+                                && t >= 1
+                                && t < world.players.len()
+                                && h != t
+                                && world.players[h].in_pvs
+                                && world.players[h].life_state == 0
+                                && world.players[t].in_pvs
+                                && world.players[t].life_state == 0
+                            {
+                                medibeams_flat.push(MediBeamSnapshot {
+                                    healer_entity: h as u8,
+                                    target_entity: t as u8,
+                                    team: world.players[h].team as u8,
+                                    uber_pct: (m.charge_level * 100.0).clamp(0.0, 100.0) as u8,
+                                });
+                            }
+                        }
+                        let beam_len = (medibeams_flat.len() as u32 - beam_start) as u16;
+
+                        // Detect projectile detonations (explosive projectile vanished from active set)
+                        {
+                            let cur_slice = &projectiles_flat
+                                [proj_start as usize..proj_start as usize + proj_len as usize];
+                            let mut vanished: Vec<(u16, [f32; 3], u8, bool, u16)> = Vec::new();
+                            for &(peid, ppos, pteam, pcrit, pmi) in &prev_projs {
+                                if !cur_slice.iter().any(|p| p.entity_id == peid) {
+                                    vanished.push((peid, ppos, pteam, pcrit, pmi));
+                                }
+                            }
+                            // Guard against round-restart mass entity cleanup
+                            if !vanished.is_empty() && vanished.len() <= 4 {
+                                for (_, ppos, pteam, pcrit, pmi) in vanished {
+                                    let mpath = st
+                                        .model_precache
+                                        .get(pmi as usize)
+                                        .map(|s| s.as_str())
+                                        .unwrap_or("");
+                                    let is_explosive = pmi == 0
+                                        || mpath.contains("rocket")
+                                        || mpath.contains("grenade")
+                                        || mpath.contains("sticky")
+                                        || mpath.contains("pipe")
+                                        || mpath.contains("cannon")
+                                        || mpath.contains("flare")
+                                        || mpath.contains("shell")
+                                        || mpath.contains("bomblet");
+                                    if is_explosive {
+                                        let r_scale = if mpath.contains("flare") { 0.45 } else { 1.0 };
+                                        explosions.push(ExplosionEvent {
+                                            tick,
+                                            pos: ppos,
+                                            team: pteam,
+                                            is_crit: pcrit,
+                                            radius_scale: r_scale,
+                                        });
+                                    }
+                                }
+                            }
+                            prev_projs.clear();
+                            for pr in cur_slice {
+                                prev_projs.push((
+                                    pr.entity_id,
+                                    pr.origin,
+                                    pr.team,
+                                    pr.critical,
+                                    pr.model_index,
+                                ));
+                            }
+                        }
+
+                        // Snapshot POV first-person viewmodel state
+                        let mut vm_snap = PovViewModelSnapshot::default();
+                        if let Some(pov_eid) = pov_entity_id {
+                            let pov_alive = world
+                                .players
+                                .get(pov_eid as usize)
+                                .map(|p| p.in_pvs && p.life_state == 0)
+                                .unwrap_or(false);
+                            if pov_alive {
+                                if let Some((_, vm, wmi)) = world.resolve_pov_viewmodel(pov_eid) {
+                                    vm_snap = PovViewModelSnapshot {
+                                        arms_model_index: vm.model_index,
+                                        weapon_model_index: wmi,
+                                        sequence: vm.sequence,
+                                        skin: vm.skin,
+                                        visible: true,
+                                        seq_start_tick: vm.seq_start_tick,
+                                        playback_rate: vm.playback_rate,
+                                    };
+                                } else {
+                                    let wmi = world.player_weapon_model_index(pov_eid as usize);
+                                    if wmi != 0 {
+                                        vm_snap = PovViewModelSnapshot {
+                                            arms_model_index: 0,
+                                            weapon_model_index: wmi,
+                                            sequence: 0,
+                                            skin: 0,
+                                            visible: true,
+                                            seq_start_tick: tick,
+                                            playback_rate: 1.0,
+                                        };
+                                    }
+                                }
+                            }
+                        }
+
                         if let Some(last) = ticks.last_mut() {
                             if last.tick == tick {
                                 *last = TimelineTick {
@@ -401,6 +655,11 @@ impl DemoTimeline {
                                     proj_len,
                                     prop_start,
                                     prop_len,
+                                    wearable_start,
+                                    wearable_len,
+                                    beam_start,
+                                    beam_len,
+                                    vm: vm_snap,
                                 };
                                 continue;
                             }
@@ -416,6 +675,11 @@ impl DemoTimeline {
                             proj_len,
                             prop_start,
                             prop_len,
+                            wearable_start,
+                            wearable_len,
+                            beam_start,
+                            beam_len,
+                            vm: vm_snap,
                         });
                     }
                 }
@@ -467,6 +731,10 @@ impl DemoTimeline {
             players_flat,
             projectiles_flat,
             props_flat,
+            wearables_flat,
+            medibeams_flat,
+            explosions,
+            tracers,
             kills,
             highlights: report.highlights,
             clips: report.clips,
@@ -490,6 +758,9 @@ impl DemoTimeline {
         out.players.clear();
         out.projectiles.clear();
         out.dynamic_props.clear();
+        out.wearables.clear();
+        out.medibeams.clear();
+        out.pov_viewmodel = PovViewModelSnapshot::default();
         if self.ticks.is_empty() {
             return;
         }
@@ -599,6 +870,63 @@ impl DemoTimeline {
                 }
             }
             out.dynamic_props.push(snap);
+        }
+
+        out.pov_viewmodel = a.vm;
+        let wa = &self.wearables_flat
+            [a.wearable_start as usize..a.wearable_start as usize + a.wearable_len as usize];
+        out.wearables.extend_from_slice(wa);
+
+        let ba = &self.medibeams_flat
+            [a.beam_start as usize..a.beam_start as usize + a.beam_len as usize];
+        out.medibeams.extend_from_slice(ba);
+    }
+
+    /// Sample up to `max_pts` recent historical positions for a live projectile (head -> tail),
+    /// enabling deterministic curling rocket smoke/flare trails during forward, backward, or paused playback!
+    pub fn sample_projectile_trail(
+        &self,
+        entity_id: u16,
+        cur_pos: [f32; 3],
+        tick_f: f64,
+        max_pts: usize,
+        out_pts: &mut Vec<[f32; 3]>,
+    ) {
+        out_pts.clear();
+        out_pts.push(cur_pos);
+        if self.ticks.is_empty() || max_pts <= 1 {
+            return;
+        }
+        let target = tick_f.floor() as i32;
+        let idx = match self.ticks.binary_search_by_key(&target, |t| t.tick) {
+            Ok(i) => i,
+            Err(i) => i.saturating_sub(1),
+        };
+        let mut last = cur_pos;
+        let mut cursor = idx;
+        for _ in 0..max_pts * 2 {
+            if out_pts.len() >= max_pts || cursor == 0 {
+                break;
+            }
+            cursor -= 1;
+            let tk = &self.ticks[cursor];
+            if target - tk.tick > 36 {
+                break;
+            }
+            let pr_slice = &self.projectiles_flat
+                [tk.proj_start as usize..tk.proj_start as usize + tk.proj_len as usize];
+            if let Some(p) = pr_slice.iter().find(|x| x.entity_id == entity_id) {
+                let dsq = dist3_sq(last, p.origin);
+                if dsq > 256.0 * 256.0 {
+                    break;
+                }
+                if dsq > 4.0 * 4.0 {
+                    out_pts.push(p.origin);
+                    last = p.origin;
+                }
+            } else {
+                break;
+            }
         }
     }
 }
