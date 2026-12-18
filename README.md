@@ -19,8 +19,8 @@ From-scratch **Team Fortress 2** (`.dem`, protocol 3/24) bitstream parser, highl
 - [`src/vpk.rs`](src/vpk.rs) — Valve VPK v1/v2 reader + embedded BSP `LUMP_PAKFILE` ZIP reader (Store, Deflate, and Valve `bsp_repack` ZIP method 14 LZMA) + VMT `$basetexture` / `Patch` resolver.
 - [`src/vtf.rs`](src/vtf.rs) — VTF v7.0–v7.5 parser uploading hardware BC1/BC2/BC3 blocks directly to Vulkan without CPU decompression.
 - [`src/bsp.rs`](src/bsp.rs) — VBSP v20 loader with Valve LZMA lump decompression, worldspawn brushes + terrain displacements (`LUMP_DISPINFO`), and shelf-packed `4096x4096` baked VRAD HDR lightmap atlas.
-- [`src/vk_renderer.rs`](src/vk_renderer.rs) — Raw `ash` Vulkan 1.3 renderer using Dynamic Rendering, Synchronization2, Reverse-Z `D32_SFLOAT` depth, and **Bindless Descriptor Indexing** (`u_textures[1024]`) drawing the entire TF2 map in **1 draw call** (3 draw calls total/frame including instanced players/projectiles and 2D timeline scrubber).
-- [`src/bin/demforge-view.rs`](src/bin/demforge-view.rs) — Native Wayland/X11 interactive 3D previewer with POV / Free-Cam / Follow cameras, instant timeline scrubbing, highlight jumping, and GPU benchmarking.
+- [`src/vk_renderer.rs`](src/vk_renderer.rs) — Raw `ash` Vulkan 1.3 renderer using Dynamic Rendering, Synchronization2, Reverse-Z `D32_SFLOAT` depth, **Bindless Descriptor Indexing** (`u_textures[1024]`) drawing the entire TF2 map in **1 draw call**, live `replace_world()` map hot-swapping, and a native premultiplied-sRGB Vulkan 1.3 `egui` overlay pass.
+- [`src/gui.rs`](src/gui.rs) & [`src/bin/demforge-view.rs`](src/bin/demforge-view.rs) — Interactive Wayland/X11 studio UI over the 3D viewport: top status/camera bar, collapsible left Inspector (**Highlights** with click-to-jump & one-click `.vdm`/JSON export, **Players** live scoreboard with click-to-follow, **Demos** browser with live map hot-swapping), and bottom timeline scrubber with clip bands, kill/highlight ticks, and hover tooltips.
 
 ## Build & Run
 
@@ -42,6 +42,8 @@ cargo build --release --features viewer --bin demforge-view
 ### Viewer Controls
 | Input | Action |
 | :--- | :--- |
+| `H` / `F1` | Toggle full GUI overlay (cinematic mode) |
+| `F2` | Toggle left Inspector sidebar |
 | `1` / `2` / `3` | Camera: POV / Free-Cam / Follow Player |
 | `WASD` + `Space`/`Ctrl` (`Shift` 3×) | Fly in Free-Cam (`RMB` hold or `Tab` toggles mouse look) |
 | `[` / `]` | Cycle followed player |

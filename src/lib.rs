@@ -12,6 +12,8 @@ pub mod timeline;
 #[cfg(feature = "viewer")]
 pub mod bsp;
 #[cfg(feature = "viewer")]
+pub mod gui;
+#[cfg(feature = "viewer")]
 pub mod math;
 #[cfg(feature = "viewer")]
 pub mod vk_renderer;

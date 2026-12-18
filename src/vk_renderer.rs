@@ -13,6 +13,7 @@ use crate::math::Mat4;
 use crate::vtf::GpuTexFormat;
 use ash::vk;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
+use std::collections::HashMap;
 use std::ffi::CStr;
 use std::mem::size_of;
 use winit::window::Window;
@@ -21,6 +22,37 @@ const FRAMES_IN_FLIGHT: usize = 2;
 const MAX_BINDLESS_TEXTURES: u32 = 1024;
 const MAX_ENTITY_INSTANCES: usize = 2048;
 const MAX_HUD_VERTS: usize = 16384;
+const MAX_EGUI_VERTS: usize = 65536;
+const MAX_EGUI_INDICES: usize = 196608;
+const MAX_EGUI_TEXTURES: u32 = 64;
+
+/// Tessellated `egui` frame passed into `VkRenderer::draw_frame` / `draw_and_capture`.
+pub struct EguiDrawData<'a> {
+    pub primitives: &'a [egui::ClippedPrimitive],
+    pub screen_size_points: [f32; 2],
+    pub pixels_per_point: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct EguiGpuVertex {
+    pos: [f32; 2],
+    uv: [f32; 2],
+    color: [u8; 4],
+}
+
+struct EguiDrawCall {
+    texture_id: egui::TextureId,
+    clip_rect: vk::Rect2D,
+    first_index: u32,
+    index_count: u32,
+    vertex_offset: i32,
+}
+
+struct EguiTexture {
+    img: GpuImage,
+    desc_set: vk::DescriptorSet,
+}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -70,6 +102,8 @@ struct FrameSync {
     in_flight: vk::Fence,
     inst_buf: GpuBuffer,
     hud_buf: GpuBuffer,
+    egui_vb: GpuBuffer,
+    egui_ib: GpuBuffer,
 }
 
 pub struct VkRenderer {
@@ -117,6 +151,13 @@ pub struct VkRenderer {
     entity_pipeline: vk::Pipeline,
     hud_pipe_layout: vk::PipelineLayout,
     hud_pipeline: vk::Pipeline,
+
+    // Native Vulkan 1.3 egui overlay pass
+    egui_desc_layout: vk::DescriptorSetLayout,
+    egui_desc_pool: vk::DescriptorPool,
+    egui_pipe_layout: vk::PipelineLayout,
+    egui_pipeline: vk::Pipeline,
+    egui_textures: HashMap<egui::TextureId, EguiTexture>,
 }
 
 impl VkRenderer {
@@ -284,6 +325,22 @@ impl VkRenderer {
                     vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
                     true,
                 )?;
+                let egui_vb = create_buffer(
+                    &device,
+                    &mem_props,
+                    (MAX_EGUI_VERTS * size_of::<EguiGpuVertex>()) as u64,
+                    vk::BufferUsageFlags::VERTEX_BUFFER,
+                    vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                    true,
+                )?;
+                let egui_ib = create_buffer(
+                    &device,
+                    &mem_props,
+                    (MAX_EGUI_INDICES * size_of::<u32>()) as u64,
+                    vk::BufferUsageFlags::INDEX_BUFFER,
+                    vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                    true,
+                )?;
                 frames.push(FrameSync {
                     cmd,
                     image_available: device.create_semaphore(&sem_info, None).unwrap(),
@@ -291,6 +348,8 @@ impl VkRenderer {
                     in_flight: device.create_fence(&fence_info, None).unwrap(),
                     inst_buf,
                     hud_buf,
+                    egui_vb,
+                    egui_ib,
                 });
             }
 
@@ -465,6 +524,33 @@ impl VkRenderer {
             let (hud_pipe_layout, hud_pipeline) =
                 create_hud_pipeline(&device, swapchain_format)?;
 
+            // egui descriptor layout / pool / pipeline
+            let egui_binding = [vk::DescriptorSetLayoutBinding::default()
+                .binding(0)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT)];
+            let egui_desc_layout = device
+                .create_descriptor_set_layout(
+                    &vk::DescriptorSetLayoutCreateInfo::default().bindings(&egui_binding),
+                    None,
+                )
+                .map_err(|e| format!("egui desc layout: {e}"))?;
+            let egui_pool_sizes = [vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(MAX_EGUI_TEXTURES)];
+            let egui_desc_pool = device
+                .create_descriptor_pool(
+                    &vk::DescriptorPoolCreateInfo::default()
+                        .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET)
+                        .max_sets(MAX_EGUI_TEXTURES)
+                        .pool_sizes(&egui_pool_sizes),
+                    None,
+                )
+                .map_err(|e| format!("egui desc pool: {e}"))?;
+            let (egui_pipe_layout, egui_pipeline) =
+                create_egui_pipeline(&device, egui_desc_layout, swapchain_format)?;
+
             Ok(Self {
                 _entry: entry,
                 instance,
@@ -504,6 +590,11 @@ impl VkRenderer {
                 entity_pipeline,
                 hud_pipe_layout,
                 hud_pipeline,
+                egui_desc_layout,
+                egui_desc_pool,
+                egui_pipe_layout,
+                egui_pipeline,
+                egui_textures: HashMap::new(),
             })
         }
     }
@@ -565,6 +656,233 @@ impl VkRenderer {
         }
     }
 
+    /// Swap out the loaded TF2 BSP world mesh, textures, and lightmap live without recreating the window.
+    pub fn replace_world(&mut self, bsp: &BspWorld) -> Result<(), String> {
+        unsafe {
+            let _ = self.device.device_wait_idle();
+            destroy_buffer(&self.device, &self.world_vb);
+            destroy_buffer(&self.device, &self.world_ib);
+            destroy_image(&self.device, &self.lightmap_img);
+            for t in &self.world_textures {
+                destroy_image(&self.device, t);
+            }
+            self.world_textures.clear();
+
+            self.world_vb = upload_static_buffer(
+                &self.device,
+                &self.mem_props,
+                self.cmd_pool,
+                self.queue,
+                as_bytes(&bsp.vertices),
+                vk::BufferUsageFlags::VERTEX_BUFFER,
+            )?;
+            self.world_ib = upload_static_buffer(
+                &self.device,
+                &self.mem_props,
+                self.cmd_pool,
+                self.queue,
+                as_bytes(&bsp.indices),
+                vk::BufferUsageFlags::INDEX_BUFFER,
+            )?;
+            self.world_index_count = bsp.indices.len() as u32;
+
+            let (lm, texs) =
+                upload_all_textures(&self.device, &self.mem_props, self.cmd_pool, self.queue, bsp)?;
+            self.lightmap_img = lm;
+            self.world_textures = texs;
+
+            let lm_info = [vk::DescriptorImageInfo::default()
+                .sampler(self.lm_sampler)
+                .image_view(self.lightmap_img.view)
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+            let tex_infos: Vec<vk::DescriptorImageInfo> = self
+                .world_textures
+                .iter()
+                .map(|t| {
+                    vk::DescriptorImageInfo::default()
+                        .image_view(t.view)
+                        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                })
+                .collect();
+            let writes = [
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.desc_set)
+                    .dst_binding(1)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&lm_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.desc_set)
+                    .dst_binding(2)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .image_info(&tex_infos),
+            ];
+            self.device.update_descriptor_sets(&writes, &[]);
+            Ok(())
+        }
+    }
+
+    /// Apply `egui::TexturesDelta` (font atlas & dynamic UI textures) to Vulkan.
+    pub fn update_egui_textures(&mut self, delta: &egui::TexturesDelta) -> Result<(), String> {
+        if delta.set.is_empty() && delta.free.is_empty() {
+            return Ok(());
+        }
+        unsafe {
+            let _ = self.device.device_wait_idle();
+            for (id, image_deltas) in &delta.set {
+                for image_delta in image_deltas {
+                    let (w, h, rgba) = egui_image_to_rgba(&image_delta.image);
+                    if let Some([px, py]) = image_delta.pos {
+                        if let Some(existing) = self.egui_textures.get(id) {
+                            upload_image_subrect(
+                                &self.device,
+                                &self.mem_props,
+                                self.cmd_pool,
+                                self.queue,
+                                existing.img.image,
+                                px as i32,
+                                py as i32,
+                                w,
+                                h,
+                                &rgba,
+                            )?;
+                        }
+                    } else {
+                        if let Some(old) = self.egui_textures.remove(id) {
+                            destroy_image(&self.device, &old.img);
+                            let _ = self
+                                .device
+                                .free_descriptor_sets(self.egui_desc_pool, &[old.desc_set]);
+                        }
+                        let img = create_sampled_image(
+                            &self.device,
+                            &self.mem_props,
+                            w,
+                            h,
+                            vk::Format::R8G8B8A8_UNORM,
+                        )?;
+                        upload_image_full(
+                            &self.device,
+                            &self.mem_props,
+                            self.cmd_pool,
+                            self.queue,
+                            img.image,
+                            w,
+                            h,
+                            &rgba,
+                        )?;
+                        let desc_set = self
+                            .device
+                            .allocate_descriptor_sets(
+                                &vk::DescriptorSetAllocateInfo::default()
+                                    .descriptor_pool(self.egui_desc_pool)
+                                    .set_layouts(std::slice::from_ref(&self.egui_desc_layout)),
+                            )
+                            .map_err(|e| format!("alloc egui desc set: {e}"))?[0];
+                        let img_info = [vk::DescriptorImageInfo::default()
+                            .sampler(self.lm_sampler)
+                            .image_view(img.view)
+                            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+                        let write = [vk::WriteDescriptorSet::default()
+                            .dst_set(desc_set)
+                            .dst_binding(0)
+                            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                            .image_info(&img_info)];
+                        self.device.update_descriptor_sets(&write, &[]);
+                        self.egui_textures.insert(
+                            *id,
+                            EguiTexture {
+                                img,
+                                desc_set,
+                            },
+                        );
+                    }
+                }
+            }
+
+            for id in &delta.free {
+                if let Some(old) = self.egui_textures.remove(id) {
+                    destroy_image(&self.device, &old.img);
+                    let _ = self
+                        .device
+                        .free_descriptor_sets(self.egui_desc_pool, &[old.desc_set]);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn stage_egui_frame(&self, fi: usize, egui_data: Option<&EguiDrawData<'_>>) -> Vec<EguiDrawCall> {
+        let Some(data) = egui_data else {
+            return Vec::new();
+        };
+        let frame = &self.frames[fi];
+        let mut calls = Vec::with_capacity(data.primitives.len());
+        let mut v_cursor = 0usize;
+        let mut i_cursor = 0usize;
+        let ppp = data.pixels_per_point;
+        let fb_w = self.swapchain_extent.width as i32;
+        let fb_h = self.swapchain_extent.height as i32;
+
+        unsafe {
+            let v_ptr = frame.egui_vb.mapped as *mut EguiGpuVertex;
+            let i_ptr = frame.egui_ib.mapped as *mut u32;
+
+            for prim in data.primitives {
+                let egui::epaint::Primitive::Mesh(mesh) = &prim.primitive else {
+                    continue;
+                };
+                if mesh.indices.is_empty() || mesh.vertices.is_empty() {
+                    continue;
+                }
+                if v_cursor + mesh.vertices.len() > MAX_EGUI_VERTS
+                    || i_cursor + mesh.indices.len() > MAX_EGUI_INDICES
+                {
+                    break;
+                }
+
+                let min_x = (prim.clip_rect.min.x * ppp).round().clamp(0.0, fb_w as f32) as i32;
+                let min_y = (prim.clip_rect.min.y * ppp).round().clamp(0.0, fb_h as f32) as i32;
+                let max_x = (prim.clip_rect.max.x * ppp).round().clamp(0.0, fb_w as f32) as i32;
+                let max_y = (prim.clip_rect.max.y * ppp).round().clamp(0.0, fb_h as f32) as i32;
+                if max_x <= min_x || max_y <= min_y {
+                    continue;
+                }
+
+                let base_v = v_cursor as i32;
+                let base_i = i_cursor as u32;
+                for (k, v) in mesh.vertices.iter().enumerate() {
+                    v_ptr.add(v_cursor + k).write(EguiGpuVertex {
+                        pos: [v.pos.x, v.pos.y],
+                        uv: [v.uv.x, v.uv.y],
+                        color: v.color.to_array(),
+                    });
+                }
+                std::ptr::copy_nonoverlapping(
+                    mesh.indices.as_ptr(),
+                    i_ptr.add(i_cursor),
+                    mesh.indices.len(),
+                );
+                v_cursor += mesh.vertices.len();
+                i_cursor += mesh.indices.len();
+
+                calls.push(EguiDrawCall {
+                    texture_id: mesh.texture_id,
+                    clip_rect: vk::Rect2D {
+                        offset: vk::Offset2D { x: min_x, y: min_y },
+                        extent: vk::Extent2D {
+                            width: (max_x - min_x) as u32,
+                            height: (max_y - min_y) as u32,
+                        },
+                    },
+                    first_index: base_i,
+                    index_count: mesh.indices.len() as u32,
+                    vertex_offset: base_v,
+                });
+            }
+        }
+        calls
+    }
+
     /// Capture the last rendered swapchain image into a raw RGBA8 buffer (width, height, bytes).
     /// Requires `VK_IMAGE_USAGE_TRANSFER_SRC_BIT` on swapchain images.
     pub fn draw_and_capture(
@@ -573,6 +891,7 @@ impl VkRenderer {
         cam_pos: [f32; 3],
         instances: &[EntityInstance],
         hud_verts: &[HudVertex],
+        egui_data: Option<&EguiDrawData<'_>>,
     ) -> Result<(u32, u32, Vec<u8>), String> {
         unsafe {
             let _ = self.device.device_wait_idle();
@@ -623,6 +942,9 @@ impl VkRenderer {
                 );
             }
 
+            let egui_calls = self.stage_egui_frame(fi, egui_data);
+            let egui_screen = egui_data.map(|d| d.screen_size_points).unwrap_or([1.0, 1.0]);
+
             let cmd = frame.cmd;
             self.device
                 .reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
@@ -645,6 +967,8 @@ impl VkRenderer {
                 cam_pos,
                 inst_count,
                 hud_count,
+                &egui_calls,
+                egui_screen,
                 Some(readback.buffer),
             );
             self.device.end_command_buffer(cmd).map_err(|e| e.to_string())?;
@@ -700,6 +1024,8 @@ impl VkRenderer {
         cam_pos: [f32; 3],
         inst_count: usize,
         hud_count: usize,
+        egui_calls: &[EguiDrawCall],
+        egui_screen: [f32; 2],
         readback_dst: Option<vk::Buffer>,
     ) {
         unsafe {
@@ -830,6 +1156,52 @@ impl VkRenderer {
                 self.device.cmd_draw(cmd, hud_count as u32, 1, 0, 0);
             }
 
+            if !egui_calls.is_empty() {
+                self.device
+                    .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.egui_pipeline);
+                let screen_bytes = std::slice::from_raw_parts(
+                    egui_screen.as_ptr() as *const u8,
+                    size_of::<[f32; 2]>(),
+                );
+                self.device.cmd_push_constants(
+                    cmd,
+                    self.egui_pipe_layout,
+                    vk::ShaderStageFlags::VERTEX,
+                    0,
+                    screen_bytes,
+                );
+                self.device
+                    .cmd_bind_vertex_buffers(cmd, 0, &[frame.egui_vb.buffer], &[0]);
+                self.device
+                    .cmd_bind_index_buffer(cmd, frame.egui_ib.buffer, 0, vk::IndexType::UINT32);
+                let mut bound_tex: Option<egui::TextureId> = None;
+                for call in egui_calls {
+                    let Some(tex) = self.egui_textures.get(&call.texture_id) else {
+                        continue;
+                    };
+                    if bound_tex != Some(call.texture_id) {
+                        self.device.cmd_bind_descriptor_sets(
+                            cmd,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            self.egui_pipe_layout,
+                            0,
+                            std::slice::from_ref(&tex.desc_set),
+                            &[],
+                        );
+                        bound_tex = Some(call.texture_id);
+                    }
+                    self.device.cmd_set_scissor(cmd, 0, &[call.clip_rect]);
+                    self.device.cmd_draw_indexed(
+                        cmd,
+                        call.index_count,
+                        1,
+                        call.first_index,
+                        call.vertex_offset,
+                        0,
+                    );
+                }
+            }
+
             self.device.cmd_end_rendering(cmd);
 
             if let Some(dst_buf) = readback_dst {
@@ -896,13 +1268,14 @@ impl VkRenderer {
         }
     }
 
-    /// Render a single frame (1 bindless world draw + 1 instanced entity draw + 1 HUD draw).
+    /// Render a single frame (1 bindless world draw + 1 instanced entity draw + optional HUD/egui).
     pub fn draw_frame(
         &mut self,
         view_proj: Mat4,
         cam_pos: [f32; 3],
         instances: &[EntityInstance],
         hud_verts: &[HudVertex],
+        egui_data: Option<&EguiDrawData<'_>>,
     ) -> Result<(), String> {
         unsafe {
             let fi = self.frame_idx;
@@ -948,6 +1321,8 @@ impl VkRenderer {
                     hud_count * size_of::<HudVertex>(),
                 );
             }
+            let egui_calls = self.stage_egui_frame(fi, egui_data);
+            let egui_screen = egui_data.map(|d| d.screen_size_points).unwrap_or([1.0, 1.0]);
 
             let cmd = frame.cmd;
             self.device
@@ -971,6 +1346,8 @@ impl VkRenderer {
                 cam_pos,
                 inst_count,
                 hud_count,
+                &egui_calls,
+                egui_screen,
                 None,
             );
 
@@ -1023,7 +1400,16 @@ impl Drop for VkRenderer {
                 self.device.destroy_fence(f.in_flight, None);
                 destroy_buffer(&self.device, &f.inst_buf);
                 destroy_buffer(&self.device, &f.hud_buf);
+                destroy_buffer(&self.device, &f.egui_vb);
+                destroy_buffer(&self.device, &f.egui_ib);
             }
+            for tex in self.egui_textures.values() {
+                destroy_image(&self.device, &tex.img);
+            }
+            self.device.destroy_pipeline(self.egui_pipeline, None);
+            self.device.destroy_pipeline_layout(self.egui_pipe_layout, None);
+            self.device.destroy_descriptor_pool(self.egui_desc_pool, None);
+            self.device.destroy_descriptor_set_layout(self.egui_desc_layout, None);
             self.device.destroy_pipeline(self.world_pipeline, None);
             self.device.destroy_pipeline_layout(self.world_pipe_layout, None);
             self.device.destroy_pipeline(self.entity_pipeline, None);
@@ -1526,7 +1912,7 @@ unsafe fn create_world_pipeline(
             &attrs,
             color_format,
             true,
-            false,
+            BlendMode::None,
         )?;
         device.destroy_shader_module(vert, None);
         device.destroy_shader_module(frag, None);
@@ -1608,7 +1994,7 @@ unsafe fn create_entity_pipeline(
             &attrs,
             color_format,
             true,
-            false,
+            BlendMode::None,
         )?;
         device.destroy_shader_module(vert, None);
         device.destroy_shader_module(frag, None);
@@ -1657,12 +2043,248 @@ unsafe fn create_hud_pipeline(
             &attrs,
             color_format,
             false,
-            true,
+            BlendMode::Alpha,
         )?;
         device.destroy_shader_module(vert, None);
         device.destroy_shader_module(frag, None);
         Ok((layout, pipe))
     }
+}
+
+unsafe fn create_egui_pipeline(
+    device: &ash::Device,
+    desc_layout: vk::DescriptorSetLayout,
+    color_format: vk::Format,
+) -> Result<(vk::PipelineLayout, vk::Pipeline), String> {
+    unsafe {
+        let vert = load_shader_module(device, include_bytes!(concat!(env!("OUT_DIR"), "/egui.vert.spv")))?;
+        let frag = load_shader_module(device, include_bytes!(concat!(env!("OUT_DIR"), "/egui.frag.spv")))?;
+
+        let push = [vk::PushConstantRange {
+            stage_flags: vk::ShaderStageFlags::VERTEX,
+            offset: 0,
+            size: size_of::<[f32; 2]>() as u32,
+        }];
+        let layout = device
+            .create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default()
+                    .set_layouts(std::slice::from_ref(&desc_layout))
+                    .push_constant_ranges(&push),
+                None,
+            )
+            .map_err(|e| format!("egui pipe layout: {e}"))?;
+
+        let binding = [vk::VertexInputBindingDescription {
+            binding: 0,
+            stride: size_of::<EguiGpuVertex>() as u32,
+            input_rate: vk::VertexInputRate::VERTEX,
+        }];
+        let attrs = [
+            vk::VertexInputAttributeDescription {
+                location: 0,
+                binding: 0,
+                format: vk::Format::R32G32_SFLOAT,
+                offset: 0,
+            },
+            vk::VertexInputAttributeDescription {
+                location: 1,
+                binding: 0,
+                format: vk::Format::R32G32_SFLOAT,
+                offset: 8,
+            },
+            vk::VertexInputAttributeDescription {
+                location: 2,
+                binding: 0,
+                format: vk::Format::R8G8B8A8_UNORM,
+                offset: 16,
+            },
+        ];
+
+        let pipe = build_graphics_pipeline(
+            device,
+            layout,
+            vert,
+            frag,
+            &binding,
+            &attrs,
+            color_format,
+            false,
+            BlendMode::Premultiplied,
+        )?;
+        device.destroy_shader_module(vert, None);
+        device.destroy_shader_module(frag, None);
+        Ok((layout, pipe))
+    }
+}
+
+fn egui_image_to_rgba(img: &egui::ImageData) -> (u32, u32, Vec<u8>) {
+    match img {
+        egui::ImageData::Color(c) => {
+            let pixels = c.pixels();
+            let mut out = Vec::with_capacity(pixels.len() * 4);
+            for p in pixels {
+                out.extend_from_slice(&p.to_array());
+            }
+            let sz = c.resolution();
+            (sz[0] as u32, sz[1] as u32, out)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn upload_image_full(
+    device: &ash::Device,
+    mem_props: &vk::PhysicalDeviceMemoryProperties,
+    cmd_pool: vk::CommandPool,
+    queue: vk::Queue,
+    image: vk::Image,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> Result<(), String> {
+    unsafe {
+        let staging = create_buffer(
+            device,
+            mem_props,
+            rgba.len() as u64,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            true,
+        )?;
+        std::ptr::copy_nonoverlapping(rgba.as_ptr(), staging.mapped, rgba.len());
+        one_shot(device, cmd_pool, queue, |cmd| {
+            let to_dst = [image_barrier(
+                image,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::PipelineStageFlags2::TOP_OF_PIPE,
+                vk::AccessFlags2::NONE,
+                vk::PipelineStageFlags2::COPY,
+                vk::AccessFlags2::TRANSFER_WRITE,
+            )];
+            device.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().image_memory_barriers(&to_dst),
+            );
+            let reg = [vk::BufferImageCopy::default()
+                .image_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .image_extent(vk::Extent3D {
+                    width,
+                    height,
+                    depth: 1,
+                })];
+            device.cmd_copy_buffer_to_image(
+                cmd,
+                staging.buffer,
+                image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &reg,
+            );
+            let to_read = [image_barrier(
+                image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                vk::PipelineStageFlags2::COPY,
+                vk::AccessFlags2::TRANSFER_WRITE,
+                vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                vk::AccessFlags2::SHADER_SAMPLED_READ,
+            )];
+            device.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().image_memory_barriers(&to_read),
+            );
+        })?;
+        destroy_buffer(device, &staging);
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn upload_image_subrect(
+    device: &ash::Device,
+    mem_props: &vk::PhysicalDeviceMemoryProperties,
+    cmd_pool: vk::CommandPool,
+    queue: vk::Queue,
+    image: vk::Image,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> Result<(), String> {
+    unsafe {
+        let staging = create_buffer(
+            device,
+            mem_props,
+            rgba.len() as u64,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            true,
+        )?;
+        std::ptr::copy_nonoverlapping(rgba.as_ptr(), staging.mapped, rgba.len());
+        one_shot(device, cmd_pool, queue, |cmd| {
+            let to_dst = [image_barrier(
+                image,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                vk::AccessFlags2::SHADER_SAMPLED_READ,
+                vk::PipelineStageFlags2::COPY,
+                vk::AccessFlags2::TRANSFER_WRITE,
+            )];
+            device.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().image_memory_barriers(&to_dst),
+            );
+            let reg = [vk::BufferImageCopy::default()
+                .image_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .image_offset(vk::Offset3D { x, y, z: 0 })
+                .image_extent(vk::Extent3D {
+                    width,
+                    height,
+                    depth: 1,
+                })];
+            device.cmd_copy_buffer_to_image(
+                cmd,
+                staging.buffer,
+                image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &reg,
+            );
+            let to_read = [image_barrier(
+                image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                vk::PipelineStageFlags2::COPY,
+                vk::AccessFlags2::TRANSFER_WRITE,
+                vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                vk::AccessFlags2::SHADER_SAMPLED_READ,
+            )];
+            device.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().image_memory_barriers(&to_read),
+            );
+        })?;
+        destroy_buffer(device, &staging);
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum BlendMode {
+    None,
+    Alpha,
+    Premultiplied,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1675,7 +2297,7 @@ unsafe fn build_graphics_pipeline(
     attrs: &[vk::VertexInputAttributeDescription],
     color_format: vk::Format,
     depth_test: bool,
-    alpha_blend: bool,
+    blend_mode: BlendMode,
 ) -> Result<vk::Pipeline, String> {
     unsafe {
         let stages = [
@@ -1709,15 +2331,29 @@ unsafe fn build_graphics_pipeline(
             .depth_write_enable(depth_test)
             .depth_compare_op(vk::CompareOp::GREATER_OR_EQUAL); // Reverse-Z!
 
-        let blend_att = [vk::PipelineColorBlendAttachmentState::default()
-            .blend_enable(alpha_blend)
-            .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
-            .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
-            .color_blend_op(vk::BlendOp::ADD)
-            .src_alpha_blend_factor(vk::BlendFactor::ONE)
-            .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
-            .alpha_blend_op(vk::BlendOp::ADD)
-            .color_write_mask(vk::ColorComponentFlags::RGBA)];
+        let blend_att = [match blend_mode {
+            BlendMode::None => vk::PipelineColorBlendAttachmentState::default()
+                .blend_enable(false)
+                .color_write_mask(vk::ColorComponentFlags::RGBA),
+            BlendMode::Alpha => vk::PipelineColorBlendAttachmentState::default()
+                .blend_enable(true)
+                .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
+                .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+                .color_blend_op(vk::BlendOp::ADD)
+                .src_alpha_blend_factor(vk::BlendFactor::ONE)
+                .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
+                .alpha_blend_op(vk::BlendOp::ADD)
+                .color_write_mask(vk::ColorComponentFlags::RGBA),
+            BlendMode::Premultiplied => vk::PipelineColorBlendAttachmentState::default()
+                .blend_enable(true)
+                .src_color_blend_factor(vk::BlendFactor::ONE)
+                .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+                .color_blend_op(vk::BlendOp::ADD)
+                .src_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_DST_ALPHA)
+                .dst_alpha_blend_factor(vk::BlendFactor::ONE)
+                .alpha_blend_op(vk::BlendOp::ADD)
+                .color_write_mask(vk::ColorComponentFlags::RGBA),
+        }];
         let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_att);
 
         let dyn_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];

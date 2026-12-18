@@ -17,6 +17,8 @@ fn main() {
         "shaders/entity.frag",
         "shaders/hud.vert",
         "shaders/hud.frag",
+        "shaders/egui.vert",
+        "shaders/egui.frag",
     ];
 
     for src in shaders {

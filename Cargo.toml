@@ -6,7 +6,16 @@ description = "Zero-copy, from-scratch Team Fortress 2 (.dem) bitstream parser, 
 
 [features]
 default = []
-viewer = ["dep:ash", "dep:ash-window", "dep:raw-window-handle", "dep:winit", "dep:lzma-rs", "dep:miniz_oxide"]
+viewer = [
+    "dep:ash",
+    "dep:ash-window",
+    "dep:raw-window-handle",
+    "dep:winit",
+    "dep:egui",
+    "dep:egui-winit",
+    "dep:lzma-rs",
+    "dep:miniz_oxide",
+]
 
 [[bin]]
 name = "demforge"
@@ -22,6 +31,8 @@ ash = { version = "0.38", optional = true }
 ash-window = { version = "0.13", optional = true }
 raw-window-handle = { version = "0.6", optional = true }
 winit = { version = "0.30", optional = true }
+egui = { version = "=0.38.0", features = ["default_fonts"], optional = true }
+egui-winit = { version = "=0.38.0", default-features = false, features = ["wayland", "x11"], optional = true }
 lzma-rs = { version = "0.3", optional = true }
 miniz_oxide = { version = "0.8", optional = true }
 
