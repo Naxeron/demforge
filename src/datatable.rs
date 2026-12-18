@@ -114,6 +114,7 @@ pub enum TrackSlot {
     ActiveWeapon,    // m_hActiveWeapon
     Body,            // m_nBody (player/prop bodygroup bitmask, scene-tracked only)
     PlayerCond,      // m_nPlayerCond (TF_COND_* bitmask 0..31, scene-tracked only)
+    SimTime,         // m_flSimulationTime (8-bit tick offset from server tickbase, scene-tracked only)
     // Medigun & weapon fields
     ChargeLevel,     // m_flChargeLevel
     OwnerEntity,     // m_hOwnerEntity / m_hOwner / m_hThrower
@@ -832,6 +833,7 @@ fn classify_track_slot(
             (_, "m_hActiveWeapon", _) => TrackSlot::ActiveWeapon,
             (_, "m_nBody", _) if track_scene => TrackSlot::Body,
             (_, "m_nPlayerCond", _) if track_scene => TrackSlot::PlayerCond,
+            (_, "m_flSimulationTime", _) if track_scene => TrackSlot::SimTime,
             _ => TrackSlot::None,
         },
         ClassKind::Medigun => match prop {

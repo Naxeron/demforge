@@ -1,7 +1,7 @@
 use demforge::analyzer::{analyze_file, AnalyzerConfig, HighlightKind, ScanMode};
 use demforge::anim::{
     bonemerge_onto_skeleton, classify_weapon_stance, mat3x4_to_col_major_mat4, mul_mat3x4,
-    BoneMergeResult, WeaponStance,
+    BoneMergeResult, PlayerAnimState, WeaponStance,
 };
 use demforge::browser::{
     auto_detect_tf_dir, default_demo_dir, locate_map_bsp, scan_demo_dir, sort_demos, DemoSort,
@@ -200,6 +200,7 @@ struct ViewerApp {
     bone_mats: Vec<[[f32; 4]; 4]>,
     player_globals: Vec<[[f32; 4]; 3]>,
     vm_globals: Vec<[[f32; 4]; 3]>,
+    player_anim_states: [PlayerAnimState; 128],
     fx_verts: Vec<FxVertex>,
     dlights: Vec<DynamicLight>,
     trail_pts: Vec<[f32; 3]>,
@@ -407,6 +408,7 @@ impl ViewerApp {
             bone_mats: Vec::with_capacity(4096),
             player_globals: Vec::with_capacity(128),
             vm_globals: Vec::with_capacity(96),
+            player_anim_states: [PlayerAnimState::default(); 128],
             fx_verts: Vec::with_capacity(4096),
             dlights: Vec::with_capacity(32),
             trail_pts: Vec::with_capacity(32),
@@ -599,6 +601,7 @@ impl ViewerApp {
                     let kill_cnt = tl.kills.len() as u32;
                     let is_stv = tl.is_stv;
                     self.timeline = Some(tl);
+                    self.player_anim_states = [PlayerAnimState::default(); 128];
                     self.cur_tick = start_tick;
                     self.highlight_cursor = -1;
                     self.gui.mark_in = None;
@@ -1351,11 +1354,12 @@ impl ViewerApp {
         self.dlights.clear();
         self.instances.clear();
 
-        let time_secs = self
+        let tick_interval = self
             .timeline
             .as_ref()
-            .map(|tl| (self.cur_tick * tl.tick_interval as f64) as f32)
-            .unwrap_or(0.0);
+            .map(|tl| tl.tick_interval)
+            .unwrap_or(0.015);
+        let time_secs = (self.cur_tick * tick_interval as f64) as f32;
         let mut vm_view_proj: Option<Mat4> = None;
 
         if render_scene {
@@ -1459,10 +1463,6 @@ impl ViewerApp {
                 };
 
                 if class_slice.index_count > 0 {
-                    // World transform for this player (yaw around Z + translate to feet origin)
-                    let world_p_3x4 = transform_3x4(p.origin, [0.0, p.yaw, 0.0], 1.0);
-                    let world_p_mat4 = mat3x4_to_col_major_mat4(world_p_3x4);
-
                     // Resolve active weapon + weapon-slot-aware animation stance (PRIMARY / SECONDARY / MELEE)!
                     let weap_opt = self
                         .model_pack
@@ -1514,14 +1514,31 @@ impl ViewerApp {
 
                     if let Some(anim) = &self.model_pack.class_anims[cid] {
                         if self.bone_mats.len() + anim.mesh_bones.len() <= MAX_BONE_MATRICES {
-                            let (bone_offset, weap_r, weap_l) = anim.evaluate_pose(
-                                time_secs,
+                            let eid = (p.entity_id as usize).min(127);
+                            let anim_st = &mut self.player_anim_states[eid];
+                            anim_st.update(
+                                self.cur_tick,
+                                tick_interval,
+                                p.origin,
                                 p.vel,
                                 p.yaw,
-                                p.pitch,
+                                cid as u8,
+                                stance,
                                 airborne,
                                 p.is_ducking(),
-                                stance,
+                                anim.stance_cps(stance),
+                            );
+                            // World transform rotates legs by Valve `feet_yaw`, while the 3x4 aimmatrix
+                            // handles `±45°` upper-body yaw twist and full up/down pitch aiming!
+                            let world_p_3x4 =
+                                transform_3x4(p.origin, [0.0, anim_st.feet_yaw, 0.0], 1.0);
+                            let world_p_mat4 = mat3x4_to_col_major_mat4(world_p_3x4);
+                            let aim_yaw = anim_st.aim_yaw(p.yaw);
+
+                            let (bone_offset, weap_r, weap_l) = anim.evaluate_pose(
+                                anim_st,
+                                aim_yaw,
+                                p.pitch,
                                 &mut self.bone_mats,
                                 &mut self.player_globals,
                             );
@@ -1640,7 +1657,12 @@ impl ViewerApp {
                                 }
                             }
                         } else {
-                            push_player_body(&mut self.model_draws, u32::MAX, world_p_mat4);
+                            let world_p_3x4 = transform_3x4(p.origin, [0.0, p.yaw, 0.0], 1.0);
+                            push_player_body(
+                                &mut self.model_draws,
+                                u32::MAX,
+                                mat3x4_to_col_major_mat4(world_p_3x4),
+                            );
                         }
                     } else {
                         let tilt_deg = if airborne { -8.0 } else { 0.0 };

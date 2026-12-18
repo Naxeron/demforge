@@ -39,6 +39,10 @@ pub struct PlayerEntityState {
     pub peak_z: f32,
     /// Last tick we saw an update for this player.
     pub last_update_tick: i32,
+    /// Unwrapped server simulation tick (`m_flSimulationTime` via `RecvProxy_SimulationTime`).
+    pub sim_tick: i32,
+    /// Whether `sim_tick` has been decoded from a live entity delta (not class `instancebaseline`).
+    pub has_sim_tick: bool,
 }
 
 impl Default for PlayerEntityState {
@@ -64,6 +68,8 @@ impl Default for PlayerEntityState {
             launch_z: 0.0,
             peak_z: 0.0,
             last_update_tick: 0,
+            sim_tick: 0,
+            has_sim_tick: false,
         }
     }
 }
@@ -294,6 +300,8 @@ pub struct EntityWorld {
     other_bl_eids: Vec<u16>,
     pub entities_decoded: u64,
     pub props_decoded: u64,
+    /// Latest `net_Tick` server tick count (used to unwrap `m_flSimulationTime`).
+    pub server_tick: i32,
 }
 
 impl Default for EntityWorld {
@@ -321,7 +329,14 @@ impl EntityWorld {
             other_bl_eids: Vec::with_capacity(256),
             entities_decoded: 0,
             props_decoded: 0,
+            server_tick: 0,
         }
+    }
+
+    /// Record the latest `net_Tick` server tick count for `m_flSimulationTime` unwrapping.
+    #[inline]
+    pub fn set_server_tick(&mut self, server_tick: i32) {
+        self.server_tick = server_tick;
     }
 
     /// Resolve a player's active weapon `modelprecache` index (prefers `m_iWorldModelIndex`).
@@ -562,6 +577,11 @@ impl EntityWorld {
                             if let Some(base_buf) = st.instance_baselines.get(&class_id) {
                                 let mut br = base_buf.bit_reader();
                                 self.decode_prop_list(eid, class, tick, &mut br)?;
+                            }
+                            if class.kind == ClassKind::Player && eid < self.players.len() {
+                                // Don't treat class-wide `instancebaseline` simulation time (0) as a real update
+                                self.players[eid].sim_tick = 0;
+                                self.players[eid].has_sim_tick = false;
                             }
                         }
                     }
@@ -1037,6 +1057,12 @@ impl EntityWorld {
                     (TrackSlot::PlayerCond, DecodedValue::Int(c)) => {
                         p.player_cond = c as u32;
                     }
+                    (TrackSlot::SimTime, DecodedValue::Int(addt)) => {
+                        if self.server_tick > 0 {
+                            p.sim_tick = decode_simulation_tick(self.server_tick, eid, addt);
+                            p.has_sim_tick = true;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1293,4 +1319,46 @@ fn read_prop_index(r: &mut BitReader<'_>, last: i32) -> Result<Option<i32>, Demo
     }
     let diff = r.read_ubitvar()?;
     Ok(Some(last + 1 + diff as i32))
+}
+
+/// Exact Valve `RecvProxy_SimulationTime` + `GetNetworkBase(tick, entity)`.
+/// Unwraps the 8-bit `m_flSimulationTime` offset (`addt`) around `server_tick`.
+#[inline]
+pub fn decode_simulation_tick(server_tick: i32, eid: usize, addt: i32) -> i32 {
+    let ent_mod = (eid as i32) % 32;
+    let tick_base = 100 * ((server_tick - ent_mod) / 100);
+    let mut st = tick_base + (addt & 0xFF);
+    while st < server_tick - 127 {
+        st += 256;
+    }
+    while st > server_tick + 127 {
+        st -= 256;
+    }
+    st
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_simulation_tick;
+
+    #[test]
+    fn simulation_tick_unwraps_mod256_and_network_base() {
+        // Replicates server SendProxy_SimulationTime:
+        //   net_base = 100 * ((server_tick - (eid % 32)) / 100)
+        //   encoded  = (sim_tick - net_base) & 0xFF
+        for eid in [1usize, 7, 15, 24, 31] {
+            for srv in [200i32, 299, 300, 301, 315, 316, 3630, 12345] {
+                for lag in 0..=12 {
+                    let true_sim = srv - lag;
+                    let base = 100 * ((srv - (eid as i32 % 32)) / 100);
+                    let encoded = (true_sim - base) & 0xFF;
+                    assert_eq!(
+                        decode_simulation_tick(srv, eid, encoded),
+                        true_sim,
+                        "eid={eid} srv={srv} lag={lag} encoded={encoded}"
+                    );
+                }
+            }
+        }
+    }
 }

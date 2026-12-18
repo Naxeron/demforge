@@ -249,6 +249,7 @@ impl DemoTimeline {
         let est_ticks = (header.playback_ticks.max(1024) as usize).min(200_000);
         let mut ticks: Vec<TimelineTick> = Vec::with_capacity(est_ticks);
         let mut players_flat: Vec<PlayerSnapshot> = Vec::with_capacity(est_ticks * 16);
+        let mut player_sim_ticks: Vec<i32> = Vec::with_capacity(est_ticks * 16);
         let mut projectiles_flat: Vec<ProjectileSnapshot> = Vec::with_capacity(est_ticks * 2);
         let mut props_flat: Vec<DynamicPropSnapshot> = Vec::with_capacity(est_ticks * 8);
         let mut wearables_flat: Vec<WearableSnapshot> = Vec::with_capacity(est_ticks * 16);
@@ -276,6 +277,9 @@ impl DemoTimeline {
                     let mut saw_entities = false;
                     while let Some(msg) = read_net_message_fast(&mut payload)? {
                         match msg {
+                            NetMessage::Tick { tick: srv_tick, .. } => {
+                                world.set_server_tick(srv_tick);
+                            }
                             NetMessage::ServerInfo(info) => {
                                 if info.tick_interval > 0.0 {
                                     tick_interval = info.tick_interval;
@@ -485,6 +489,11 @@ impl DemoTimeline {
                                 vel: p.velocity,
                                 pitch,
                                 yaw,
+                            });
+                            player_sim_ticks.push(if p.has_sim_tick {
+                                p.sim_tick
+                            } else {
+                                i32::MIN
                             });
                         }
                         let player_len = (players_flat.len() as u32 - player_start) as u16;
@@ -762,6 +771,11 @@ impl DemoTimeline {
         }
         let _ = ClassKind::Other;
 
+        // Resample non-POV player trajectories across genuine simulation-tick keyframes
+        // (eliminating client-choke/updaterate stall-lurch jitter) and compute clean velocities
+        // (replacing stale frozen `DT_LocalPlayerExclusive::m_vecVelocity`).
+        smooth_player_trajectories(&ticks, &mut players_flat, &player_sim_ticks, tick_interval);
+
         Ok(Self {
             header,
             tick_interval,
@@ -851,16 +865,6 @@ impl DemoTimeline {
                         snap.vel = lerp3(sa.vel, sb.vel, alpha);
                         snap.pitch = lerp_angle(sa.pitch, sb.pitch, alpha);
                         snap.yaw = lerp_angle(sa.yaw, sb.yaw, alpha);
-                    }
-                    // For non-local players in POV demos, m_vecVelocity isn't always networked;
-                    // derive velocity smoothly from consecutive tick position delta!
-                    if snap.vel == [0.0; 3] && span > 0.0 && self.tick_interval > 0.0 {
-                        let inv_dt = 1.0 / (span as f32 * self.tick_interval);
-                        snap.vel = [
-                            (sb.origin[0] - sa.origin[0]) * inv_dt,
-                            (sb.origin[1] - sa.origin[1]) * inv_dt,
-                            (sb.origin[2] - sa.origin[2]) * inv_dt,
-                        ];
                     }
                 }
             }
@@ -999,4 +1003,552 @@ fn dist3_sq(a: [f32; 3], b: [f32; 3]) -> f32 {
     let dy = a[1] - b[1];
     let dz = a[2] - b[2];
     dx * dx + dy * dy + dz * dz
+}
+
+#[inline]
+fn shortest_angle_delta(from: f32, to: f32) -> f32 {
+    let mut d = (to - from) % 360.0;
+    if d > 180.0 {
+        d -= 360.0;
+    } else if d < -180.0 {
+        d += 360.0;
+    }
+    d
+}
+
+#[derive(Clone, Copy)]
+struct PlayerSampleRef {
+    flat_idx: usize,
+    demo_tick: i32,
+    sim_tick: i32, // i32::MIN when unknown
+}
+
+/// Resample non-POV player trajectories across genuine simulation-tick keyframes using
+/// shape-preserving monotonic cubic Hermite (Fritsch-Butland PCHIP) interpolation, then
+/// recompute smooth central-difference velocities so players neither stall-and-lurch on
+/// choked/low-updaterate updates nor inherit frozen `DT_LocalPlayerExclusive::m_vecVelocity`.
+fn smooth_player_trajectories(
+    ticks: &[TimelineTick],
+    players_flat: &mut [PlayerSnapshot],
+    player_sim_ticks: &[i32],
+    tick_interval: f32,
+) {
+    if ticks.is_empty() || players_flat.is_empty() {
+        return;
+    }
+
+    let mut per_ent: Vec<Vec<PlayerSampleRef>> = vec![Vec::new(); 128];
+    for tk in ticks {
+        let start = tk.player_start as usize;
+        let end = start + tk.player_len as usize;
+        if end > players_flat.len() || end > player_sim_ticks.len() {
+            continue;
+        }
+        for idx in start..end {
+            let eid = players_flat[idx].entity_id as usize;
+            if eid >= 1 && eid < per_ent.len() {
+                per_ent[eid].push(PlayerSampleRef {
+                    flat_idx: idx,
+                    demo_tick: tk.tick,
+                    sim_tick: player_sim_ticks[idx],
+                });
+            }
+        }
+    }
+
+    // Reusable scratch buffers to keep demo-load overhead tiny (<5 ms for full matches)
+    let mut shifts: Vec<i32> = Vec::with_capacity(256);
+    let mut kf_t: Vec<f64> = Vec::with_capacity(256);
+    let mut kf_x: Vec<f64> = Vec::with_capacity(256);
+    let mut kf_y: Vec<f64> = Vec::with_capacity(256);
+    let mut kf_z: Vec<f64> = Vec::with_capacity(256);
+    let mut kf_yaw: Vec<f64> = Vec::with_capacity(256);
+    let mut kf_pitch: Vec<f64> = Vec::with_capacity(256);
+    let mut m_x: Vec<f64> = Vec::with_capacity(256);
+    let mut m_y: Vec<f64> = Vec::with_capacity(256);
+    let mut m_z: Vec<f64> = Vec::with_capacity(256);
+    let mut m_yaw: Vec<f64> = Vec::with_capacity(256);
+    let mut m_pitch: Vec<f64> = Vec::with_capacity(256);
+
+    for samples in per_ent.iter().skip(1) {
+        if samples.is_empty() {
+            continue;
+        }
+        let mut i = 0usize;
+        while i < samples.len() {
+            let p_start = players_flat[samples[i].flat_idx];
+            if !p_start.is_alive() {
+                i += 1;
+                continue;
+            }
+            let seg_is_pov = p_start.is_pov();
+            let mut j = i + 1;
+            while j < samples.len() {
+                let prev_s = samples[j - 1];
+                let cur_s = samples[j];
+                let prev_p = players_flat[prev_s.flat_idx];
+                let cur_p = players_flat[cur_s.flat_idx];
+                if !cur_p.is_alive()
+                    || cur_p.is_pov() != seg_is_pov
+                    || cur_p.team != prev_p.team
+                    || cur_p.class_id != prev_p.class_id
+                {
+                    break;
+                }
+                let dt = cur_s.demo_tick - prev_s.demo_tick;
+                if dt <= 0 || dt > 16 {
+                    break;
+                }
+                if dist3_sq(prev_p.origin, cur_p.origin) > 192.0 * 192.0 {
+                    break;
+                }
+                j += 1;
+            }
+
+            let seg = &samples[i..j];
+            if seg_is_pov {
+                // Local POV player already has exact `NoScale` origin, cmd_info angles, and live
+                // `DT_LocalPlayerExclusive` velocity; only back-fill vel if entirely zeroed.
+                if seg.len() >= 2
+                    && seg
+                        .iter()
+                        .all(|s| players_flat[s.flat_idx].vel == [0.0; 3])
+                {
+                    recompute_segment_velocities(seg, players_flat, tick_interval);
+                }
+            } else if seg.len() == 1 {
+                players_flat[seg[0].flat_idx].vel = [0.0; 3];
+            } else {
+                smooth_non_pov_segment(
+                    seg,
+                    players_flat,
+                    tick_interval,
+                    &mut shifts,
+                    &mut kf_t,
+                    &mut kf_x,
+                    &mut kf_y,
+                    &mut kf_z,
+                    &mut kf_yaw,
+                    &mut kf_pitch,
+                    &mut m_x,
+                    &mut m_y,
+                    &mut m_z,
+                    &mut m_yaw,
+                    &mut m_pitch,
+                );
+            }
+            i = j;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn smooth_non_pov_segment(
+    seg: &[PlayerSampleRef],
+    players_flat: &mut [PlayerSnapshot],
+    tick_interval: f32,
+    shifts: &mut Vec<i32>,
+    kf_t: &mut Vec<f64>,
+    kf_x: &mut Vec<f64>,
+    kf_y: &mut Vec<f64>,
+    kf_z: &mut Vec<f64>,
+    kf_yaw: &mut Vec<f64>,
+    kf_pitch: &mut Vec<f64>,
+    m_x: &mut Vec<f64>,
+    m_y: &mut Vec<f64>,
+    m_z: &mut Vec<f64>,
+    m_yaw: &mut Vec<f64>,
+    m_pitch: &mut Vec<f64>,
+) {
+    // 1. Estimate the steady-state offset `sim_tick - demo_tick` from fresh simulation advances
+    shifts.clear();
+    for w in seg.windows(2) {
+        if w[0].sim_tick != i32::MIN && w[1].sim_tick != i32::MIN && w[1].sim_tick > w[0].sim_tick {
+            shifts.push(w[1].sim_tick - w[1].demo_tick);
+        }
+    }
+    let seg_shift = if !shifts.is_empty() {
+        shifts.sort_unstable();
+        Some(shifts[shifts.len() / 2])
+    } else if seg[0].sim_tick != i32::MIN {
+        Some(seg[0].sim_tick - seg[0].demo_tick)
+    } else {
+        None
+    };
+
+    // 2. Extract genuine simulation keyframes (skipping stalled duplicate ticks)
+    kf_t.clear();
+    kf_x.clear();
+    kf_y.clear();
+    kf_z.clear();
+    kf_yaw.clear();
+    kf_pitch.clear();
+
+    let s0 = seg[0];
+    let p0 = players_flat[s0.flat_idx];
+    let mut cur_shift = seg_shift.unwrap_or(0);
+    let t0 = if seg_shift.is_some() && s0.sim_tick != i32::MIN {
+        ((s0.sim_tick - cur_shift) as f64).clamp(s0.demo_tick as f64 - 8.0, s0.demo_tick as f64 + 8.0)
+    } else {
+        s0.demo_tick as f64
+    };
+    kf_t.push(t0);
+    kf_x.push(p0.origin[0] as f64);
+    kf_y.push(p0.origin[1] as f64);
+    kf_z.push(p0.origin[2] as f64);
+    kf_yaw.push(p0.yaw as f64);
+    kf_pitch.push(p0.pitch as f64);
+
+    let mut last_sim = s0.sim_tick;
+    let mut last_orig = p0.origin;
+    let mut last_yaw = p0.yaw;
+    let mut last_pitch = p0.pitch;
+    let mut unwrapped_yaw = p0.yaw as f64;
+
+    for &s in &seg[1..] {
+        let p = players_flat[s.flat_idx];
+        let sim_valid = s.sim_tick != i32::MIN;
+        let sim_advanced = sim_valid
+            && (last_sim == i32::MIN || (s.sim_tick > last_sim && (s.sim_tick - last_sim) <= 16));
+        let state_changed = p.origin != last_orig || p.yaw != last_yaw || p.pitch != last_pitch;
+        if !sim_advanced && !state_changed {
+            continue;
+        }
+
+        let prev_t = *kf_t.last().unwrap();
+        let t_new = if sim_valid && last_sim != i32::MIN && s.sim_tick > last_sim && (s.sim_tick - last_sim) <= 16 {
+            let dsim = (s.sim_tick - last_sim) as f64;
+            let mut cand = (s.sim_tick - cur_shift) as f64;
+            if (cand - s.demo_tick as f64).abs() > 6.0 {
+                cur_shift = s.sim_tick - s.demo_tick;
+                cand = s.demo_tick as f64;
+            }
+            if cand <= prev_t + 0.01 {
+                cand = (s.demo_tick as f64).max(prev_t + 0.25);
+            }
+            // If there was a long idle silence (`cand - prev_t > dsim + 4`), hold the previous
+            // pose until `cand - dsim` so stationary players never drift before starting to move.
+            if cand - prev_t > dsim + 4.0 {
+                let hold_t = (cand - dsim).max(prev_t + 0.5);
+                if hold_t < cand - 0.1 {
+                    kf_t.push(hold_t);
+                    kf_x.push(last_orig[0] as f64);
+                    kf_y.push(last_orig[1] as f64);
+                    kf_z.push(last_orig[2] as f64);
+                    kf_yaw.push(unwrapped_yaw);
+                    kf_pitch.push(last_pitch as f64);
+                }
+            }
+            cand
+        } else if state_changed {
+            let cand = s.demo_tick as f64;
+            if cand <= prev_t + 0.01 {
+                // Same timestamp: refine the last keyframe in place
+                let last_idx = kf_t.len() - 1;
+                unwrapped_yaw += shortest_angle_delta(last_yaw, p.yaw) as f64;
+                kf_x[last_idx] = p.origin[0] as f64;
+                kf_y[last_idx] = p.origin[1] as f64;
+                kf_z[last_idx] = p.origin[2] as f64;
+                kf_yaw[last_idx] = unwrapped_yaw;
+                kf_pitch[last_idx] = p.pitch as f64;
+                if sim_valid {
+                    last_sim = s.sim_tick;
+                }
+                last_orig = p.origin;
+                last_yaw = p.yaw;
+                last_pitch = p.pitch;
+                continue;
+            }
+            cand
+        } else {
+            // First valid `sim_tick` mid-segment with identical state
+            if sim_valid {
+                last_sim = s.sim_tick;
+                cur_shift = s.sim_tick - s.demo_tick;
+            }
+            continue;
+        };
+
+        unwrapped_yaw += shortest_angle_delta(last_yaw, p.yaw) as f64;
+        kf_t.push(t_new);
+        kf_x.push(p.origin[0] as f64);
+        kf_y.push(p.origin[1] as f64);
+        kf_z.push(p.origin[2] as f64);
+        kf_yaw.push(unwrapped_yaw);
+        kf_pitch.push(p.pitch as f64);
+
+        if sim_valid {
+            last_sim = s.sim_tick;
+        }
+        last_orig = p.origin;
+        last_yaw = p.yaw;
+        last_pitch = p.pitch;
+    }
+
+    // 3. Resample every tick in the segment along the C¹ monotonic PCHIP curve
+    if kf_t.len() >= 2 {
+        compute_pchip_tangents(kf_t, kf_x, m_x);
+        compute_pchip_tangents(kf_t, kf_y, m_y);
+        compute_pchip_tangents(kf_t, kf_z, m_z);
+        compute_pchip_tangents(kf_t, kf_yaw, m_yaw);
+        compute_pchip_tangents(kf_t, kf_pitch, m_pitch);
+
+        let last_kf = kf_t.len() - 1;
+        let mut cur_span = 0usize;
+        for &s in seg {
+            let t = s.demo_tick as f64;
+            let (ox, oy, oz, yaw_u, pitch) = if t <= kf_t[0] {
+                (kf_x[0], kf_y[0], kf_z[0], kf_yaw[0], kf_pitch[0])
+            } else if t >= kf_t[last_kf] {
+                (
+                    kf_x[last_kf],
+                    kf_y[last_kf],
+                    kf_z[last_kf],
+                    kf_yaw[last_kf],
+                    kf_pitch[last_kf],
+                )
+            } else {
+                while cur_span + 1 < last_kf && kf_t[cur_span + 1] < t {
+                    cur_span += 1;
+                }
+                let h = kf_t[cur_span + 1] - kf_t[cur_span];
+                let u = ((t - kf_t[cur_span]) / h).clamp(0.0, 1.0);
+                let u2 = u * u;
+                let u3 = u2 * u;
+                let h00 = 2.0 * u3 - 3.0 * u2 + 1.0;
+                let h10 = (u3 - 2.0 * u2 + u) * h;
+                let h01 = -2.0 * u3 + 3.0 * u2;
+                let h11 = (u3 - u2) * h;
+                let eval = |vals: &[f64], m: &[f64]| -> f64 {
+                    h00 * vals[cur_span]
+                        + h10 * m[cur_span]
+                        + h01 * vals[cur_span + 1]
+                        + h11 * m[cur_span + 1]
+                };
+                (
+                    eval(kf_x, m_x),
+                    eval(kf_y, m_y),
+                    eval(kf_z, m_z),
+                    eval(kf_yaw, m_yaw),
+                    eval(kf_pitch, m_pitch),
+                )
+            };
+            let ps = &mut players_flat[s.flat_idx];
+            ps.origin = [ox as f32, oy as f32, oz as f32];
+            ps.yaw = (yaw_u as f32).rem_euclid(360.0);
+            ps.pitch = (pitch as f32).clamp(-89.0, 89.0);
+        }
+    }
+
+    // 4. Derive smooth central-difference velocity (~90ms window, matching C_BaseEntity::EstimateAbsVelocity)
+    recompute_segment_velocities(seg, players_flat, tick_interval);
+}
+
+fn recompute_segment_velocities(
+    seg: &[PlayerSampleRef],
+    players_flat: &mut [PlayerSnapshot],
+    tick_interval: f32,
+) {
+    let n = seg.len();
+    if n < 2 || tick_interval <= 0.0 {
+        for &s in seg {
+            players_flat[s.flat_idx].vel = [0.0; 3];
+        }
+        return;
+    }
+    const HALF_WIN: usize = 3; // ±3 ticks (~90 ms span at 66.67 Hz)
+    for k in 0..n {
+        let lo = k.saturating_sub(HALF_WIN);
+        let hi = (k + HALF_WIN).min(n - 1);
+        let dt_ticks = seg[hi].demo_tick - seg[lo].demo_tick;
+        if dt_ticks <= 0 {
+            players_flat[seg[k].flat_idx].vel = [0.0; 3];
+            continue;
+        }
+        let inv_dt = 1.0 / (dt_ticks as f32 * tick_interval);
+        let p_lo = players_flat[seg[lo].flat_idx].origin;
+        let p_hi = players_flat[seg[hi].flat_idx].origin;
+        let mut vx = (p_hi[0] - p_lo[0]) * inv_dt;
+        let mut vy = (p_hi[1] - p_lo[1]) * inv_dt;
+        let mut vz = (p_hi[2] - p_lo[2]) * inv_dt;
+        if vx * vx + vy * vy < 4.0 * 4.0 {
+            vx = 0.0;
+            vy = 0.0;
+        }
+        if vz.abs() < 4.0 {
+            vz = 0.0;
+        }
+        players_flat[seg[k].flat_idx].vel = [vx, vy, vz];
+    }
+}
+
+/// Fritsch-Butland (1984) shape-preserving monotonic cubic Hermite (PCHIP) tangents
+/// for non-uniform knots `t[0..n]`. Guarantees C¹ continuity with zero overshoot at
+/// stops, walls, direction reversals, and jump apexes.
+fn compute_pchip_tangents(t: &[f64], y: &[f64], out_m: &mut Vec<f64>) {
+    let n = t.len();
+    out_m.clear();
+    out_m.resize(n, 0.0);
+    if n < 2 {
+        return;
+    }
+    if n == 2 {
+        let d0 = (y[1] - y[0]) / (t[1] - t[0]);
+        out_m[0] = d0;
+        out_m[1] = d0;
+        return;
+    }
+    for i in 1..n - 1 {
+        let h_prev = t[i] - t[i - 1];
+        let h_next = t[i + 1] - t[i];
+        let d_prev = (y[i] - y[i - 1]) / h_prev;
+        let d_next = (y[i + 1] - y[i]) / h_next;
+        if d_prev * d_next <= 0.0 {
+            out_m[i] = 0.0;
+        } else {
+            let w1 = 2.0 * h_next + h_prev;
+            let w2 = h_next + 2.0 * h_prev;
+            out_m[i] = (w1 + w2) / (w1 / d_prev + w2 / d_next);
+        }
+    }
+    // Left endpoint (clamped shape-preserving one-sided difference)
+    {
+        let h0 = t[1] - t[0];
+        let h1 = t[2] - t[1];
+        let d0 = (y[1] - y[0]) / h0;
+        let d1 = (y[2] - y[1]) / h1;
+        let mut m0 = ((2.0 * h0 + h1) * d0 - h0 * d1) / (h0 + h1);
+        if m0 * d0 <= 0.0 {
+            m0 = 0.0;
+        } else if m0.abs() > 3.0 * d0.abs() {
+            m0 = 3.0 * d0;
+        }
+        out_m[0] = m0;
+    }
+    // Right endpoint
+    {
+        let h_last = t[n - 1] - t[n - 2];
+        let h_prev = t[n - 2] - t[n - 3];
+        let d_last = (y[n - 1] - y[n - 2]) / h_last;
+        let d_prev = (y[n - 2] - y[n - 3]) / h_prev;
+        let mut mn = ((2.0 * h_last + h_prev) * d_last - h_last * d_prev) / (h_last + h_prev);
+        if mn * d_last <= 0.0 {
+            mn = 0.0;
+        } else if mn.abs() > 3.0 * d_last.abs() {
+            mn = 3.0 * d_last;
+        }
+        out_m[n - 1] = mn;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_snap(eid: u8, origin: [f32; 3], vel: [f32; 3], pitch: f32, yaw: f32) -> PlayerSnapshot {
+        PlayerSnapshot {
+            entity_id: eid,
+            team: 2,
+            class_id: 3,
+            flags: 1, // alive, non-POV
+            health: 200,
+            uber_pct: 0,
+            weapon_model_index: 0,
+            body: 0,
+            clip1: 4,
+            cond: 0,
+            origin,
+            vel,
+            pitch,
+            yaw,
+        }
+    }
+
+    fn mk_tick(tick: i32, player_start: u32, player_len: u16) -> TimelineTick {
+        TimelineTick {
+            tick,
+            pov_origin: [0.0; 3],
+            pov_angles: [0.0; 3],
+            player_start,
+            player_len,
+            proj_start: 0,
+            proj_len: 0,
+            prop_start: 0,
+            prop_len: 0,
+            wearable_start: 0,
+            wearable_len: 0,
+            beam_start: 0,
+            beam_len: 0,
+            vm: PovViewModelSnapshot::default(),
+        }
+    }
+
+    #[test]
+    fn smooth_eliminates_five_tick_choke_stalls_and_stale_vel() {
+        // Reproduces eid=15 in swift.dem: updates once every 5 ticks at 300 HU/s (4.5 HU/tick),
+        // with a frozen bogus velocity (-500, 0, 0) from DT_LocalPlayerExclusive.
+        let mut ticks = Vec::new();
+        let mut players = Vec::new();
+        let mut sims = Vec::new();
+        let speed_per_tick = 4.5f32;
+        let stale_vel = [-500.0, 200.0, -100.0];
+
+        let mut cur_x = 0.0f32;
+        let mut cur_yaw = 350.0f32;
+        let mut cur_sim = 1000i32;
+        for t in 0..=25 {
+            if t % 5 == 0 {
+                cur_x = t as f32 * speed_per_tick;
+                cur_yaw = (350.0 + t as f32 * 1.2) % 360.0; // crosses 360->0 wrap
+                cur_sim = 1000 + t;
+            }
+            ticks.push(mk_tick(100 + t, players.len() as u32, 1));
+            players.push(mk_snap(15, [cur_x, 0.0, 0.0], stale_vel, 0.0, cur_yaw));
+            sims.push(cur_sim);
+        }
+
+        smooth_player_trajectories(&ticks, &mut players, &sims, 0.015);
+
+        // Every single tick should move smoothly at ~4.5 HU/tick with zero stalls and +300 HU/s vel!
+        for t in 1..=25 {
+            let dx = players[t].origin[0] - players[t - 1].origin[0];
+            assert!(
+                (dx - speed_per_tick).abs() < 0.05,
+                "tick {t}: expected smooth step ~4.5, got {dx}"
+            );
+            let dyaw = shortest_angle_delta(players[t - 1].yaw, players[t].yaw);
+            assert!(
+                (dyaw - 1.2).abs() < 0.05,
+                "tick {t}: expected smooth yaw step ~1.2 across 360 wrap, got {dyaw}"
+            );
+            assert!(
+                (players[t].vel[0] - 300.0).abs() < 5.0 && players[t].vel[1].abs() < 1.0,
+                "tick {t}: expected vel ~300 HU/s, got {:?}",
+                players[t].vel
+            );
+        }
+    }
+
+    #[test]
+    fn pchip_has_zero_overshoot_at_hard_stop() {
+        // Player moves smoothly for 10 ticks then stops dead at x = 45.0 for 10 ticks
+        let mut ticks = Vec::new();
+        let mut players = Vec::new();
+        let mut sims = Vec::new();
+        for t in 0..=20 {
+            let x = if t <= 10 { t as f32 * 4.5 } else { 45.0 };
+            ticks.push(mk_tick(t, players.len() as u32, 1));
+            players.push(mk_snap(3, [x, 0.0, 0.0], [0.0; 3], 0.0, 0.0));
+            sims.push(500 + t);
+        }
+        smooth_player_trajectories(&ticks, &mut players, &sims, 0.015);
+        for t in 0..=20 {
+            assert!(
+                players[t].origin[0] <= 45.001,
+                "tick {t}: overshot stop at x={}",
+                players[t].origin[0]
+            );
+        }
+        assert_eq!(players[18].vel, [0.0; 3]);
+    }
 }

@@ -15,10 +15,15 @@ const STUDIO_ANIM_ANIMROT: u8 = 0x08;
 const STUDIO_ANIM_DELTA: u8 = 0x10;
 const STUDIO_ANIM_RAWROT2: u8 = 0x20;
 const STUDIO_LOOPING: i32 = 0x0001;
+const STUDIO_DELTA: i32 = 0x0004;
+const STUDIO_POST: i32 = 0x0010;
+const STUDIO_ALLZEROS: i32 = 0x0020;
 const STUDIO_OVERRIDE: i32 = 0x0800;
 
 const MSTUDIO_ANIMDESC_SIZE: usize = 100;
 const MSTUDIO_SEQDESC_SIZE: usize = 212;
+const MSTUDIO_AUTOLAYER_SIZE: usize = 24;
+const MSTUDIO_POSEPARAM_SIZE: usize = 20;
 
 /// One pre-decoded skeletal animation clip mapped onto the target mesh's bone indices.
 #[derive(Debug, Clone)]
@@ -31,6 +36,501 @@ pub struct AnimClip {
     pub pos: Vec<[f32; 3]>,
     /// Flat `[frame * num_bones + bone]` local unit quaternion `(x, y, z, w)`.
     pub quat: Vec<[f32; 4]>,
+}
+
+impl AnimClip {
+    /// Authored cycles per second (`Studio_CPS`: `fps / max(num_frames - 1, 1)`).
+    #[inline]
+    pub fn cps(&self) -> f32 {
+        if self.num_frames <= 1 {
+            1.0
+        } else {
+            (self.fps / (self.num_frames - 1) as f32).clamp(0.2, 6.0)
+        }
+    }
+
+    /// Sample this clip at normalized `cycle in [0, 1)` into `out_pos` and `out_quat`.
+    pub fn sample_cycle(
+        &self,
+        cycle: f32,
+        out_pos: &mut [[f32; 3]],
+        out_quat: &mut [[f32; 4]],
+    ) {
+        let nb = self.num_bones.min(out_pos.len()).min(out_quat.len());
+        if self.num_frames <= 1 {
+            out_pos[..nb].copy_from_slice(&self.pos[..nb]);
+            out_quat[..nb].copy_from_slice(&self.quat[..nb]);
+            return;
+        }
+        // Valve `CalcAnimation`: `fFrame = cycle * (numframes - 1)` (SMD stores wrap frame at numframes-1)
+        let span = (self.num_frames - 1) as f32;
+        let f = cycle.rem_euclid(1.0) * span;
+        let f0 = (f.floor() as usize).min(self.num_frames - 2);
+        let f1 = f0 + 1;
+        let frac = (f - f0 as f32).clamp(0.0, 1.0);
+        let base0 = f0 * self.num_bones;
+        let base1 = f1 * self.num_bones;
+        for i in 0..nb {
+            let p0 = self.pos[base0 + i];
+            let p1 = self.pos[base1 + i];
+            out_pos[i] = [
+                p0[0] + (p1[0] - p0[0]) * frac,
+                p0[1] + (p1[1] - p0[1]) * frac,
+                p0[2] + (p1[2] - p0[2]) * frac,
+            ];
+            out_quat[i] = nlerp_quat(self.quat[base0 + i], self.quat[base1 + i], frac);
+        }
+    }
+}
+
+const MAX_STACK_BONES: usize = 128;
+
+/// Locomotion animation clip supporting either a single clip or Valve's 9-way `3x3` blend grid
+/// (`[SW, S, SE, W, Center, E, NW, N, NE]` indexed by `move_y` cols × `move_x` rows).
+#[derive(Debug, Clone)]
+pub enum LocomotionClip {
+    Single(AnimClip),
+    Grid3x3(Box<[AnimClip; 9]>),
+}
+
+impl LocomotionClip {
+    #[inline]
+    pub fn cps(&self) -> f32 {
+        match self {
+            LocomotionClip::Single(c) => c.cps(),
+            // Use North (`runN`, cell 7) authored cycle rate (fallback South/Center)
+            LocomotionClip::Grid3x3(g) => {
+                if g[7].num_frames > 1 {
+                    g[7].cps()
+                } else if g[1].num_frames > 1 {
+                    g[1].cps()
+                } else {
+                    g[4].cps()
+                }
+            }
+        }
+    }
+
+    pub fn sample(
+        &self,
+        cycle: f32,
+        move_x: f32,
+        move_y: f32,
+        out_pos: &mut [[f32; 3]],
+        out_quat: &mut [[f32; 4]],
+    ) {
+        match self {
+            LocomotionClip::Single(c) => c.sample_cycle(cycle, out_pos, out_quat),
+            LocomotionClip::Grid3x3(g) => {
+                // Param 0 (`col`) = `move_y` in [-1 (W), 0 (C), +1 (E)]
+                // Param 1 (`row`) = `move_x` in [-1 (S), 0 (C), +1 (N)]
+                let cu = (move_y.clamp(-1.0, 1.0) + 1.0).clamp(0.0, 2.0);
+                let (c0, c1, sx) = if cu <= 1.0 {
+                    (0usize, 1usize, cu)
+                } else {
+                    (1usize, 2usize, cu - 1.0)
+                };
+                let ru = (move_x.clamp(-1.0, 1.0) + 1.0).clamp(0.0, 2.0);
+                let (r0, r1, sy) = if ru <= 1.0 {
+                    (0usize, 1usize, ru)
+                } else {
+                    (1usize, 2usize, ru - 1.0)
+                };
+
+                let nb = out_pos.len().min(out_quat.len());
+                let x_lo = sx < 0.001;
+                let x_hi = sx > 0.999;
+                let y_lo = sy < 0.001;
+                let y_hi = sy > 0.999;
+
+                if (x_lo || x_hi) && (y_lo || y_hi) {
+                    let c = if x_hi { c1 } else { c0 };
+                    let r = if y_hi { r1 } else { r0 };
+                    g[r * 3 + c].sample_cycle(cycle, out_pos, out_quat);
+                    return;
+                }
+
+                let mut tmp_p_stack = [[0.0f32; 3]; MAX_STACK_BONES];
+                let mut tmp_q_stack = [[0.0f32, 0.0, 0.0, 1.0]; MAX_STACK_BONES];
+                let mut tmp_p_heap = Vec::new();
+                let mut tmp_q_heap = Vec::new();
+                let (tmp_p, tmp_q): (&mut [[f32; 3]], &mut [[f32; 4]]) = if nb <= MAX_STACK_BONES {
+                    (&mut tmp_p_stack[..nb], &mut tmp_q_stack[..nb])
+                } else {
+                    tmp_p_heap.resize(nb, [0.0f32; 3]);
+                    tmp_q_heap.resize(nb, [0.0f32, 0.0, 0.0, 1.0]);
+                    (&mut tmp_p_heap, &mut tmp_q_heap)
+                };
+
+                if x_lo || x_hi {
+                    let c = if x_hi { c1 } else { c0 };
+                    g[r0 * 3 + c].sample_cycle(cycle, out_pos, out_quat);
+                    g[r1 * 3 + c].sample_cycle(cycle, tmp_p, tmp_q);
+                    blend_pose_in_place(out_pos, out_quat, tmp_p, tmp_q, sy);
+                    return;
+                }
+                if y_lo || y_hi {
+                    let r = if y_hi { r1 } else { r0 };
+                    g[r * 3 + c0].sample_cycle(cycle, out_pos, out_quat);
+                    g[r * 3 + c1].sample_cycle(cycle, tmp_p, tmp_q);
+                    blend_pose_in_place(out_pos, out_quat, tmp_p, tmp_q, sx);
+                    return;
+                }
+
+                // General 4-corner bilinear blend
+                let mut row1_p_stack = [[0.0f32; 3]; MAX_STACK_BONES];
+                let mut row1_q_stack = [[0.0f32, 0.0, 0.0, 1.0]; MAX_STACK_BONES];
+                let mut row1_p_heap = Vec::new();
+                let mut row1_q_heap = Vec::new();
+                let (row1_p, row1_q): (&mut [[f32; 3]], &mut [[f32; 4]]) = if nb <= MAX_STACK_BONES {
+                    (&mut row1_p_stack[..nb], &mut row1_q_stack[..nb])
+                } else {
+                    row1_p_heap.resize(nb, [0.0f32; 3]);
+                    row1_q_heap.resize(nb, [0.0f32, 0.0, 0.0, 1.0]);
+                    (&mut row1_p_heap, &mut row1_q_heap)
+                };
+
+                g[r0 * 3 + c0].sample_cycle(cycle, out_pos, out_quat);
+                g[r0 * 3 + c1].sample_cycle(cycle, tmp_p, tmp_q);
+                blend_pose_in_place(out_pos, out_quat, tmp_p, tmp_q, sx);
+
+                g[r1 * 3 + c0].sample_cycle(cycle, row1_p, row1_q);
+                g[r1 * 3 + c1].sample_cycle(cycle, tmp_p, tmp_q);
+                blend_pose_in_place(row1_p, row1_q, tmp_p, tmp_q, sx);
+
+                blend_pose_in_place(out_pos, out_quat, row1_p, row1_q, sy);
+            }
+        }
+    }
+}
+
+/// Single-frame delta pose cell inside a TF2 `3x4` additive `*_aimmatrix_*` layer.
+#[derive(Debug, Clone)]
+pub struct AimPose {
+    pub pos: Vec<[f32; 3]>,
+    pub quat: Vec<[f32; 4]>,
+}
+
+/// Pre-decoded Valve StudioMDL `3x4` additive aim matrix (`STUDIO_DELTA | STUDIO_POST`),
+/// driven by `body_yaw` (`-AngleNormalize(eye_yaw - feet_yaw)`) and `body_pitch` (`-eye_pitch`).
+#[derive(Debug, Clone)]
+pub struct AimMatrix {
+    pub cols: usize,
+    pub rows: usize,
+    pub is_post: bool,
+    pub is_delta: bool,
+    pub yaw_keys: Vec<f32>,
+    pub pitch_keys: Vec<f32>,
+    pub bone_weights: Vec<f32>,
+    /// Row-major `[row * cols + col]` cells.
+    pub cells: Vec<AimPose>,
+}
+
+impl AimMatrix {
+    /// Apply this aim matrix additively onto local bone `(pos, quat)` matching Valve's
+    /// `CalcPoseSingle` + `SlerpBones` (`bone_setup.cpp:1435-1475`).
+    pub fn apply_additive(
+        &self,
+        aim_yaw_deg: f32,
+        aim_pitch_deg: f32,
+        pos: &mut [[f32; 3]],
+        quat: &mut [[f32; 4]],
+    ) {
+        if self.cells.is_empty() || self.cols == 0 || self.rows == 0 {
+            return;
+        }
+        // Valve `CMultiPlayerAnimState`:
+        //   SetPoseParameter(body_yaw, -AngleNormalize(eye_yaw - feet_yaw))
+        //   SetPoseParameter(body_pitch, -eye_pitch)
+        let body_yaw = -aim_yaw_deg;
+        let body_pitch = -aim_pitch_deg;
+
+        let (c0, sx) = eval_pose_key(&self.yaw_keys, body_yaw);
+        let (r0, sy) = eval_pose_key(&self.pitch_keys, body_pitch);
+        let c1 = (c0 + 1).min(self.cols - 1);
+        let r1 = (r0 + 1).min(self.rows - 1);
+
+        let cell00 = &self.cells[r0 * self.cols + c0];
+        let cell10 = &self.cells[r0 * self.cols + c1];
+        let cell01 = &self.cells[r1 * self.cols + c0];
+        let cell11 = &self.cells[r1 * self.cols + c1];
+
+        let nb = pos
+            .len()
+            .min(quat.len())
+            .min(self.bone_weights.len())
+            .min(cell00.pos.len());
+
+        for i in 0..nb {
+            let w = self.bone_weights[i];
+            if w <= 1e-5 {
+                continue;
+            }
+            let dp0 = lerp3(cell00.pos[i], cell10.pos[i], sx);
+            let dp1 = lerp3(cell01.pos[i], cell11.pos[i], sx);
+            let dp = lerp3(dp0, dp1, sy);
+
+            let dq0 = nlerp_quat(cell00.quat[i], cell10.quat[i], sx);
+            let dq1 = nlerp_quat(cell01.quat[i], cell11.quat[i], sx);
+            let dq = nlerp_quat(dq0, dq1, sy);
+
+            if self.is_delta {
+                pos[i][0] += dp[0] * w;
+                pos[i][1] += dp[1] * w;
+                pos[i][2] += dp[2] * w;
+                quat[i] = if self.is_post {
+                    quat_ma(quat[i], w, dq)
+                } else {
+                    quat_sm(w, dq, quat[i])
+                };
+            } else {
+                pos[i] = lerp3(pos[i], dp, w);
+                quat[i] = nlerp_quat(quat[i], dq, w);
+            }
+        }
+    }
+}
+
+/// Per-player stateful animation controller mirroring Valve's `CMultiPlayerAnimState`.
+/// Integrates animation cycle incrementally (zero speed-modulation phase jumps), manages
+/// independent feet/torso yaw (`±45°` upper-body aim with 720°/s foot turn), and damps
+/// directional 9-way blend & stance/air/crouch transitions smoothly at 360Hz+.
+#[derive(Debug, Clone, Copy)]
+pub struct PlayerAnimState {
+    pub initialized: bool,
+    pub last_tick_f: f64,
+    pub last_origin: [f32; 3],
+    pub last_class: u8,
+    pub stance: WeaponStance,
+    pub prev_stance: WeaponStance,
+    pub stance_blend: f32,
+    pub cycle: f32,
+    pub feet_yaw: f32,
+    pub goal_feet_yaw: f32,
+    pub move_x: f32,
+    pub move_y: f32,
+    pub air_blend: f32,
+    pub crouch_blend: f32,
+}
+
+impl Default for PlayerAnimState {
+    fn default() -> Self {
+        Self {
+            initialized: false,
+            last_tick_f: 0.0,
+            last_origin: [0.0; 3],
+            last_class: 0,
+            stance: WeaponStance::Primary,
+            prev_stance: WeaponStance::Primary,
+            stance_blend: 1.0,
+            cycle: 0.0,
+            feet_yaw: 0.0,
+            goal_feet_yaw: 0.0,
+            move_x: 0.0,
+            move_y: 0.0,
+            air_blend: 0.0,
+            crouch_blend: 0.0,
+        }
+    }
+}
+
+impl PlayerAnimState {
+    /// Advance this player's animation state to `tick_f`. Handles pauses (`dt == 0`),
+    /// reverse playback (`dt < 0`), scrubbing/seeks (`|dt| > 0.35s`), teleports, and class changes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update(
+        &mut self,
+        tick_f: f64,
+        tick_interval: f32,
+        origin: [f32; 3],
+        vel: [f32; 3],
+        eye_yaw: f32,
+        class_id: u8,
+        stance: WeaponStance,
+        is_airborne: bool,
+        is_ducking: bool,
+        cps: (f32, f32, f32, f32), // (run_cps, crouch_walk_cps, stand_cps, airwalk_cps)
+    ) {
+        let (run_cps, crouch_cps, stand_cps, air_cps) = cps;
+        let dt_demo = ((tick_f - self.last_tick_f) * tick_interval as f64) as f32;
+        let dx = origin[0] - self.last_origin[0];
+        let dy = origin[1] - self.last_origin[1];
+        let dz = origin[2] - self.last_origin[2];
+        let teleported = dx * dx + dy * dy + dz * dz > 192.0 * 192.0;
+
+        let reset = !self.initialized
+            || self.last_class != class_id
+            || teleported
+            || dt_demo.abs() > 0.35;
+
+        let speed_xy = (vel[0] * vel[0] + vel[1] * vel[1]).sqrt();
+        let ref_speed = class_max_run_speed(class_id);
+        let move_ref = if is_ducking {
+            ref_speed * 0.34
+        } else {
+            ref_speed
+        };
+
+        let compute_move = |ref_yaw: f32| -> (f32, f32) {
+            if speed_xy <= 8.0 {
+                return (0.0, 0.0);
+            }
+            let vel_yaw = vel[1].atan2(vel[0]).to_degrees();
+            // Valve `ComputePoseParam_MoveYaw`:
+            //   flYaw = AngleNormalize(vel_yaw - eye_yaw)
+            //   move_x = cos(flYaw), move_y = -sin(flYaw), projected onto [-1, 1] box
+            let rel_rad = angle_normalize(vel_yaw - ref_yaw).to_radians();
+            let mut mx = rel_rad.cos();
+            let mut my = -rel_rad.sin();
+            let max_c = mx.abs().max(my.abs());
+            if max_c > 1e-5 {
+                mx /= max_c;
+                my /= max_c;
+            }
+            let scale = (speed_xy / move_ref).clamp(0.0, 1.0);
+            (mx * scale, my * scale)
+        };
+
+        if reset {
+            let ey = angle_normalize(eye_yaw);
+            let (tmx, tmy) = compute_move(ey);
+            self.initialized = true;
+            self.last_class = class_id;
+            self.stance = stance;
+            self.prev_stance = stance;
+            self.stance_blend = 1.0;
+            self.feet_yaw = ey;
+            self.goal_feet_yaw = ey;
+            self.move_x = tmx;
+            self.move_y = tmy;
+            self.air_blend = if is_airborne { 1.0 } else { 0.0 };
+            self.crouch_blend = if is_ducking { 1.0 } else { 0.0 };
+            // Deterministic initial phase on seek/first-frame so scrubbed frames show natural stride
+            let init_cps = if is_airborne {
+                air_cps
+            } else if speed_xy > 12.0 {
+                if is_ducking {
+                    crouch_cps
+                } else {
+                    run_cps
+                }
+            } else {
+                stand_cps
+            };
+            self.cycle = ((tick_f * tick_interval as f64 * init_cps as f64) as f32).rem_euclid(1.0);
+            self.last_tick_f = tick_f;
+            self.last_origin = origin;
+            return;
+        }
+
+        if dt_demo.abs() < 1e-6 {
+            self.last_tick_f = tick_f;
+            self.last_origin = origin;
+            return;
+        }
+
+        let adt = dt_demo.abs();
+
+        // 1. Stance crossfade (~140ms)
+        if stance != self.stance {
+            self.prev_stance = self.stance;
+            self.stance = stance;
+            self.stance_blend = 0.0;
+        }
+        if self.stance_blend < 1.0 {
+            self.stance_blend = (self.stance_blend + adt / 0.14).min(1.0);
+        }
+
+        // 2. Valve `CMultiPlayerAnimState::ComputePoseParam_AimYaw` (feet follow & ±45° torso twist)
+        let b_moving = speed_xy > 10.0 || is_airborne;
+        if b_moving {
+            self.goal_feet_yaw = angle_normalize(eye_yaw);
+        } else {
+            let yaw_delta = angle_normalize(self.goal_feet_yaw - eye_yaw);
+            if yaw_delta.abs() > 45.0 {
+                let side = if yaw_delta > 0.0 { -45.0 } else { 45.0 };
+                self.goal_feet_yaw = angle_normalize(self.goal_feet_yaw + side);
+                let rem = angle_normalize(self.goal_feet_yaw - eye_yaw);
+                if rem.abs() > 45.0 {
+                    self.goal_feet_yaw = angle_normalize(eye_yaw + rem.signum() * 45.0);
+                }
+            }
+        }
+
+        // Valve `ConvergeYawAngles(goal, 720.0 deg/s, adt, current)` with `FADE_TURN_DEGREES = 60`
+        let delta = angle_normalize(self.goal_feet_yaw - self.feet_yaw);
+        let ad = delta.abs();
+        let scale = (ad / 60.0).clamp(0.01, 1.0);
+        let max_step = 720.0 * adt * scale;
+        if ad <= max_step {
+            self.feet_yaw = self.goal_feet_yaw;
+        } else {
+            self.feet_yaw = angle_normalize(self.feet_yaw + max_step * delta.signum());
+        }
+        // Keep feet within ±50° of eye_yaw during extreme 180° rocket-jump flicks so weapon aim never lags
+        let lag = angle_normalize(self.feet_yaw - eye_yaw);
+        if lag.abs() > 50.0 {
+            self.feet_yaw = angle_normalize(eye_yaw + lag.signum() * 50.0);
+        }
+
+        // 3. Smoothly damp 9-way directional blend params (`move_x`, `move_y`)
+        let (target_mx, target_my) = compute_move(self.feet_yaw);
+        let move_alpha = 1.0 - (-adt / 0.055).exp();
+        self.move_x += (target_mx - self.move_x) * move_alpha;
+        self.move_y += (target_my - self.move_y) * move_alpha;
+        if target_mx == 0.0 && self.move_x.abs() < 1e-3 {
+            self.move_x = 0.0;
+        }
+        if target_my == 0.0 && self.move_y.abs() < 1e-3 {
+            self.move_y = 0.0;
+        }
+
+        // 4. Smoothly transition grounded <-> airborne & standing <-> crouched (~100ms)
+        let step = adt / 0.10;
+        self.air_blend = move_toward(self.air_blend, if is_airborne { 1.0 } else { 0.0 }, step);
+        self.crouch_blend =
+            move_toward(self.crouch_blend, if is_ducking { 1.0 } else { 0.0 }, step);
+
+        // 5. Incrementally integrate normalized cycle (immune to speed-modulation phase jumps!)
+        let move_mag = (self.move_x * self.move_x + self.move_y * self.move_y)
+            .sqrt()
+            .min(1.0);
+        let ground_cps = if move_mag > 0.05 {
+            let r_cps = run_cps * (speed_xy / ref_speed).clamp(0.45, 1.45);
+            let c_cps = crouch_cps * (speed_xy / (ref_speed * 0.34)).clamp(0.45, 1.45);
+            r_cps + (c_cps - r_cps) * self.crouch_blend
+        } else {
+            stand_cps
+        };
+        let active_cps = ground_cps + (air_cps - ground_cps) * self.air_blend;
+        self.cycle = (self.cycle + dt_demo * active_cps).rem_euclid(1.0);
+
+        self.last_tick_f = tick_f;
+        self.last_origin = origin;
+    }
+
+    /// Relative upper-body aim yaw (`eye_yaw - feet_yaw`) in `[-180, 180]`.
+    #[inline]
+    pub fn aim_yaw(&self, eye_yaw: f32) -> f32 {
+        angle_normalize(eye_yaw - self.feet_yaw)
+    }
+}
+
+/// Standard TF2 base ground run speeds (HU/s) per class ID (`1..=9`).
+#[inline]
+fn class_max_run_speed(class_id: u8) -> f32 {
+    match class_id {
+        1 => 400.0, // Scout
+        2 => 300.0, // Sniper
+        3 => 240.0, // Soldier
+        4 => 280.0, // Demoman
+        5 => 320.0, // Medic
+        6 => 230.0, // Heavy
+        7 => 300.0, // Pyro
+        8 => 320.0, // Spy
+        9 => 300.0, // Engineer
+        _ => 300.0,
+    }
 }
 
 /// Third-person weapon locomotion stance matching TF2's `*_PRIMARY`, `*_SECONDARY`, `*_MELEE` pose sets.
@@ -164,16 +664,20 @@ pub fn classify_weapon_stance(class_id: usize, model_path_lower: &str) -> Weapon
     WeaponStance::Primary
 }
 
-/// Complete locomotion set for one weapon stance (`PRIMARY`, `SECONDARY`, or `MELEE`).
+/// Complete locomotion & aim-matrix set for one weapon stance (`PRIMARY`, `SECONDARY`, or `MELEE`).
 #[derive(Debug, Clone)]
 pub struct StanceClips {
     pub stand: AnimClip,
     pub crouch: AnimClip,
-    pub airwalk: AnimClip,
-    pub run_n: AnimClip,
-    pub run_s: AnimClip,
-    pub run_w: AnimClip,
-    pub run_e: AnimClip,
+    pub run: LocomotionClip,
+    pub crouch_walk: LocomotionClip,
+    pub airwalk: LocomotionClip,
+    /// Indices into `ClassAnimSet::aim_matrices` for each locomotion state's authored autolayer.
+    pub aim_stand: Option<usize>,
+    pub aim_run: Option<usize>,
+    pub aim_crouch: Option<usize>,
+    pub aim_crouch_walk: Option<usize>,
+    pub aim_air: Option<usize>,
 }
 
 /// Complete animation state & skeleton for one TF2 mercenary class (`1..=9`).
@@ -186,6 +690,7 @@ pub struct ClassAnimSet {
     pub weapon_bone_l_idx: Option<usize>,
     pub spine_pivot_idx: Option<usize>,
     pub upper_body_mask: Vec<bool>,
+    pub aim_matrices: Vec<AimMatrix>,
     pub stances: [StanceClips; 3], // 0 = Primary, 1 = Secondary, 2 = Melee
 }
 
@@ -284,95 +789,152 @@ impl ClassAnimSet {
             }
         }
 
-        // Index sequence -> anim_id list inside `*_animations.mdl`
-        let seqs = parse_seq_table(&anim_mdl);
-        let anim_names = parse_anim_names(&anim_mdl);
+        // Parse pose parameters and rich sequence metadata (including autolayers, weights, posekeys)
+        let pose_params = parse_pose_param_names(&anim_mdl);
+        let (seq_metas, seq_by_name) = parse_seq_meta(&anim_mdl, anim_bones.len());
 
-        let find_seq_first = |candidates: &[&str]| -> Option<usize> {
+        let find_seq = |candidates: &[String]| -> Option<usize> {
             for cand in candidates {
-                if let Some(aids) = seqs.get(&cand.to_ascii_lowercase()) {
-                    if let Some(&aid) = aids.first() {
-                        return Some(aid);
-                    }
+                if let Some(&si) = seq_by_name.get(&cand.to_ascii_lowercase()) {
+                    return Some(si);
                 }
             }
             None
         };
 
-        let load_stance = |tag: &str, fallbacks: &[&str]| -> Option<StanceClips> {
-            let mut stand_cands: Vec<String> = vec![format!("stand_{tag}")];
-            let mut crouch_cands: Vec<String> = vec![format!("crouch_{tag}")];
-            let mut air_cands: Vec<String> = vec![format!("airwalk_{tag}"), format!("a_jumpfloat_{tag}")];
-            let mut run_cands: Vec<String> = vec![format!("run_{tag}")];
+        // Deduplicated loader for `3x4` additive `*_aimmatrix_*` sequences
+        let mut aim_matrices: Vec<AimMatrix> = Vec::new();
+        let mut aim_cache: HashMap<usize, Option<usize>> = HashMap::new();
+        let mut get_or_load_aim = |seq_idx: usize| -> Option<usize> {
+            if let Some(&cached) = aim_cache.get(&seq_idx) {
+                return cached;
+            }
+            let loaded = seq_metas
+                .get(seq_idx)
+                .and_then(|meta| {
+                    decode_aim_matrix(
+                        &anim_mdl,
+                        &anim_bones,
+                        &mesh_bones,
+                        &mesh_to_anim,
+                        &pose_params,
+                        meta,
+                    )
+                })
+                .map(|am| {
+                    let idx = aim_matrices.len();
+                    aim_matrices.push(am);
+                    idx
+                });
+            aim_cache.insert(seq_idx, loaded);
+            loaded
+        };
+
+        let decode_loco_seq = |seq_idx: usize, fallback: &AnimClip| -> LocomotionClip {
+            let Some(meta) = seq_metas.get(seq_idx) else {
+                return LocomotionClip::Single(fallback.clone());
+            };
+            if meta.groupsize == [3, 3] && meta.anim_ids.len() >= 9 {
+                // Check if param0/param1 are ever transposed (`move_x` first instead of `move_y`)
+                let p0_is_move_x = meta.param_idx[0] >= 0
+                    && pose_params
+                        .get(meta.param_idx[0] as usize)
+                        .map(|n| n.eq_ignore_ascii_case("move_x"))
+                        .unwrap_or(false);
+                let mut cells: Vec<AnimClip> = Vec::with_capacity(9);
+                for r in 0..3 {
+                    for c in 0..3 {
+                        let raw_idx = if p0_is_move_x { c * 3 + r } else { r * 3 + c };
+                        let aid = meta.anim_ids[raw_idx];
+                        let clip = decode_anim_clip(
+                            &anim_mdl,
+                            &anim_bones,
+                            &mesh_bones,
+                            &mesh_to_anim,
+                            aid,
+                        )
+                        .unwrap_or_else(|| fallback.clone());
+                        cells.push(clip);
+                    }
+                }
+                if let Ok(arr) = <[AnimClip; 9]>::try_from(cells) {
+                    return LocomotionClip::Grid3x3(Box::new(arr));
+                }
+            }
+            let aid = meta.anim_ids.first().copied().unwrap_or(0);
+            let clip = decode_anim_clip(&anim_mdl, &anim_bones, &mesh_bones, &mesh_to_anim, aid)
+                .unwrap_or_else(|| fallback.clone());
+            LocomotionClip::Single(clip)
+        };
+
+        let mut load_stance = |tag: &str, fallbacks: &[&str]| -> Option<StanceClips> {
+            let mut stand_cands = vec![format!("stand_{tag}")];
+            let mut crouch_cands = vec![format!("crouch_{tag}")];
+            let mut run_cands = vec![format!("run_{tag}")];
+            let mut cwalk_cands = vec![format!("crouch_walk_{tag}")];
+            let mut air_cands = vec![format!("airwalk_{tag}"), format!("a_jumpfloat_{tag}")];
             for fb in fallbacks {
                 stand_cands.push(format!("stand_{fb}"));
                 crouch_cands.push(format!("crouch_{fb}"));
-                air_cands.push(format!("airwalk_{fb}"));
                 run_cands.push(format!("run_{fb}"));
-            }
-            let stand_refs: Vec<&str> = stand_cands.iter().map(|s| s.as_str()).collect();
-            let crouch_refs: Vec<&str> = crouch_cands.iter().map(|s| s.as_str()).collect();
-            let air_refs: Vec<&str> = air_cands.iter().map(|s| s.as_str()).collect();
-
-            let stand_id = find_seq_first(&stand_refs)?;
-            let crouch_id = find_seq_first(&crouch_refs).unwrap_or(stand_id);
-            let airwalk_id = find_seq_first(&air_refs).unwrap_or(crouch_id);
-
-            let mut run_n_id = stand_id;
-            let mut run_s_id = stand_id;
-            let mut run_w_id = stand_id;
-            let mut run_e_id = stand_id;
-            if let Some(aids) = run_cands.iter().find_map(|k| seqs.get(k)) {
-                if aids.len() >= 9 {
-                    run_s_id = aids[1];
-                    run_w_id = aids[3];
-                    run_e_id = aids[5];
-                    run_n_id = aids[7];
-                } else if let Some(&first) = aids.first() {
-                    run_n_id = first;
-                    run_s_id = first;
-                    run_w_id = first;
-                    run_e_id = first;
-                }
-                for &aid in aids {
-                    if let Some(an) = anim_names.get(aid) {
-                        let al = an.to_ascii_lowercase();
-                        if al.contains("runn_") || al.ends_with("runn") {
-                            run_n_id = aid;
-                        } else if al.contains("runs_") || al.ends_with("runs") {
-                            run_s_id = aid;
-                        } else if al.contains("runw_") || al.ends_with("runw") {
-                            run_w_id = aid;
-                        } else if al.contains("rune_") || al.ends_with("rune") {
-                            run_e_id = aid;
-                        }
-                    }
-                }
+                cwalk_cands.push(format!("crouch_walk_{fb}"));
+                air_cands.push(format!("airwalk_{fb}"));
             }
 
-            let stand = decode_anim_clip(&anim_mdl, &anim_bones, &mesh_bones, &mesh_to_anim, stand_id)?;
-            let crouch = decode_anim_clip(&anim_mdl, &anim_bones, &mesh_bones, &mesh_to_anim, crouch_id)
-                .unwrap_or_else(|| stand.clone());
-            let airwalk =
-                decode_anim_clip(&anim_mdl, &anim_bones, &mesh_bones, &mesh_to_anim, airwalk_id)
-                    .unwrap_or_else(|| crouch.clone());
-            let run_n = decode_anim_clip(&anim_mdl, &anim_bones, &mesh_bones, &mesh_to_anim, run_n_id)
-                .unwrap_or_else(|| stand.clone());
-            let run_s = decode_anim_clip(&anim_mdl, &anim_bones, &mesh_bones, &mesh_to_anim, run_s_id)
-                .unwrap_or_else(|| run_n.clone());
-            let run_w = decode_anim_clip(&anim_mdl, &anim_bones, &mesh_bones, &mesh_to_anim, run_w_id)
-                .unwrap_or_else(|| run_n.clone());
-            let run_e = decode_anim_clip(&anim_mdl, &anim_bones, &mesh_bones, &mesh_to_anim, run_e_id)
-                .unwrap_or_else(|| run_n.clone());
+            let stand_si = find_seq(&stand_cands)?;
+            let crouch_si = find_seq(&crouch_cands).unwrap_or(stand_si);
+            let run_si = find_seq(&run_cands).unwrap_or(stand_si);
+            let cwalk_si = find_seq(&cwalk_cands).unwrap_or(crouch_si);
+            let air_si = find_seq(&air_cands).unwrap_or(crouch_si);
+
+            let stand_aid = *seq_metas[stand_si].anim_ids.first()?;
+            let stand =
+                decode_anim_clip(&anim_mdl, &anim_bones, &mesh_bones, &mesh_to_anim, stand_aid)?;
+            let crouch_aid = seq_metas[crouch_si].anim_ids.first().copied().unwrap_or(stand_aid);
+            let crouch =
+                decode_anim_clip(&anim_mdl, &anim_bones, &mesh_bones, &mesh_to_anim, crouch_aid)
+                    .unwrap_or_else(|| stand.clone());
+            let run = decode_loco_seq(run_si, &stand);
+            let crouch_walk = decode_loco_seq(cwalk_si, &crouch);
+            let airwalk = decode_loco_seq(air_si, &crouch);
+
+            // Resolve authored `*_aimmatrix_*` autolayers from each sequence (with name fallback)
+            let fallback_aim_si = seq_metas[stand_si]
+                .aim_autolayer
+                .or_else(|| seq_by_name.get(&format!("{tag}_aimmatrix_idle")).copied());
+            let aim_stand = seq_metas[stand_si]
+                .aim_autolayer
+                .or(fallback_aim_si)
+                .and_then(&mut get_or_load_aim);
+            let aim_run = seq_metas[run_si]
+                .aim_autolayer
+                .or(fallback_aim_si)
+                .and_then(&mut get_or_load_aim);
+            let aim_crouch = seq_metas[crouch_si]
+                .aim_autolayer
+                .or(fallback_aim_si)
+                .and_then(&mut get_or_load_aim);
+            let aim_crouch_walk = seq_metas[cwalk_si]
+                .aim_autolayer
+                .or(seq_metas[crouch_si].aim_autolayer)
+                .or(fallback_aim_si)
+                .and_then(&mut get_or_load_aim);
+            let aim_air = seq_metas[air_si]
+                .aim_autolayer
+                .or(fallback_aim_si)
+                .and_then(&mut get_or_load_aim);
 
             Some(StanceClips {
                 stand,
                 crouch,
+                run,
+                crouch_walk,
                 airwalk,
-                run_n,
-                run_s,
-                run_w,
-                run_e,
+                aim_stand,
+                aim_run,
+                aim_crouch,
+                aim_crouch_walk,
+                aim_air,
             })
         };
 
@@ -406,89 +968,242 @@ impl ClassAnimSet {
             weapon_bone_l_idx,
             spine_pivot_idx,
             upper_body_mask,
+            aim_matrices,
             stances: [primary, secondary, melee],
         })
+    }
+
+    /// Return authored cycles-per-second `(run, crouch_walk, stand, airwalk)` for `stance`.
+    #[inline]
+    pub fn stance_cps(&self, stance: WeaponStance) -> (f32, f32, f32, f32) {
+        let sc = &self.stances[stance as usize];
+        (
+            sc.run.cps(),
+            sc.crouch_walk.cps(),
+            sc.stand.cps(),
+            sc.airwalk.cps(),
+        )
+    }
+
+    /// Evaluate one stance's local `(pos, quat)` pose including 9-way locomotion,
+    /// stand/crouch/air transitions, and exact Valve `3x4` additive `*_aimmatrix_*` layer.
+    /// Returns `true` if a real `AimMatrix` was applied.
+    fn eval_stance_pose(
+        &self,
+        sc: &StanceClips,
+        st: &PlayerAnimState,
+        aim_yaw_deg: f32,
+        aim_pitch_deg: f32,
+        out_pos: &mut [[f32; 3]],
+        out_quat: &mut [[f32; 4]],
+    ) -> bool {
+        let nb = out_pos.len().min(out_quat.len());
+        let move_mag = (st.move_x * st.move_x + st.move_y * st.move_y)
+            .sqrt()
+            .min(1.0);
+        let mut applied_aim = false;
+
+        let apply_aim = |aim_idx: Option<usize>,
+                         p: &mut [[f32; 3]],
+                         q: &mut [[f32; 4]],
+                         applied: &mut bool| {
+            if let Some(ai) = aim_idx {
+                if let Some(am) = self.aim_matrices.get(ai) {
+                    am.apply_additive(aim_yaw_deg, aim_pitch_deg, p, q);
+                    *applied = true;
+                }
+            }
+        };
+
+        let eval_ground = |p: &mut [[f32; 3]], q: &mut [[f32; 4]], applied: &mut bool| {
+            let mut tmp_p_s = [[0.0f32; 3]; MAX_STACK_BONES];
+            let mut tmp_q_s = [[0.0f32, 0.0, 0.0, 1.0]; MAX_STACK_BONES];
+            let mut tmp_p_h = Vec::new();
+            let mut tmp_q_h = Vec::new();
+            let (tmp_p, tmp_q): (&mut [[f32; 3]], &mut [[f32; 4]]) = if nb <= MAX_STACK_BONES {
+                (&mut tmp_p_s[..nb], &mut tmp_q_s[..nb])
+            } else {
+                tmp_p_h.resize(nb, [0.0f32; 3]);
+                tmp_q_h.resize(nb, [0.0f32, 0.0, 0.0, 1.0]);
+                (&mut tmp_p_h, &mut tmp_q_h)
+            };
+
+            // Upright pose: smooth crossfade from idle breathing `stand` -> 9-way `run` grid
+            let eval_upright = |up_p: &mut [[f32; 3]], up_q: &mut [[f32; 4]], app: &mut bool| {
+                if move_mag < 0.02 {
+                    sc.stand.sample_cycle(st.cycle, up_p, up_q);
+                    apply_aim(sc.aim_stand, up_p, up_q, app);
+                } else if move_mag >= 0.20 {
+                    sc.run.sample(st.cycle, st.move_x, st.move_y, up_p, up_q);
+                    apply_aim(sc.aim_run, up_p, up_q, app);
+                } else {
+                    let t = (move_mag - 0.02) / 0.18;
+                    let mut run_p_s = [[0.0f32; 3]; MAX_STACK_BONES];
+                    let mut run_q_s = [[0.0f32, 0.0, 0.0, 1.0]; MAX_STACK_BONES];
+                    let mut run_p_h = Vec::new();
+                    let mut run_q_h = Vec::new();
+                    let (run_p, run_q): (&mut [[f32; 3]], &mut [[f32; 4]]) =
+                        if nb <= MAX_STACK_BONES {
+                            (&mut run_p_s[..nb], &mut run_q_s[..nb])
+                        } else {
+                            run_p_h.resize(nb, [0.0f32; 3]);
+                            run_q_h.resize(nb, [0.0f32, 0.0, 0.0, 1.0]);
+                            (&mut run_p_h, &mut run_q_h)
+                        };
+                    sc.stand.sample_cycle(st.cycle, up_p, up_q);
+                    apply_aim(sc.aim_stand, up_p, up_q, app);
+                    sc.run.sample(st.cycle, st.move_x, st.move_y, run_p, run_q);
+                    apply_aim(sc.aim_run, run_p, run_q, app);
+                    blend_pose_in_place(up_p, up_q, run_p, run_q, t);
+                }
+            };
+
+            // Crouched pose: smooth crossfade from `crouch` -> 9-way `crouch_walk` grid
+            let eval_crouch = |cr_p: &mut [[f32; 3]], cr_q: &mut [[f32; 4]], app: &mut bool| {
+                if move_mag < 0.02 {
+                    sc.crouch.sample_cycle(st.cycle, cr_p, cr_q);
+                    apply_aim(sc.aim_crouch, cr_p, cr_q, app);
+                } else if move_mag >= 0.20 {
+                    sc.crouch_walk
+                        .sample(st.cycle, st.move_x, st.move_y, cr_p, cr_q);
+                    apply_aim(sc.aim_crouch_walk, cr_p, cr_q, app);
+                } else {
+                    let t = (move_mag - 0.02) / 0.18;
+                    let mut cw_p_s = [[0.0f32; 3]; MAX_STACK_BONES];
+                    let mut cw_q_s = [[0.0f32, 0.0, 0.0, 1.0]; MAX_STACK_BONES];
+                    let mut cw_p_h = Vec::new();
+                    let mut cw_q_h = Vec::new();
+                    let (cw_p, cw_q): (&mut [[f32; 3]], &mut [[f32; 4]]) = if nb <= MAX_STACK_BONES
+                    {
+                        (&mut cw_p_s[..nb], &mut cw_q_s[..nb])
+                    } else {
+                        cw_p_h.resize(nb, [0.0f32; 3]);
+                        cw_q_h.resize(nb, [0.0f32, 0.0, 0.0, 1.0]);
+                        (&mut cw_p_h, &mut cw_q_h)
+                    };
+                    sc.crouch.sample_cycle(st.cycle, cr_p, cr_q);
+                    apply_aim(sc.aim_crouch, cr_p, cr_q, app);
+                    sc.crouch_walk
+                        .sample(st.cycle, st.move_x, st.move_y, cw_p, cw_q);
+                    apply_aim(sc.aim_crouch_walk, cw_p, cw_q, app);
+                    blend_pose_in_place(cr_p, cr_q, cw_p, cw_q, t);
+                }
+            };
+
+            if st.crouch_blend <= 0.001 {
+                eval_upright(p, q, applied);
+            } else if st.crouch_blend >= 0.999 {
+                eval_crouch(p, q, applied);
+            } else {
+                eval_upright(p, q, applied);
+                eval_crouch(tmp_p, tmp_q, applied);
+                blend_pose_in_place(p, q, tmp_p, tmp_q, st.crouch_blend);
+            }
+        };
+
+        if st.air_blend <= 0.001 {
+            eval_ground(out_pos, out_quat, &mut applied_aim);
+        } else if st.air_blend >= 0.999 {
+            sc.airwalk
+                .sample(st.cycle, st.move_x, st.move_y, out_pos, out_quat);
+            apply_aim(sc.aim_air, out_pos, out_quat, &mut applied_aim);
+        } else {
+            let mut air_p_s = [[0.0f32; 3]; MAX_STACK_BONES];
+            let mut air_q_s = [[0.0f32, 0.0, 0.0, 1.0]; MAX_STACK_BONES];
+            let mut air_p_h = Vec::new();
+            let mut air_q_h = Vec::new();
+            let (air_p, air_q): (&mut [[f32; 3]], &mut [[f32; 4]]) = if nb <= MAX_STACK_BONES {
+                (&mut air_p_s[..nb], &mut air_q_s[..nb])
+            } else {
+                air_p_h.resize(nb, [0.0f32; 3]);
+                air_q_h.resize(nb, [0.0f32, 0.0, 0.0, 1.0]);
+                (&mut air_p_h, &mut air_q_h)
+            };
+            eval_ground(out_pos, out_quat, &mut applied_aim);
+            sc.airwalk
+                .sample(st.cycle, st.move_x, st.move_y, air_p, air_q);
+            apply_aim(sc.aim_air, air_p, air_q, &mut applied_aim);
+            blend_pose_in_place(out_pos, out_quat, air_p, air_q, st.air_blend);
+        }
+
+        applied_aim
     }
 
     /// Evaluate animated Source Z-up GPU skinning matrices (`mat4`, column-major) for a live player,
     /// appending `self.mesh_bones.len()` matrices into `out_gpu_mats` and writing player-local
     /// global bone transforms `G[0..nb]` into `out_globals` for multi-bone wearable/weapon bone-merge!
     /// Returns `(bone_offset, weapon_bone_R_mat, weapon_bone_L_mat)` in player-local Source Z-up space.
-    #[allow(clippy::too_many_arguments)]
     pub fn evaluate_pose(
         &self,
-        time_secs: f32,
-        vel: [f32; 3],
-        yaw_deg: f32,
-        pitch_deg: f32,
-        is_airborne: bool,
-        is_ducking: bool,
-        stance: WeaponStance,
+        anim_state: &PlayerAnimState,
+        aim_yaw_deg: f32,
+        aim_pitch_deg: f32,
         out_gpu_mats: &mut Vec<[[f32; 4]; 4]>,
         out_globals: &mut Vec<[[f32; 4]; 3]>,
     ) -> (u32, Option<[[f32; 4]; 3]>, Option<[[f32; 4]; 3]>) {
         let nb = self.mesh_bones.len();
         let bone_offset = out_gpu_mats.len() as u32;
-        let sc = &self.stances[stance as usize];
 
-        // Compute horizontal speed and local forward/right velocity components
-        let speed_xy = (vel[0] * vel[0] + vel[1] * vel[1]).sqrt();
-        let yaw_rad = yaw_deg.to_radians();
-        let fwd_v = vel[0] * yaw_rad.cos() + vel[1] * yaw_rad.sin();
-        let right_v = vel[0] * yaw_rad.sin() - vel[1] * yaw_rad.cos();
+        let mut pos_stack = [[0.0f32; 3]; MAX_STACK_BONES];
+        let mut quat_stack = [[0.0f32, 0.0, 0.0, 1.0]; MAX_STACK_BONES];
+        let mut pos_heap = Vec::new();
+        let mut quat_heap = Vec::new();
+        let (local_pos, local_quat): (&mut [[f32; 3]], &mut [[f32; 4]]) = if nb <= MAX_STACK_BONES {
+            (&mut pos_stack[..nb], &mut quat_stack[..nb])
+        } else {
+            pos_heap.resize(nb, [0.0f32; 3]);
+            quat_heap.resize(nb, [0.0f32, 0.0, 0.0, 1.0]);
+            (&mut pos_heap, &mut quat_heap)
+        };
 
-        // Pick locomotion clip for active weapon stance + smooth speed-scaled cycle phase
-        let (clip, cycle_rate) = if is_airborne {
-            (&sc.airwalk, 1.0f32)
-        } else if is_ducking {
-            (&sc.crouch, if speed_xy > 25.0 { 1.4 } else { 0.85 })
-        } else if speed_xy > 35.0 {
-            let dir_clip = if fwd_v.abs() >= right_v.abs() * 0.85 {
-                if fwd_v >= 0.0 {
-                    &sc.run_n
-                } else {
-                    &sc.run_s
-                }
-            } else if right_v >= 0.0 {
-                &sc.run_e
+        let sc = &self.stances[anim_state.stance as usize];
+        let mut applied_aim = self.eval_stance_pose(
+            sc,
+            anim_state,
+            aim_yaw_deg,
+            aim_pitch_deg,
+            local_pos,
+            local_quat,
+        );
+
+        // Smooth weapon-switch stance crossfade
+        if anim_state.stance_blend < 0.999 && anim_state.prev_stance != anim_state.stance {
+            let mut prev_p_s = [[0.0f32; 3]; MAX_STACK_BONES];
+            let mut prev_q_s = [[0.0f32, 0.0, 0.0, 1.0]; MAX_STACK_BONES];
+            let mut prev_p_h = Vec::new();
+            let mut prev_q_h = Vec::new();
+            let (prev_p, prev_q): (&mut [[f32; 3]], &mut [[f32; 4]]) = if nb <= MAX_STACK_BONES {
+                (&mut prev_p_s[..nb], &mut prev_q_s[..nb])
             } else {
-                &sc.run_w
+                prev_p_h.resize(nb, [0.0f32; 3]);
+                prev_q_h.resize(nb, [0.0f32, 0.0, 0.0, 1.0]);
+                (&mut prev_p_h, &mut prev_q_h)
             };
-            (dir_clip, (speed_xy / 280.0).clamp(0.45, 1.45))
-        } else {
-            (&sc.stand, 1.0f32)
-        };
-
-        // Sample two consecutive frames with sub-frame linear/nlerp interpolation
-        let total_frames = clip.num_frames.max(1);
-        let (f0, f1, frac) = if total_frames <= 1 {
-            (0usize, 0usize, 0.0f32)
-        } else {
-            let raw_f = (time_secs.max(0.0) * clip.fps * cycle_rate) % (total_frames as f32);
-            let i0 = (raw_f.floor() as usize) % total_frames;
-            let i1 = (i0 + 1) % total_frames;
-            (i0, i1, raw_f - raw_f.floor())
-        };
-
-        let base0 = f0 * nb;
-        let base1 = f1 * nb;
+            let prev_sc = &self.stances[anim_state.prev_stance as usize];
+            let prev_aim = self.eval_stance_pose(
+                prev_sc,
+                anim_state,
+                aim_yaw_deg,
+                aim_pitch_deg,
+                prev_p,
+                prev_q,
+            );
+            applied_aim = applied_aim || prev_aim;
+            // Blend from `prev` (weight 1 - stance_blend) toward `cur` (weight stance_blend)
+            blend_pose_in_place(
+                local_pos,
+                local_quat,
+                prev_p,
+                prev_q,
+                1.0 - anim_state.stance_blend,
+            );
+        }
 
         // Build global Z-up bone transforms `G[i]`
         out_globals.clear();
         out_globals.resize(nb, IDENTITY_3X4);
         for i in 0..nb {
-            let p0 = clip.pos[base0 + i];
-            let p1 = clip.pos[base1 + i];
-            let q0 = clip.quat[base0 + i];
-            let q1 = clip.quat[base1 + i];
-
-            let lp = [
-                p0[0] + (p1[0] - p0[0]) * frac,
-                p0[1] + (p1[1] - p0[1]) * frac,
-                p0[2] + (p1[2] - p0[2]) * frac,
-            ];
-            let lq = nlerp_quat(q0, q1, frac);
-            let local_m = quat_pos_to_mat3x4(lq, lp);
+            let local_m = quat_pos_to_mat3x4(local_quat[i], local_pos[i]);
             let par = self.mesh_bones[i].parent;
             out_globals[i] = if par >= 0 && (par as usize) < i {
                 mul_mat3x4(out_globals[par as usize], local_m)
@@ -497,16 +1212,21 @@ impl ClassAnimSet {
             };
         }
 
-        // Apply subtle aim pitch rotation around the spine's world-aligned +Y (left) axis
-        // so mercenaries visibly look & aim their held weapons up/down!
-        let clamped_pitch = pitch_deg.clamp(-65.0, 65.0);
-        if clamped_pitch.abs() > 1.5 {
-            if let Some(sp) = self.spine_pivot_idx {
-                let pivot = [out_globals[sp][0][3], out_globals[sp][1][3], out_globals[sp][2][3]];
-                let pitch_m = pitch_around_pivot(pivot, (clamped_pitch * 0.65).to_radians());
-                for i in 0..nb {
-                    if self.upper_body_mask[i] {
-                        out_globals[i] = mul_mat3x4(pitch_m, out_globals[i]);
+        // Fallback spine pitch only if a custom model lacked any `*_aimmatrix_*` layer
+        if !applied_aim {
+            let clamped_pitch = aim_pitch_deg.clamp(-65.0, 65.0);
+            if clamped_pitch.abs() > 1.5 {
+                if let Some(sp) = self.spine_pivot_idx {
+                    let pivot = [
+                        out_globals[sp][0][3],
+                        out_globals[sp][1][3],
+                        out_globals[sp][2][3],
+                    ];
+                    let pitch_m = pitch_around_pivot(pivot, (clamped_pitch * 0.65).to_radians());
+                    for i in 0..nb {
+                        if self.upper_body_mask[i] {
+                            out_globals[i] = mul_mat3x4(pitch_m, out_globals[i]);
+                        }
                     }
                 }
             }
@@ -879,56 +1599,364 @@ impl ViewModelAnimSet {
 }
 
 // =============================================================================
-// STUDIOMDL V48 SEQUENCE & ANIMATION RLE DECODER
+// STUDIOMDL V48 SEQUENCE, AIM-MATRIX & ANIMATION RLE DECODER
 // =============================================================================
 
-fn parse_seq_table(mdl: &[u8]) -> HashMap<String, Vec<usize>> {
-    let mut out = HashMap::new();
+struct SeqMeta {
+    flags: i32,
+    groupsize: [usize; 2],
+    param_idx: [i32; 2],
+    param_start: [f32; 2],
+    param_end: [f32; 2],
+    anim_ids: Vec<usize>,
+    aim_autolayer: Option<usize>,
+    weightlist_off: Option<usize>,
+    posekey_off: Option<usize>,
+}
+
+fn parse_pose_param_names(mdl: &[u8]) -> Vec<String> {
+    if mdl.len() < 308 {
+        return Vec::new();
+    }
+    let num_pp = i32_le(mdl, 300).clamp(0, 64) as usize;
+    let pp_idx = i32_le(mdl, 304).max(0) as usize;
+    let mut out = Vec::with_capacity(num_pp);
+    for i in 0..num_pp {
+        let po = pp_idx + i * MSTUDIO_POSEPARAM_SIZE;
+        if po + MSTUDIO_POSEPARAM_SIZE > mdl.len() {
+            break;
+        }
+        let name_rel = i32_le(mdl, po);
+        out.push(read_cstr_rel(mdl, po, name_rel).unwrap_or_default());
+    }
+    out
+}
+
+fn parse_seq_meta(mdl: &[u8], num_anim_bones: usize) -> (Vec<SeqMeta>, HashMap<String, usize>) {
     let num_seq = i32_le(mdl, 188).max(0) as usize;
     let seq_idx = i32_le(mdl, 192).max(0) as usize;
+
+    // First pass: collect lowercase sequence labels so autolayers can resolve target names cleanly
+    let mut seq_names = Vec::with_capacity(num_seq);
+    let mut by_name: HashMap<String, usize> = HashMap::with_capacity(num_seq);
     for i in 0..num_seq {
         let so = seq_idx + i * MSTUDIO_SEQDESC_SIZE;
         if so + MSTUDIO_SEQDESC_SIZE > mdl.len() {
             break;
         }
         let lbl_off = i32_le(mdl, so + 4);
-        let Some(name) = read_cstr_rel(mdl, so, lbl_off) else {
-            continue;
-        };
+        let lname = read_cstr_rel(mdl, so, lbl_off)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if !lname.is_empty() {
+            by_name.entry(lname.clone()).or_insert(i);
+        }
+        seq_names.push(lname);
+    }
+
+    // Second pass: parse full blend grid, pose keys, weightlists, and aimmatrix autolayers
+    let mut metas = Vec::with_capacity(seq_names.len());
+    for i in 0..seq_names.len() {
+        let so = seq_idx + i * MSTUDIO_SEQDESC_SIZE;
+        let flags = i32_le(mdl, so + 12);
         let anim_idx_off = i32_le(mdl, so + 60);
         let g0 = i32_le(mdl, so + 68).max(1) as usize;
         let g1 = i32_le(mdl, so + 72).max(1) as usize;
+        let p0 = i32_le(mdl, so + 76);
+        let p1 = i32_le(mdl, so + 80);
+        let ps0 = f32_le(mdl, so + 84);
+        let ps1 = f32_le(mdl, so + 88);
+        let pe0 = f32_le(mdl, so + 92);
+        let pe1 = f32_le(mdl, so + 96);
+
         let total = g0.saturating_mul(g1).min(64);
-        let Some(table_off) = checked_rel(so, anim_idx_off, mdl.len(), total * 2) else {
-            continue;
-        };
-        let mut aids = Vec::with_capacity(total);
-        for k in 0..total {
-            let aid = i16_le(mdl, table_off + k * 2);
-            if aid >= 0 {
-                aids.push(aid as usize);
+        let mut anim_ids = Vec::with_capacity(total);
+        if let Some(table_off) = checked_rel(so, anim_idx_off, mdl.len(), total * 2) {
+            for k in 0..total {
+                let aid = i16_le(mdl, table_off + k * 2);
+                if aid >= 0 {
+                    anim_ids.push(aid as usize);
+                }
             }
         }
-        if !aids.is_empty() {
-            out.entry(name.to_ascii_lowercase()).or_insert(aids);
+
+        // First autolayer whose target sequence name contains `"aimmatrix"`
+        let num_al = i32_le(mdl, so + 148).clamp(0, 32) as usize;
+        let al_rel = i32_le(mdl, so + 152);
+        let mut aim_autolayer = None;
+        if num_al > 0 && al_rel != 0 {
+            if let Some(al_base) = checked_rel(so, al_rel, mdl.len(), num_al * MSTUDIO_AUTOLAYER_SIZE)
+            {
+                for k in 0..num_al {
+                    let ao = al_base + k * MSTUDIO_AUTOLAYER_SIZE;
+                    let aseq = i16_le(mdl, ao);
+                    if aseq >= 0 {
+                        if let Some(aname) = seq_names.get(aseq as usize) {
+                            if aname.contains("aimmatrix") {
+                                aim_autolayer = Some(aseq as usize);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
         }
+
+        let wl_rel = i32_le(mdl, so + 156);
+        let weightlist_off = if wl_rel != 0 && num_anim_bones > 0 {
+            checked_rel(so, wl_rel, mdl.len(), num_anim_bones * 4)
+        } else {
+            None
+        };
+
+        let pk_rel = i32_le(mdl, so + 160);
+        let posekey_off = if pk_rel != 0 {
+            // `pPoseKey(iParam, iAnim) = base + iParam * g0 + iAnim` -> needs `g0 + g1` floats
+            checked_rel(so, pk_rel, mdl.len(), (g0 + g1) * 4)
+        } else {
+            None
+        };
+
+        metas.push(SeqMeta {
+            flags,
+            groupsize: [g0, g1],
+            param_idx: [p0, p1],
+            param_start: [ps0, ps1],
+            param_end: [pe0, pe1],
+            anim_ids,
+            aim_autolayer,
+            weightlist_off,
+            posekey_off,
+        });
     }
-    out
+
+    (metas, by_name)
 }
 
-fn parse_anim_names(mdl: &[u8]) -> Vec<String> {
+fn decode_aim_matrix(
+    mdl: &[u8],
+    anim_bones: &[MdlBone],
+    mesh_bones: &[MdlBone],
+    mesh_to_anim: &[Option<usize>],
+    pose_params: &[String],
+    meta: &SeqMeta,
+) -> Option<AimMatrix> {
+    let raw_g0 = meta.groupsize[0];
+    let raw_g1 = meta.groupsize[1];
+    if raw_g0 == 0 || raw_g1 == 0 || meta.anim_ids.len() < raw_g0 * raw_g1 {
+        return None;
+    }
+
+    let is_delta = (meta.flags & STUDIO_DELTA) != 0;
+    let is_post = (meta.flags & STUDIO_POST) != 0;
+
+    // Check if param0/param1 are swapped (`body_pitch` before `body_yaw`); TF2 is `[body_yaw, body_pitch]`
+    let transposed = meta.param_idx[0] >= 0
+        && pose_params
+            .get(meta.param_idx[0] as usize)
+            .map(|n| n.eq_ignore_ascii_case("body_pitch"))
+            .unwrap_or(false);
+
+    let (cols, rows) = if transposed {
+        (raw_g1, raw_g0)
+    } else {
+        (raw_g0, raw_g1)
+    };
+
+    // Read pose keys (`pPoseKey(0, c)` and `pPoseKey(1, r)`) or build linear fallback from param bounds
+    let read_keys = |param_slot: usize, count: usize, default_lo: f32, default_hi: f32| -> Vec<f32> {
+        if let Some(pk_base) = meta.posekey_off {
+            let start = pk_base + param_slot * raw_g0 * 4;
+            if start + count * 4 <= mdl.len() {
+                let mut ks = Vec::with_capacity(count);
+                let mut valid = true;
+                for k in 0..count {
+                    let v = f32_le(mdl, start + k * 4);
+                    if !v.is_finite() {
+                        valid = false;
+                        break;
+                    }
+                    ks.push(v);
+                }
+                if valid && ks.len() == count {
+                    return ks;
+                }
+            }
+        }
+        let s = meta.param_start[param_slot];
+        let e = meta.param_end[param_slot];
+        let (lo, hi) = if (e - s).abs() > 1e-3 {
+            (s, e)
+        } else {
+            (default_lo, default_hi)
+        };
+        if count <= 1 {
+            return vec![lo];
+        }
+        (0..count)
+            .map(|k| lo + (hi - lo) * (k as f32 / (count - 1) as f32))
+            .collect()
+    };
+
+    let (yaw_keys, pitch_keys) = if transposed {
+        (
+            read_keys(1, cols, 45.0, -45.0),
+            read_keys(0, rows, 90.0, -45.0),
+        )
+    } else {
+        (
+            read_keys(0, cols, 45.0, -45.0),
+            read_keys(1, rows, 90.0, -45.0),
+        )
+    };
+
+    // Map per-bone sequence weightlist onto `mesh_bones`
+    let nb = mesh_bones.len();
+    let mut bone_weights = vec![0.0f32; nb];
+    if let Some(wl_off) = meta.weightlist_off {
+        for (mi, ai_opt) in mesh_to_anim.iter().enumerate() {
+            if let Some(ai) = *ai_opt {
+                if ai < anim_bones.len() && wl_off + (ai + 1) * 4 <= mdl.len() {
+                    let w = f32_le(mdl, wl_off + ai * 4);
+                    bone_weights[mi] = if w.is_finite() { w.clamp(0.0, 1.0) } else { 0.0 };
+                }
+            }
+        }
+    } else {
+        bone_weights.fill(1.0);
+    }
+
+    // Decode frame 0 of each `cols x rows` cell (handles `STUDIO_ALLZEROS` / delta identity cleanly)
+    let mut cells = Vec::with_capacity(cols * rows);
+    for r in 0..rows {
+        for c in 0..cols {
+            let raw_idx = if transposed {
+                c * raw_g0 + r
+            } else {
+                r * raw_g0 + c
+            };
+            let aid = meta.anim_ids[raw_idx];
+            let pose = decode_aim_pose(mdl, anim_bones, mesh_bones, mesh_to_anim, aid, is_delta);
+            cells.push(pose);
+        }
+    }
+
+    Some(AimMatrix {
+        cols,
+        rows,
+        is_post,
+        is_delta,
+        yaw_keys,
+        pitch_keys,
+        bone_weights,
+        cells,
+    })
+}
+
+fn decode_aim_pose(
+    mdl: &[u8],
+    anim_bones: &[MdlBone],
+    mesh_bones: &[MdlBone],
+    mesh_to_anim: &[Option<usize>],
+    anim_id: usize,
+    seq_is_delta: bool,
+) -> AimPose {
+    let nb = mesh_bones.len();
+    let identity_pose = || AimPose {
+        pos: vec![[0.0f32; 3]; nb],
+        quat: vec![[0.0f32, 0.0, 0.0, 1.0]; nb],
+    };
+
     let num_anim = i32_le(mdl, 180).max(0) as usize;
     let anim_idx = i32_le(mdl, 184).max(0) as usize;
-    let mut out = Vec::with_capacity(num_anim);
-    for i in 0..num_anim {
-        let ao = anim_idx + i * MSTUDIO_ANIMDESC_SIZE;
-        if ao + MSTUDIO_ANIMDESC_SIZE > mdl.len() {
+    if anim_id >= num_anim {
+        return identity_pose();
+    }
+    let ao = anim_idx + anim_id * MSTUDIO_ANIMDESC_SIZE;
+    if ao + MSTUDIO_ANIMDESC_SIZE > mdl.len() {
+        return identity_pose();
+    }
+    let anim_flags = i32_le(mdl, ao + 12);
+    let is_delta = seq_is_delta || (anim_flags & STUDIO_DELTA) != 0;
+    if (anim_flags & STUDIO_ALLZEROS) != 0 {
+        return identity_pose();
+    }
+    let anim_block = i32_le(mdl, ao + 52);
+    let anim_data_rel = i32_le(mdl, ao + 56);
+    let sec_idx_rel = i32_le(mdl, ao + 80);
+    let sec_frames = i32_le(mdl, ao + 84).max(0) as usize;
+    if anim_block != 0 {
+        return identity_pose();
+    }
+
+    let start_off = if sec_idx_rel != 0 && sec_frames > 0 {
+        let Some(sec_base) = checked_rel(ao, sec_idx_rel, mdl.len(), 8) else {
+            return identity_pose();
+        };
+        let s_blk = i32_le(mdl, sec_base);
+        let s_idx = i32_le(mdl, sec_base + 4);
+        if s_blk != 0 || s_idx == 0 {
+            return identity_pose();
+        }
+        let Some(off) = checked_rel(ao, s_idx, mdl.len(), 4) else {
+            return identity_pose();
+        };
+        off
+    } else if anim_data_rel != 0 {
+        let Some(off) = checked_rel(ao, anim_data_rel, mdl.len(), 4) else {
+            return identity_pose();
+        };
+        off
+    } else {
+        return identity_pose();
+    };
+
+    let track_offs = walk_anim_tracks(mdl, start_off, anim_bones.len());
+    let mut out_pos = vec![[0.0f32; 3]; nb];
+    let mut out_quat = vec![[0.0f32, 0.0, 0.0, 1.0]; nb];
+    for (mi, mb) in mesh_bones.iter().enumerate() {
+        if let Some(ai) = mesh_to_anim[mi] {
+            let ab = &anim_bones[ai];
+            if let Some(track_p) = track_offs[ai] {
+                let (p, q) = eval_bone_track(mdl, track_p, ab, 0);
+                out_pos[mi] = p;
+                out_quat[mi] = q;
+            } else if !is_delta {
+                out_pos[mi] = ab.pos;
+                out_quat[mi] = ab.quat;
+            }
+        } else if !is_delta {
+            out_pos[mi] = mb.pos;
+            out_quat[mi] = mb.quat;
+        }
+    }
+
+    AimPose {
+        pos: out_pos,
+        quat: out_quat,
+    }
+}
+
+fn walk_anim_tracks(mdl: &[u8], start_off: usize, num_anim_bones: usize) -> Vec<Option<usize>> {
+    let mut track_offs: Vec<Option<usize>> = vec![None; num_anim_bones];
+    let mut p = start_off;
+    let mut guard = 0usize;
+    while p + 4 <= mdl.len() && guard < 512 {
+        let bone = mdl[p] as usize;
+        let next = i16_le(mdl, p + 2);
+        if bone < num_anim_bones {
+            track_offs[bone] = Some(p);
+        }
+        if next == 0 {
             break;
         }
-        let name_off = i32_le(mdl, ao + 4);
-        out.push(read_cstr_rel(mdl, ao, name_off).unwrap_or_default());
+        let Some(np) = checked_rel(p, next as i32, mdl.len(), 4) else {
+            break;
+        };
+        p = np;
+        guard += 1;
     }
-    out
+    track_offs
 }
 
 fn decode_anim_clip(
@@ -950,6 +1978,8 @@ fn decode_anim_clip(
     let fps = f32_le(mdl, ao + 8).clamp(1.0, 120.0);
     let anim_flags = i32_le(mdl, ao + 12);
     let looping = (anim_flags & STUDIO_LOOPING) != 0;
+    let is_delta = (anim_flags & STUDIO_DELTA) != 0;
+    let all_zeros = (anim_flags & STUDIO_ALLZEROS) != 0;
     let num_frames = (i32_le(mdl, ao + 16).max(1) as usize).min(240);
     let anim_block = i32_le(mdl, ao + 52);
     let anim_data_rel = i32_le(mdl, ao + 56);
@@ -959,27 +1989,33 @@ fn decode_anim_clip(
         return None;
     }
 
-    let walk_tracks = |start_off: usize| -> Vec<Option<usize>> {
-        let mut track_offs: Vec<Option<usize>> = vec![None; anim_bones.len()];
-        let mut p = start_off;
-        let mut guard = 0usize;
-        while p + 4 <= mdl.len() && guard < 512 {
-            let bone = mdl[p] as usize;
-            let next = i16_le(mdl, p + 2);
-            if bone < anim_bones.len() {
-                track_offs[bone] = Some(p);
+    let nb = mesh_bones.len();
+    if all_zeros {
+        let mut out_pos = vec![[0.0f32; 3]; num_frames * nb];
+        let mut out_quat = vec![[0.0f32, 0.0, 0.0, 1.0]; num_frames * nb];
+        if !is_delta {
+            for frame in 0..num_frames {
+                let fbase = frame * nb;
+                for (mi, mb) in mesh_bones.iter().enumerate() {
+                    if let Some(ai) = mesh_to_anim[mi] {
+                        out_pos[fbase + mi] = anim_bones[ai].pos;
+                        out_quat[fbase + mi] = anim_bones[ai].quat;
+                    } else {
+                        out_pos[fbase + mi] = mb.pos;
+                        out_quat[fbase + mi] = mb.quat;
+                    }
+                }
             }
-            if next == 0 {
-                break;
-            }
-            let Some(np) = checked_rel(p, next as i32, mdl.len(), 4) else {
-                break;
-            };
-            p = np;
-            guard += 1;
         }
-        track_offs
-    };
+        return Some(AnimClip {
+            fps,
+            num_frames,
+            num_bones: nb,
+            looping,
+            pos: out_pos,
+            quat: out_quat,
+        });
+    }
 
     // Resolve either a single inline track table OR multi-section `mstudioanimsections_t` tables!
     let mut section_tables: Vec<Vec<Option<usize>>> = Vec::new();
@@ -994,7 +2030,7 @@ fn decode_anim_clip(
             if s_blk != 0 || s_idx == 0 {
                 section_tables.push(vec![None; anim_bones.len()]);
             } else if let Some(off) = checked_rel(ao, s_idx, mdl.len(), 4) {
-                section_tables.push(walk_tracks(off));
+                section_tables.push(walk_anim_tracks(mdl, off, anim_bones.len()));
             } else {
                 section_tables.push(vec![None; anim_bones.len()]);
             }
@@ -1004,10 +2040,9 @@ fn decode_anim_clip(
             return None;
         }
         let start_off = checked_rel(ao, anim_data_rel, mdl.len(), 4)?;
-        section_tables.push(walk_tracks(start_off));
+        section_tables.push(walk_anim_tracks(mdl, start_off, anim_bones.len()));
     }
 
-    let nb = mesh_bones.len();
     let mut out_pos = vec![[0.0f32; 3]; num_frames * nb];
     let mut out_quat = vec![[0.0f32, 0.0, 0.0, 1.0]; num_frames * nb];
 
@@ -1026,11 +2061,11 @@ fn decode_anim_clip(
                     let (pos, quat) = eval_bone_track(mdl, track_p, ab, local_frame);
                     out_pos[fbase + mi] = pos;
                     out_quat[fbase + mi] = quat;
-                } else {
+                } else if !is_delta {
                     out_pos[fbase + mi] = ab.pos;
                     out_quat[fbase + mi] = ab.quat;
                 }
-            } else {
+            } else if !is_delta {
                 out_pos[fbase + mi] = mb.pos;
                 out_quat[fbase + mi] = mb.quat;
             }
@@ -1226,6 +2261,140 @@ fn radian_euler_to_quat(r: [f32; 3]) -> [f32; 4] {
     ]
 }
 
+#[inline]
+fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    ]
+}
+
+#[inline]
+fn blend_pose_in_place(
+    dst_pos: &mut [[f32; 3]],
+    dst_quat: &mut [[f32; 4]],
+    src_pos: &[[f32; 3]],
+    src_quat: &[[f32; 4]],
+    t: f32,
+) {
+    let nb = dst_pos
+        .len()
+        .min(dst_quat.len())
+        .min(src_pos.len())
+        .min(src_quat.len());
+    for i in 0..nb {
+        dst_pos[i] = lerp3(dst_pos[i], src_pos[i], t);
+        dst_quat[i] = nlerp_quat(dst_quat[i], src_quat[i], t);
+    }
+}
+
+/// Exact Valve `Studio_LocalPoseParameter` pose-key lookup (`bone_setup.cpp:1744-1765`).
+/// Handles both ascending (`[-1, 0, 1]`) and descending (`[90, 45, 0, -45]`) key tables.
+#[inline]
+fn eval_pose_key(keys: &[f32], value: f32) -> (usize, f32) {
+    if keys.len() < 2 {
+        return (0, 0.0);
+    }
+    let mut idx = 0usize;
+    let mut s;
+    loop {
+        let denom = keys[idx + 1] - keys[idx];
+        s = if denom.abs() > 1e-6 {
+            (value - keys[idx]) / denom
+        } else {
+            0.0
+        };
+        if idx + 2 < keys.len() && s > 1.0 {
+            idx += 1;
+            continue;
+        }
+        break;
+    }
+    (idx, s.clamp(0.0, 1.0))
+}
+
+#[inline]
+fn normalize_quat(q: [f32; 4]) -> [f32; 4] {
+    let len = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+    if len > 1e-6 {
+        [q[0] / len, q[1] / len, q[2] / len, q[3] / len]
+    } else {
+        [0.0, 0.0, 0.0, 1.0]
+    }
+}
+
+/// Exact Valve `QuaternionScale` (`mathlib_base.cpp:1757-1803`).
+#[inline]
+fn quat_scale(p: [f32; 4], t: f32) -> [f32; 4] {
+    if (t - 1.0).abs() < 1e-4 {
+        return p;
+    }
+    if t.abs() < 1e-5 {
+        return [0.0, 0.0, 0.0, if p[3] < 0.0 { -1.0 } else { 1.0 }];
+    }
+    let sinom = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt().min(1.0);
+    let sinsom = (sinom.asin() * t).sin();
+    let s = sinsom / (sinom + f32::EPSILON);
+    let r = (1.0 - sinsom * sinsom).max(0.0).sqrt();
+    [
+        p[0] * s,
+        p[1] * s,
+        p[2] * s,
+        if p[3] < 0.0 { -r } else { r },
+    ]
+}
+
+/// Exact Valve `QuaternionMult` (`mathlib_base.cpp:1833-1855`).
+#[inline]
+fn quat_mult(p: [f32; 4], mut q: [f32; 4]) -> [f32; 4] {
+    let dot = p[0] * q[0] + p[1] * q[1] + p[2] * q[2] + p[3] * q[3];
+    if dot < 0.0 {
+        q = [-q[0], -q[1], -q[2], -q[3]];
+    }
+    [
+        p[0] * q[3] + p[1] * q[2] - p[2] * q[1] + p[3] * q[0],
+        -p[0] * q[2] + p[1] * q[3] + p[2] * q[0] + p[3] * q[1],
+        p[0] * q[1] - p[1] * q[0] + p[2] * q[3] + p[3] * q[2],
+        -p[0] * q[0] - p[1] * q[1] - p[2] * q[2] + p[3] * q[3],
+    ]
+}
+
+/// Exact Valve `QuaternionMA`: `normalize(p * scale(q, s))` (`bone_setup.cpp:1192`, `STUDIO_POST`).
+#[inline]
+fn quat_ma(p: [f32; 4], s: f32, q: [f32; 4]) -> [f32; 4] {
+    let qs = quat_scale(q, s);
+    normalize_quat(quat_mult(p, qs))
+}
+
+/// Exact Valve `QuaternionSM`: `normalize(scale(p, s) * q)` (`bone_setup.cpp:1165`).
+#[inline]
+fn quat_sm(s: f32, p: [f32; 4], q: [f32; 4]) -> [f32; 4] {
+    let ps = quat_scale(p, s);
+    normalize_quat(quat_mult(ps, q))
+}
+
+#[inline]
+pub fn angle_normalize(a: f32) -> f32 {
+    let mut r = a % 360.0;
+    if r > 180.0 {
+        r -= 360.0;
+    } else if r < -180.0 {
+        r += 360.0;
+    }
+    r
+}
+
+#[inline]
+fn move_toward(cur: f32, target: f32, max_delta: f32) -> f32 {
+    let d = target - cur;
+    if d.abs() <= max_delta {
+        target
+    } else {
+        cur + d.signum() * max_delta
+    }
+}
+
 fn nlerp_quat(a: [f32; 4], mut b: [f32; 4], t: f32) -> [f32; 4] {
     let dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
     if dot < 0.0 {
@@ -1354,4 +2523,141 @@ fn u16_le(b: &[u8], o: usize) -> u16 {
 #[inline]
 fn f32_le(b: &[u8], o: usize) -> f32 {
     f32::from_le_bytes(b[o..o + 4].try_into().unwrap())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eval_pose_key_handles_tf2_descending_aim_tables() {
+        let pitch_keys = [90.0, 45.0, 0.0, -45.0];
+        // Looking straight up (-89 deg -> body_pitch = +89)
+        let (r, s) = eval_pose_key(&pitch_keys, 89.0);
+        assert_eq!(r, 0);
+        assert!((s - (1.0 / 45.0)).abs() < 1e-4);
+
+        // Looking level (0 deg -> body_pitch = 0 -> row 2)
+        let (r, s) = eval_pose_key(&pitch_keys, 0.0);
+        assert_eq!(r, 1);
+        assert!((s - 1.0).abs() < 1e-4);
+
+        // Looking halfway down (+22.5 deg -> body_pitch = -22.5 -> midpoint rows 2..3)
+        let (r, s) = eval_pose_key(&pitch_keys, -22.5);
+        assert_eq!(r, 2);
+        assert!((s - 0.5).abs() < 1e-4);
+
+        // Looking steep down (+70 deg -> body_pitch = -70 -> clamped to row 3)
+        let (r, s) = eval_pose_key(&pitch_keys, -70.0);
+        assert_eq!(r, 2);
+        assert!((s - 1.0).abs() < 1e-4);
+
+        let yaw_keys = [45.0, 0.0, -45.0];
+        // Aiming left (+45 deg eye-feet -> body_yaw = -45 -> col 2)
+        let (c, sx) = eval_pose_key(&yaw_keys, -45.0);
+        assert_eq!(c, 1);
+        assert!((sx - 1.0).abs() < 1e-4);
+        // Aiming right (-45 deg eye-feet -> body_yaw = +45 -> col 0)
+        let (c, sx) = eval_pose_key(&yaw_keys, 45.0);
+        assert_eq!(c, 0);
+        assert!(sx.abs() < 1e-4);
+    }
+
+    #[test]
+    fn quat_ma_and_sm_compose_and_scale_rotations() {
+        let half = std::f32::consts::FRAC_PI_4; // 90 deg around +Y
+        let q90 = [0.0, half.sin(), 0.0, half.cos()];
+        let ident = [0.0, 0.0, 0.0, 1.0];
+
+        // Scaling a 90 deg rotation by 0.5 yields a 45 deg rotation
+        let q45 = quat_ma(ident, 0.5, q90);
+        let exp = std::f32::consts::FRAC_PI_8;
+        assert!((q45[1].abs() - exp.sin()).abs() < 1e-4);
+        assert!((q45[3].abs() - exp.cos()).abs() < 1e-4);
+
+        // Composing two 45 deg rotations around +Y gives 90 deg
+        let q90_check = quat_ma(q45, 1.0, q45);
+        assert!((q90_check[1].abs() - half.sin()).abs() < 1e-4);
+        assert!((q90_check[3].abs() - half.cos()).abs() < 1e-4);
+    }
+
+    #[test]
+    fn player_anim_state_has_no_phase_jump_on_speed_change_at_large_time() {
+        let mut st = PlayerAnimState::default();
+        let cps = (1.6, 1.2, 0.5, 1.0);
+        // Start at 600 seconds into a match (tick 40000)
+        let mut tick = 40_000.0f64;
+        st.update(
+            tick,
+            0.015,
+            [0.0, 0.0, 0.0],
+            [240.0, 0.0, 0.0],
+            0.0,
+            3,
+            WeaponStance::Primary,
+            false,
+            false,
+            cps,
+        );
+        // Step at 360 Hz while speed fluctuates between 235 and 245 HU/s
+        for step in 1..=360 {
+            let prev_cycle = st.cycle;
+            tick += 1.0 / 5.4; // ~1/360s at 66.67 tick/s
+            let spd = if step % 2 == 0 { 245.0 } else { 235.0 };
+            st.update(
+                tick,
+                0.015,
+                [step as f32 * 0.66, 0.0, 0.0],
+                [spd, 0.0, 0.0],
+                0.0,
+                3,
+                WeaponStance::Primary,
+                false,
+                false,
+                cps,
+            );
+            let mut d = st.cycle - prev_cycle;
+            if d < -0.5 {
+                d += 1.0;
+            }
+            assert!(
+                d > 0.0 && d < 0.02,
+                "step {step}: unexpected cycle jump {d} (prev={prev_cycle}, cur={})",
+                st.cycle
+            );
+        }
+    }
+
+    #[test]
+    fn player_anim_state_feet_hold_within_45_deg_when_standing() {
+        let mut st = PlayerAnimState::default();
+        let cps = (1.6, 1.2, 0.5, 1.0);
+        st.update(
+            100.0,
+            0.015,
+            [0.0; 3],
+            [0.0; 3],
+            0.0,
+            3,
+            WeaponStance::Primary,
+            false,
+            false,
+            cps,
+        );
+        // Look 30 deg left while standing still: feet stay at 0, upper body twists +30 deg!
+        st.update(
+            101.0,
+            0.015,
+            [0.0; 3],
+            [0.0; 3],
+            30.0,
+            3,
+            WeaponStance::Primary,
+            false,
+            false,
+            cps,
+        );
+        assert!(st.feet_yaw.abs() < 1e-3);
+        assert!((st.aim_yaw(30.0) - 30.0).abs() < 1e-3);
+    }
 }
