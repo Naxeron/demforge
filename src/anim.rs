@@ -18,7 +18,14 @@ const STUDIO_LOOPING: i32 = 0x0001;
 const STUDIO_DELTA: i32 = 0x0004;
 const STUDIO_POST: i32 = 0x0010;
 const STUDIO_ALLZEROS: i32 = 0x0020;
+const STUDIO_REALTIME: i32 = 0x0100;
 const STUDIO_OVERRIDE: i32 = 0x0800;
+
+const STUDIO_AL_SPLINE: i32 = 0x0040;
+const STUDIO_AL_XFADE: i32 = 0x0080;
+const STUDIO_AL_NOBLEND: i32 = 0x0200;
+const STUDIO_AL_LOCAL: i32 = 0x1000;
+const STUDIO_AL_POSE: i32 = 0x4000;
 
 const MSTUDIO_ANIMDESC_SIZE: usize = 100;
 const MSTUDIO_SEQDESC_SIZE: usize = 212;
@@ -49,10 +56,33 @@ impl AnimClip {
         }
     }
 
-    /// Sample this clip at normalized `cycle in [0, 1)` into `out_pos` and `out_quat`.
-    pub fn sample_cycle(
+    /// Unclamped authored cycles per second for fast gestures (SMG/Pistol 5-frame recoil, 60fps swings).
+    #[inline]
+    pub fn raw_cps(&self) -> f32 {
+        if self.num_frames <= 1 {
+            1.0
+        } else {
+            (self.fps / (self.num_frames - 1) as f32).clamp(0.05, 30.0)
+        }
+    }
+
+    /// Authored duration in seconds (`max(num_frames - 1, 1) / fps`).
+    #[inline]
+    pub fn duration_secs(&self) -> f32 {
+        if self.num_frames <= 1 {
+            0.05
+        } else {
+            ((self.num_frames - 1) as f32 / self.fps.max(1.0)).max(0.03)
+        }
+    }
+
+    /// Sample this clip at normalized `cycle` (wrapping in `[0, 1)` when `wrap` is true, or
+    /// clamping to `[0, 1]` for one-shot jump/attack/reload clips so frame `N-1` never wraps to 0).
+    #[inline]
+    fn sample_inner(
         &self,
         cycle: f32,
+        wrap: bool,
         out_pos: &mut [[f32; 3]],
         out_quat: &mut [[f32; 4]],
     ) {
@@ -64,7 +94,12 @@ impl AnimClip {
         }
         // Valve `CalcAnimation`: `fFrame = cycle * (numframes - 1)` (SMD stores wrap frame at numframes-1)
         let span = (self.num_frames - 1) as f32;
-        let f = cycle.rem_euclid(1.0) * span;
+        let c = if wrap {
+            cycle.rem_euclid(1.0)
+        } else {
+            cycle.clamp(0.0, 1.0)
+        };
+        let f = c * span;
         let f0 = (f.floor() as usize).min(self.num_frames - 2);
         let f1 = f0 + 1;
         let frac = (f - f0 as f32).clamp(0.0, 1.0);
@@ -80,6 +115,26 @@ impl AnimClip {
             ];
             out_quat[i] = nlerp_quat(self.quat[base0 + i], self.quat[base1 + i], frac);
         }
+    }
+
+    /// Sample this clip at wrapping normalized `cycle in [0, 1)` into `out_pos` and `out_quat`.
+    pub fn sample_cycle(
+        &self,
+        cycle: f32,
+        out_pos: &mut [[f32; 3]],
+        out_quat: &mut [[f32; 4]],
+    ) {
+        self.sample_inner(cycle, true, out_pos, out_quat);
+    }
+
+    /// Sample this one-shot clip at clamped normalized `cycle in [0, 1]` into `out_pos` and `out_quat`.
+    pub fn sample_clamped(
+        &self,
+        cycle: f32,
+        out_pos: &mut [[f32; 3]],
+        out_quat: &mut [[f32; 4]],
+    ) {
+        self.sample_inner(cycle, false, out_pos, out_quat);
     }
 }
 
@@ -111,16 +166,53 @@ impl LocomotionClip {
         }
     }
 
-    pub fn sample(
+    #[inline]
+    pub fn raw_cps(&self) -> f32 {
+        match self {
+            LocomotionClip::Single(c) => c.raw_cps(),
+            LocomotionClip::Grid3x3(g) => {
+                if g[7].num_frames > 1 {
+                    g[7].raw_cps()
+                } else if g[1].num_frames > 1 {
+                    g[1].raw_cps()
+                } else {
+                    g[4].raw_cps()
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn set_looping(&mut self, looping: bool) {
+        match self {
+            LocomotionClip::Single(c) => c.looping = looping,
+            LocomotionClip::Grid3x3(g) => {
+                for c in g.iter_mut() {
+                    c.looping = looping;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn sample_inner(
         &self,
         cycle: f32,
+        wrap: bool,
         move_x: f32,
         move_y: f32,
         out_pos: &mut [[f32; 3]],
         out_quat: &mut [[f32; 4]],
     ) {
+        let sample_one = |c: &AnimClip, p: &mut [[f32; 3]], q: &mut [[f32; 4]]| {
+            if wrap {
+                c.sample_cycle(cycle, p, q);
+            } else {
+                c.sample_clamped(cycle, p, q);
+            }
+        };
         match self {
-            LocomotionClip::Single(c) => c.sample_cycle(cycle, out_pos, out_quat),
+            LocomotionClip::Single(c) => sample_one(c, out_pos, out_quat),
             LocomotionClip::Grid3x3(g) => {
                 // Param 0 (`col`) = `move_y` in [-1 (W), 0 (C), +1 (E)]
                 // Param 1 (`row`) = `move_x` in [-1 (S), 0 (C), +1 (N)]
@@ -146,7 +238,7 @@ impl LocomotionClip {
                 if (x_lo || x_hi) && (y_lo || y_hi) {
                     let c = if x_hi { c1 } else { c0 };
                     let r = if y_hi { r1 } else { r0 };
-                    g[r * 3 + c].sample_cycle(cycle, out_pos, out_quat);
+                    sample_one(&g[r * 3 + c], out_pos, out_quat);
                     return;
                 }
 
@@ -164,15 +256,15 @@ impl LocomotionClip {
 
                 if x_lo || x_hi {
                     let c = if x_hi { c1 } else { c0 };
-                    g[r0 * 3 + c].sample_cycle(cycle, out_pos, out_quat);
-                    g[r1 * 3 + c].sample_cycle(cycle, tmp_p, tmp_q);
+                    sample_one(&g[r0 * 3 + c], out_pos, out_quat);
+                    sample_one(&g[r1 * 3 + c], tmp_p, tmp_q);
                     blend_pose_in_place(out_pos, out_quat, tmp_p, tmp_q, sy);
                     return;
                 }
                 if y_lo || y_hi {
                     let r = if y_hi { r1 } else { r0 };
-                    g[r * 3 + c0].sample_cycle(cycle, out_pos, out_quat);
-                    g[r * 3 + c1].sample_cycle(cycle, tmp_p, tmp_q);
+                    sample_one(&g[r * 3 + c0], out_pos, out_quat);
+                    sample_one(&g[r * 3 + c1], tmp_p, tmp_q);
                     blend_pose_in_place(out_pos, out_quat, tmp_p, tmp_q, sx);
                     return;
                 }
@@ -190,17 +282,39 @@ impl LocomotionClip {
                     (&mut row1_p_heap, &mut row1_q_heap)
                 };
 
-                g[r0 * 3 + c0].sample_cycle(cycle, out_pos, out_quat);
-                g[r0 * 3 + c1].sample_cycle(cycle, tmp_p, tmp_q);
+                sample_one(&g[r0 * 3 + c0], out_pos, out_quat);
+                sample_one(&g[r0 * 3 + c1], tmp_p, tmp_q);
                 blend_pose_in_place(out_pos, out_quat, tmp_p, tmp_q, sx);
 
-                g[r1 * 3 + c0].sample_cycle(cycle, row1_p, row1_q);
-                g[r1 * 3 + c1].sample_cycle(cycle, tmp_p, tmp_q);
+                sample_one(&g[r1 * 3 + c0], row1_p, row1_q);
+                sample_one(&g[r1 * 3 + c1], tmp_p, tmp_q);
                 blend_pose_in_place(row1_p, row1_q, tmp_p, tmp_q, sx);
 
                 blend_pose_in_place(out_pos, out_quat, row1_p, row1_q, sy);
             }
         }
+    }
+
+    pub fn sample(
+        &self,
+        cycle: f32,
+        move_x: f32,
+        move_y: f32,
+        out_pos: &mut [[f32; 3]],
+        out_quat: &mut [[f32; 4]],
+    ) {
+        self.sample_inner(cycle, true, move_x, move_y, out_pos, out_quat);
+    }
+
+    pub fn sample_clamped(
+        &self,
+        cycle: f32,
+        move_x: f32,
+        move_y: f32,
+        out_pos: &mut [[f32; 3]],
+        out_quat: &mut [[f32; 4]],
+    ) {
+        self.sample_inner(cycle, false, move_x, move_y, out_pos, out_quat);
     }
 }
 
@@ -227,16 +341,18 @@ pub struct AimMatrix {
 }
 
 impl AimMatrix {
-    /// Apply this aim matrix additively onto local bone `(pos, quat)` matching Valve's
-    /// `CalcPoseSingle` + `SlerpBones` (`bone_setup.cpp:1435-1475`).
-    pub fn apply_additive(
+    /// Apply this aim matrix additively with `weight in [0, 1]` onto local bone `(pos, quat)`
+    /// matching Valve's `CalcPoseSingle` + `SlerpBones` (`bone_setup.cpp:1435-1475`).
+    pub fn apply_additive_weighted(
         &self,
+        weight: f32,
         aim_yaw_deg: f32,
         aim_pitch_deg: f32,
         pos: &mut [[f32; 3]],
         quat: &mut [[f32; 4]],
     ) {
-        if self.cells.is_empty() || self.cols == 0 || self.rows == 0 {
+        let layer_w = weight.clamp(0.0, 1.0);
+        if layer_w <= 1e-4 || self.cells.is_empty() || self.cols == 0 || self.rows == 0 {
             return;
         }
         // Valve `CMultiPlayerAnimState`:
@@ -262,7 +378,7 @@ impl AimMatrix {
             .min(cell00.pos.len());
 
         for i in 0..nb {
-            let w = self.bone_weights[i];
+            let w = self.bone_weights[i] * layer_w;
             if w <= 1e-5 {
                 continue;
             }
@@ -291,10 +407,284 @@ impl AimMatrix {
     }
 }
 
-/// Per-player stateful animation controller mirroring Valve's `CMultiPlayerAnimState`.
+/// One compiled `*_aimmatrix_*` autolayer (supports pose-gated forward/reverse aim matrices
+/// such as Scout `PRIMARY_aimmatrix_run` + `PRIMARY_aimmatrix_runS` driven by `move_x`).
+#[derive(Debug, Clone, Copy)]
+pub struct CompiledAimLayer {
+    pub aim_idx: usize,
+    pub flags: i32,
+    pub pose_param: AutoLayerPoseParam,
+    pub start: f32,
+    pub peak: f32,
+    pub tail: f32,
+    pub end: f32,
+}
+
+/// Which pose parameter drives a `STUDIO_AL_POSE` autolayer (e.g., `move_x` on Scout/Medic melee swings).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoLayerPoseParam {
+    None,
+    MoveX,
+    MoveY,
+    BodyYaw,
+    BodyPitch,
+}
+
+/// One compiled `mstudioautolayer_t` entry attached to a sequence (`bone_setup.cpp:AddSequenceLayers`).
+#[derive(Debug, Clone)]
+pub struct CompiledAutoLayer {
+    pub target: OverlaySeq,
+    pub flags: i32,
+    pub pose_param: AutoLayerPoseParam,
+    pub start: f32,
+    pub peak: f32,
+    pub tail: f32,
+    pub end: f32,
+}
+
+/// Pre-decoded Valve StudioMDL gesture or autolayer sequence (`AccumulatePose` + `SlerpBones`).
+/// Handles direct delta clips (`AttackStand_*`, `jumpland_*`, `jump_double_*`), pure autolayer
+/// containers (`STUDIO_ALLZEROS` `Melee_Swing` -> `bodylayer_*` + `armslayer_*`), `STUDIO_AL_POSE`
+/// movement-gated layers, and `STUDIO_REALTIME` ambient noise layers.
+#[derive(Debug, Clone)]
+pub struct OverlaySeq {
+    pub clip: Option<LocomotionClip>,
+    pub cps: f32,
+    pub duration_secs: f32,
+    pub is_delta: bool,
+    pub is_post: bool,
+    pub is_looping: bool,
+    pub is_realtime: bool,
+    /// Per-mesh-bone weights from `mstudioseqdesc_t::weightlistindex` (empty => all 1.0).
+    pub bone_weights: Vec<f32>,
+    pub autolayers: Vec<CompiledAutoLayer>,
+}
+
+impl OverlaySeq {
+    /// Blend this sequence (and its autolayers) onto local bone `(pos, quat)` matching Valve's
+    /// `CBoneSetup::AccumulatePose` + `SlerpBones` + `AddSequenceLayers`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply(
+        &self,
+        cycle: f32,
+        weight: f32,
+        time_secs: f32,
+        move_x: f32,
+        move_y: f32,
+        aim_yaw_deg: f32,
+        aim_pitch_deg: f32,
+        pos: &mut [[f32; 3]],
+        quat: &mut [[f32; 4]],
+    ) {
+        let w_clamped = weight.clamp(0.0, 1.0);
+        if w_clamped <= 1e-4 {
+            return;
+        }
+        let eval_cycle = if self.is_realtime {
+            (time_secs * self.cps).rem_euclid(1.0)
+        } else if self.is_looping {
+            cycle.rem_euclid(1.0)
+        } else {
+            cycle.clamp(0.0, 1.0)
+        };
+
+        let nb = pos.len().min(quat.len());
+        if let Some(clip) = &self.clip {
+            let mut tmp_p_s = [[0.0f32; 3]; MAX_STACK_BONES];
+            let mut tmp_q_s = [[0.0f32, 0.0, 0.0, 1.0]; MAX_STACK_BONES];
+            let mut tmp_p_h = Vec::new();
+            let mut tmp_q_h = Vec::new();
+            let (tmp_p, tmp_q): (&mut [[f32; 3]], &mut [[f32; 4]]) = if nb <= MAX_STACK_BONES {
+                (&mut tmp_p_s[..nb], &mut tmp_q_s[..nb])
+            } else {
+                tmp_p_h.resize(nb, [0.0f32; 3]);
+                tmp_q_h.resize(nb, [0.0f32, 0.0, 0.0, 1.0]);
+                (&mut tmp_p_h, &mut tmp_q_h)
+            };
+
+            if self.is_looping || self.is_realtime {
+                clip.sample(eval_cycle, move_x, move_y, tmp_p, tmp_q);
+            } else {
+                clip.sample_clamped(eval_cycle, move_x, move_y, tmp_p, tmp_q);
+            }
+
+            let has_wl = self.bone_weights.len() >= nb;
+            for i in 0..nb {
+                let bw = if has_wl { self.bone_weights[i] } else { 1.0 };
+                let s2 = w_clamped * bw;
+                if s2 <= 1e-5 {
+                    continue;
+                }
+                if self.is_delta {
+                    pos[i][0] += tmp_p[i][0] * s2;
+                    pos[i][1] += tmp_p[i][1] * s2;
+                    pos[i][2] += tmp_p[i][2] * s2;
+                    quat[i] = if self.is_post {
+                        quat_ma(quat[i], s2, tmp_q[i])
+                    } else {
+                        quat_sm(s2, tmp_q[i], quat[i])
+                    };
+                } else {
+                    pos[i] = lerp3(pos[i], tmp_p[i], s2);
+                    quat[i] = nlerp_quat(quat[i], tmp_q[i], s2);
+                }
+            }
+        }
+
+        apply_autolayers(
+            &self.autolayers,
+            eval_cycle,
+            w_clamped,
+            time_secs,
+            move_x,
+            move_y,
+            aim_yaw_deg,
+            aim_pitch_deg,
+            pos,
+            quat,
+        );
+    }
+}
+
+/// Exact Valve `CBoneSetup::AddSequenceLayers` (`bone_setup.cpp:2125-2211`).
+#[allow(clippy::too_many_arguments)]
+fn apply_autolayers(
+    layers: &[CompiledAutoLayer],
+    cycle: f32,
+    weight: f32,
+    time_secs: f32,
+    move_x: f32,
+    move_y: f32,
+    aim_yaw_deg: f32,
+    aim_pitch_deg: f32,
+    pos: &mut [[f32; 3]],
+    quat: &mut [[f32; 4]],
+) {
+    for al in layers {
+        if (al.flags & STUDIO_AL_LOCAL) != 0 {
+            continue;
+        }
+        let mut layer_cycle = cycle;
+        let mut layer_weight = weight;
+
+        if al.start != al.end {
+            let index = if (al.flags & STUDIO_AL_POSE) == 0 {
+                cycle
+            } else {
+                match al.pose_param {
+                    AutoLayerPoseParam::MoveX => move_x,
+                    AutoLayerPoseParam::MoveY => move_y,
+                    AutoLayerPoseParam::BodyYaw => -aim_yaw_deg,
+                    AutoLayerPoseParam::BodyPitch => -aim_pitch_deg,
+                    AutoLayerPoseParam::None => 0.0,
+                }
+            };
+
+            if index < al.start || index >= al.end {
+                continue;
+            }
+            let mut s = if index < al.peak && al.start != al.peak {
+                (index - al.start) / (al.peak - al.start)
+            } else if index > al.tail && al.end != al.tail {
+                (al.end - index) / (al.end - al.tail)
+            } else {
+                1.0
+            };
+            s = s.clamp(0.0, 1.0);
+            if (al.flags & STUDIO_AL_SPLINE) != 0 {
+                s = s * s * (3.0 - 2.0 * s);
+            }
+            if (al.flags & STUDIO_AL_XFADE) != 0 && index > al.tail {
+                let denom = 1.0 - weight + s * weight;
+                layer_weight = if denom > 1e-6 {
+                    (s * weight) / denom
+                } else {
+                    s
+                };
+            } else if (al.flags & STUDIO_AL_NOBLEND) != 0 {
+                layer_weight = s;
+            } else {
+                layer_weight = weight * s;
+            }
+            if (al.flags & STUDIO_AL_POSE) == 0 {
+                layer_cycle = (cycle - al.start) / (al.end - al.start);
+            }
+        }
+
+        al.target.apply(
+            layer_cycle,
+            layer_weight,
+            time_secs,
+            move_x,
+            move_y,
+            aim_yaw_deg,
+            aim_pitch_deg,
+            pos,
+            quat,
+        );
+    }
+}
+
+/// Active airborne / jump locomotion mode matching Valve's `CTFPlayerAnimState::HandleJumping`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AirMode {
+    #[default]
+    Ground,
+    /// Standard TF2 jump (`ACT_MP_JUMP_START_*` for first `0.5s`, then `ACT_MP_JUMP_FLOAT_*`).
+    Jump,
+    /// Scout double-jump crouch (`ACT_MP_DOUBLEJUMP_CROUCH_*`).
+    DoubleJumpCrouch,
+    /// High-velocity blast/knockback airwalk (`ACT_MP_AIRWALK_*`, `vel.z > 300 && !ducking`).
+    Airwalk,
+}
+
+/// Active action gesture in Valve `GESTURE_SLOT_ATTACK_AND_RELOAD`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActionGestureKind {
+    AttackPrimary,
+    AttackSecondary,
+    AttackPre,
+    AttackPost,
+    ReloadStart,
+    ReloadLoop,
+    ReloadEnd,
+}
+
+/// Active jump/landing gesture in Valve `GESTURE_SLOT_JUMP`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JumpGestureKind {
+    JumpLand,
+    DoubleJump,
+}
+
+/// Timeline-resolved gesture inputs for one player at the current playback time `tick_f`.
+/// Deterministic across normal playback, slow-mo, pause, reverse playback, and random-access scrubbing.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PlayerGestureInput {
+    /// Seconds elapsed since the start of the active jump arc (`None` if entered PVS mid-jump).
+    pub jump_elapsed: Option<f32>,
+    /// Active `GESTURE_SLOT_ATTACK_AND_RELOAD`: `(kind, elapsed_secs, variant_parity)`.
+    pub action: Option<(ActionGestureKind, f32, u8)>,
+    /// Active `GESTURE_SLOT_JUMP`: `(kind, elapsed_secs)`.
+    pub jump_gesture: Option<(JumpGestureKind, f32)>,
+    /// Whether this player is a Medic actively channeling a healing beam (loops Medigun fire anim).
+    pub is_healing_beam: bool,
+}
+
+/// Authored locomotion cycle rates (cycles/sec) for one `WeaponStance`.
+#[derive(Debug, Clone, Copy)]
+pub struct StanceCps {
+    pub run: f32,
+    pub crouch_walk: f32,
+    pub stand: f32,
+    pub airwalk: f32,
+    pub jump_float: f32,
+}
+
+/// Per-player stateful animation controller mirroring Valve's `CTFPlayerAnimState`.
 /// Integrates animation cycle incrementally (zero speed-modulation phase jumps), manages
-/// independent feet/torso yaw (`±45°` upper-body aim with 720°/s foot turn), and damps
-/// directional 9-way blend & stance/air/crouch transitions smoothly at 360Hz+.
+/// independent feet/torso yaw (`±45°` upper-body aim with 720°/s foot turn), drives authentic
+/// TF2 3-stage jumps vs high-impulse airwalks, and overlays deterministic firing/melee/landing gestures.
 #[derive(Debug, Clone, Copy)]
 pub struct PlayerAnimState {
     pub initialized: bool,
@@ -304,13 +694,21 @@ pub struct PlayerAnimState {
     pub stance: WeaponStance,
     pub prev_stance: WeaponStance,
     pub stance_blend: f32,
+    pub stance_change_time: f32,
+    pub time_secs: f32,
     pub cycle: f32,
     pub feet_yaw: f32,
     pub goal_feet_yaw: f32,
     pub move_x: f32,
     pub move_y: f32,
+    pub air_mode: AirMode,
     pub air_blend: f32,
+    pub jump_blend: f32,
+    pub jump_elapsed: f32,
     pub crouch_blend: f32,
+    pub action_gesture: Option<(ActionGestureKind, f32, u8)>,
+    pub jump_gesture: Option<(JumpGestureKind, f32)>,
+    pub is_healing_beam: bool,
 }
 
 impl Default for PlayerAnimState {
@@ -323,13 +721,21 @@ impl Default for PlayerAnimState {
             stance: WeaponStance::Primary,
             prev_stance: WeaponStance::Primary,
             stance_blend: 1.0,
+            stance_change_time: -10.0,
+            time_secs: 0.0,
             cycle: 0.0,
             feet_yaw: 0.0,
             goal_feet_yaw: 0.0,
             move_x: 0.0,
             move_y: 0.0,
+            air_mode: AirMode::Ground,
             air_blend: 0.0,
+            jump_blend: 0.0,
+            jump_elapsed: 0.0,
             crouch_blend: 0.0,
+            action_gesture: None,
+            jump_gesture: None,
+            is_healing_beam: false,
         }
     }
 }
@@ -347,11 +753,21 @@ impl PlayerAnimState {
         eye_yaw: f32,
         class_id: u8,
         stance: WeaponStance,
-        is_airborne: bool,
+        air_mode: AirMode,
         is_ducking: bool,
-        cps: (f32, f32, f32, f32), // (run_cps, crouch_walk_cps, stand_cps, airwalk_cps)
+        cps: StanceCps,
+        gestures: PlayerGestureInput,
     ) {
-        let (run_cps, crouch_cps, stand_cps, air_cps) = cps;
+        let time_secs = (tick_f * tick_interval as f64) as f32;
+        self.time_secs = time_secs;
+        self.action_gesture = gestures.action;
+        self.jump_gesture = gestures.jump_gesture;
+        self.is_healing_beam = gestures.is_healing_beam;
+
+        let is_air_state = air_mode != AirMode::Ground;
+        let is_jump_mode = matches!(air_mode, AirMode::Jump | AirMode::DoubleJumpCrouch);
+        let is_airwalk_mode = air_mode == AirMode::Airwalk;
+
         let dt_demo = ((tick_f - self.last_tick_f) * tick_interval as f64) as f32;
         let dx = origin[0] - self.last_origin[0];
         let dy = origin[1] - self.last_origin[1];
@@ -365,7 +781,7 @@ impl PlayerAnimState {
 
         let speed_xy = (vel[0] * vel[0] + vel[1] * vel[1]).sqrt();
         let ref_speed = class_max_run_speed(class_id);
-        let move_ref = if is_ducking {
+        let move_ref = if is_ducking && !is_air_state {
             ref_speed * 0.34
         } else {
             ref_speed
@@ -399,23 +815,33 @@ impl PlayerAnimState {
             self.stance = stance;
             self.prev_stance = stance;
             self.stance_blend = 1.0;
+            self.stance_change_time = time_secs - 10.0;
             self.feet_yaw = ey;
             self.goal_feet_yaw = ey;
             self.move_x = tmx;
             self.move_y = tmy;
-            self.air_blend = if is_airborne { 1.0 } else { 0.0 };
+            self.air_mode = air_mode;
+            self.air_blend = if is_airwalk_mode { 1.0 } else { 0.0 };
+            self.jump_blend = if is_jump_mode { 1.0 } else { 0.0 };
+            self.jump_elapsed = if is_jump_mode {
+                gestures.jump_elapsed.unwrap_or(0.6)
+            } else {
+                0.0
+            };
             self.crouch_blend = if is_ducking { 1.0 } else { 0.0 };
             // Deterministic initial phase on seek/first-frame so scrubbed frames show natural stride
-            let init_cps = if is_airborne {
-                air_cps
+            let init_cps = if is_airwalk_mode {
+                cps.airwalk
+            } else if is_jump_mode {
+                cps.jump_float
             } else if speed_xy > 12.0 {
                 if is_ducking {
-                    crouch_cps
+                    cps.crouch_walk
                 } else {
-                    run_cps
+                    cps.run
                 }
             } else {
-                stand_cps
+                cps.stand
             };
             self.cycle = ((tick_f * tick_interval as f64 * init_cps as f64) as f32).rem_euclid(1.0);
             self.last_tick_f = tick_f;
@@ -424,6 +850,9 @@ impl PlayerAnimState {
         }
 
         if dt_demo.abs() < 1e-6 {
+            if let Some(je) = gestures.jump_elapsed {
+                self.jump_elapsed = je;
+            }
             self.last_tick_f = tick_f;
             self.last_origin = origin;
             return;
@@ -436,13 +865,14 @@ impl PlayerAnimState {
             self.prev_stance = self.stance;
             self.stance = stance;
             self.stance_blend = 0.0;
+            self.stance_change_time = time_secs;
         }
         if self.stance_blend < 1.0 {
             self.stance_blend = (self.stance_blend + adt / 0.14).min(1.0);
         }
 
         // 2. Valve `CMultiPlayerAnimState::ComputePoseParam_AimYaw` (feet follow & ±45° torso twist)
-        let b_moving = speed_xy > 10.0 || is_airborne;
+        let b_moving = speed_xy > 10.0 || is_air_state;
         if b_moving {
             self.goal_feet_yaw = angle_normalize(eye_yaw);
         } else {
@@ -473,9 +903,10 @@ impl PlayerAnimState {
             self.feet_yaw = angle_normalize(eye_yaw + lag.signum() * 50.0);
         }
 
-        // 3. Smoothly damp 9-way directional blend params (`move_x`, `move_y`)
+        // 3. Responsively track 9-way directional blend params (`move_x`, `move_y`), matching Valve's
+        //    undamped `ComputePoseParam_MoveYaw` with just 20ms (~1.3 tick) micro-smoothing for jitter.
         let (target_mx, target_my) = compute_move(self.feet_yaw);
-        let move_alpha = 1.0 - (-adt / 0.055).exp();
+        let move_alpha = 1.0 - (-adt / 0.020).exp();
         self.move_x += (target_mx - self.move_x) * move_alpha;
         self.move_y += (target_my - self.move_y) * move_alpha;
         if target_mx == 0.0 && self.move_x.abs() < 1e-3 {
@@ -485,24 +916,42 @@ impl PlayerAnimState {
             self.move_y = 0.0;
         }
 
-        // 4. Smoothly transition grounded <-> airborne & standing <-> crouched (~100ms)
-        let step = adt / 0.10;
-        self.air_blend = move_toward(self.air_blend, if is_airborne { 1.0 } else { 0.0 }, step);
+        // 4. Smoothly transition grounded <-> jump <-> airwalk & standing <-> crouched
+        let prev_jump_mode = matches!(self.air_mode, AirMode::Jump | AirMode::DoubleJumpCrouch);
+        self.air_mode = air_mode;
+        if let Some(je) = gestures.jump_elapsed {
+            self.jump_elapsed = je;
+        } else if is_jump_mode {
+            if !prev_jump_mode {
+                self.jump_elapsed = 0.0;
+            } else {
+                self.jump_elapsed = (self.jump_elapsed + dt_demo).max(0.0);
+            }
+        } else if self.jump_blend <= 0.001 {
+            self.jump_elapsed = 0.0;
+        }
+
+        let crouch_step = adt / 0.10;
+        let air_step = adt / 0.085;
+        let jump_step = if is_jump_mode { adt / 0.05 } else { adt / 0.075 };
+        self.air_blend = move_toward(self.air_blend, if is_airwalk_mode { 1.0 } else { 0.0 }, air_step);
+        self.jump_blend = move_toward(self.jump_blend, if is_jump_mode { 1.0 } else { 0.0 }, jump_step);
         self.crouch_blend =
-            move_toward(self.crouch_blend, if is_ducking { 1.0 } else { 0.0 }, step);
+            move_toward(self.crouch_blend, if is_ducking { 1.0 } else { 0.0 }, crouch_step);
 
         // 5. Incrementally integrate normalized cycle (immune to speed-modulation phase jumps!)
         let move_mag = (self.move_x * self.move_x + self.move_y * self.move_y)
             .sqrt()
             .min(1.0);
         let ground_cps = if move_mag > 0.05 {
-            let r_cps = run_cps * (speed_xy / ref_speed).clamp(0.45, 1.45);
-            let c_cps = crouch_cps * (speed_xy / (ref_speed * 0.34)).clamp(0.45, 1.45);
+            let r_cps = cps.run * (speed_xy / ref_speed).clamp(0.45, 1.45);
+            let c_cps = cps.crouch_walk * (speed_xy / (ref_speed * 0.34)).clamp(0.45, 1.45);
             r_cps + (c_cps - r_cps) * self.crouch_blend
         } else {
-            stand_cps
+            cps.stand
         };
-        let active_cps = ground_cps + (air_cps - ground_cps) * self.air_blend;
+        let mut active_cps = ground_cps + (cps.jump_float - ground_cps) * self.jump_blend;
+        active_cps = active_cps + (cps.airwalk - active_cps) * self.air_blend;
         self.cycle = (self.cycle + dt_demo * active_cps).rem_euclid(1.0);
 
         self.last_tick_f = tick_f;
@@ -664,7 +1113,8 @@ pub fn classify_weapon_stance(class_id: usize, model_path_lower: &str) -> Weapon
     WeaponStance::Primary
 }
 
-/// Complete locomotion & aim-matrix set for one weapon stance (`PRIMARY`, `SECONDARY`, or `MELEE`).
+/// Complete locomotion, jump, attack/reload gesture & aim-matrix set for one weapon stance
+/// (`PRIMARY`, `SECONDARY`, or `MELEE`).
 #[derive(Debug, Clone)]
 pub struct StanceClips {
     pub stand: AnimClip,
@@ -672,12 +1122,42 @@ pub struct StanceClips {
     pub run: LocomotionClip,
     pub crouch_walk: LocomotionClip,
     pub airwalk: LocomotionClip,
-    /// Indices into `ClassAnimSet::aim_matrices` for each locomotion state's authored autolayer.
-    pub aim_stand: Option<usize>,
-    pub aim_run: Option<usize>,
-    pub aim_crouch: Option<usize>,
-    pub aim_crouch_walk: Option<usize>,
-    pub aim_air: Option<usize>,
+    /// Non-aim autolayers on `airwalk` (e.g., Medic `layer_airwalkXtraNoise`, Scout `layer_swim_*_wepGrip`).
+    pub airwalk_layers: Vec<CompiledAutoLayer>,
+    /// TF2 3-stage jump animations (`ACT_MP_JUMP_START_*`, `ACT_MP_JUMP_FLOAT_*`, `ACT_MP_JUMP_LAND_*`).
+    /// Scout & Medic author full `3x3` directional jump blend grids (`move_y × move_x`).
+    pub jump_start: LocomotionClip,
+    pub jump_float: LocomotionClip,
+    /// Non-aim autolayers on `jump_start` / `jump_float` (e.g., Scout/Soldier/Medic `layer_*_jump_floatNoise`).
+    pub jump_start_layers: Vec<CompiledAutoLayer>,
+    pub jump_float_layers: Vec<CompiledAutoLayer>,
+    pub jump_land: Option<OverlaySeq>,
+    /// Scout double-jump crouch pose (`ACT_MP_DOUBLEJUMP_CROUCH_*`, 3x3 directional grid).
+    pub double_jump_crouch: Option<LocomotionClip>,
+    /// Third-person weapon attack / firing gesture overlays (`ACT_MP_ATTACK_STAND_*`, `ACT_MP_ATTACK_CROUCH_*`).
+    pub attack_stand: Option<OverlaySeq>,
+    /// Alternate primary attack variant (e.g. Heavy right-hand punch `attackStand_MELEE_R`).
+    pub attack_stand_alt: Option<OverlaySeq>,
+    pub attack_crouch: Option<OverlaySeq>,
+    pub attack_crouch_alt: Option<OverlaySeq>,
+    /// Secondary attack / alt-swing (`ACT_MP_ATTACK_STAND_MELEE_SECONDARY` Spy backstab / Heavy uppercut, etc.).
+    pub attack_secondary: Option<OverlaySeq>,
+    /// Pre-fire / post-fire (Minigun spoolup/down, Flamethrower start/stop, Medigun start/stop).
+    pub attack_pre: Option<OverlaySeq>,
+    pub attack_post: Option<OverlaySeq>,
+    /// Third-person reload gestures (`ACT_MP_RELOAD_STAND_*`, `_LOOP`, `_END`).
+    pub reload_start: Option<OverlaySeq>,
+    pub reload_loop: Option<OverlaySeq>,
+    pub reload_end: Option<OverlaySeq>,
+    /// Compiled `*_aimmatrix_*` autolayers for each locomotion state (supports pose-gated
+    /// forward/reverse pairs like Scout `PRIMARY_aimmatrix_run` + `PRIMARY_aimmatrix_runS`).
+    pub aim_stand: Vec<CompiledAimLayer>,
+    pub aim_run: Vec<CompiledAimLayer>,
+    pub aim_crouch: Vec<CompiledAimLayer>,
+    pub aim_crouch_walk: Vec<CompiledAimLayer>,
+    pub aim_air: Vec<CompiledAimLayer>,
+    pub aim_jump_start: Vec<CompiledAimLayer>,
+    pub aim_jump_float: Vec<CompiledAimLayer>,
 }
 
 /// Complete animation state & skeleton for one TF2 mercenary class (`1..=9`).
@@ -691,6 +1171,8 @@ pub struct ClassAnimSet {
     pub spine_pivot_idx: Option<usize>,
     pub upper_body_mask: Vec<bool>,
     pub aim_matrices: Vec<AimMatrix>,
+    /// Scout double-jump gesture (`ACT_MP_DOUBLEJUMP`, `jump_double_primary`).
+    pub double_jump: Option<OverlaySeq>,
     pub stances: [StanceClips; 3], // 0 = Primary, 1 = Secondary, 2 = Melee
 }
 
@@ -789,9 +1271,9 @@ impl ClassAnimSet {
             }
         }
 
-        // Parse pose parameters and rich sequence metadata (including autolayers, weights, posekeys)
+        // Parse pose parameters and rich sequence metadata (including activities, autolayers, weights, posekeys)
         let pose_params = parse_pose_param_names(&anim_mdl);
-        let (seq_metas, seq_by_name) = parse_seq_meta(&anim_mdl, anim_bones.len());
+        let (seq_metas, seq_by_name, seq_by_act) = parse_seq_meta(&anim_mdl, anim_bones.len());
 
         let find_seq = |candidates: &[String]| -> Option<usize> {
             for cand in candidates {
@@ -800,6 +1282,23 @@ impl ClassAnimSet {
                 }
             }
             None
+        };
+
+        let find_act = |act_candidates: &[String]| -> Option<usize> {
+            for act in act_candidates {
+                if let Some(list) = seq_by_act.get(&act.to_ascii_lowercase()) {
+                    if let Some(&si) = list.first() {
+                        return Some(si);
+                    }
+                }
+            }
+            None
+        };
+
+        let find_act_nth = |act: &str, nth: usize| -> Option<usize> {
+            seq_by_act
+                .get(&act.to_ascii_lowercase())
+                .and_then(|list| list.get(nth).copied())
         };
 
         // Deduplicated loader for `3x4` additive `*_aimmatrix_*` sequences
@@ -827,6 +1326,26 @@ impl ClassAnimSet {
                     idx
                 });
             aim_cache.insert(seq_idx, loaded);
+            loaded
+        };
+
+        // Deduplicated loader for gesture & autolayer `OverlaySeq` sequences
+        let mut overlay_cache: HashMap<usize, Option<OverlaySeq>> = HashMap::new();
+        let mut get_or_load_overlay = |seq_idx: usize| -> Option<OverlaySeq> {
+            if let Some(cached) = overlay_cache.get(&seq_idx) {
+                return cached.clone();
+            }
+            let loaded = decode_overlay_seq(
+                &anim_mdl,
+                &anim_bones,
+                &mesh_bones,
+                &mesh_to_anim,
+                &pose_params,
+                &seq_metas,
+                seq_idx,
+                0,
+            );
+            overlay_cache.insert(seq_idx, loaded.clone());
             loaded
         };
 
@@ -873,19 +1392,62 @@ impl ClassAnimSet {
             let mut run_cands = vec![format!("run_{tag}")];
             let mut cwalk_cands = vec![format!("crouch_walk_{tag}")];
             let mut air_cands = vec![format!("airwalk_{tag}"), format!("a_jumpfloat_{tag}")];
+            let mut jstart_acts = vec![format!("act_mp_jump_start_{tag}")];
+            let mut jfloat_acts = vec![format!("act_mp_jump_float_{tag}")];
+            let mut jland_acts = vec![format!("act_mp_jump_land_{tag}")];
+            let mut atk_stand_acts = vec![format!("act_mp_attack_stand_{tag}")];
+            let mut atk_crouch_acts = vec![format!("act_mp_attack_crouch_{tag}")];
+            let mut rel_start_acts = vec![format!("act_mp_reload_stand_{tag}")];
+            let mut rel_loop_acts = vec![format!("act_mp_reload_stand_{tag}_loop")];
+            let mut rel_end_acts = vec![format!("act_mp_reload_stand_{tag}_end")];
             for fb in fallbacks {
                 stand_cands.push(format!("stand_{fb}"));
                 crouch_cands.push(format!("crouch_{fb}"));
                 run_cands.push(format!("run_{fb}"));
                 cwalk_cands.push(format!("crouch_walk_{fb}"));
                 air_cands.push(format!("airwalk_{fb}"));
+                jstart_acts.push(format!("act_mp_jump_start_{fb}"));
+                jfloat_acts.push(format!("act_mp_jump_float_{fb}"));
+                jland_acts.push(format!("act_mp_jump_land_{fb}"));
+                atk_stand_acts.push(format!("act_mp_attack_stand_{fb}"));
+                atk_crouch_acts.push(format!("act_mp_attack_crouch_{fb}"));
+                rel_start_acts.push(format!("act_mp_reload_stand_{fb}"));
+                rel_loop_acts.push(format!("act_mp_reload_stand_{fb}_loop"));
+                rel_end_acts.push(format!("act_mp_reload_stand_{fb}_end"));
             }
 
             let stand_si = find_seq(&stand_cands)?;
             let crouch_si = find_seq(&crouch_cands).unwrap_or(stand_si);
             let run_si = find_seq(&run_cands).unwrap_or(stand_si);
             let cwalk_si = find_seq(&cwalk_cands).unwrap_or(crouch_si);
-            let air_si = find_seq(&air_cands).unwrap_or(crouch_si);
+            let air_si = find_seq(&air_cands)
+                .or_else(|| find_act(&[format!("act_mp_airwalk_{tag}")]))
+                .unwrap_or(crouch_si);
+
+            let jstart_si = find_act(&jstart_acts)
+                .or_else(|| {
+                    find_seq(&[
+                        format!("a_jumpstart_{tag}"),
+                        format!("jump_start_{tag}"),
+                        format!("jumpstart_{tag}"),
+                    ])
+                })
+                .unwrap_or(air_si);
+            let jfloat_si = find_act(&jfloat_acts)
+                .or_else(|| {
+                    find_seq(&[
+                        format!("a_jumpfloat_{tag}"),
+                        format!("jump_float_{tag}"),
+                        format!("jumpfloat_{tag}"),
+                    ])
+                })
+                .unwrap_or(jstart_si);
+            let jland_si = find_act(&jland_acts)
+                .or_else(|| find_seq(&[format!("jumpland_{tag}")]));
+            let dj_crouch_si = find_act(&[
+                format!("act_mp_doublejump_crouch_{tag}"),
+                "act_mp_doublejump_crouch_primary".to_string(),
+            ]);
 
             let stand_aid = *seq_metas[stand_si].anim_ids.first()?;
             let stand =
@@ -898,31 +1460,169 @@ impl ClassAnimSet {
             let crouch_walk = decode_loco_seq(cwalk_si, &crouch);
             let airwalk = decode_loco_seq(air_si, &crouch);
 
-            // Resolve authored `*_aimmatrix_*` autolayers from each sequence (with name fallback)
+            let mut jump_start = decode_loco_seq(jstart_si, &stand);
+            jump_start.set_looping(false);
+
+            let mut jump_float = decode_loco_seq(jfloat_si, &stand);
+            jump_float.set_looping(true);
+
+            let double_jump_crouch = dj_crouch_si.map(|si| {
+                let mut dj = decode_loco_seq(si, &crouch);
+                dj.set_looping(false);
+                dj
+            });
+
+            // Non-aim autolayers on airwalk / jump_start / jump_float (e.g. floatNoise, wepGrip)
+            let airwalk_layers = decode_seq_autolayers(
+                &anim_mdl,
+                &anim_bones,
+                &mesh_bones,
+                &mesh_to_anim,
+                &pose_params,
+                &seq_metas,
+                air_si,
+                0,
+            );
+            let jump_start_layers = decode_seq_autolayers(
+                &anim_mdl,
+                &anim_bones,
+                &mesh_bones,
+                &mesh_to_anim,
+                &pose_params,
+                &seq_metas,
+                jstart_si,
+                0,
+            );
+            let jump_float_layers = decode_seq_autolayers(
+                &anim_mdl,
+                &anim_bones,
+                &mesh_bones,
+                &mesh_to_anim,
+                &pose_params,
+                &seq_metas,
+                jfloat_si,
+                0,
+            );
+
+            let jump_land = jland_si.and_then(&mut get_or_load_overlay);
+
+            // Firing / attack / melee-swing / reload gesture overlays
+            let atk_stand_si = find_act(&atk_stand_acts);
+            let atk_stand_alt_si = find_act_nth(&format!("act_mp_attack_stand_{tag}"), 1);
+            let atk_crouch_si = find_act(&atk_crouch_acts).or(atk_stand_si);
+            let atk_crouch_alt_si = find_act_nth(&format!("act_mp_attack_crouch_{tag}"), 1);
+
+            let attack_stand = atk_stand_si.and_then(&mut get_or_load_overlay);
+            let attack_stand_alt = atk_stand_alt_si.and_then(&mut get_or_load_overlay);
+            let attack_crouch = atk_crouch_si.and_then(&mut get_or_load_overlay);
+            let attack_crouch_alt = atk_crouch_alt_si.and_then(&mut get_or_load_overlay);
+
+            // Secondary attack (Spy backstab overhand swing, Heavy uppercut, Sandman ball, Pyro airblast)
+            let tag_lower = tag.to_ascii_lowercase();
+            let atk_sec_si = if tag.eq_ignore_ascii_case("melee") {
+                find_act(&["act_mp_attack_stand_melee_secondary".to_string()])
+            } else {
+                find_act(&[
+                    format!("act_mp_attack_stand_{tag}_alt"),
+                    format!("act_mp_attack_stand_{tag}_secondary"),
+                    format!("act_mp_push_stand_{tag}"),
+                ])
+                .or_else(|| {
+                    seq_by_act
+                        .get("act_mp_attack_stand_secondaryfire")
+                        .and_then(|list| {
+                            list.iter()
+                                .copied()
+                                .find(|&si| seq_metas[si].label.contains(&tag_lower))
+                        })
+                })
+            };
+            let attack_secondary = atk_sec_si.and_then(&mut get_or_load_overlay);
+
+            // Pre/Post fire (only attach to the matching stance: Heavy/Pyro Primary, Medic Secondary)
+            let attack_pre = seq_by_act
+                .get("act_mp_attack_stand_prefire")
+                .and_then(|list| {
+                    list.iter()
+                        .copied()
+                        .find(|&si| seq_metas[si].label.contains(&tag_lower))
+                })
+                .and_then(&mut get_or_load_overlay);
+            let attack_post = seq_by_act
+                .get("act_mp_attack_stand_postfire")
+                .and_then(|list| {
+                    list.iter()
+                        .copied()
+                        .find(|&si| seq_metas[si].label.contains(&tag_lower))
+                })
+                .and_then(&mut get_or_load_overlay);
+
+            let reload_start = find_act(&rel_start_acts).and_then(&mut get_or_load_overlay);
+            let reload_loop = find_act(&rel_loop_acts).and_then(&mut get_or_load_overlay);
+            let reload_end = find_act(&rel_end_acts).and_then(&mut get_or_load_overlay);
+
+            // Resolve authored `*_aimmatrix_*` autolayers from each sequence (preserving
+            // pose-gated forward/reverse pairs like Scout `PRIMARY_aimmatrix_run` + `_runS`).
             let fallback_aim_si = seq_metas[stand_si]
-                .aim_autolayer
+                .aim_autolayers
+                .first()
+                .map(|al| al.seq_idx)
                 .or_else(|| seq_by_name.get(&format!("{tag}_aimmatrix_idle")).copied());
-            let aim_stand = seq_metas[stand_si]
-                .aim_autolayer
-                .or(fallback_aim_si)
-                .and_then(&mut get_or_load_aim);
-            let aim_run = seq_metas[run_si]
-                .aim_autolayer
-                .or(fallback_aim_si)
-                .and_then(&mut get_or_load_aim);
-            let aim_crouch = seq_metas[crouch_si]
-                .aim_autolayer
-                .or(fallback_aim_si)
-                .and_then(&mut get_or_load_aim);
-            let aim_crouch_walk = seq_metas[cwalk_si]
-                .aim_autolayer
-                .or(seq_metas[crouch_si].aim_autolayer)
-                .or(fallback_aim_si)
-                .and_then(&mut get_or_load_aim);
-            let aim_air = seq_metas[air_si]
-                .aim_autolayer
-                .or(fallback_aim_si)
-                .and_then(&mut get_or_load_aim);
+            let mut load_aim_layers = |si: usize, extra_fb: Option<usize>| -> Vec<CompiledAimLayer> {
+                let mut out = Vec::new();
+                for al in &seq_metas[si].aim_autolayers {
+                    if let Some(aim_idx) = get_or_load_aim(al.seq_idx) {
+                        let pose_param = if (al.flags & STUDIO_AL_POSE) != 0 && al.pose_idx >= 0 {
+                            match pose_params
+                                .get(al.pose_idx as usize)
+                                .map(|s| s.to_ascii_lowercase())
+                                .as_deref()
+                            {
+                                Some("move_x") => AutoLayerPoseParam::MoveX,
+                                Some("move_y") => AutoLayerPoseParam::MoveY,
+                                Some("body_yaw") => AutoLayerPoseParam::BodyYaw,
+                                Some("body_pitch") => AutoLayerPoseParam::BodyPitch,
+                                _ => AutoLayerPoseParam::None,
+                            }
+                        } else {
+                            AutoLayerPoseParam::None
+                        };
+                        out.push(CompiledAimLayer {
+                            aim_idx,
+                            flags: al.flags,
+                            pose_param,
+                            start: al.start,
+                            peak: al.peak,
+                            tail: al.tail,
+                            end: al.end,
+                        });
+                    }
+                }
+                if out.is_empty() {
+                    if let Some(fb_si) = extra_fb.or(fallback_aim_si) {
+                        if let Some(aim_idx) = get_or_load_aim(fb_si) {
+                            out.push(CompiledAimLayer {
+                                aim_idx,
+                                flags: 0,
+                                pose_param: AutoLayerPoseParam::None,
+                                start: 0.0,
+                                peak: 0.0,
+                                tail: 0.0,
+                                end: 0.0,
+                            });
+                        }
+                    }
+                }
+                out
+            };
+            let aim_stand = load_aim_layers(stand_si, None);
+            let aim_run = load_aim_layers(run_si, None);
+            let aim_crouch = load_aim_layers(crouch_si, None);
+            let crouch_fb = seq_metas[crouch_si].aim_autolayers.first().map(|al| al.seq_idx);
+            let aim_crouch_walk = load_aim_layers(cwalk_si, crouch_fb);
+            let aim_air = load_aim_layers(air_si, None);
+            let aim_jump_start = load_aim_layers(jstart_si, None);
+            let aim_jump_float = load_aim_layers(jfloat_si, None);
 
             Some(StanceClips {
                 stand,
@@ -930,11 +1630,30 @@ impl ClassAnimSet {
                 run,
                 crouch_walk,
                 airwalk,
+                airwalk_layers,
+                jump_start,
+                jump_float,
+                jump_start_layers,
+                jump_float_layers,
+                jump_land,
+                double_jump_crouch,
+                attack_stand,
+                attack_stand_alt,
+                attack_crouch,
+                attack_crouch_alt,
+                attack_secondary,
+                attack_pre,
+                attack_post,
+                reload_start,
+                reload_loop,
+                reload_end,
                 aim_stand,
                 aim_run,
                 aim_crouch,
                 aim_crouch_walk,
                 aim_air,
+                aim_jump_start,
+                aim_jump_float,
             })
         };
 
@@ -949,6 +1668,9 @@ impl ClassAnimSet {
             .unwrap_or_else(|| primary.clone());
         let melee = load_stance("melee", &["melee_allclass", "secondary", "primary"])
             .unwrap_or_else(|| primary.clone());
+
+        let double_jump = find_act(&["act_mp_doublejump".to_string()])
+            .and_then(&mut get_or_load_overlay);
 
         let mut bone_name_to_idx: HashMap<String, usize> = HashMap::with_capacity(mesh_bones.len());
         for (i, b) in mesh_bones.iter().enumerate() {
@@ -969,20 +1691,22 @@ impl ClassAnimSet {
             spine_pivot_idx,
             upper_body_mask,
             aim_matrices,
+            double_jump,
             stances: [primary, secondary, melee],
         })
     }
 
-    /// Return authored cycles-per-second `(run, crouch_walk, stand, airwalk)` for `stance`.
+    /// Return authored cycles-per-second for `stance`.
     #[inline]
-    pub fn stance_cps(&self, stance: WeaponStance) -> (f32, f32, f32, f32) {
+    pub fn stance_cps(&self, stance: WeaponStance) -> StanceCps {
         let sc = &self.stances[stance as usize];
-        (
-            sc.run.cps(),
-            sc.crouch_walk.cps(),
-            sc.stand.cps(),
-            sc.airwalk.cps(),
-        )
+        StanceCps {
+            run: sc.run.cps(),
+            crouch_walk: sc.crouch_walk.cps(),
+            stand: sc.stand.cps(),
+            airwalk: sc.airwalk.cps(),
+            jump_float: sc.jump_float.cps(),
+        }
     }
 
     /// Evaluate one stance's local `(pos, quat)` pose including 9-way locomotion,
@@ -1003,14 +1727,41 @@ impl ClassAnimSet {
             .min(1.0);
         let mut applied_aim = false;
 
-        let apply_aim = |aim_idx: Option<usize>,
+        let apply_aim = |aim_layers: &[CompiledAimLayer],
                          p: &mut [[f32; 3]],
                          q: &mut [[f32; 4]],
                          applied: &mut bool| {
-            if let Some(ai) = aim_idx {
-                if let Some(am) = self.aim_matrices.get(ai) {
-                    am.apply_additive(aim_yaw_deg, aim_pitch_deg, p, q);
-                    *applied = true;
+            for al in aim_layers {
+                let mut w = 1.0f32;
+                if al.start != al.end && (al.flags & STUDIO_AL_POSE) != 0 {
+                    let index = match al.pose_param {
+                        AutoLayerPoseParam::MoveX => st.move_x,
+                        AutoLayerPoseParam::MoveY => st.move_y,
+                        AutoLayerPoseParam::BodyYaw => -aim_yaw_deg,
+                        AutoLayerPoseParam::BodyPitch => -aim_pitch_deg,
+                        AutoLayerPoseParam::None => 0.0,
+                    };
+                    if index < al.start || index >= al.end {
+                        continue;
+                    }
+                    let mut s = if index < al.peak && al.start != al.peak {
+                        (index - al.start) / (al.peak - al.start)
+                    } else if index > al.tail && al.end != al.tail {
+                        (al.end - index) / (al.end - al.tail)
+                    } else {
+                        1.0
+                    };
+                    s = s.clamp(0.0, 1.0);
+                    if (al.flags & STUDIO_AL_SPLINE) != 0 {
+                        s = s * s * (3.0 - 2.0 * s);
+                    }
+                    w = s;
+                }
+                if w > 1e-4 {
+                    if let Some(am) = self.aim_matrices.get(al.aim_idx) {
+                        am.apply_additive_weighted(w, aim_yaw_deg, aim_pitch_deg, p, q);
+                        *applied = true;
+                    }
                 }
             }
         };
@@ -1032,10 +1783,10 @@ impl ClassAnimSet {
             let eval_upright = |up_p: &mut [[f32; 3]], up_q: &mut [[f32; 4]], app: &mut bool| {
                 if move_mag < 0.02 {
                     sc.stand.sample_cycle(st.cycle, up_p, up_q);
-                    apply_aim(sc.aim_stand, up_p, up_q, app);
+                    apply_aim(&sc.aim_stand, up_p, up_q, app);
                 } else if move_mag >= 0.20 {
                     sc.run.sample(st.cycle, st.move_x, st.move_y, up_p, up_q);
-                    apply_aim(sc.aim_run, up_p, up_q, app);
+                    apply_aim(&sc.aim_run, up_p, up_q, app);
                 } else {
                     let t = (move_mag - 0.02) / 0.18;
                     let mut run_p_s = [[0.0f32; 3]; MAX_STACK_BONES];
@@ -1051,9 +1802,9 @@ impl ClassAnimSet {
                             (&mut run_p_h, &mut run_q_h)
                         };
                     sc.stand.sample_cycle(st.cycle, up_p, up_q);
-                    apply_aim(sc.aim_stand, up_p, up_q, app);
+                    apply_aim(&sc.aim_stand, up_p, up_q, app);
                     sc.run.sample(st.cycle, st.move_x, st.move_y, run_p, run_q);
-                    apply_aim(sc.aim_run, run_p, run_q, app);
+                    apply_aim(&sc.aim_run, run_p, run_q, app);
                     blend_pose_in_place(up_p, up_q, run_p, run_q, t);
                 }
             };
@@ -1062,11 +1813,11 @@ impl ClassAnimSet {
             let eval_crouch = |cr_p: &mut [[f32; 3]], cr_q: &mut [[f32; 4]], app: &mut bool| {
                 if move_mag < 0.02 {
                     sc.crouch.sample_cycle(st.cycle, cr_p, cr_q);
-                    apply_aim(sc.aim_crouch, cr_p, cr_q, app);
+                    apply_aim(&sc.aim_crouch, cr_p, cr_q, app);
                 } else if move_mag >= 0.20 {
                     sc.crouch_walk
                         .sample(st.cycle, st.move_x, st.move_y, cr_p, cr_q);
-                    apply_aim(sc.aim_crouch_walk, cr_p, cr_q, app);
+                    apply_aim(&sc.aim_crouch_walk, cr_p, cr_q, app);
                 } else {
                     let t = (move_mag - 0.02) / 0.18;
                     let mut cw_p_s = [[0.0f32; 3]; MAX_STACK_BONES];
@@ -1082,10 +1833,10 @@ impl ClassAnimSet {
                         (&mut cw_p_h, &mut cw_q_h)
                     };
                     sc.crouch.sample_cycle(st.cycle, cr_p, cr_q);
-                    apply_aim(sc.aim_crouch, cr_p, cr_q, app);
+                    apply_aim(&sc.aim_crouch, cr_p, cr_q, app);
                     sc.crouch_walk
                         .sample(st.cycle, st.move_x, st.move_y, cw_p, cw_q);
-                    apply_aim(sc.aim_crouch_walk, cw_p, cw_q, app);
+                    apply_aim(&sc.aim_crouch_walk, cw_p, cw_q, app);
                     blend_pose_in_place(cr_p, cr_q, cw_p, cw_q, t);
                 }
             };
@@ -1101,29 +1852,149 @@ impl ClassAnimSet {
             }
         };
 
-        if st.air_blend <= 0.001 {
-            eval_ground(out_pos, out_quat, &mut applied_aim);
-        } else if st.air_blend >= 0.999 {
-            sc.airwalk
-                .sample(st.cycle, st.move_x, st.move_y, out_pos, out_quat);
-            apply_aim(sc.aim_air, out_pos, out_quat, &mut applied_aim);
-        } else {
-            let mut air_p_s = [[0.0f32; 3]; MAX_STACK_BONES];
-            let mut air_q_s = [[0.0f32, 0.0, 0.0, 1.0]; MAX_STACK_BONES];
-            let mut air_p_h = Vec::new();
-            let mut air_q_h = Vec::new();
-            let (air_p, air_q): (&mut [[f32; 3]], &mut [[f32; 4]]) = if nb <= MAX_STACK_BONES {
-                (&mut air_p_s[..nb], &mut air_q_s[..nb])
+        let eval_jump = |p: &mut [[f32; 3]], q: &mut [[f32; 4]], applied: &mut bool| {
+            if st.air_mode == AirMode::DoubleJumpCrouch {
+                if let Some(dj) = &sc.double_jump_crouch {
+                    let c = (st.jump_elapsed.max(0.0) * dj.raw_cps()).clamp(0.0, 1.0);
+                    dj.sample_clamped(c, st.move_x, st.move_y, p, q);
+                    apply_aim(&sc.aim_jump_float, p, q, applied);
+                    return;
+                }
+            }
+            let elapsed = st.jump_elapsed.max(0.0);
+            let js_cycle = (elapsed * sc.jump_start.raw_cps()).clamp(0.0, 1.0);
+            if elapsed <= 0.45 {
+                sc.jump_start
+                    .sample_clamped(js_cycle, st.move_x, st.move_y, p, q);
+                apply_autolayers(
+                    &sc.jump_start_layers,
+                    js_cycle,
+                    1.0,
+                    st.time_secs,
+                    st.move_x,
+                    st.move_y,
+                    aim_yaw_deg,
+                    aim_pitch_deg,
+                    p,
+                    q,
+                );
+                apply_aim(&sc.aim_jump_start, p, q, applied);
+            } else if elapsed >= 0.55 {
+                sc.jump_float
+                    .sample(st.cycle, st.move_x, st.move_y, p, q);
+                apply_autolayers(
+                    &sc.jump_float_layers,
+                    st.cycle,
+                    1.0,
+                    st.time_secs,
+                    st.move_x,
+                    st.move_y,
+                    aim_yaw_deg,
+                    aim_pitch_deg,
+                    p,
+                    q,
+                );
+                apply_aim(&sc.aim_jump_float, p, q, applied);
             } else {
-                air_p_h.resize(nb, [0.0f32; 3]);
-                air_q_h.resize(nb, [0.0f32, 0.0, 0.0, 1.0]);
-                (&mut air_p_h, &mut air_q_h)
-            };
+                // Smooth 100ms crossfade centered at TF2's 0.50s `JUMP_START -> JUMP_FLOAT` threshold
+                let t = (elapsed - 0.45) / 0.10;
+                let mut jf_p_s = [[0.0f32; 3]; MAX_STACK_BONES];
+                let mut jf_q_s = [[0.0f32, 0.0, 0.0, 1.0]; MAX_STACK_BONES];
+                let mut jf_p_h = Vec::new();
+                let mut jf_q_h = Vec::new();
+                let (jf_p, jf_q): (&mut [[f32; 3]], &mut [[f32; 4]]) = if nb <= MAX_STACK_BONES {
+                    (&mut jf_p_s[..nb], &mut jf_q_s[..nb])
+                } else {
+                    jf_p_h.resize(nb, [0.0f32; 3]);
+                    jf_q_h.resize(nb, [0.0f32, 0.0, 0.0, 1.0]);
+                    (&mut jf_p_h, &mut jf_q_h)
+                };
+                sc.jump_start
+                    .sample_clamped(js_cycle, st.move_x, st.move_y, p, q);
+                apply_autolayers(
+                    &sc.jump_start_layers,
+                    js_cycle,
+                    1.0,
+                    st.time_secs,
+                    st.move_x,
+                    st.move_y,
+                    aim_yaw_deg,
+                    aim_pitch_deg,
+                    p,
+                    q,
+                );
+                apply_aim(&sc.aim_jump_start, p, q, applied);
+
+                sc.jump_float
+                    .sample(st.cycle, st.move_x, st.move_y, jf_p, jf_q);
+                apply_autolayers(
+                    &sc.jump_float_layers,
+                    st.cycle,
+                    1.0,
+                    st.time_secs,
+                    st.move_x,
+                    st.move_y,
+                    aim_yaw_deg,
+                    aim_pitch_deg,
+                    jf_p,
+                    jf_q,
+                );
+                apply_aim(&sc.aim_jump_float, jf_p, jf_q, applied);
+                blend_pose_in_place(p, q, jf_p, jf_q, t);
+            }
+        };
+
+        let eval_airwalk = |p: &mut [[f32; 3]], q: &mut [[f32; 4]], applied: &mut bool| {
+            sc.airwalk.sample(st.cycle, st.move_x, st.move_y, p, q);
+            apply_autolayers(
+                &sc.airwalk_layers,
+                st.cycle,
+                1.0,
+                st.time_secs,
+                st.move_x,
+                st.move_y,
+                aim_yaw_deg,
+                aim_pitch_deg,
+                p,
+                q,
+            );
+            apply_aim(&sc.aim_air, p, q, applied);
+        };
+
+        // Compose Ground <-> Jump <-> Airwalk smoothly (exact Valve precedence: Airwalk > Jump > Ground)
+        if st.air_blend >= 0.999 {
+            eval_airwalk(out_pos, out_quat, &mut applied_aim);
+        } else if st.jump_blend >= 0.999 && st.air_blend <= 0.001 {
+            eval_jump(out_pos, out_quat, &mut applied_aim);
+        } else if st.jump_blend <= 0.001 && st.air_blend <= 0.001 {
             eval_ground(out_pos, out_quat, &mut applied_aim);
-            sc.airwalk
-                .sample(st.cycle, st.move_x, st.move_y, air_p, air_q);
-            apply_aim(sc.aim_air, air_p, air_q, &mut applied_aim);
-            blend_pose_in_place(out_pos, out_quat, air_p, air_q, st.air_blend);
+        } else {
+            let mut tmp_p_s = [[0.0f32; 3]; MAX_STACK_BONES];
+            let mut tmp_q_s = [[0.0f32, 0.0, 0.0, 1.0]; MAX_STACK_BONES];
+            let mut tmp_p_h = Vec::new();
+            let mut tmp_q_h = Vec::new();
+            let (tmp_p, tmp_q): (&mut [[f32; 3]], &mut [[f32; 4]]) = if nb <= MAX_STACK_BONES {
+                (&mut tmp_p_s[..nb], &mut tmp_q_s[..nb])
+            } else {
+                tmp_p_h.resize(nb, [0.0f32; 3]);
+                tmp_q_h.resize(nb, [0.0f32, 0.0, 0.0, 1.0]);
+                (&mut tmp_p_h, &mut tmp_q_h)
+            };
+
+            if st.jump_blend >= 0.999 {
+                eval_jump(out_pos, out_quat, &mut applied_aim);
+            } else if st.jump_blend <= 0.001 {
+                eval_ground(out_pos, out_quat, &mut applied_aim);
+            } else {
+                eval_ground(out_pos, out_quat, &mut applied_aim);
+                eval_jump(tmp_p, tmp_q, &mut applied_aim);
+                blend_pose_in_place(out_pos, out_quat, tmp_p, tmp_q, st.jump_blend);
+            }
+
+            if st.air_blend > 0.001 {
+                eval_airwalk(tmp_p, tmp_q, &mut applied_aim);
+                blend_pose_in_place(out_pos, out_quat, tmp_p, tmp_q, st.air_blend);
+            }
         }
 
         applied_aim
@@ -1197,6 +2068,128 @@ impl ClassAnimSet {
                 prev_q,
                 1.0 - anim_state.stance_blend,
             );
+        }
+
+        // Overlay active Valve gesture slots (`C_BaseAnimatingOverlay::AccumulateLayers`):
+        // 1. `GESTURE_SLOT_ATTACK_AND_RELOAD`: firing recoil, melee swing, spoolup/down, reload
+        let stance_age = anim_state.time_secs - anim_state.stance_change_time;
+        let mut applied_action = false;
+        if let Some((kind, elapsed, variant)) = anim_state.action_gesture {
+            // Suppress firing/reload gesture from a previously holstered weapon right after weapon switch
+            let from_prev_stance = stance_age >= 0.0 && stance_age < elapsed && stance_age < 1.5;
+            if !from_prev_stance && elapsed >= 0.0 {
+                let crouch_pose = anim_state.crouch_blend > 0.5;
+                let seq_opt: Option<&OverlaySeq> = match kind {
+                    ActionGestureKind::AttackPrimary => {
+                        if crouch_pose {
+                            if (variant & 1) != 0 {
+                                sc.attack_crouch_alt
+                                    .as_ref()
+                                    .or(sc.attack_crouch.as_ref())
+                                    .or(sc.attack_stand_alt.as_ref())
+                                    .or(sc.attack_stand.as_ref())
+                            } else {
+                                sc.attack_crouch.as_ref().or(sc.attack_stand.as_ref())
+                            }
+                        } else if (variant & 1) != 0 {
+                            sc.attack_stand_alt.as_ref().or(sc.attack_stand.as_ref())
+                        } else {
+                            sc.attack_stand.as_ref()
+                        }
+                    }
+                    ActionGestureKind::AttackSecondary => {
+                        sc.attack_secondary.as_ref().or(sc.attack_stand.as_ref())
+                    }
+                    ActionGestureKind::AttackPre => sc.attack_pre.as_ref(),
+                    ActionGestureKind::AttackPost => sc.attack_post.as_ref(),
+                    ActionGestureKind::ReloadStart => sc.reload_start.as_ref(),
+                    ActionGestureKind::ReloadLoop => {
+                        sc.reload_loop.as_ref().or(sc.reload_start.as_ref())
+                    }
+                    ActionGestureKind::ReloadEnd => sc.reload_end.as_ref(),
+                };
+                if let Some(seq) = seq_opt {
+                    let dur = seq.duration_secs.max(0.03);
+                    if seq.is_looping {
+                        if elapsed < dur * 1.35 || anim_state.is_healing_beam {
+                            let cycle = (elapsed * seq.cps).rem_euclid(1.0);
+                            seq.apply(
+                                cycle,
+                                1.0,
+                                anim_state.time_secs,
+                                anim_state.move_x,
+                                anim_state.move_y,
+                                aim_yaw_deg,
+                                aim_pitch_deg,
+                                local_pos,
+                                local_quat,
+                            );
+                            applied_action = true;
+                        }
+                    } else if elapsed < dur {
+                        let cycle = (elapsed / dur).clamp(0.0, 1.0);
+                        seq.apply(
+                            cycle,
+                            1.0,
+                            anim_state.time_secs,
+                            anim_state.move_x,
+                            anim_state.move_y,
+                            aim_yaw_deg,
+                            aim_pitch_deg,
+                            local_pos,
+                            local_quat,
+                        );
+                        applied_action = true;
+                    }
+                }
+            }
+        }
+        // Continuous Medic healing beam (`AttackStand_SECONDARY` loops while beam is active)
+        if !applied_action
+            && anim_state.is_healing_beam
+            && anim_state.stance == WeaponStance::Secondary
+        {
+            if let Some(seq) = sc.attack_stand.as_ref() {
+                let cycle = (anim_state.time_secs * seq.cps).rem_euclid(1.0);
+                seq.apply(
+                    cycle,
+                    1.0,
+                    anim_state.time_secs,
+                    anim_state.move_x,
+                    anim_state.move_y,
+                    aim_yaw_deg,
+                    aim_pitch_deg,
+                    local_pos,
+                    local_quat,
+                );
+            }
+        }
+
+        // 2. `GESTURE_SLOT_JUMP`: Scout double-jump kick/spin & all-class jump-land knee bend
+        if let Some((jkind, elapsed)) = anim_state.jump_gesture {
+            if elapsed >= 0.0 {
+                let seq_opt: Option<&OverlaySeq> = match jkind {
+                    JumpGestureKind::DoubleJump => self.double_jump.as_ref(),
+                    JumpGestureKind::JumpLand => sc.jump_land.as_ref(),
+                };
+                if let Some(seq) = seq_opt {
+                    let dur = seq.duration_secs.max(0.03);
+                    if elapsed < dur {
+                        let cycle = (elapsed / dur).clamp(0.0, 1.0);
+                        seq.apply(
+                            cycle,
+                            1.0,
+                            anim_state.time_secs,
+                            anim_state.move_x,
+                            anim_state.move_y,
+                            aim_yaw_deg,
+                            aim_pitch_deg,
+                            local_pos,
+                            local_quat,
+                        );
+                    }
+                }
+            }
         }
 
         // Build global Z-up bone transforms `G[i]`
@@ -1602,14 +2595,27 @@ impl ViewModelAnimSet {
 // STUDIOMDL V48 SEQUENCE, AIM-MATRIX & ANIMATION RLE DECODER
 // =============================================================================
 
+#[derive(Clone, Copy)]
+struct RawAutoLayer {
+    seq_idx: usize,
+    pose_idx: i16,
+    flags: i32,
+    start: f32,
+    peak: f32,
+    tail: f32,
+    end: f32,
+}
+
 struct SeqMeta {
+    label: String,
     flags: i32,
     groupsize: [usize; 2],
     param_idx: [i32; 2],
     param_start: [f32; 2],
     param_end: [f32; 2],
     anim_ids: Vec<usize>,
-    aim_autolayer: Option<usize>,
+    aim_autolayers: Vec<RawAutoLayer>,
+    raw_autolayers: Vec<RawAutoLayer>,
     weightlist_off: Option<usize>,
     posekey_off: Option<usize>,
 }
@@ -1632,29 +2638,52 @@ fn parse_pose_param_names(mdl: &[u8]) -> Vec<String> {
     out
 }
 
-fn parse_seq_meta(mdl: &[u8], num_anim_bones: usize) -> (Vec<SeqMeta>, HashMap<String, usize>) {
+fn parse_seq_meta(
+    mdl: &[u8],
+    num_anim_bones: usize,
+) -> (Vec<SeqMeta>, HashMap<String, usize>, HashMap<String, Vec<usize>>) {
     let num_seq = i32_le(mdl, 188).max(0) as usize;
     let seq_idx = i32_le(mdl, 192).max(0) as usize;
 
-    // First pass: collect lowercase sequence labels so autolayers can resolve target names cleanly
+    // First pass: collect lowercase sequence labels and activity names
     let mut seq_names = Vec::with_capacity(num_seq);
     let mut by_name: HashMap<String, usize> = HashMap::with_capacity(num_seq);
+    let mut by_act_weighted: HashMap<String, Vec<(i32, usize)>> = HashMap::with_capacity(num_seq);
     for i in 0..num_seq {
         let so = seq_idx + i * MSTUDIO_SEQDESC_SIZE;
         if so + MSTUDIO_SEQDESC_SIZE > mdl.len() {
             break;
         }
         let lbl_off = i32_le(mdl, so + 4);
+        let act_off = i32_le(mdl, so + 8);
+        let flags = i32_le(mdl, so + 12);
+        let act_weight = i32_le(mdl, so + 20);
         let lname = read_cstr_rel(mdl, so, lbl_off)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let aname = read_cstr_rel(mdl, so, act_off)
             .unwrap_or_default()
             .to_ascii_lowercase();
         if !lname.is_empty() {
             by_name.entry(lname.clone()).or_insert(i);
         }
+        if !aname.is_empty() && (flags & STUDIO_OVERRIDE) == 0 {
+            by_act_weighted
+                .entry(aname)
+                .or_default()
+                .push((act_weight, i));
+        }
         seq_names.push(lname);
     }
 
-    // Second pass: parse full blend grid, pose keys, weightlists, and aimmatrix autolayers
+    let mut by_act: HashMap<String, Vec<usize>> = HashMap::with_capacity(by_act_weighted.len());
+    for (k, mut v) in by_act_weighted {
+        // Stable sort by descending `act_weight` (preserving MDL declaration order on ties)
+        v.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        by_act.insert(k, v.into_iter().map(|(_, idx)| idx).collect());
+    }
+
+    // Second pass: parse full blend grid, pose keys, weightlists, and all autolayers
     let mut metas = Vec::with_capacity(seq_names.len());
     for i in 0..seq_names.len() {
         let so = seq_idx + i * MSTUDIO_SEQDESC_SIZE;
@@ -1680,21 +2709,39 @@ fn parse_seq_meta(mdl: &[u8], num_anim_bones: usize) -> (Vec<SeqMeta>, HashMap<S
             }
         }
 
-        // First autolayer whose target sequence name contains `"aimmatrix"`
+        // Parse aimmatrix autolayers AND all non-aimmatrix autolayers
         let num_al = i32_le(mdl, so + 148).clamp(0, 32) as usize;
         let al_rel = i32_le(mdl, so + 152);
-        let mut aim_autolayer = None;
+        let mut aim_autolayers = Vec::new();
+        let mut raw_autolayers = Vec::new();
         if num_al > 0 && al_rel != 0 {
             if let Some(al_base) = checked_rel(so, al_rel, mdl.len(), num_al * MSTUDIO_AUTOLAYER_SIZE)
             {
                 for k in 0..num_al {
                     let ao = al_base + k * MSTUDIO_AUTOLAYER_SIZE;
                     let aseq = i16_le(mdl, ao);
+                    let ipose = i16_le(mdl, ao + 2);
+                    let al_flags = i32_le(mdl, ao + 4);
+                    let start = f32_le(mdl, ao + 8);
+                    let peak = f32_le(mdl, ao + 12);
+                    let tail = f32_le(mdl, ao + 16);
+                    let end = f32_le(mdl, ao + 20);
                     if aseq >= 0 {
-                        if let Some(aname) = seq_names.get(aseq as usize) {
+                        let asi = aseq as usize;
+                        if let Some(aname) = seq_names.get(asi) {
+                            let raw_al = RawAutoLayer {
+                                seq_idx: asi,
+                                pose_idx: ipose,
+                                flags: al_flags,
+                                start,
+                                peak,
+                                tail,
+                                end,
+                            };
                             if aname.contains("aimmatrix") {
-                                aim_autolayer = Some(aseq as usize);
-                                break;
+                                aim_autolayers.push(raw_al);
+                            } else if (al_flags & STUDIO_AL_LOCAL) == 0 && asi != i {
+                                raw_autolayers.push(raw_al);
                             }
                         }
                     }
@@ -1718,19 +2765,221 @@ fn parse_seq_meta(mdl: &[u8], num_anim_bones: usize) -> (Vec<SeqMeta>, HashMap<S
         };
 
         metas.push(SeqMeta {
+            label: seq_names[i].clone(),
             flags,
             groupsize: [g0, g1],
             param_idx: [p0, p1],
             param_start: [ps0, ps1],
             param_end: [pe0, pe1],
             anim_ids,
-            aim_autolayer,
+            aim_autolayers,
+            raw_autolayers,
             weightlist_off,
             posekey_off,
         });
     }
 
-    (metas, by_name)
+    (metas, by_name, by_act)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_seq_autolayers(
+    mdl: &[u8],
+    anim_bones: &[MdlBone],
+    mesh_bones: &[MdlBone],
+    mesh_to_anim: &[Option<usize>],
+    pose_params: &[String],
+    seq_metas: &[SeqMeta],
+    seq_idx: usize,
+    depth: usize,
+) -> Vec<CompiledAutoLayer> {
+    if depth >= 2 {
+        return Vec::new();
+    }
+    let Some(meta) = seq_metas.get(seq_idx) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for al in &meta.raw_autolayers {
+        let Some(target) = decode_overlay_seq(
+            mdl,
+            anim_bones,
+            mesh_bones,
+            mesh_to_anim,
+            pose_params,
+            seq_metas,
+            al.seq_idx,
+            depth + 1,
+        ) else {
+            continue;
+        };
+        let pose_param = if (al.flags & STUDIO_AL_POSE) != 0 && al.pose_idx >= 0 {
+            match pose_params
+                .get(al.pose_idx as usize)
+                .map(|s| s.to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("move_x") => AutoLayerPoseParam::MoveX,
+                Some("move_y") => AutoLayerPoseParam::MoveY,
+                Some("body_yaw") => AutoLayerPoseParam::BodyYaw,
+                Some("body_pitch") => AutoLayerPoseParam::BodyPitch,
+                _ => AutoLayerPoseParam::None,
+            }
+        } else {
+            AutoLayerPoseParam::None
+        };
+        out.push(CompiledAutoLayer {
+            target,
+            flags: al.flags,
+            pose_param,
+            start: al.start,
+            peak: al.peak,
+            tail: al.tail,
+            end: al.end,
+        });
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_overlay_seq(
+    mdl: &[u8],
+    anim_bones: &[MdlBone],
+    mesh_bones: &[MdlBone],
+    mesh_to_anim: &[Option<usize>],
+    pose_params: &[String],
+    seq_metas: &[SeqMeta],
+    seq_idx: usize,
+    depth: usize,
+) -> Option<OverlaySeq> {
+    let meta = seq_metas.get(seq_idx)?;
+    if (meta.flags & STUDIO_OVERRIDE) != 0 {
+        return None;
+    }
+    let aid = *meta.anim_ids.first()?;
+    let num_anim = i32_le(mdl, 180).max(0) as usize;
+    let anim_idx = i32_le(mdl, 184).max(0) as usize;
+    if aid >= num_anim {
+        return None;
+    }
+    let ao = anim_idx + aid * MSTUDIO_ANIMDESC_SIZE;
+    if ao + MSTUDIO_ANIMDESC_SIZE > mdl.len() {
+        return None;
+    }
+
+    let fps = f32_le(mdl, ao + 8).clamp(1.0, 120.0);
+    let anim_flags = i32_le(mdl, ao + 12);
+    let num_frames = (i32_le(mdl, ao + 16).max(1) as usize).min(240);
+    let duration_secs = if num_frames <= 1 {
+        0.05
+    } else {
+        ((num_frames - 1) as f32 / fps).max(0.03)
+    };
+    let cps = (1.0 / duration_secs).clamp(0.05, 30.0);
+
+    let is_delta = (meta.flags & STUDIO_DELTA) != 0 || (anim_flags & STUDIO_DELTA) != 0;
+    let is_post = (meta.flags & STUDIO_POST) != 0;
+    let is_looping = (meta.flags & STUDIO_LOOPING) != 0 || (anim_flags & STUDIO_LOOPING) != 0;
+    let is_realtime = (meta.flags & STUDIO_REALTIME) != 0;
+    let is_all_zeros = (meta.flags & STUDIO_ALLZEROS) != 0 || (anim_flags & STUDIO_ALLZEROS) != 0;
+
+    let clip = if is_all_zeros {
+        None
+    } else if meta.groupsize == [3, 3] && meta.anim_ids.len() >= 9 {
+        // 3x3 directional gesture grid (e.g., Scout `jump_double_primary` `ACT_MP_DOUBLEJUMP`)
+        let p0_is_move_x = meta.param_idx[0] >= 0
+            && pose_params
+                .get(meta.param_idx[0] as usize)
+                .map(|n| n.eq_ignore_ascii_case("move_x"))
+                .unwrap_or(false);
+        let fallback = decode_anim_clip_ex(mdl, anim_bones, mesh_bones, mesh_to_anim, aid, is_delta);
+        if let Some(fb) = fallback {
+            let mut cells = Vec::with_capacity(9);
+            for r in 0..3 {
+                for c in 0..3 {
+                    let raw_idx = if p0_is_move_x { c * 3 + r } else { r * 3 + c };
+                    let cell_aid = meta.anim_ids[raw_idx];
+                    let cell = decode_anim_clip_ex(
+                        mdl,
+                        anim_bones,
+                        mesh_bones,
+                        mesh_to_anim,
+                        cell_aid,
+                        is_delta,
+                    )
+                    .unwrap_or_else(|| fb.clone());
+                    cells.push(cell);
+                }
+            }
+            <[AnimClip; 9]>::try_from(cells)
+                .ok()
+                .map(|arr| LocomotionClip::Grid3x3(Box::new(arr)))
+                .or(Some(LocomotionClip::Single(fb)))
+        } else {
+            None
+        }
+    } else {
+        decode_anim_clip_ex(mdl, anim_bones, mesh_bones, mesh_to_anim, aid, is_delta)
+            .map(LocomotionClip::Single)
+    };
+
+    // Map per-bone sequence weightlist onto `mesh_bones` (empty fast-path if all 1.0)
+    let mut bone_weights = Vec::new();
+    if let Some(wl_off) = meta.weightlist_off {
+        let nb = mesh_bones.len();
+        let mut ws = vec![0.0f32; nb];
+        let mut all_one = true;
+        for (mi, ai_opt) in mesh_to_anim.iter().enumerate() {
+            if let Some(ai) = *ai_opt {
+                if ai < anim_bones.len() && wl_off + (ai + 1) * 4 <= mdl.len() {
+                    let w = f32_le(mdl, wl_off + ai * 4);
+                    let cw = if w.is_finite() {
+                        w.clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    ws[mi] = cw;
+                    if (cw - 1.0).abs() > 1e-4 {
+                        all_one = false;
+                    }
+                } else {
+                    all_one = false;
+                }
+            } else {
+                all_one = false;
+            }
+        }
+        if !all_one {
+            bone_weights = ws;
+        }
+    }
+
+    let autolayers = decode_seq_autolayers(
+        mdl,
+        anim_bones,
+        mesh_bones,
+        mesh_to_anim,
+        pose_params,
+        seq_metas,
+        seq_idx,
+        depth,
+    );
+
+    if clip.is_none() && autolayers.is_empty() {
+        return None;
+    }
+
+    Some(OverlaySeq {
+        clip,
+        cps,
+        duration_secs,
+        is_delta,
+        is_post,
+        is_looping,
+        is_realtime,
+        bone_weights,
+        autolayers,
+    })
 }
 
 fn decode_aim_matrix(
@@ -1966,6 +3215,17 @@ fn decode_anim_clip(
     mesh_to_anim: &[Option<usize>],
     anim_id: usize,
 ) -> Option<AnimClip> {
+    decode_anim_clip_ex(mdl, anim_bones, mesh_bones, mesh_to_anim, anim_id, false)
+}
+
+fn decode_anim_clip_ex(
+    mdl: &[u8],
+    anim_bones: &[MdlBone],
+    mesh_bones: &[MdlBone],
+    mesh_to_anim: &[Option<usize>],
+    anim_id: usize,
+    seq_is_delta: bool,
+) -> Option<AnimClip> {
     let num_anim = i32_le(mdl, 180).max(0) as usize;
     let anim_idx = i32_le(mdl, 184).max(0) as usize;
     if anim_id >= num_anim {
@@ -1978,7 +3238,7 @@ fn decode_anim_clip(
     let fps = f32_le(mdl, ao + 8).clamp(1.0, 120.0);
     let anim_flags = i32_le(mdl, ao + 12);
     let looping = (anim_flags & STUDIO_LOOPING) != 0;
-    let is_delta = (anim_flags & STUDIO_DELTA) != 0;
+    let is_delta = seq_is_delta || (anim_flags & STUDIO_DELTA) != 0;
     let all_zeros = (anim_flags & STUDIO_ALLZEROS) != 0;
     let num_frames = (i32_le(mdl, ao + 16).max(1) as usize).min(240);
     let anim_block = i32_le(mdl, ao + 52);
@@ -2584,7 +3844,13 @@ mod tests {
     #[test]
     fn player_anim_state_has_no_phase_jump_on_speed_change_at_large_time() {
         let mut st = PlayerAnimState::default();
-        let cps = (1.6, 1.2, 0.5, 1.0);
+        let cps = StanceCps {
+            run: 1.6,
+            crouch_walk: 1.2,
+            stand: 0.5,
+            airwalk: 1.0,
+            jump_float: 1.0,
+        };
         // Start at 600 seconds into a match (tick 40000)
         let mut tick = 40_000.0f64;
         st.update(
@@ -2595,9 +3861,10 @@ mod tests {
             0.0,
             3,
             WeaponStance::Primary,
-            false,
+            AirMode::Ground,
             false,
             cps,
+            PlayerGestureInput::default(),
         );
         // Step at 360 Hz while speed fluctuates between 235 and 245 HU/s
         for step in 1..=360 {
@@ -2612,9 +3879,10 @@ mod tests {
                 0.0,
                 3,
                 WeaponStance::Primary,
-                false,
+                AirMode::Ground,
                 false,
                 cps,
+                PlayerGestureInput::default(),
             );
             let mut d = st.cycle - prev_cycle;
             if d < -0.5 {
@@ -2631,7 +3899,13 @@ mod tests {
     #[test]
     fn player_anim_state_feet_hold_within_45_deg_when_standing() {
         let mut st = PlayerAnimState::default();
-        let cps = (1.6, 1.2, 0.5, 1.0);
+        let cps = StanceCps {
+            run: 1.6,
+            crouch_walk: 1.2,
+            stand: 0.5,
+            airwalk: 1.0,
+            jump_float: 1.0,
+        };
         st.update(
             100.0,
             0.015,
@@ -2640,9 +3914,10 @@ mod tests {
             0.0,
             3,
             WeaponStance::Primary,
-            false,
+            AirMode::Ground,
             false,
             cps,
+            PlayerGestureInput::default(),
         );
         // Look 30 deg left while standing still: feet stay at 0, upper body twists +30 deg!
         st.update(
@@ -2653,11 +3928,234 @@ mod tests {
             30.0,
             3,
             WeaponStance::Primary,
-            false,
+            AirMode::Ground,
             false,
             cps,
+            PlayerGestureInput::default(),
         );
         assert!(st.feet_yaw.abs() < 1e-3);
         assert!((st.aim_yaw(30.0) - 30.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn player_anim_state_separates_jump_from_airwalk() {
+        let mut st = PlayerAnimState::default();
+        let cps = StanceCps {
+            run: 1.5,
+            crouch_walk: 1.0,
+            stand: 0.4,
+            airwalk: 1.0,
+            jump_float: 1.0,
+        };
+        // Normal jump: jump_blend rises to 1.0, air_blend stays 0.0!
+        st.update(
+            200.0,
+            0.015,
+            [0.0, 0.0, 0.0],
+            [200.0, 0.0, 270.0],
+            0.0,
+            3,
+            WeaponStance::Primary,
+            AirMode::Jump,
+            false,
+            cps,
+            PlayerGestureInput {
+                jump_elapsed: Some(0.15),
+                ..Default::default()
+            },
+        );
+        assert!((st.jump_blend - 1.0).abs() < 1e-4);
+        assert!(st.air_blend.abs() < 1e-4);
+        assert!((st.jump_elapsed - 0.15).abs() < 1e-4);
+    }
+
+    #[test]
+    fn anim_clip_sample_clamped_holds_final_frame() {
+        let clip = AnimClip {
+            fps: 30.0,
+            num_frames: 3,
+            num_bones: 1,
+            looping: false,
+            pos: vec![[0.0, 0.0, 0.0], [5.0, 0.0, 0.0], [10.0, 0.0, 0.0]],
+            quat: vec![
+                [0.0, 0.0, 0.0, 1.0],
+                [0.0, 0.0, 0.0, 1.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+        };
+        let mut p = [[0.0; 3]; 1];
+        let mut q = [[0.0, 0.0, 0.0, 1.0]; 1];
+
+        // Wrapping cycle=1.0 loops back to frame 0, whereas clamped cycle>=1.0 holds frame N-1
+        clip.sample_cycle(1.0, &mut p, &mut q);
+        assert!((p[0][0] - 0.0).abs() < 1e-4);
+
+        clip.sample_clamped(1.0, &mut p, &mut q);
+        assert!((p[0][0] - 10.0).abs() < 1e-4);
+
+        clip.sample_clamped(1.5, &mut p, &mut q);
+        assert!((p[0][0] - 10.0).abs() < 1e-4);
+
+        clip.sample_clamped(0.5, &mut p, &mut q);
+        assert!((p[0][0] - 5.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn overlay_seq_applies_delta_override_and_pose_gated_autolayer() {
+        // Two-bone skeleton: bone 0 = pelvis (weight 0 on arms layer), bone 1 = right arm (weight 1)
+        let ident = [0.0f32, 0.0, 0.0, 1.0];
+        let half45 = std::f32::consts::FRAC_PI_8;
+        let q45y = [0.0, half45.sin(), 0.0, half45.cos()];
+
+        // 1. Additive STUDIO_DELTA | STUDIO_POST sequence weighted onto bone 1 only
+        let delta_seq = OverlaySeq {
+            clip: Some(LocomotionClip::Single(AnimClip {
+                fps: 30.0,
+                num_frames: 2,
+                num_bones: 2,
+                looping: false,
+                pos: vec![[1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [1.0, 0.0, 0.0], [0.0, 4.0, 0.0]],
+                quat: vec![q45y, q45y, q45y, q45y],
+            })),
+            cps: 30.0,
+            duration_secs: 0.1,
+            is_delta: true,
+            is_post: true,
+            is_looping: false,
+            is_realtime: false,
+            bone_weights: vec![0.0, 1.0],
+            autolayers: Vec::new(),
+        };
+
+        let mut pos = [[10.0, 0.0, 0.0], [0.0, 10.0, 0.0]];
+        let mut quat = [ident, ident];
+        delta_seq.apply(1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, &mut pos, &mut quat);
+        // Pelvis untouched (weight 0), arm receives +4.0 Y translation and 45 deg Y rotation
+        assert!((pos[0][0] - 10.0).abs() < 1e-4);
+        assert!((quat[0][3] - 1.0).abs() < 1e-4);
+        assert!((pos[1][1] - 14.0).abs() < 1e-4);
+        assert!((quat[1][1].abs() - half45.sin()).abs() < 1e-4);
+
+        // 2. Pure autolayer container (STUDIO_ALLZEROS Melee_Swing pattern) with STUDIO_AL_POSE gating
+        let fwd_override = OverlaySeq {
+            clip: Some(LocomotionClip::Single(AnimClip {
+                fps: 30.0,
+                num_frames: 2,
+                num_bones: 2,
+                looping: false,
+                pos: vec![[0.0; 3], [0.0, 0.0, 20.0], [0.0; 3], [0.0, 0.0, 20.0]],
+                quat: vec![ident, ident, ident, ident],
+            })),
+            cps: 30.0,
+            duration_secs: 0.2,
+            is_delta: false,
+            is_post: false,
+            is_looping: false,
+            is_realtime: false,
+            bone_weights: vec![0.0, 1.0],
+            autolayers: Vec::new(),
+        };
+        let back_override = OverlaySeq {
+            clip: Some(LocomotionClip::Single(AnimClip {
+                fps: 30.0,
+                num_frames: 2,
+                num_bones: 2,
+                looping: false,
+                pos: vec![[0.0; 3], [0.0, 0.0, -20.0], [0.0; 3], [0.0, 0.0, -20.0]],
+                quat: vec![ident, ident, ident, ident],
+            })),
+            cps: 30.0,
+            duration_secs: 0.2,
+            is_delta: false,
+            is_post: false,
+            is_looping: false,
+            is_realtime: false,
+            bone_weights: vec![0.0, 1.0],
+            autolayers: Vec::new(),
+        };
+        let melee_container = OverlaySeq {
+            clip: None,
+            cps: 3.0,
+            duration_secs: 0.33,
+            is_delta: false,
+            is_post: false,
+            is_looping: false,
+            is_realtime: false,
+            bone_weights: Vec::new(),
+            autolayers: vec![
+                CompiledAutoLayer {
+                    target: fwd_override,
+                    flags: STUDIO_AL_POSE,
+                    pose_param: AutoLayerPoseParam::MoveX,
+                    start: 0.0,
+                    peak: 0.0,
+                    tail: 1.0,
+                    end: 1.01,
+                },
+                CompiledAutoLayer {
+                    target: back_override,
+                    flags: STUDIO_AL_POSE,
+                    pose_param: AutoLayerPoseParam::MoveX,
+                    start: -1.01,
+                    peak: -1.0,
+                    tail: 0.0,
+                    end: 0.0,
+                },
+            ],
+        };
+
+        // Running forward (move_x = +0.8) activates forward arm layer, leaves pelvis at 10.0
+        let mut p_fwd = [[10.0, 0.0, 0.0], [0.0, 0.0, 0.0]];
+        let mut q_fwd = [ident, ident];
+        melee_container.apply(0.5, 1.0, 0.0, 0.8, 0.0, 0.0, 0.0, &mut p_fwd, &mut q_fwd);
+        assert!((p_fwd[0][0] - 10.0).abs() < 1e-4);
+        assert!((p_fwd[1][2] - 20.0).abs() < 1e-4);
+
+        // Running backward (move_x = -0.8) activates backward arm layer instead
+        let mut p_back = [[10.0, 0.0, 0.0], [0.0, 0.0, 0.0]];
+        let mut q_back = [ident, ident];
+        melee_container.apply(0.5, 1.0, 0.0, -0.8, 0.0, 0.0, 0.0, &mut p_back, &mut q_back);
+        assert!((p_back[1][2] + 20.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn locomotion_grid_3x3_sample_clamped_blends_directions_without_wrapping() {
+        let ident = [0.0f32, 0.0, 0.0, 1.0];
+        let mk_cell = |dir_x: f32, dir_y: f32| AnimClip {
+            fps: 30.0,
+            num_frames: 2,
+            num_bones: 1,
+            looping: false,
+            pos: vec![[0.0, 0.0, 0.0], [dir_x, dir_y, 10.0]],
+            quat: vec![ident, ident],
+        };
+        // Row-major [SW, S, SE, W, C, E, NW, N, NE] (col = move_y, row = move_x)
+        let grid = LocomotionClip::Grid3x3(Box::new([
+            mk_cell(-1.0, -1.0),
+            mk_cell(-1.0, 0.0),
+            mk_cell(-1.0, 1.0),
+            mk_cell(0.0, -1.0),
+            mk_cell(0.0, 0.0),
+            mk_cell(0.0, 1.0),
+            mk_cell(1.0, -1.0),
+            mk_cell(1.0, 0.0),
+            mk_cell(1.0, 1.0),
+        ]));
+        let mut p = [[0.0; 3]; 1];
+        let mut q = [ident; 1];
+
+        // Clamped cycle >= 1.0 holds final jump pose (z = 10.0) and selects E (move_y = +1)
+        grid.sample_clamped(1.2, 0.0, 1.0, &mut p, &mut q);
+        assert!((p[0][0] - 0.0).abs() < 1e-4);
+        assert!((p[0][1] - 1.0).abs() < 1e-4);
+        assert!((p[0][2] - 10.0).abs() < 1e-4);
+
+        // W (move_y = -1) selects opposite lateral cell
+        grid.sample_clamped(1.0, 0.0, -1.0, &mut p, &mut q);
+        assert!((p[0][1] + 1.0).abs() < 1e-4);
+
+        // N (move_x = +1) selects forward cell
+        grid.sample_clamped(1.0, 1.0, 0.0, &mut p, &mut q);
+        assert!((p[0][0] - 1.0).abs() < 1e-4);
     }
 }

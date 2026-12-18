@@ -122,6 +122,10 @@ pub struct PlayerEntityState {
     pub active_weapon_ehandle: u32,
     pub body: u16,
     pub player_cond: u32,
+    /// `DT_TFPlayerShared::m_bJumping` — true while player is in an active jump arc.
+    pub jumping: bool,
+    /// `DT_TFPlayerShared::m_iAirDash` — Scout double-jump counter (>0 while air-dashing).
+    pub air_dash: u8,
     /// Continuous count of ticks this player has been airborne (`!(flags & FL_ONGROUND)`).
     pub airborne_ticks: u32,
     /// Z height when the player last left the ground (or entered PVS).
@@ -155,6 +159,8 @@ impl Default for PlayerEntityState {
             active_weapon_ehandle: 0,
             body: 0,
             player_cond: 0,
+            jumping: false,
+            air_dash: 0,
             airborne_ticks: 0,
             launch_z: 0.0,
             peak_z: 0.0,
@@ -1307,6 +1313,12 @@ impl EntityWorld {
                             p.has_sim_tick = true;
                         }
                     }
+                    (TrackSlot::Jumping, DecodedValue::Int(j)) => {
+                        p.jumping = j != 0;
+                    }
+                    (TrackSlot::AirDash, DecodedValue::Int(ad)) => {
+                        p.air_dash = ad.clamp(0, 255) as u8;
+                    }
                     _ => {}
                 }
             }
@@ -1580,9 +1592,427 @@ pub fn decode_simulation_tick(server_tick: i32, eid: usize, addt: i32) -> i32 {
     st
 }
 
+/// Decoded player animation or bullet-fire event from `svc_TempEntities`.
+#[derive(Debug, Clone, Copy)]
+pub enum DecodedTempEvent {
+    /// `CTEPlayerAnimEvent` (`DT_TEPlayerAnimEvent`): exact `PlayerAnimEvent_t` from server.
+    PlayerAnimEvent {
+        entity_id: u8,
+        event: u8,
+        data: u16,
+        delay_cs: i8,
+    },
+    /// `CTEFireBullets` (`DT_TEFireBullets`): hitscan shot (`m_iPlayer + 1`, `m_iWeaponID`, `m_iMode`).
+    FireBullets {
+        entity_id: u8,
+        weapon_id: u16,
+        mode: u8,
+        delay_cs: i8,
+    },
+}
+
+/// Decode a `svc_TempEntities` bitstream matching Valve's `CClientState::ProcessTempEntities`
+/// (`servermsghandler.cpp:883-990`), extracting `CTEPlayerAnimEvent` and `CTEFireBullets`
+/// while skipping all other temp-entity classes at L1 `FastProp` speed.
+pub fn decode_temp_entities(
+    num_entries: u8,
+    dt: &DataTables,
+    r: &mut BitReader<'_>,
+    out: &mut Vec<DecodedTempEvent>,
+) -> Result<(), DemoError> {
+    if dt.classes.is_empty() {
+        return Ok(());
+    }
+    let count = if num_entries == 0 {
+        1usize
+    } else {
+        num_entries as usize
+    };
+
+    let mut cur_cid: Option<u16> = None;
+    let mut anim_ehandle: u32 = 0;
+    let mut anim_event: u8 = 0;
+    let mut anim_data: u16 = 0;
+    let mut fb_player: i32 = -1;
+    let mut fb_weapon_id: u16 = 0;
+    let mut fb_mode: u8 = 0;
+
+    for _ in 0..count {
+        let delay_cs = if r.read_bit()? {
+            r.read_i32(8)?.clamp(-128, 127) as i8
+        } else {
+            0i8
+        };
+
+        let full_update = r.read_bit()?;
+        if full_update {
+            let raw_cid = r.read_u32(dt.class_bits)? as u16;
+            if raw_cid == 0 {
+                return Err(DemoError::Protocol(
+                    "TempEntities entry has invalid class_id 0".into(),
+                ));
+            }
+            cur_cid = Some(raw_cid - 1);
+            anim_ehandle = 0;
+            anim_event = 0;
+            anim_data = 0;
+            fb_player = -1;
+            fb_weapon_id = 0;
+            fb_mode = 0;
+        }
+
+        let Some(class) = cur_cid.and_then(|c| dt.get_class(c)) else {
+            return Err(DemoError::Protocol(format!(
+                "TempEntities missing/unknown server class {:?}",
+                cur_cid
+            )));
+        };
+
+        let fast = &class.fast_props;
+        let cold = &class.props;
+        let mut prop_idx: i32 = -1;
+
+        match class.kind {
+            ClassKind::TempAnimEvent => {
+                while let Some(next_idx) = read_prop_index(r, prop_idx)? {
+                    prop_idx = next_idx;
+                    let fp = *fast.get(prop_idx as usize).ok_or_else(|| {
+                        DemoError::Protocol(format!(
+                            "TempEntities prop {prop_idx} out of bounds for {}",
+                            class.class_name
+                        ))
+                    })?;
+                    if fp.skip_or_need_decode(r, cold)? {
+                        continue;
+                    }
+                    let prop = &cold[fp.payload()];
+                    let val = prop.decoder.decode(r)?;
+                    if let DecodedValue::Int(v) = val {
+                        match prop.track {
+                            TrackSlot::TePlayer => anim_ehandle = v as u32,
+                            TrackSlot::TeEvent => anim_event = v.clamp(0, 255) as u8,
+                            TrackSlot::TeData => anim_data = v.clamp(0, 65535) as u16,
+                            _ => {}
+                        }
+                    }
+                }
+                let eid = (anim_ehandle & 0x7FF) as usize;
+                if eid >= 1 && eid < 128 && anim_ehandle != 0x1F_FFFF {
+                    out.push(DecodedTempEvent::PlayerAnimEvent {
+                        entity_id: eid as u8,
+                        event: anim_event,
+                        data: anim_data,
+                        delay_cs,
+                    });
+                }
+            }
+            ClassKind::TempFireBullets => {
+                while let Some(next_idx) = read_prop_index(r, prop_idx)? {
+                    prop_idx = next_idx;
+                    let fp = *fast.get(prop_idx as usize).ok_or_else(|| {
+                        DemoError::Protocol(format!(
+                            "TempEntities prop {prop_idx} out of bounds for {}",
+                            class.class_name
+                        ))
+                    })?;
+                    if fp.skip_or_need_decode(r, cold)? {
+                        continue;
+                    }
+                    let prop = &cold[fp.payload()];
+                    let val = prop.decoder.decode(r)?;
+                    if let DecodedValue::Int(v) = val {
+                        match prop.track {
+                            TrackSlot::TePlayer => fb_player = v,
+                            TrackSlot::TeWeaponId => fb_weapon_id = v.clamp(0, 65535) as u16,
+                            TrackSlot::TeMode => fb_mode = v.clamp(0, 255) as u8,
+                            _ => {}
+                        }
+                    }
+                }
+                if fb_player >= 0 && fb_player < 127 {
+                    out.push(DecodedTempEvent::FireBullets {
+                        entity_id: (fb_player + 1) as u8,
+                        weapon_id: fb_weapon_id,
+                        mode: fb_mode,
+                        delay_cs,
+                    });
+                }
+            }
+            _ => {
+                while let Some(next_idx) = read_prop_index(r, prop_idx)? {
+                    prop_idx = next_idx;
+                    let fp = *fast.get(prop_idx as usize).ok_or_else(|| {
+                        DemoError::Protocol(format!(
+                            "TempEntities prop {prop_idx} out of bounds for {}",
+                            class.class_name
+                        ))
+                    })?;
+                    if !fp.skip_or_need_decode(r, cold)? {
+                        cold[fp.payload()].decoder.skip(r)?;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Extract `CUserCmd::buttons` (`IN_ATTACK = 1`, `IN_JUMP = 2`, `IN_ATTACK2 = 2048`) from a
+/// `dem_usercmd` frame payload (`ReadUsercmd` against a zeroed `nullcmd`).
+#[inline]
+pub fn read_usercmd_buttons(r: &mut BitReader<'_>) -> Result<u32, DemoError> {
+    if r.read_bit()? {
+        r.skip_bits(32)?; // command_number
+    }
+    if r.read_bit()? {
+        r.skip_bits(32)?; // tick_count
+    }
+    if r.read_bit()? {
+        r.skip_bits(32)?; // viewangles[0]
+    }
+    if r.read_bit()? {
+        r.skip_bits(32)?; // viewangles[1]
+    }
+    if r.read_bit()? {
+        r.skip_bits(32)?; // viewangles[2]
+    }
+    if r.read_bit()? {
+        r.skip_bits(32)?; // forwardmove
+    }
+    if r.read_bit()? {
+        r.skip_bits(32)?; // sidemove
+    }
+    if r.read_bit()? {
+        r.skip_bits(32)?; // upmove
+    }
+    if r.read_bit()? {
+        Ok(r.read_u32(32)?)
+    } else {
+        Ok(0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::decode_simulation_tick;
+    use super::{decode_simulation_tick, decode_temp_entities, read_usercmd_buttons, DecodedTempEvent};
+    use crate::bitreader::PaddedBuf;
+    use crate::datatable::{
+        ClassKind, CompiledClass, CompiledProp, DataTables, FastProp, PropDecoder, TrackSlot,
+    };
+
+    struct BitWriter {
+        bytes: Vec<u8>,
+        bit_pos: usize,
+    }
+
+    impl BitWriter {
+        fn new() -> Self {
+            Self {
+                bytes: Vec::new(),
+                bit_pos: 0,
+            }
+        }
+        fn write_bits(&mut self, val: u32, count: usize) {
+            for i in 0..count {
+                let b = ((val >> i) & 1) as u8;
+                let byte_idx = self.bit_pos >> 3;
+                let bit_off = self.bit_pos & 7;
+                if byte_idx >= self.bytes.len() {
+                    self.bytes.push(0);
+                }
+                self.bytes[byte_idx] |= b << bit_off;
+                self.bit_pos += 1;
+            }
+        }
+        fn write_prop_delta(&mut self, delta: u32) {
+            self.write_bits(1, 1); // has_more = true
+            self.write_bits(0, 2); // UBitVar encoding 0 => 4-bit payload
+            self.write_bits(delta, 4);
+        }
+        fn write_prop_end(&mut self) {
+            self.write_bits(0, 1);
+        }
+        fn finish(self) -> PaddedBuf {
+            PaddedBuf::from_vec(self.bytes)
+        }
+    }
+
+    fn make_te_datatables() -> DataTables {
+        let mk_int_prop = |name: &str, bits: u8, unsigned: bool, track: TrackSlot| CompiledProp {
+            table_name: "DT_Test".into(),
+            prop_name: name.into(),
+            decoder: PropDecoder::Int {
+                bits,
+                unsigned,
+                varint: false,
+            },
+            track,
+        };
+
+        let anim_props = vec![
+            mk_int_prop("m_hPlayer", 21, true, TrackSlot::TePlayer),
+            mk_int_prop("m_iEvent", 6, true, TrackSlot::TeEvent),
+            mk_int_prop("m_nData", 16, true, TrackSlot::TeData),
+        ];
+        let anim_fast = anim_props
+            .iter()
+            .enumerate()
+            .map(|(i, p)| FastProp::from_compiled(i, p, true))
+            .collect();
+
+        let fb_props = vec![
+            mk_int_prop("m_iPlayer", 8, false, TrackSlot::TePlayer),
+            mk_int_prop("m_iWeaponID", 8, true, TrackSlot::TeWeaponId),
+            mk_int_prop("m_iMode", 2, true, TrackSlot::TeMode),
+        ];
+        let fb_fast = fb_props
+            .iter()
+            .enumerate()
+            .map(|(i, p)| FastProp::from_compiled(i, p, true))
+            .collect();
+
+        DataTables {
+            classes: vec![
+                CompiledClass {
+                    class_id: 0,
+                    class_name: "CTEPlayerAnimEvent".into(),
+                    dt_name: "DT_TEPlayerAnimEvent".into(),
+                    kind: ClassKind::TempAnimEvent,
+                    fast_props: anim_fast,
+                    props: anim_props,
+                },
+                CompiledClass {
+                    class_id: 1,
+                    class_name: "CTEFireBullets".into(),
+                    dt_name: "DT_TEFireBullets".into(),
+                    kind: ClassKind::TempFireBullets,
+                    fast_props: fb_fast,
+                    props: fb_props,
+                },
+            ],
+            class_bits: 2,
+        }
+    }
+
+    #[test]
+    fn decode_temp_entities_parses_reliable_delta_and_fire_bullets() {
+        let dt = make_te_datatables();
+
+        // 1. Reliable single entry (`num_entries == 0` => 1 entry, 1-based classID = 1 => class_id 0)
+        let mut w = BitWriter::new();
+        w.write_bits(0, 1); // no delay
+        w.write_bits(1, 1); // full_update
+        w.write_bits(1, 2); // raw_cid = 1 => class_id 0 (CTEPlayerAnimEvent)
+        w.write_prop_delta(0); // prop 0: m_hPlayer = EHandle(eid=9, serial=3)
+        w.write_bits((3 << 11) | 9, 21);
+        w.write_prop_delta(0); // prop 1: m_iEvent = 7 (Jump)
+        w.write_bits(7, 6);
+        w.write_prop_end();
+        let buf = w.finish();
+        let mut r = buf.bit_reader();
+        let mut out = Vec::new();
+        decode_temp_entities(0, &dt, &mut r, &mut out).unwrap();
+        assert_eq!(out.len(), 1);
+        match out[0] {
+            DecodedTempEvent::PlayerAnimEvent {
+                entity_id,
+                event,
+                data,
+                delay_cs,
+            } => {
+                assert_eq!(entity_id, 9);
+                assert_eq!(event, 7);
+                assert_eq!(data, 0);
+                assert_eq!(delay_cs, 0);
+            }
+            _ => panic!("expected PlayerAnimEvent"),
+        }
+
+        // 2. Multi-entry batch: full CTEPlayerAnimEvent -> delta CTEPlayerAnimEvent -> full CTEFireBullets
+        let mut w2 = BitWriter::new();
+        // Entry 0: full CTEPlayerAnimEvent (eid=5, event=0, data=42)
+        w2.write_bits(0, 1); // no delay
+        w2.write_bits(1, 1); // full_update
+        w2.write_bits(1, 2); // class_id 0
+        w2.write_prop_delta(0); // prop 0: m_hPlayer = 5
+        w2.write_bits(5, 21);
+        w2.write_prop_delta(0); // prop 1: m_iEvent = 0
+        w2.write_bits(0, 6);
+        w2.write_prop_delta(0); // prop 2: m_nData = 42
+        w2.write_bits(42, 16);
+        w2.write_prop_end();
+
+        // Entry 1: delta CTEPlayerAnimEvent (inherits eid=5 & data=42, updates m_iEvent=1)
+        w2.write_bits(1, 1); // has delay
+        w2.write_bits(2, 8); // delay_cs = 2
+        w2.write_bits(0, 1); // delta (reuse cur_cid & fields)
+        w2.write_prop_delta(1); // prop 1: m_iEvent = 1 (AttackSecondary)
+        w2.write_bits(1, 6);
+        w2.write_prop_end();
+
+        // Entry 2: full CTEFireBullets (m_iPlayer=6 => entity_id=7, weapon_id=15, mode=0)
+        w2.write_bits(0, 1); // no delay
+        w2.write_bits(1, 1); // full_update
+        w2.write_bits(2, 2); // raw_cid = 2 => class_id 1 (CTEFireBullets)
+        w2.write_prop_delta(0); // prop 0: m_iPlayer = 6
+        w2.write_bits(6, 8);
+        w2.write_prop_delta(0); // prop 1: m_iWeaponID = 15
+        w2.write_bits(15, 8);
+        w2.write_prop_delta(0); // prop 2: m_iMode = 0
+        w2.write_bits(0, 2);
+        w2.write_prop_end();
+
+        let buf2 = w2.finish();
+        let mut r2 = buf2.bit_reader();
+        out.clear();
+        decode_temp_entities(3, &dt, &mut r2, &mut out).unwrap();
+        assert_eq!(out.len(), 3);
+        match out[1] {
+            DecodedTempEvent::PlayerAnimEvent {
+                entity_id,
+                event,
+                data,
+                delay_cs,
+            } => {
+                assert_eq!(entity_id, 5);
+                assert_eq!(event, 1);
+                assert_eq!(data, 42);
+                assert_eq!(delay_cs, 2);
+            }
+            _ => panic!("expected delta PlayerAnimEvent"),
+        }
+        match out[2] {
+            DecodedTempEvent::FireBullets {
+                entity_id,
+                weapon_id,
+                mode,
+                ..
+            } => {
+                assert_eq!(entity_id, 7);
+                assert_eq!(weapon_id, 15);
+                assert_eq!(mode, 0);
+            }
+            _ => panic!("expected FireBullets"),
+        }
+    }
+
+    #[test]
+    fn read_usercmd_buttons_extracts_attack_and_jump_bits() {
+        let mut w = BitWriter::new();
+        w.write_bits(1, 1);
+        w.write_bits(1234, 32); // command_number
+        w.write_bits(0, 1); // tick_count omitted
+        w.write_bits(0, 3); // viewangles omitted
+        w.write_bits(1, 1);
+        w.write_bits(450f32.to_bits(), 32); // forwardmove
+        w.write_bits(0, 2); // sidemove, upmove omitted
+        w.write_bits(1, 1);
+        w.write_bits(0x0803, 32); // IN_ATTACK | IN_JUMP | IN_ATTACK2
+        let buf = w.finish();
+        let mut r = buf.bit_reader();
+        assert_eq!(read_usercmd_buttons(&mut r).unwrap(), 0x0803);
+    }
 
     #[test]
     fn simulation_tick_unwraps_mod256_and_network_base() {

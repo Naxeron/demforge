@@ -89,6 +89,8 @@ pub enum ClassKind {
     Wearable,
     ViewModel,
     WearableVm,
+    TempAnimEvent,
+    TempFireBullets,
 }
 
 /// Selective field tag assigned at SendTable compile time.
@@ -115,6 +117,8 @@ pub enum TrackSlot {
     Body,            // m_nBody (player/prop bodygroup bitmask, scene-tracked only)
     PlayerCond,      // m_nPlayerCond (TF_COND_* bitmask 0..31, scene-tracked only)
     SimTime,         // m_flSimulationTime (8-bit tick offset from server tickbase, scene-tracked only)
+    Jumping,         // DT_TFPlayerShared::m_bJumping (true during jump arc, scene-tracked only)
+    AirDash,         // DT_TFPlayerShared::m_iAirDash (Scout double-jump counter, scene-tracked only)
     // Medigun & weapon fields
     ChargeLevel,     // m_flChargeLevel
     OwnerEntity,     // m_hOwnerEntity / m_hOwner / m_hThrower
@@ -138,6 +142,12 @@ pub enum TrackSlot {
     ViewModelIndex,   // m_nViewModelIndex
     ViewModelWeapon,  // m_hWeapon
     DisguiseWearable, // m_bDisguiseWearable
+    // TempEntity fields (`CTEPlayerAnimEvent` / `CTEFireBullets`)
+    TePlayer,         // m_hPlayer (EHandle) or m_iPlayer (0-based slot)
+    TeEvent,          // m_iEvent (`PlayerAnimEvent_t`)
+    TeData,           // m_nData
+    TeWeaponId,       // m_iWeaponID (`ETFWeaponType`)
+    TeMode,           // m_iMode (0 = primary, 1 = secondary)
 }
 
 /// Pre-decoded float encoding strategy.
@@ -751,7 +761,11 @@ fn classify_server_class(
             ClassKind::Projectile
         }
         _ if track_scene => {
-            if name == "CTFViewModel" || name == "CBaseViewModel" {
+            if name == "CTEPlayerAnimEvent" {
+                ClassKind::TempAnimEvent
+            } else if name == "CTEFireBullets" {
+                ClassKind::TempFireBullets
+            } else if name == "CTFViewModel" || name == "CBaseViewModel" {
                 ClassKind::ViewModel
             } else if name == "CTFWearableVM" {
                 ClassKind::WearableVm
@@ -822,6 +836,8 @@ fn classify_track_slot(
             (_, "m_nBody", _) if track_scene => TrackSlot::Body,
             (_, "m_nPlayerCond", _) if track_scene => TrackSlot::PlayerCond,
             (_, "m_flSimulationTime", _) if track_scene => TrackSlot::SimTime,
+            (_, "m_bJumping", _) if track_scene => TrackSlot::Jumping,
+            (_, "m_iAirDash", _) if track_scene => TrackSlot::AirDash,
             _ => TrackSlot::None,
         },
         ClassKind::Medigun => match prop {
@@ -894,6 +910,18 @@ fn classify_track_slot(
             "m_fEffects" => TrackSlot::Effects,
             "m_hOwnerEntity" | "m_hOwner" => TrackSlot::OwnerEntity,
             "moveparent" => TrackSlot::MoveParent,
+            _ => TrackSlot::None,
+        },
+        ClassKind::TempAnimEvent => match prop {
+            "m_hPlayer" => TrackSlot::TePlayer,
+            "m_iEvent" => TrackSlot::TeEvent,
+            "m_nData" => TrackSlot::TeData,
+            _ => TrackSlot::None,
+        },
+        ClassKind::TempFireBullets => match prop {
+            "m_iPlayer" => TrackSlot::TePlayer,
+            "m_iWeaponID" => TrackSlot::TeWeaponId,
+            "m_iMode" => TrackSlot::TeMode,
             _ => TrackSlot::None,
         },
         _ => TrackSlot::None,

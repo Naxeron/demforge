@@ -5,7 +5,9 @@ use crate::analyzer::{AnalyzerConfig, ClipWindow, Highlight, HighlightTracker, S
 use crate::bitreader::PaddedBuf;
 use crate::datatable::{ClassKind, DataTables};
 use crate::demo::{parse_header, DemoError, DemoFrame, DemoHeader, FrameIter};
-use crate::entity::{iter_u128_ones, EntityWorld};
+use crate::entity::{
+    decode_temp_entities, iter_u128_ones, read_usercmd_buttons, DecodedTempEvent, EntityWorld,
+};
 use crate::gameevent::{parse_player_death, parse_player_hurt, GameEventSchema, KnownEventKind};
 use crate::netmsg::{read_net_message_fast, NetMessage};
 use crate::stringtable::StringTableStore;
@@ -21,7 +23,7 @@ pub struct PlayerSnapshot {
     pub entity_id: u8,
     pub team: u8,     // 2 = RED, 3 = BLU
     pub class_id: u8, // 1..=9
-    pub flags: u8,    // bit0 = alive, bit1 = airborne, bit2 = is_pov, bit3 = ducking
+    pub flags: u8,    // bit0=alive, bit1=airborne, bit2=is_pov, bit3=ducking, bit4=jumping, bit5=airwalk, bit6=air_dashing
     pub health: i16,
     pub uber_pct: u8,
     pub weapon_model_index: u16,
@@ -53,6 +55,26 @@ impl PlayerSnapshot {
     #[inline]
     pub fn is_ducking(self) -> bool {
         (self.flags & 8) != 0
+    }
+
+    #[inline]
+    pub fn is_jumping(self) -> bool {
+        (self.flags & 16) != 0
+    }
+
+    #[inline]
+    pub fn is_airwalk(self) -> bool {
+        (self.flags & 32) != 0
+    }
+
+    #[inline]
+    pub fn is_air_dashing(self) -> bool {
+        (self.flags & 64) != 0
+    }
+
+    #[inline]
+    pub fn is_aiming(self) -> bool {
+        (self.cond & (1 << 0)) != 0
     }
 
     #[inline]
@@ -172,6 +194,33 @@ pub struct KillMarker {
     pub victim_team: u8,
 }
 
+/// Canonical TF2 third-person player animation event (`PlayerAnimEvent_t` + synthesized landing).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PlayerAnimEventKind {
+    AttackPrimary = 0,
+    AttackSecondary = 1,
+    AttackPre = 2,
+    AttackPost = 3,
+    AttackPrimarySuper = 4,
+    Reload = 5,
+    ReloadLoop = 6,
+    ReloadEnd = 7,
+    Jump = 8,
+    DoubleJump = 9,
+    JumpLand = 10,
+    Flinch = 11,
+}
+
+/// Compact 8-byte timeline-indexed player animation event (sorted by `tick`).
+#[derive(Debug, Clone, Copy)]
+pub struct PlayerAnimEvent {
+    pub tick: i32,
+    pub entity_id: u8,
+    pub kind: PlayerAnimEventKind,
+    pub data: u16,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct TimelineTick {
     pub tick: i32,
@@ -233,6 +282,7 @@ pub struct DemoTimeline {
     pub explosions: Vec<ExplosionEvent>,
     pub tracers: Vec<TracerEvent>,
     pub kills: Vec<KillMarker>,
+    pub anim_events: Vec<PlayerAnimEvent>,
     pub highlights: Vec<Highlight>,
     pub clips: Vec<ClipWindow>,
     pub used_models: UsedDemoModels,
@@ -302,6 +352,20 @@ impl DemoTimeline {
         let mut prev_projs: Vec<(u16, [f32; 3], u8, bool, u16)> = Vec::with_capacity(16);
         let mut vanished_scratch: Vec<(u16, [f32; 3], u8, bool, u16)> = Vec::with_capacity(16);
         let mut kills: Vec<KillMarker> = Vec::with_capacity(256);
+        let mut anim_events: Vec<PlayerAnimEvent> = Vec::with_capacity(2048);
+        let mut te_scratch: Vec<DecodedTempEvent> = Vec::with_capacity(16);
+        // Per-entity dedup tick for AttackPrimary/Secondary so CTEPlayerAnimEvent + CTEFireBullets
+        // firing on the exact same tick for the same shot never emit duplicate events.
+        let mut last_atk1_tick = [i32::MIN / 2; 128];
+        let mut last_atk2_tick = [i32::MIN / 2; 128];
+        // POV-demo synthesis state (`TE_PlayerAnimEvent` & `TE_FireBullets` exclude the local POV client!)
+        let mut pov_last_in_attack_tick = i32::MIN / 2;
+        let mut pov_last_in_attack2_tick = i32::MIN / 2;
+        let mut pov_prev_weapon_ehandle = 0u32;
+        let mut pov_weapon_switch_tick = i32::MIN / 2;
+        let mut pov_prev_clip = -1i16;
+        let mut pov_last_vm_seq_start = i32::MIN / 2;
+        let mut seen_pov_proj_spawn = vec![i32::MIN; 2048];
 
         // O(1) L1-resident deduplication of used model indices during snapshotting
         let mut used_models = UsedDemoModels::default();
@@ -327,6 +391,20 @@ impl DemoTimeline {
                 }
                 DemoFrame::StringTables { mut payload, .. } => {
                     st.parse_demo_stringtables(&mut payload)?;
+                }
+                DemoFrame::UserCmd {
+                    tick, mut payload, ..
+                } => {
+                    if let Ok(buttons) = read_usercmd_buttons(&mut payload) {
+                        const IN_ATTACK: u32 = 1 << 0;
+                        const IN_ATTACK2: u32 = 1 << 11;
+                        if (buttons & IN_ATTACK) != 0 {
+                            pov_last_in_attack_tick = tick;
+                        }
+                        if (buttons & IN_ATTACK2) != 0 {
+                            pov_last_in_attack2_tick = tick;
+                        }
+                    }
                 }
                 DemoFrame::Packet {
                     is_signon,
@@ -409,6 +487,107 @@ impl DemoTimeline {
                                     )?;
                                     tracker.record_updated_players_aim(tick, pov_entity_id, &world);
                                     saw_entities = true;
+                                }
+                            }
+                            NetMessage::TempEntities {
+                                num_entries,
+                                mut data,
+                            } => {
+                                if !is_signon && tick >= 0 && !dt.classes.is_empty() {
+                                    te_scratch.clear();
+                                    if decode_temp_entities(num_entries, &dt, &mut data, &mut te_scratch)
+                                        .is_ok()
+                                    {
+                                        for &te in &te_scratch {
+                                            match te {
+                                                DecodedTempEvent::PlayerAnimEvent {
+                                                    entity_id,
+                                                    event,
+                                                    data: ev_data,
+                                                    delay_cs,
+                                                } => {
+                                                    let delay_t = if delay_cs != 0 && tick_interval > 0.0 {
+                                                        ((delay_cs as f32 * 0.01) / tick_interval).round() as i32
+                                                    } else {
+                                                        0
+                                                    };
+                                                    let ev_tick = (tick + delay_t).max(0);
+                                                    let kind = match event {
+                                                        0 | 2 => Some(PlayerAnimEventKind::AttackPrimary),
+                                                        1 => Some(PlayerAnimEventKind::AttackSecondary),
+                                                        3 => Some(PlayerAnimEventKind::Reload),
+                                                        4 => Some(PlayerAnimEventKind::ReloadLoop),
+                                                        5 => Some(PlayerAnimEventKind::ReloadEnd),
+                                                        6 => Some(PlayerAnimEventKind::Jump),
+                                                        9..=14 => Some(PlayerAnimEventKind::Flinch),
+                                                        15 => Some(PlayerAnimEventKind::DoubleJump),
+                                                        23 => Some(PlayerAnimEventKind::AttackPre),
+                                                        24 => Some(PlayerAnimEventKind::AttackPost),
+                                                        39 => Some(PlayerAnimEventKind::AttackPrimarySuper),
+                                                        _ => None,
+                                                    };
+                                                    if let Some(k) = kind {
+                                                        let eid = entity_id as usize;
+                                                        if k == PlayerAnimEventKind::AttackPrimary {
+                                                            if ev_tick - last_atk1_tick[eid] <= 1 {
+                                                                continue;
+                                                            }
+                                                            last_atk1_tick[eid] = ev_tick;
+                                                        } else if k == PlayerAnimEventKind::AttackSecondary {
+                                                            if ev_tick - last_atk2_tick[eid] <= 1 {
+                                                                continue;
+                                                            }
+                                                            last_atk2_tick[eid] = ev_tick;
+                                                        }
+                                                        anim_events.push(PlayerAnimEvent {
+                                                            tick: ev_tick,
+                                                            entity_id,
+                                                            kind: k,
+                                                            data: ev_data,
+                                                        });
+                                                    }
+                                                }
+                                                DecodedTempEvent::FireBullets {
+                                                    entity_id,
+                                                    weapon_id,
+                                                    mode,
+                                                    delay_cs,
+                                                } => {
+                                                    // Exact Valve `tf_fx_shared.cpp:196`: skip Minigun (18),
+                                                    // which drives its firing gesture via CTEPlayerAnimEvent.
+                                                    if weapon_id == 18 {
+                                                        continue;
+                                                    }
+                                                    let delay_t = if delay_cs != 0 && tick_interval > 0.0 {
+                                                        ((delay_cs as f32 * 0.01) / tick_interval).round() as i32
+                                                    } else {
+                                                        0
+                                                    };
+                                                    let ev_tick = (tick + delay_t).max(0);
+                                                    let eid = entity_id as usize;
+                                                    let k = if mode == 0 {
+                                                        if ev_tick - last_atk1_tick[eid] <= 1 {
+                                                            continue;
+                                                        }
+                                                        last_atk1_tick[eid] = ev_tick;
+                                                        PlayerAnimEventKind::AttackPrimary
+                                                    } else {
+                                                        if ev_tick - last_atk2_tick[eid] <= 1 {
+                                                            continue;
+                                                        }
+                                                        last_atk2_tick[eid] = ev_tick;
+                                                        PlayerAnimEventKind::AttackSecondary
+                                                    };
+                                                    anim_events.push(PlayerAnimEvent {
+                                                        tick: ev_tick,
+                                                        entity_id,
+                                                        kind: k,
+                                                        data: weapon_id,
+                                                    });
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             NetMessage::GameEvent { mut data } => {
@@ -606,6 +785,12 @@ impl DemoTimeline {
                             if p.is_ducking() {
                                 flags |= 8;
                             }
+                            if p.jumping {
+                                flags |= 16;
+                            }
+                            if p.air_dash > 0 {
+                                flags |= 64;
+                            }
                             let (pitch, yaw) = if is_pov {
                                 (pov_angles[0], pov_angles[1])
                             } else {
@@ -622,6 +807,26 @@ impl DemoTimeline {
                                 used_models.pov_classes[p.class_id as usize] = true;
                             }
                             let clip1 = world.player_weapon_clip(eid);
+                            if is_pov && !is_stv && p.life_state == 0 {
+                                if p.active_weapon_ehandle != pov_prev_weapon_ehandle {
+                                    pov_prev_weapon_ehandle = p.active_weapon_ehandle;
+                                    pov_weapon_switch_tick = tick;
+                                    pov_prev_clip = clip1;
+                                } else if clip1 >= 0 && pov_prev_clip > clip1 {
+                                    if tick - last_atk1_tick[eid] >= 3 {
+                                        last_atk1_tick[eid] = tick;
+                                        anim_events.push(PlayerAnimEvent {
+                                            tick,
+                                            entity_id: eid as u8,
+                                            kind: PlayerAnimEventKind::AttackPrimary,
+                                            data: 0,
+                                        });
+                                    }
+                                    pov_prev_clip = clip1;
+                                } else {
+                                    pov_prev_clip = clip1;
+                                }
+                            }
                             players_flat.push(PlayerSnapshot {
                                 entity_id: eid as u8,
                                 team: p.team as u8,
@@ -661,6 +866,25 @@ impl DemoTimeline {
                             let pr = &world.projectiles[eid];
                             if !pr.active || pr.origin == [0.0; 3] {
                                 continue;
+                            }
+                            if let Some(pov_eid) = pov_entity_id {
+                                if !is_stv
+                                    && pr.owner_entity == pov_eid
+                                    && pr.spawn_tick == tick
+                                    && seen_pov_proj_spawn[eid] != tick
+                                {
+                                    seen_pov_proj_spawn[eid] = tick;
+                                    let pe = (pov_eid as usize).min(127);
+                                    if tick - last_atk1_tick[pe] >= 3 {
+                                        last_atk1_tick[pe] = tick;
+                                        anim_events.push(PlayerAnimEvent {
+                                            tick,
+                                            entity_id: pe as u8,
+                                            kind: PlayerAnimEventKind::AttackPrimary,
+                                            data: 0,
+                                        });
+                                    }
+                                }
                             }
                             let owner_team = if pr.team != 0 {
                                 pr.team
@@ -902,6 +1126,58 @@ impl DemoTimeline {
                             }
                         }
                         if vm_snap.visible {
+                            if let Some(pov_eid) = pov_entity_id {
+                                if !is_stv {
+                                    let pe = (pov_eid as usize).min(127);
+                                    if vm_snap.seq_start_tick != pov_last_vm_seq_start
+                                        && vm_snap.seq_start_tick >= tick - 2
+                                    {
+                                        pov_last_vm_seq_start = vm_snap.seq_start_tick;
+                                        if tick - pov_weapon_switch_tick > 12 {
+                                            if tick - pov_last_in_attack_tick <= 6
+                                                && tick - last_atk1_tick[pe] >= 4
+                                            {
+                                                last_atk1_tick[pe] = tick;
+                                                anim_events.push(PlayerAnimEvent {
+                                                    tick,
+                                                    entity_id: pe as u8,
+                                                    kind: PlayerAnimEventKind::AttackPrimary,
+                                                    data: 0,
+                                                });
+                                            } else if tick - pov_last_in_attack2_tick <= 6
+                                                && tick - last_atk2_tick[pe] >= 4
+                                            {
+                                                last_atk2_tick[pe] = tick;
+                                                anim_events.push(PlayerAnimEvent {
+                                                    tick,
+                                                    entity_id: pe as u8,
+                                                    kind: PlayerAnimEventKind::AttackSecondary,
+                                                    data: 0,
+                                                });
+                                            }
+                                        }
+                                    } else if tick - pov_last_in_attack_tick <= 2
+                                        && tick - pov_weapon_switch_tick > 12
+                                        && tick - last_atk1_tick[pe] >= 12
+                                    {
+                                        // Continuous POV fire (Heavy Minigun / Pyro Flamethrower looping VM)
+                                        let pov_cls = world
+                                            .players
+                                            .get(pe)
+                                            .map(|p| p.class_id)
+                                            .unwrap_or(0);
+                                        if pov_cls == 6 || pov_cls == 7 {
+                                            last_atk1_tick[pe] = tick;
+                                            anim_events.push(PlayerAnimEvent {
+                                                tick,
+                                                entity_id: pe as u8,
+                                                kind: PlayerAnimEventKind::AttackPrimary,
+                                                data: 0,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
                             if vm_snap.weapon_model_index != 0
                                 && bit4096_test_and_set(&mut weapon_seen, vm_snap.weapon_model_index)
                             {
@@ -1012,6 +1288,10 @@ impl DemoTimeline {
         // (replacing stale frozen `DT_LocalPlayerExclusive::m_vecVelocity`).
         smooth_player_trajectories(&ticks, &mut players_flat, &player_sim_ticks, tick_interval);
 
+        // Compute authentic TF2 `HandleJumping` flags (`jumping` vs `airwalk`) across smoothed
+        // velocities and synthesize deterministic `Jump`/`DoubleJump`/`JumpLand` timeline events.
+        finalize_player_jump_and_anim_events(&ticks, &mut players_flat, &mut anim_events, tick_interval);
+
         Ok(Self {
             header,
             tick_interval,
@@ -1028,6 +1308,7 @@ impl DemoTimeline {
             explosions,
             tracers,
             kills,
+            anim_events,
             highlights,
             clips,
             used_models,
@@ -1211,6 +1492,285 @@ impl DemoTimeline {
                 break;
             }
         }
+    }
+
+    /// Return the slice of recorded `anim_events` whose tick falls in `[min_tick, max_tick]` in O(log N).
+    #[inline]
+    pub fn anim_events_in_range(&self, min_tick: i32, max_tick: i32) -> &[PlayerAnimEvent] {
+        if self.anim_events.is_empty() || max_tick < min_tick {
+            return &[];
+        }
+        let start = self.anim_events.partition_point(|e| e.tick < min_tick);
+        let end = self.anim_events.partition_point(|e| e.tick <= max_tick);
+        if start < end {
+            &self.anim_events[start..end]
+        } else {
+            &[]
+        }
+    }
+}
+
+/// Finalize per-player TF2 jump/airwalk flags (using smoothed vertical velocities) and synthesize
+/// deterministic `Jump`, `DoubleJump`, and `JumpLand` timeline events matching Valve's
+/// `CTFPlayerAnimState::HandleJumping` (`tf_playeranimstate.cpp:1427-1538`).
+fn finalize_player_jump_and_anim_events(
+    ticks: &[TimelineTick],
+    players_flat: &mut [PlayerSnapshot],
+    anim_events: &mut Vec<PlayerAnimEvent>,
+    tick_interval: f32,
+) {
+    if ticks.is_empty() || players_flat.is_empty() {
+        return;
+    }
+
+    anim_events.sort_by_key(|e| (e.tick, e.entity_id));
+
+    let mut jump_ev_ticks: [Vec<i32>; 128] = std::array::from_fn(|_| Vec::new());
+    let mut djump_ev_ticks: [Vec<i32>; 128] = std::array::from_fn(|_| Vec::new());
+    for ev in anim_events.iter() {
+        let eid = ev.entity_id as usize;
+        if eid >= 1 && eid < 128 {
+            match ev.kind {
+                PlayerAnimEventKind::Jump => jump_ev_ticks[eid].push(ev.tick),
+                PlayerAnimEventKind::DoubleJump => djump_ev_ticks[eid].push(ev.tick),
+                _ => {}
+            }
+        }
+    }
+
+    let mut last_seen_tick = [i32::MIN / 2; 128];
+    let mut in_jump = [false; 128];
+    let mut jump_start_tick = [0i32; 128];
+    let mut in_airwalk = [false; 128];
+    let mut prev_prop_jumping = [false; 128];
+    let mut prev_air_dash = [false; 128];
+    let mut jump_cursor = [0usize; 128];
+    let mut djump_cursor = [0usize; 128];
+    // Per-entity ring buffer of `(tick, crouch_compensated_z)` for non-POV `true_vz` estimation.
+    // Subtracting TF2's +20 HU mid-air crouch-tuck (`FinishDuck`) prevents normal crouch-jumps
+    // from producing a fake +400 HU/s spike that would falsely trigger `airwalk`.
+    const Z_HIST: usize = 4;
+    let mut z_hist_t = [[i32::MIN / 2; Z_HIST]; 128];
+    let mut z_hist_z = [[0.0f32; Z_HIST]; 128];
+    let mut z_hist_len = [0usize; 128];
+    let mut prev_ducking = [false; 128];
+    let mut duck_change_tick = [i32::MIN / 2; 128];
+    let mut high_vz_streak = [0u8; 128];
+    let mut extra_events: Vec<PlayerAnimEvent> = Vec::with_capacity(512);
+
+    for tk in ticks {
+        let t = tk.tick;
+        let start = tk.player_start as usize;
+        let end = start + tk.player_len as usize;
+        if end > players_flat.len() {
+            continue;
+        }
+        for ps in &mut players_flat[start..end] {
+            let eid = ps.entity_id as usize;
+            if eid == 0 || eid >= 128 {
+                continue;
+            }
+            let alive = ps.is_alive();
+            let gap = t - last_seen_tick[eid];
+            if !alive || gap > 16 || gap < 0 {
+                in_jump[eid] = false;
+                in_airwalk[eid] = false;
+                prev_prop_jumping[eid] = false;
+                prev_air_dash[eid] = false;
+                prev_ducking[eid] = false;
+                duck_change_tick[eid] = i32::MIN / 2;
+                high_vz_streak[eid] = 0;
+                z_hist_len[eid] = 0;
+                while jump_cursor[eid] < jump_ev_ticks[eid].len()
+                    && jump_ev_ticks[eid][jump_cursor[eid]] < t
+                {
+                    jump_cursor[eid] += 1;
+                }
+                while djump_cursor[eid] < djump_ev_ticks[eid].len()
+                    && djump_ev_ticks[eid][djump_cursor[eid]] < t
+                {
+                    djump_cursor[eid] += 1;
+                }
+                if !alive {
+                    ps.flags &= !(16 | 32);
+                    last_seen_tick[eid] = t;
+                    continue;
+                }
+            }
+            last_seen_tick[eid] = t;
+
+            // Consume any CTEPlayerAnimEvent Jump/DoubleJump occurring up to tick `t`
+            let mut saw_jump_ev = false;
+            let mut jump_ev_t = t;
+            while jump_cursor[eid] < jump_ev_ticks[eid].len()
+                && jump_ev_ticks[eid][jump_cursor[eid]] <= t
+            {
+                saw_jump_ev = true;
+                jump_ev_t = jump_ev_ticks[eid][jump_cursor[eid]];
+                jump_cursor[eid] += 1;
+            }
+
+            let mut saw_djump_ev = false;
+            let mut djump_ev_t = t;
+            while djump_cursor[eid] < djump_ev_ticks[eid].len()
+                && djump_ev_ticks[eid][djump_cursor[eid]] <= t
+            {
+                saw_djump_ev = true;
+                djump_ev_t = djump_ev_ticks[eid][djump_cursor[eid]];
+                djump_cursor[eid] += 1;
+            }
+
+            let prop_jumping = (ps.flags & 16) != 0;
+            let prop_air_dash = (ps.flags & 64) != 0;
+            let airborne = ps.is_airborne();
+            let ducking = ps.is_ducking();
+            if ducking != prev_ducking[eid] {
+                duck_change_tick[eid] = t;
+                prev_ducking[eid] = ducking;
+            }
+
+            // Estimate crouch-tuck-free vertical velocity for non-POV players (POV has exact m_vecVelocity.z)
+            let z_eff = ps.origin[2] - if airborne && ducking { 20.0 } else { 0.0 };
+            let true_vz = if ps.is_pov() {
+                ps.vel[2]
+            } else {
+                let mut vz = 0.0f32;
+                let n = z_hist_len[eid];
+                if n > 0 {
+                    let dt_t = t - z_hist_t[eid][0];
+                    if dt_t >= 2 && dt_t <= 12 {
+                        vz = (z_eff - z_hist_z[eid][0]) / (dt_t as f32 * tick_interval);
+                    }
+                }
+                if n < Z_HIST {
+                    z_hist_t[eid][n] = t;
+                    z_hist_z[eid][n] = z_eff;
+                    z_hist_len[eid] = n + 1;
+                } else {
+                    for k in 0..Z_HIST - 1 {
+                        z_hist_t[eid][k] = z_hist_t[eid][k + 1];
+                        z_hist_z[eid][k] = z_hist_z[eid][k + 1];
+                    }
+                    z_hist_t[eid][Z_HIST - 1] = t;
+                    z_hist_z[eid][Z_HIST - 1] = z_eff;
+                }
+                vz
+            };
+
+            // 1. Trigger Jump (`PLAYERANIMEVENT_JUMP` or `m_bJumping` rising edge for POV/missed TE)
+            if saw_jump_ev {
+                in_jump[eid] = true;
+                jump_start_tick[eid] = jump_ev_t;
+            } else if prop_jumping && !prev_prop_jumping[eid] {
+                if !in_jump[eid] || t - jump_start_tick[eid] > 8 {
+                    extra_events.push(PlayerAnimEvent {
+                        tick: t,
+                        entity_id: eid as u8,
+                        kind: PlayerAnimEventKind::Jump,
+                        data: 0,
+                    });
+                }
+                in_jump[eid] = true;
+                jump_start_tick[eid] = t;
+            } else if airborne && prop_jumping && !in_jump[eid] && !in_airwalk[eid] {
+                // Entered PVS already mid-jump: enter jump_float directly without replaying jump_start
+                in_jump[eid] = true;
+                jump_start_tick[eid] = t - 40;
+            }
+
+            // 2. Trigger DoubleJump (`PLAYERANIMEVENT_DOUBLEJUMP` or `m_iAirDash` rising edge)
+            if saw_djump_ev || (prop_air_dash && !prev_air_dash[eid]) {
+                if !saw_djump_ev {
+                    extra_events.push(PlayerAnimEvent {
+                        tick: t,
+                        entity_id: eid as u8,
+                        kind: PlayerAnimEventKind::DoubleJump,
+                        data: 0,
+                    });
+                }
+                if !in_jump[eid] {
+                    in_jump[eid] = true;
+                    jump_start_tick[eid] = if saw_djump_ev { djump_ev_t } else { t };
+                }
+                in_airwalk[eid] = false;
+                high_vz_streak[eid] = 0;
+            }
+
+            prev_prop_jumping[eid] = prop_jumping;
+            prev_air_dash[eid] = prop_air_dash;
+
+            // 3. Valve `CTFPlayerAnimState::HandleJumping` (tf_playeranimstate.cpp:1439-1536)
+            let heavy_aiming = ps.class_id == 6 && ps.is_aiming();
+            if heavy_aiming {
+                in_jump[eid] = false;
+                in_airwalk[eid] = false;
+                high_vz_streak[eid] = 0;
+            } else {
+                // Normal TF2 jump impulse is ~283-289 HU/s; Valve enters airwalk strictly above 300 HU/s.
+                // For non-POV smoothed origins, require 3 ticks of sustained >320 HU/s outside duck
+                // transitions so stair steps / crouch-tuck interpolation never falsely trigger airwalk.
+                let trigger_airwalk = if ps.is_pov() {
+                    airborne && true_vz > 300.0
+                } else {
+                    if airborne && !ducking && (t - duck_change_tick[eid]) > 3 && true_vz > 325.0 {
+                        high_vz_streak[eid] = high_vz_streak[eid].saturating_add(1);
+                    } else {
+                        high_vz_streak[eid] = 0;
+                    }
+                    high_vz_streak[eid] >= 3
+                };
+                if !ducking && (trigger_airwalk || in_airwalk[eid]) {
+                    if !airborne && in_airwalk[eid] {
+                        in_airwalk[eid] = false;
+                        in_jump[eid] = false;
+                        extra_events.push(PlayerAnimEvent {
+                            tick: t,
+                            entity_id: eid as u8,
+                            kind: PlayerAnimEventKind::JumpLand,
+                            data: 0,
+                        });
+                    } else if airborne {
+                        in_airwalk[eid] = true;
+                    }
+                } else {
+                    if !airborne && in_airwalk[eid] {
+                        in_airwalk[eid] = false;
+                        extra_events.push(PlayerAnimEvent {
+                            tick: t,
+                            entity_id: eid as u8,
+                            kind: PlayerAnimEventKind::JumpLand,
+                            data: 0,
+                        });
+                    }
+                    if in_jump[eid] {
+                        let elapsed = (t - jump_start_tick[eid]) as f32 * tick_interval;
+                        if !airborne && (elapsed > 0.20 || (!prop_jumping && elapsed > 0.10)) {
+                            in_jump[eid] = false;
+                            extra_events.push(PlayerAnimEvent {
+                                tick: t,
+                                entity_id: eid as u8,
+                                kind: PlayerAnimEventKind::JumpLand,
+                                data: 0,
+                            });
+                        }
+                    }
+                }
+            }
+
+            // Store finalized TF2 jump vs airwalk flags in `ps.flags` (bit 4 = jump, bit 5 = airwalk)
+            ps.flags &= !(16 | 32);
+            if in_jump[eid] {
+                ps.flags |= 16;
+            }
+            if in_airwalk[eid] && !ducking {
+                ps.flags |= 32;
+            }
+        }
+    }
+
+    if !extra_events.is_empty() {
+        anim_events.extend(extra_events);
+        anim_events.sort_by_key(|e| (e.tick, e.entity_id));
     }
 }
 
@@ -1857,5 +2417,119 @@ mod tests {
             );
         }
         assert_eq!(players[18].vel, [0.0; 3]);
+    }
+
+    #[test]
+    fn finalize_jump_distinguishes_crouch_jump_from_blast_airwalk() {
+        let dt = 0.015f32;
+
+        // 1. Non-POV normal crouch-jump with +20 HU mid-air FinishDuck tuck:
+        //    must remain `is_jumping() && !is_airwalk()` and emit `JumpLand` on landing.
+        let mut ticks = Vec::new();
+        let mut players = Vec::new();
+        let mut events = vec![PlayerAnimEvent {
+            tick: 105,
+            entity_id: 4,
+            kind: PlayerAnimEventKind::Jump,
+            data: 0,
+        }];
+        let mut z = 0.0f32;
+        let mut vz = 0.0f32;
+        for t in 100..=165 {
+            let airborne = t >= 105 && t < 152;
+            let ducking = t >= 110 && t < 150;
+            if t == 105 {
+                vz = 277.0;
+            }
+            if airborne {
+                z = (z + vz * dt).max(0.0);
+                vz -= 800.0 * dt;
+            } else {
+                z = 0.0;
+                vz = 0.0;
+            }
+            // Add TF2's +20 HU instantaneous origin lift when mid-air crouch-tucking
+            let raw_z = z + if airborne && ducking { 20.0 } else { 0.0 };
+            let mut ps = mk_snap(4, [0.0, 0.0, raw_z], [0.0, 0.0, 0.0], 0.0, 0.0);
+            if airborne {
+                ps.flags |= 2 | 16; // airborne + m_bJumping
+            }
+            if ducking {
+                ps.flags |= 8; // FL_DUCKING
+            }
+            ticks.push(mk_tick(t, players.len() as u32, 1));
+            players.push(ps);
+        }
+        finalize_player_jump_and_anim_events(&ticks, &mut players, &mut events, dt);
+
+        // Zero false airwalks across the entire crouch-jump, and jumping stays active until landing
+        assert!(players.iter().all(|p| !p.is_airwalk()));
+        assert!(players[10].is_jumping()); // tick 110 (mid-air crouch-tuck)
+        assert!(players[40].is_jumping()); // tick 140 (descending)
+        assert!(!players[55].is_jumping()); // tick 155 (landed)
+        assert!(
+            events.iter().any(|e| e.entity_id == 4 && e.kind == PlayerAnimEventKind::JumpLand),
+            "expected JumpLand event after crouch-jump landing"
+        );
+
+        // 2. Non-POV blast/rocket jump (600 HU/s uncrouched upward launch):
+        //    must enter `is_airwalk()` and emit `JumpLand` on landing.
+        let mut r_ticks = Vec::new();
+        let mut r_players = Vec::new();
+        let mut r_events = Vec::new();
+        let mut rz = 0.0f32;
+        let mut rvz = 0.0f32;
+        for t in 200..=310 {
+            let airborne = t >= 205 && t < 305;
+            if t == 205 {
+                rvz = 600.0;
+            }
+            if airborne {
+                rz = (rz + rvz * dt).max(0.0);
+                rvz -= 800.0 * dt;
+            } else {
+                rz = 0.0;
+                rvz = 0.0;
+            }
+            let mut ps = mk_snap(7, [0.0, 0.0, rz], [0.0, 0.0, rvz], 0.0, 0.0);
+            if airborne {
+                ps.flags |= 2; // airborne, uncrouched
+            }
+            r_ticks.push(mk_tick(t, r_players.len() as u32, 1));
+            r_players.push(ps);
+        }
+        finalize_player_jump_and_anim_events(&r_ticks, &mut r_players, &mut r_events, dt);
+        assert!(
+            r_players.iter().any(|p| p.is_airwalk()),
+            "expected blast-jump to activate airwalk"
+        );
+        assert!(
+            r_events.iter().any(|e| e.entity_id == 7 && e.kind == PlayerAnimEventKind::JumpLand),
+            "expected JumpLand event after blast-jump landing"
+        );
+
+        // 3. POV Scout jump + double-jump synthesizes Jump, DoubleJump, and JumpLand events
+        let mut p_ticks = Vec::new();
+        let mut p_players = Vec::new();
+        let mut p_events = Vec::new();
+        for t in 300..=360 {
+            let airborne = t >= 305 && t < 350;
+            let air_dash = t >= 325 && t < 350;
+            let mut ps = mk_snap(1, [0.0, 0.0, 0.0], [0.0, 0.0, if airborne { 200.0 } else { 0.0 }], 0.0, 0.0);
+            ps.class_id = 1; // Scout
+            ps.flags |= 4; // POV
+            if airborne {
+                ps.flags |= 2 | 16; // airborne + m_bJumping
+            }
+            if air_dash {
+                ps.flags |= 64; // m_iAirDash > 0
+            }
+            p_ticks.push(mk_tick(t, p_players.len() as u32, 1));
+            p_players.push(ps);
+        }
+        finalize_player_jump_and_anim_events(&p_ticks, &mut p_players, &mut p_events, dt);
+        assert!(p_events.iter().any(|e| e.kind == PlayerAnimEventKind::Jump));
+        assert!(p_events.iter().any(|e| e.kind == PlayerAnimEventKind::DoubleJump));
+        assert!(p_events.iter().any(|e| e.kind == PlayerAnimEventKind::JumpLand));
     }
 }

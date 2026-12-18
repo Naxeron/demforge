@@ -1,7 +1,8 @@
 use demforge::analyzer::{analyze_file, AnalyzerConfig, HighlightKind, ScanMode};
 use demforge::anim::{
     bonemerge_onto_skeleton, classify_weapon_stance, mat3x4_to_col_major_mat4, mul_mat3x4,
-    BoneMergeResult, PlayerAnimState, WeaponStance,
+    ActionGestureKind, AirMode, BoneMergeResult, JumpGestureKind, PlayerAnimState,
+    PlayerGestureInput, WeaponStance,
 };
 use demforge::browser::{
     auto_detect_tf_dir, default_demo_dir, locate_map_bsp, scan_demo_dir, sort_demos, DemoSort,
@@ -16,7 +17,7 @@ use demforge::gui::{
 use demforge::hud_assets::Tf2HudAssets;
 use demforge::math::{cross3, len3, source_angles_forward, source_angles_right, Mat4};
 use demforge::models::ClassModelPack;
-use demforge::timeline::{DemoTimeline, SampledFrame, UsedDemoModels};
+use demforge::timeline::{DemoTimeline, PlayerAnimEventKind, SampledFrame, UsedDemoModels};
 use demforge::vpk::ZipPak;
 use demforge::vk_renderer::{
     DynamicLight, EguiDrawData, EntityInstance, FxVertex, HudVertex, ModelDraw, Sky3dView,
@@ -1503,6 +1504,83 @@ impl ViewerApp {
             let bsp_tree = renderer.bsp_tree();
             let bsp_env = *renderer.bsp_env();
 
+            // O(log N) lookup of recent TF2 jump/firing/reload animation events across all players
+            // (deterministic during normal playback, slow-mo, pause, reverse, and timeline scrubbing!)
+            let mut player_gestures = [PlayerGestureInput::default(); 128];
+            let mut atk_parity = [0u8; 128];
+            let mut last_atk1_tick = [i32::MIN / 2; 128];
+            let mut atk1_burst_start = [i32::MIN / 2; 128];
+            let mut healing_mask = 0u128;
+            for beam in &self.sampled.medibeams {
+                let h = beam.healer_entity as usize;
+                if h >= 1 && h < 128 {
+                    healing_mask |= 1u128 << h;
+                }
+            }
+            if let Some(tl) = &self.timeline {
+                let lookback_ticks = ((2.6 / tick_interval.max(0.005)).ceil() as i32).max(16);
+                let cur_tick_i = self.cur_tick.floor() as i32;
+                for ev in tl.anim_events_in_range(cur_tick_i - lookback_ticks, cur_tick_i) {
+                    let eid = ev.entity_id as usize;
+                    if eid == 0 || eid >= 128 {
+                        continue;
+                    }
+                    let elapsed = ((self.cur_tick - ev.tick as f64) * tick_interval as f64) as f32;
+                    if elapsed < 0.0 {
+                        continue;
+                    }
+                    let g = &mut player_gestures[eid];
+                    match ev.kind {
+                        PlayerAnimEventKind::Jump => {
+                            g.jump_elapsed = Some(elapsed);
+                        }
+                        PlayerAnimEventKind::DoubleJump => {
+                            if g.jump_elapsed.is_none() {
+                                g.jump_elapsed = Some(elapsed);
+                            }
+                            g.jump_gesture = Some((JumpGestureKind::DoubleJump, elapsed));
+                        }
+                        PlayerAnimEventKind::JumpLand => {
+                            g.jump_gesture = Some((JumpGestureKind::JumpLand, elapsed));
+                        }
+                        PlayerAnimEventKind::AttackPrimary
+                        | PlayerAnimEventKind::AttackPrimarySuper => {
+                            atk_parity[eid] = atk_parity[eid].wrapping_add(1);
+                            if ev.tick - last_atk1_tick[eid] > 20 {
+                                atk1_burst_start[eid] = ev.tick;
+                            }
+                            last_atk1_tick[eid] = ev.tick;
+                            g.action = Some((
+                                ActionGestureKind::AttackPrimary,
+                                elapsed,
+                                atk_parity[eid],
+                            ));
+                        }
+                        PlayerAnimEventKind::AttackSecondary => {
+                            g.action = Some((ActionGestureKind::AttackSecondary, elapsed, 0));
+                        }
+                        PlayerAnimEventKind::AttackPre => {
+                            atk1_burst_start[eid] = i32::MIN / 2;
+                            g.action = Some((ActionGestureKind::AttackPre, elapsed, 0));
+                        }
+                        PlayerAnimEventKind::AttackPost => {
+                            atk1_burst_start[eid] = i32::MIN / 2;
+                            g.action = Some((ActionGestureKind::AttackPost, elapsed, 0));
+                        }
+                        PlayerAnimEventKind::Reload => {
+                            g.action = Some((ActionGestureKind::ReloadStart, elapsed, 0));
+                        }
+                        PlayerAnimEventKind::ReloadLoop => {
+                            g.action = Some((ActionGestureKind::ReloadLoop, elapsed, 0));
+                        }
+                        PlayerAnimEventKind::ReloadEnd => {
+                            g.action = Some((ActionGestureKind::ReloadEnd, elapsed, 0));
+                        }
+                        PlayerAnimEventKind::Flinch => {}
+                    }
+                }
+            }
+
             for p in &self.sampled.players {
                 if !p.is_alive() || (p.team != 2 && p.team != 3) {
                     continue;
@@ -1652,6 +1730,44 @@ impl ViewerApp {
                     if let Some(anim) = &self.model_pack.class_anims[cid] {
                         if self.bone_mats.len() + anim.mesh_bones.len() <= MAX_BONE_MATRICES {
                             let eid = (p.entity_id as usize).min(127);
+                            let air_mode = if p.is_airwalk() {
+                                AirMode::Airwalk
+                            } else if p.is_jumping() {
+                                if cid == 1 && p.is_air_dashing() && p.is_ducking() {
+                                    AirMode::DoubleJumpCrouch
+                                } else {
+                                    AirMode::Jump
+                                }
+                            } else {
+                                AirMode::Ground
+                            };
+                            let mut gestures = player_gestures[eid];
+                            gestures.is_healing_beam = (healing_mask & (1u128 << eid)) != 0;
+                            // Heavy Minigun (`tf_playeranimstate.cpp:1008`): keep looping across
+                            // continuous 0.1s firing ticks rather than restarting frame 0 every tick!
+                            if cid == 6 && stance == WeaponStance::Primary {
+                                if let Some((ActionGestureKind::AttackPrimary, el, par)) =
+                                    gestures.action
+                                {
+                                    let dur = anim.stances[0]
+                                        .attack_stand
+                                        .as_ref()
+                                        .map(|o| o.duration_secs)
+                                        .unwrap_or(0.67);
+                                    if el < dur && atk1_burst_start[eid] > i32::MIN / 4
+                                        && last_atk1_tick[eid] > atk1_burst_start[eid]
+                                    {
+                                        let burst_el = (((self.cur_tick
+                                            - atk1_burst_start[eid] as f64)
+                                            * tick_interval as f64)
+                                            as f32)
+                                            .rem_euclid(dur.max(0.1));
+                                        gestures.action =
+                                            Some((ActionGestureKind::AttackPrimary, burst_el, par));
+                                    }
+                                }
+                            }
+
                             let anim_st = &mut self.player_anim_states[eid];
                             anim_st.update(
                                 self.cur_tick,
@@ -1661,9 +1777,10 @@ impl ViewerApp {
                                 p.yaw,
                                 cid as u8,
                                 stance,
-                                airborne,
+                                air_mode,
                                 p.is_ducking(),
                                 anim.stance_cps(stance),
+                                gestures,
                             );
                             // World transform rotates legs by Valve `feet_yaw`, while the 3x4 aimmatrix
                             // handles `±45°` upper-body yaw twist and full up/down pitch aiming!
