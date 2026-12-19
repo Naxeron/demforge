@@ -145,13 +145,38 @@ pub struct WearableSnapshot {
     pub model_index: u16,
 }
 
-/// Active Medigun healing beam connecting a Medic to their healing target.
+/// `MediBeamSnapshot::flags` bitmask matching live TF2 `CWeaponMedigun::UpdateEffects` & `ManageChargeEffect`.
+pub const MEDIBEAM_FLAG_CHARGE_RELEASE: u8 = 1 << 0; // `m_bChargeRelease` -> `medicgun_beam_*_invun`
+pub const MEDIBEAM_FLAG_FULL_CHARGE: u8 = 1 << 1; // `!m_bHolstered && (charge >= min_deploy || release)` -> `medicgun_invulnstatus_fullcharge_*`
+pub const MEDIBEAM_FLAG_CUSTOM_OVERHEAL: u8 = 1 << 2; // Kritzkrieg (35) / Quick-Fix (411) / Vaccinator (998) -> `medicgun_beam_attrib_overheal_*`
+
+/// Active Medigun healing beam (and/or full-charge muzzle spark state) for a live Medic.
+/// When `target_entity == 0`, the Medic is not actively healing anyone, only holding a charged
+/// unholstered Medigun (`MEDIBEAM_FLAG_FULL_CHARGE`) emitting `medicgun_invulnstatus_fullcharge_*`.
 #[derive(Debug, Clone, Copy)]
 pub struct MediBeamSnapshot {
     pub healer_entity: u8,
     pub target_entity: u8,
     pub team: u8,
     pub uber_pct: u8,
+    pub flags: u8,
+}
+
+impl MediBeamSnapshot {
+    #[inline]
+    pub fn is_charge_release(self) -> bool {
+        (self.flags & MEDIBEAM_FLAG_CHARGE_RELEASE) != 0
+    }
+
+    #[inline]
+    pub fn is_full_charge_spark(self) -> bool {
+        (self.flags & MEDIBEAM_FLAG_FULL_CHARGE) != 0
+    }
+
+    #[inline]
+    pub fn has_custom_overheal(self) -> bool {
+        (self.flags & MEDIBEAM_FLAG_CUSTOM_OVERHEAL) != 0
+    }
 }
 
 /// First-person POV viewmodel state captured directly from `CTFViewModel` + `CTFWearableVM`.
@@ -1307,22 +1332,63 @@ impl DemoTimeline {
                                     if h >= 1 && h < 128 && pct > uber_by_owner[h] {
                                         uber_by_owner[h] = pct;
                                     }
-                                    let t = m.healing_target as usize;
-                                    if h >= 1
+                                    if !(h >= 1
                                         && h < world.players.len()
-                                        && t >= 1
-                                        && t < world.players.len()
-                                        && h != t
                                         && world.players[h].in_pvs
                                         && world.players[h].life_state == 0
-                                        && world.players[t].in_pvs
-                                        && world.players[t].life_state == 0
+                                        && world.players[h].class_id == 5)
                                     {
+                                        continue;
+                                    }
+                                    let hp = &world.players[h];
+                                    let h_cond = hp.player_cond | hp.condition_bits;
+                                    // `TF_COND_TAUNTING = 1 << 7` (`tf_weapon_medigun.cpp:2131`)
+                                    let taunting = (h_cond & (1 << 7)) != 0;
+                                    // Vaccinator (998) deploys at 25% (`GetMinChargeAmount`), others at 100%
+                                    let min_deploy = if m.item_def_index == 998 { 0.25 } else { 1.0 };
+                                    let held_active = !m.holstered
+                                        && (hp.active_weapon_ehandle == 0
+                                            || hp.active_weapon_ehandle == 0x1F_FFFF
+                                            || (hp.active_weapon_ehandle & 0x7FF) as usize == eid);
+                                    // `CWeaponMedigun::ManageChargeEffect` (`tf_weapon_medigun.cpp:2138`)
+                                    let full_charge = !taunting
+                                        && held_active
+                                        && (m.charge_level >= min_deploy - 1e-4 || m.charge_release);
+                                    // `items_game.txt` `custom_particlesystem` (`iCustomType == 1`):
+                                    // Kritzkrieg (35), Quick-Fix (411), & Vaccinator (998)
+                                    let custom_overheal =
+                                        matches!(m.item_def_index, 35 | 411 | 998);
+                                    let mut flags = 0u8;
+                                    if m.charge_release {
+                                        flags |= MEDIBEAM_FLAG_CHARGE_RELEASE;
+                                    }
+                                    if full_charge {
+                                        flags |= MEDIBEAM_FLAG_FULL_CHARGE;
+                                    }
+                                    if custom_overheal {
+                                        flags |= MEDIBEAM_FLAG_CUSTOM_OVERHEAL;
+                                    }
+                                    let t = m.healing_target as usize;
+                                    let valid_target = t >= 1
+                                        && t < world.players.len()
+                                        && h != t
+                                        && world.players[t].in_pvs
+                                        && world.players[t].life_state == 0;
+                                    if valid_target {
                                         medibeams_flat.push(MediBeamSnapshot {
                                             healer_entity: h as u8,
                                             target_entity: t as u8,
-                                            team: world.players[h].team as u8,
+                                            team: hp.team as u8,
                                             uber_pct: pct,
+                                            flags,
+                                        });
+                                    } else if full_charge {
+                                        medibeams_flat.push(MediBeamSnapshot {
+                                            healer_entity: h as u8,
+                                            target_entity: 0,
+                                            team: hp.team as u8,
+                                            uber_pct: pct,
+                                            flags,
                                         });
                                     }
                                 }
@@ -2455,6 +2521,60 @@ impl DemoTimeline {
         let ba = &self.medibeams_flat
             [a.beam_start as usize..a.beam_start as usize + a.beam_len as usize];
         out.medibeams.extend_from_slice(ba);
+    }
+
+    /// Continuous elapsed seconds that `(healer_entity, target_entity, charge_release)` has been
+    /// active up to `tick_f` (clamped to `max_lookback_secs`), so scrubbed/paused frames warm-sim
+    /// freshly connected beams through `stage1`/`stage2` and steady-state beams cleanly into `stage3`.
+    pub fn medibeam_age_secs(
+        &self,
+        healer_entity: u8,
+        target_entity: u8,
+        charge_release: bool,
+        tick_f: f64,
+        max_lookback_secs: f32,
+    ) -> f32 {
+        if self.ticks.is_empty() || target_entity == 0 {
+            return 0.0;
+        }
+        let tick_dt = self.tick_interval.max(0.001) as f64;
+        let cur_tick = tick_f.floor() as i32;
+        let mut idx = self
+            .ticks
+            .partition_point(|t| t.tick <= cur_tick)
+            .saturating_sub(1);
+        let max_ticks = (max_lookback_secs as f64 / tick_dt).ceil() as i32;
+        let min_tick = cur_tick - max_ticks;
+        let mut start_tick = cur_tick;
+        let mut gap = 0u8;
+        loop {
+            let ts = &self.ticks[idx];
+            if ts.tick < min_tick {
+                start_tick = min_tick;
+                break;
+            }
+            let bs = &self.medibeams_flat
+                [ts.beam_start as usize..ts.beam_start as usize + ts.beam_len as usize];
+            let active = bs.iter().any(|b| {
+                b.healer_entity == healer_entity
+                    && b.target_entity == target_entity
+                    && b.is_charge_release() == charge_release
+            });
+            if active {
+                start_tick = ts.tick;
+                gap = 0;
+            } else {
+                gap += 1;
+                if gap >= 2 {
+                    break;
+                }
+            }
+            if idx == 0 {
+                break;
+            }
+            idx -= 1;
+        }
+        (((tick_f - start_tick as f64) * tick_dt) as f32).clamp(0.05, max_lookback_secs)
     }
 
     /// Exact Valve `CProxyBurnLevel::OnBind` (`c_tf_player.cpp:1868-1885`) burn skin intensity

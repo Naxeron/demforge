@@ -639,7 +639,8 @@ pub enum InitDef {
         scale_initial: bool,
         local_coords: bool,
     },
-    /// `Position Within Sphere Random` with `control_point_number == 1` (bullet impact sparks at CP1!).
+    /// `Position Within Sphere Random` with `control_point_number == 1` (bullet impact sparks,
+    /// Medigun beam curl streams & patient glow at CP1!).
     PositionWithinSphereCp1 {
         dist_min: f32,
         dist_max: f32,
@@ -647,6 +648,13 @@ pub enum InitDef {
         speed_min: f32,
         speed_max: f32,
         speed_exp: f32,
+        local_coords: bool,
+    },
+    /// Exact Source `C_INIT_CreateAlongPath` (`builtin_initializers.cpp:2364`): spawns particles
+    /// uniformly along the quadratic Bezier path between `start_cp` and `end_cp` (`medicgun_beam_*_drips`).
+    PositionAlongPathRandom {
+        path: PathParams,
+        max_dist: f32,
     },
     /// Exact Source `C_INIT_MoveBetweenPoints` (`builtin_initializers.cpp:2452`): launches a particle
     /// from CP0 to CP1 at `flVel ∈ [speed_min, speed_max]` with exact `lifetime = dist / flVel`.
@@ -680,6 +688,18 @@ impl InitDef {
                 | InitDef::RotationYawFlipRandom { .. }
         )
     }
+}
+
+/// Exact Source Engine `CPathParameters` (`particles.cpp:2808-2855`) shared by
+/// `Position Along Path Random` and `Constrain distance to path between two control points`.
+#[derive(Debug, Clone, Copy)]
+pub struct PathParams {
+    pub start_cp: u8,
+    pub end_cp: u8,
+    pub mid_point: f32,
+    pub bulge: f32,
+    /// `0` = random bulge, `1` = orientation of start CP, `2` = orientation of end CP.
+    pub bulge_control: u8,
 }
 
 #[derive(Debug, Clone)]
@@ -732,6 +752,14 @@ pub enum OpDef {
         rate_max: f32,
         freq_min: f32,
         freq_max: f32,
+        proportional: bool,
+        start_end_proportional: bool,
+        start_time_min: f32,
+        start_time_max: f32,
+        end_time_min: f32,
+        end_time_max: f32,
+        osc_mult: f32,
+        osc_add: f32,
     },
     OscillateVector {
         rate_min: [f32; 3],
@@ -745,6 +773,31 @@ pub enum OpDef {
         end_fadeout_min: f32,
         end_fadeout_max: f32,
         lock_rotation: bool,
+    },
+    /// `Movement Lock to Control Point` with `control_point_number == 1` (Medigun patient glow & Uber ground ring).
+    MovementLockToCp1 {
+        start_fadeout_min: f32,
+        start_fadeout_max: f32,
+        end_fadeout_min: f32,
+        end_fadeout_max: f32,
+        lock_rotation: bool,
+    },
+    /// Exact Source `C_OP_TwistAroundAxis` force (`builtin_particle_forces.cpp:107-153`):
+    /// evaluated inside `MovementBasic` before Verlet integration.
+    TwistAroundAxis {
+        amount: f32,
+        axis: [f32; 3],
+        local_space: bool,
+    },
+    /// Exact Source `C_OP_ConstrainDistanceToPath` constraint (`builtin_constraints.cpp:176-324`):
+    /// evaluated inside `MovementBasic` after Verlet integration without altering `prev_pos`.
+    ConstrainDistanceToPath {
+        path: PathParams,
+        min_dist: f32,
+        max_dist0: f32,
+        max_dist_mid: f32,
+        max_dist1: f32,
+        travel_time: f32,
     },
     /// Exact Source `C_OP_RemapScalar` (e.g., `muzzle_minigun_constant_core` radius -> trail length).
     RemapScalar {
@@ -1003,6 +1056,8 @@ impl ParticleBank {
             "particles/crit.pcf",
             "particles/muzzle_flash.pcf",
             "particles/bullet_tracers.pcf",
+            "particles/medicgun_beam.pcf",
+            "particles/medicgun_attrib.pcf",
         ];
 
         const WANTED_ROOTS: &[&str] = &[
@@ -1061,6 +1116,14 @@ impl ParticleBank {
             "bullet_pistol_tracer01_blue",
             "bullet_pistol_tracer01_red_crit",
             "bullet_pistol_tracer01_blue_crit",
+            "medicgun_beam_red",
+            "medicgun_beam_blue",
+            "medicgun_beam_red_invun",
+            "medicgun_beam_blue_invun",
+            "medicgun_invulnstatus_fullcharge_red",
+            "medicgun_invulnstatus_fullcharge_blue",
+            "medicgun_beam_attrib_overheal_red",
+            "medicgun_beam_attrib_overheal_blue",
         ];
 
         for &pcf_path in PCF_FILES {
@@ -1102,6 +1165,7 @@ impl ParticleBank {
         ensure_vanilla_pyro_blast(&mut systems, &mut by_name, &mut resolve_vmt);
         ensure_vanilla_muzzle_flashes(&mut systems, &mut by_name, &mut resolve_vmt);
         ensure_vanilla_bullet_tracers(&mut systems, &mut by_name, &mut resolve_vmt);
+        ensure_vanilla_medicgun_beam(&mut systems, &mut by_name, &mut resolve_vmt);
 
         crate::prof::mark("pcf.load_bank", t0);
         Self {
@@ -1254,6 +1318,7 @@ fn compile_system_recursive<F: FnMut(&str) -> usize>(
                             speed_min: op.get_f32("speed_min", 0.0),
                             speed_max: op.get_f32("speed_max", 0.0),
                             speed_exp: op.get_f32("speed_random_exponent", 1.0),
+                            local_coords: op.get_bool("bias in local system", false),
                         });
                     } else {
                         inits.push(InitDef::PositionWithinSphere {
@@ -1270,6 +1335,23 @@ fn compile_system_recursive<F: FnMut(&str) -> usize>(
                             local_coords: op.get_bool("bias in local system", false),
                         });
                     }
+                }
+                "Position Along Path Random" | "random position along path" => {
+                    inits.push(InitDef::PositionAlongPathRandom {
+                        path: PathParams {
+                            start_cp: op.get_i32("start control point number", 0).clamp(0, 1) as u8,
+                            end_cp: op.get_i32("end control point number", 1).clamp(0, 1) as u8,
+                            mid_point: op.get_f32("mid point position", 0.5),
+                            bulge: op.get_f32("bulge", 0.0),
+                            bulge_control: op
+                                .get_i32(
+                                    "bulge control 0=random 1=orientation of start pnt 2=orientation of end point",
+                                    0,
+                                )
+                                .clamp(0, 2) as u8,
+                        },
+                        max_dist: op.get_f32("maximum distance", 0.0),
+                    });
                 }
                 "Move Particles Between 2 Control Points"
                 | "move particles between 2 control points" => {
@@ -1406,13 +1488,21 @@ fn compile_system_recursive<F: FnMut(&str) -> usize>(
                         spin_deg: op.get_i32("spin_rate_degrees", 0) as f32,
                     });
                 }
-                "Oscillate Scalar" => {
+                "Oscillate Scalar" | "oscillate_scalar" => {
                     ops.push(OpDef::OscillateScalar {
-                        field: op.get_i32("oscillation field", 4),
+                        field: op.get_i32("oscillation field", 7),
                         rate_min: op.get_f32("oscillation rate min", 0.0),
                         rate_max: op.get_f32("oscillation rate max", 0.0),
                         freq_min: op.get_f32("oscillation frequency min", 1.0),
                         freq_max: op.get_f32("oscillation frequency max", 1.0),
+                        proportional: op.get_bool("proportional 0/1", true),
+                        start_end_proportional: op.get_bool("start/end proportional", true),
+                        start_time_min: op.get_f32("start time min", 0.0),
+                        start_time_max: op.get_f32("start time max", 0.0),
+                        end_time_min: op.get_f32("end time min", 1.0),
+                        end_time_max: op.get_f32("end time max", 1.0),
+                        osc_mult: op.get_f32("oscillation multiplier", 2.0),
+                        osc_add: op.get_f32("oscillation start phase", 0.5),
                     });
                 }
                 "Oscillate Vector" => {
@@ -1424,13 +1514,29 @@ fn compile_system_recursive<F: FnMut(&str) -> usize>(
                     });
                 }
                 "Movement Lock to Control Point" => {
-                    ops.push(OpDef::MovementLockToCp {
-                        start_fadeout_min: op.get_f32("start_fadeout_min", 1.0),
-                        start_fadeout_max: op.get_f32("start_fadeout_max", 1.0),
-                        end_fadeout_min: op.get_f32("end_fadeout_min", 1.0),
-                        end_fadeout_max: op.get_f32("end_fadeout_max", 1.0),
-                        lock_rotation: op.get_bool("lock rotation", false),
-                    });
+                    let cp_num = op.get_i32("control_point_number", 0);
+                    let start_fadeout_min = op.get_f32("start_fadeout_min", 1.0);
+                    let start_fadeout_max = op.get_f32("start_fadeout_max", 1.0);
+                    let end_fadeout_min = op.get_f32("end_fadeout_min", 1.0);
+                    let end_fadeout_max = op.get_f32("end_fadeout_max", 1.0);
+                    let lock_rotation = op.get_bool("lock rotation", false);
+                    if cp_num == 1 {
+                        ops.push(OpDef::MovementLockToCp1 {
+                            start_fadeout_min,
+                            start_fadeout_max,
+                            end_fadeout_min,
+                            end_fadeout_max,
+                            lock_rotation,
+                        });
+                    } else {
+                        ops.push(OpDef::MovementLockToCp {
+                            start_fadeout_min,
+                            start_fadeout_max,
+                            end_fadeout_min,
+                            end_fadeout_max,
+                            lock_rotation,
+                        });
+                    }
                 }
                 "Movement Lock to Bone" | "lock to bone" => {
                     ops.push(OpDef::MovementLockToBone {
@@ -1482,6 +1588,19 @@ fn compile_system_recursive<F: FnMut(&str) -> usize>(
         }
     }
 
+    for &idx in e.get_elem_array("forces") {
+        if let Some(op) = elems.get(idx as usize) {
+            let fn_name = op.get_str("functionName").unwrap_or(&op.name);
+            if fn_name == "twist around axis" {
+                ops.push(OpDef::TwistAroundAxis {
+                    amount: op.get_f32("amount of force", 0.0),
+                    axis: op.get_vec3("twist axis", [0.0, 0.0, 1.0]),
+                    local_space: op.get_bool("object local space axis 0/1", false),
+                });
+            }
+        }
+    }
+
     let mut has_collision = false;
     let mut collision_bounce = 0.2f32;
     let has_floor_gravity = ops
@@ -1503,6 +1622,26 @@ fn compile_system_recursive<F: FnMut(&str) -> usize>(
                     has_collision = true;
                     collision_bounce = bounce;
                 }
+            } else if fn_name == "Constrain distance to path between two control points" {
+                ops.push(OpDef::ConstrainDistanceToPath {
+                    path: PathParams {
+                        start_cp: op.get_i32("start control point number", 0).clamp(0, 1) as u8,
+                        end_cp: op.get_i32("end control point number", 0).clamp(0, 1) as u8,
+                        mid_point: op.get_f32("mid point position", 0.5),
+                        bulge: op.get_f32("random bulge", 0.0),
+                        bulge_control: op
+                            .get_i32(
+                                "bulge control 0=random 1=orientation of start pnt 2=orientation of end point",
+                                0,
+                            )
+                            .clamp(0, 2) as u8,
+                    },
+                    min_dist: op.get_f32("minimum distance", 0.0),
+                    max_dist0: op.get_f32("maximum distance", 100.0),
+                    max_dist_mid: op.get_f32("maximum distance middle", -1.0),
+                    max_dist1: op.get_f32("maximum distance end", -1.0),
+                    travel_time: op.get_f32("travel time", 10.0),
+                });
             }
         }
     }
@@ -4324,6 +4463,7 @@ fn ensure_vanilla_bullet_tracers<F: FnMut(&str) -> usize>(
                     speed_min: 64.0,
                     speed_max: 144.0,
                     speed_exp: 1.0,
+                    local_coords: false,
                 },
                 InitDef::LifetimeRandom {
                     min: 0.1,
@@ -4395,6 +4535,7 @@ fn ensure_vanilla_bullet_tracers<F: FnMut(&str) -> usize>(
                 speed_min: 24.0,
                 speed_max: 95.0,
                 speed_exp: 1.0,
+                local_coords: false,
             },
             InitDef::LifetimeRandom {
                 min: 0.1,
@@ -4574,6 +4715,1186 @@ fn ensure_vanilla_bullet_tracers<F: FnMut(&str) -> usize>(
     );
 }
 
+/// Restore untouched vanilla TF2 `particles/medicgun_beam.pcf` & `particles/medicgun_attrib.pcf`
+/// whenever a local FPS mod / preloader stripped `medicgun_beam.pcf` (detected by `medicgun_beam_red`
+/// having `< 7` children or `medicgun_beam_red_trail_stage1.max_particles <= 32`).
+/// Every parameter matches Valve's untouched stock `.pcf` 1:1 and uses TF2's authentic VMTs/VTFs:
+/// `effects/medicbeam_curl.vmt` (`srgb?$overbrightfactor 3`), `effects/healsign.vmt`,
+/// `effects/sc_softglow.vmt` (`$maxsize .35`), `effects/sc_electric1.vmt`, and `effects/glowdrip.vmt`.
+fn ensure_vanilla_medicgun_beam<F: FnMut(&str) -> usize>(
+    systems: &mut Vec<ParticleSystemDef>,
+    by_name: &mut HashMap<String, usize>,
+    resolve_vmt: &mut F,
+) {
+    let beam_stripped = by_name
+        .get("medicgun_beam_red")
+        .and_then(|&i| systems.get(i))
+        .is_none_or(|s| s.children.len() < 7)
+        || by_name
+            .get("medicgun_beam_red_trail_stage1")
+            .and_then(|&i| systems.get(i))
+            .is_none_or(|s| s.max_particles <= 32)
+        || by_name
+            .get("medicgun_beam_red_invun")
+            .and_then(|&i| systems.get(i))
+            .is_none_or(|s| s.children.len() < 8);
+    let attrib_stripped = by_name
+        .get("medicgun_beam_attrib_overheal_red")
+        .and_then(|&i| systems.get(i))
+        .is_none_or(|s| s.max_particles <= 4);
+
+    if !beam_stripped && !attrib_stripped {
+        return;
+    }
+
+    let put_sys = |systems: &mut Vec<ParticleSystemDef>,
+                   by_name: &mut HashMap<String, usize>,
+                   key: &str,
+                   def: ParticleSystemDef|
+     -> usize {
+        if let Some(&idx) = by_name.get(key) {
+            systems[idx] = def;
+            idx
+        } else {
+            let idx = systems.len();
+            systems.push(def);
+            by_name.insert(key.to_string(), idx);
+            idx
+        }
+    };
+
+    let rgb = |r: u8, g: u8, b: u8| [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0];
+    let sprite0 = || {
+        vec![RenderDef::AnimatedSprites {
+            anim_rate: 0.1,
+            use_fps: false,
+            fit_lifetime: false,
+            orientation_type: 0,
+        }]
+    };
+
+    if beam_stripped {
+        let curl_mat = resolve_vmt("effects/medicbeam_curl.vmt");
+        let heal_mat = resolve_vmt("effects/healsign.vmt");
+        let glow_mat = resolve_vmt("effects/sc_softglow.vmt");
+        let elec_mat = resolve_vmt("effects/sc_electric1.vmt");
+
+        let make_drips = |name: &str, c1: [f32; 3], c2: [f32; 3], fade: [f32; 3], bulge: f32| {
+            ParticleSystemDef {
+                name: name.into(),
+                mat_idx: heal_mat,
+                max_particles: 8,
+                default_radius: 5.0,
+                default_color: [1.0; 3],
+                default_alpha: 1.0,
+                sort_particles: true,
+                emitters: vec![EmitterDef::Continuous {
+                    rate: 5.0,
+                    start_time: 0.0,
+                    duration: 0.0,
+                }],
+                inits: vec![
+                    InitDef::LifetimeRandom { min: 1.0, max: 1.0, exp: 1.0 },
+                    InitDef::AlphaRandom { min: 1.0, max: 1.0, exp: 1.0 },
+                    InitDef::RadiusRandom { min: 0.5, max: 1.0, exp: 1.0 },
+                    InitDef::ColorRandom { c1, c2 },
+                    InitDef::TrailLengthRandom { min: 0.2, max: 0.2, exp: 1.0 },
+                    InitDef::PositionAlongPathRandom {
+                        path: PathParams {
+                            start_cp: 0,
+                            end_cp: 1,
+                            mid_point: 0.1,
+                            bulge,
+                            bulge_control: 1,
+                        },
+                        max_dist: 0.0,
+                    },
+                ],
+                ops: vec![
+                    OpDef::MovementBasic { gravity: [0.0; 3], drag: 0.0 },
+                    OpDef::RadiusScale {
+                        start_time: 0.0,
+                        end_time: 1.0,
+                        start_scale: 7.0,
+                        end_scale: 1.0,
+                        bias: 0.6,
+                        ease_in_out: false,
+                    },
+                    OpDef::AlphaFadeAndDecay {
+                        start_alpha: 0.0,
+                        end_alpha: 0.0,
+                        start_fade_in: 0.0,
+                        end_fade_in: 0.2,
+                        start_fade_out: 0.2,
+                        end_fade_out: 1.0,
+                    },
+                    OpDef::ColorFade {
+                        target: fade,
+                        start_time: 0.0,
+                        end_time: 1.0,
+                        ease_in_out: true,
+                    },
+                ],
+                renderers: sprite0(),
+                has_collision: false,
+                collision_bounce: 0.0,
+                children: Vec::new(),
+            }
+        };
+
+        let make_muzzle =
+            |name: &str, c1: [f32; 3], c2: [f32; 3], fade: [f32; 3], a_min: f32, a_max: f32| {
+                ParticleSystemDef {
+                    name: name.into(),
+                    mat_idx: glow_mat,
+                    max_particles: 40,
+                    default_radius: 5.0,
+                    default_color: [1.0; 3],
+                    default_alpha: 1.0,
+                    sort_particles: true,
+                    emitters: vec![EmitterDef::Continuous {
+                        rate: 32.0,
+                        start_time: 0.0,
+                        duration: 0.0,
+                    }],
+                    inits: vec![
+                        InitDef::PositionWithinSphere {
+                            dist_min: 0.0,
+                            dist_max: 0.0,
+                            dist_bias: [1.0; 3],
+                            speed_min: 6.0,
+                            speed_max: 9.0,
+                            speed_exp: 1.0,
+                            local_speed_min: [0.0; 3],
+                            local_speed_max: [0.0; 3],
+                            local_coords: false,
+                        },
+                        InitDef::LifetimeRandom { min: 0.5, max: 1.0, exp: 0.0 },
+                        InitDef::RadiusRandom { min: 1.0, max: 2.0, exp: 1.0 },
+                        InitDef::ColorRandom { c1, c2 },
+                        InitDef::AlphaRandom { min: a_min, max: a_max, exp: 1.0 },
+                    ],
+                    ops: vec![
+                        OpDef::MovementBasic { gravity: [0.0; 3], drag: 0.0 },
+                        OpDef::ColorFade {
+                            target: fade,
+                            start_time: 0.0,
+                            end_time: 1.0,
+                            ease_in_out: true,
+                        },
+                        OpDef::AlphaFadeAndDecay {
+                            start_alpha: 0.5,
+                            end_alpha: 0.0,
+                            start_fade_in: 0.0,
+                            end_fade_in: 0.5,
+                            start_fade_out: 0.6,
+                            end_fade_out: 1.0,
+                        },
+                        OpDef::RadiusScale {
+                            start_time: 0.0,
+                            end_time: 1.0,
+                            start_scale: 3.0,
+                            end_scale: 1.0,
+                            bias: 0.05,
+                            ease_in_out: false,
+                        },
+                        OpDef::MovementLockToCp {
+                            start_fadeout_min: 1.0,
+                            start_fadeout_max: 1.0,
+                            end_fadeout_min: 1.0,
+                            end_fadeout_max: 1.0,
+                            lock_rotation: false,
+                        },
+                    ],
+                    renderers: sprite0(),
+                    has_collision: false,
+                    collision_bounce: 0.0,
+                    children: Vec::new(),
+                }
+            };
+
+        let make_healing = |name: &str, c1: [f32; 3], c2: [f32; 3], fade: [f32; 3]| {
+            ParticleSystemDef {
+                name: name.into(),
+                mat_idx: glow_mat,
+                max_particles: 12,
+                default_radius: 5.0,
+                default_color: [1.0; 3],
+                default_alpha: 1.0,
+                sort_particles: true,
+                emitters: vec![EmitterDef::Continuous {
+                    rate: 5.0,
+                    start_time: 0.0,
+                    duration: 0.0,
+                }],
+                inits: vec![
+                    InitDef::PositionWithinSphereCp1 {
+                        dist_min: 0.0,
+                        dist_max: 0.0,
+                        dist_bias: [1.0; 3],
+                        speed_min: 3.0,
+                        speed_max: 9.0,
+                        speed_exp: 1.0,
+                        local_coords: false,
+                    },
+                    InitDef::LifetimeRandom { min: 2.0, max: 2.0, exp: 0.0 },
+                    InitDef::RadiusRandom { min: 2.0, max: 4.0, exp: 1.0 },
+                    InitDef::ColorRandom { c1, c2 },
+                    InitDef::AlphaRandom {
+                        min: 64.0 / 255.0,
+                        max: 78.0 / 255.0,
+                        exp: 1.0,
+                    },
+                ],
+                ops: vec![
+                    OpDef::MovementBasic {
+                        gravity: [0.0, 0.0, 5.0],
+                        drag: 0.0,
+                    },
+                    OpDef::ColorFade {
+                        target: fade,
+                        start_time: 0.0,
+                        end_time: 1.0,
+                        ease_in_out: true,
+                    },
+                    OpDef::AlphaFadeAndDecay {
+                        start_alpha: 0.0,
+                        end_alpha: 0.0,
+                        start_fade_in: 0.0,
+                        end_fade_in: 0.5,
+                        start_fade_out: 0.6,
+                        end_fade_out: 1.0,
+                    },
+                    OpDef::RadiusScale {
+                        start_time: 0.0,
+                        end_time: 1.0,
+                        start_scale: 5.0,
+                        end_scale: 1.0,
+                        bias: 0.05,
+                        ease_in_out: false,
+                    },
+                    OpDef::MovementLockToCp1 {
+                        start_fadeout_min: 1.0,
+                        start_fadeout_max: 1.0,
+                        end_fadeout_min: 1.0,
+                        end_fadeout_max: 1.0,
+                        lock_rotation: false,
+                    },
+                ],
+                renderers: sprite0(),
+                has_collision: false,
+                collision_bounce: 0.0,
+                children: Vec::new(),
+            }
+        };
+
+        let make_pluses = |name: &str,
+                           max_p: usize,
+                           rate: f32,
+                           rmin: f32,
+                           rmax: f32,
+                           c1: [f32; 3],
+                           c2: [f32; 3],
+                           fade: [f32; 3],
+                           max_d: f32,
+                           bulge: f32| {
+            ParticleSystemDef {
+                name: name.into(),
+                mat_idx: heal_mat,
+                max_particles: max_p,
+                default_radius: 5.0,
+                default_color: [1.0; 3],
+                default_alpha: 1.0,
+                sort_particles: true,
+                emitters: vec![EmitterDef::Continuous {
+                    rate,
+                    start_time: 0.0,
+                    duration: 0.0,
+                }],
+                inits: vec![
+                    InitDef::PositionWithinSphere {
+                        dist_min: 3.0,
+                        dist_max: 4.0,
+                        dist_bias: [1.0; 3],
+                        speed_min: 0.0,
+                        speed_max: 0.0,
+                        speed_exp: 1.0,
+                        local_speed_min: [0.0; 3],
+                        local_speed_max: [0.0; 3],
+                        local_coords: true,
+                    },
+                    InitDef::LifetimeRandom { min: 1.5, max: 1.5, exp: 1.0 },
+                    InitDef::AlphaRandom { min: 1.0, max: 1.0, exp: 1.0 },
+                    InitDef::RadiusRandom { min: rmin, max: rmax, exp: 1.0 },
+                    InitDef::ColorRandom { c1, c2 },
+                    InitDef::TrailLengthRandom { min: 0.05, max: 0.05, exp: 1.0 },
+                ],
+                ops: vec![
+                    OpDef::MovementBasic { gravity: [0.0; 3], drag: 0.0 },
+                    OpDef::RadiusScale {
+                        start_time: 0.0,
+                        end_time: 1.0,
+                        start_scale: 7.0,
+                        end_scale: 1.0,
+                        bias: 0.6,
+                        ease_in_out: false,
+                    },
+                    OpDef::AlphaFadeAndDecay {
+                        start_alpha: 0.0,
+                        end_alpha: 0.0,
+                        start_fade_in: 0.0,
+                        end_fade_in: 0.2,
+                        start_fade_out: 0.2,
+                        end_fade_out: 1.0,
+                    },
+                    OpDef::ColorFade {
+                        target: fade,
+                        start_time: 0.0,
+                        end_time: 1.0,
+                        ease_in_out: true,
+                    },
+                    OpDef::TwistAroundAxis {
+                        amount: 512.0,
+                        axis: [1.0, 0.0, 0.0],
+                        local_space: false,
+                    },
+                    OpDef::ConstrainDistanceToPath {
+                        path: PathParams {
+                            start_cp: 0,
+                            end_cp: 1,
+                            mid_point: 0.1,
+                            bulge,
+                            bulge_control: 1,
+                        },
+                        min_dist: 1.0,
+                        max_dist0: max_d,
+                        max_dist_mid: -1.0,
+                        max_dist1: -1.0,
+                        travel_time: 1.0,
+                    },
+                ],
+                renderers: sprite0(),
+                has_collision: false,
+                collision_bounce: 0.0,
+                children: Vec::new(),
+            }
+        };
+
+        #[allow(clippy::too_many_arguments)]
+        let make_trail = |name: &str,
+                          max_p: usize,
+                          rate: f32,
+                          dur: f32,
+                          life: f32,
+                          rad: f32,
+                          c1: [f32; 3],
+                          c2: [f32; 3],
+                          fade: [f32; 3],
+                          drag: f32,
+                          end_scale: f32,
+                          end_fade_in: f32,
+                          remap_max: Option<f32>,
+                          spin_deg: f32,
+                          twist: f32,
+                          bulge: f32,
+                          travel: f32| {
+            let mut ops = vec![
+                OpDef::MovementBasic { gravity: [0.0; 3], drag },
+                OpDef::RadiusScale {
+                    start_time: 0.0,
+                    end_time: 1.0,
+                    start_scale: 6.0,
+                    end_scale,
+                    bias: 0.6,
+                    ease_in_out: false,
+                },
+                OpDef::AlphaFadeAndDecay {
+                    start_alpha: 1.0,
+                    end_alpha: 0.0,
+                    start_fade_in: 0.0,
+                    end_fade_in,
+                    start_fade_out: 0.9,
+                    end_fade_out: 1.0,
+                },
+                OpDef::ColorFade {
+                    target: fade,
+                    start_time: 0.0,
+                    end_time: 1.0,
+                    ease_in_out: true,
+                },
+            ];
+            if let Some(rm) = remap_max {
+                ops.push(OpDef::RemapScalar {
+                    in_field: 8,
+                    in_min: 0.0,
+                    in_max: rm,
+                    out_field: 7,
+                    out_min: 0.8,
+                    out_max: 0.0,
+                });
+            }
+            if spin_deg > 0.0 {
+                ops.push(OpDef::RotationSpinRoll {
+                    spin_deg_min: 0.0,
+                    spin_deg,
+                });
+            }
+            ops.push(OpDef::TwistAroundAxis {
+                amount: twist,
+                axis: [1.0, 0.0, 0.0],
+                local_space: false,
+            });
+            ops.push(OpDef::ConstrainDistanceToPath {
+                path: PathParams {
+                    start_cp: 0,
+                    end_cp: 1,
+                    mid_point: 0.1,
+                    bulge,
+                    bulge_control: 1,
+                },
+                min_dist: 16.0,
+                max_dist0: 16.0,
+                max_dist_mid: -1.0,
+                max_dist1: -1.0,
+                travel_time: travel,
+            });
+            ParticleSystemDef {
+                name: name.into(),
+                mat_idx: curl_mat,
+                max_particles: max_p,
+                default_radius: 5.0,
+                default_color: [1.0; 3],
+                default_alpha: 1.0,
+                sort_particles: true,
+                emitters: vec![EmitterDef::Continuous {
+                    rate,
+                    start_time: 0.0,
+                    duration: dur,
+                }],
+                inits: vec![
+                    InitDef::PositionWithinSphereCp1 {
+                        dist_min: 0.1,
+                        dist_max: 0.1,
+                        dist_bias: [1.0, 0.0, 1.0],
+                        speed_min: 111.0,
+                        speed_max: 111.0,
+                        speed_exp: 1.0,
+                        local_coords: true,
+                    },
+                    InitDef::LifetimeRandom { min: life, max: life, exp: 1.0 },
+                    InitDef::AlphaRandom {
+                        min: 200.0 / 255.0,
+                        max: 200.0 / 255.0,
+                        exp: 1.0,
+                    },
+                    InitDef::RadiusRandom { min: rad, max: rad, exp: 1.0 },
+                    InitDef::ColorRandom { c1, c2 },
+                    InitDef::TrailLengthRandom { min: 0.05, max: 0.05, exp: 1.0 },
+                    InitDef::RemapInitialScalar {
+                        start_time: -1.0,
+                        end_time: -1.0,
+                        in_field: 8,
+                        in_min: 0.0,
+                        in_max: 1000.0,
+                        out_field: 4,
+                        out_min: 0.0,
+                        out_max: 8000.0,
+                        scale_initial: false,
+                        active_range: false,
+                    },
+                ],
+                ops,
+                renderers: sprite0(),
+                has_collision: false,
+                collision_bounce: 0.0,
+                children: Vec::new(),
+            }
+        };
+
+        let make_invunglow =
+            |name: &str, max_p: usize, c1: [f32; 3], c2: [f32; 3], fade: [f32; 3]| {
+                ParticleSystemDef {
+                    name: name.into(),
+                    mat_idx: glow_mat,
+                    max_particles: max_p,
+                    default_radius: 5.0,
+                    default_color: [1.0; 3],
+                    default_alpha: 1.0,
+                    sort_particles: true,
+                    emitters: vec![EmitterDef::Continuous {
+                        rate: 32.0,
+                        start_time: 0.0,
+                        duration: 0.0,
+                    }],
+                    inits: vec![
+                        InitDef::PositionWithinSphereCp1 {
+                            dist_min: 0.1,
+                            dist_max: 0.1,
+                            dist_bias: [1.0, 0.0, 1.0],
+                            speed_min: 111.0,
+                            speed_max: 111.0,
+                            speed_exp: 1.0,
+                            local_coords: true,
+                        },
+                        InitDef::LifetimeRandom { min: 1.3, max: 1.3, exp: 1.0 },
+                        InitDef::AlphaRandom { min: 1.0, max: 1.0, exp: 1.0 },
+                        InitDef::RadiusRandom { min: 0.5, max: 0.5, exp: 1.0 },
+                        InitDef::ColorRandom { c1, c2 },
+                        InitDef::TrailLengthRandom { min: 0.1, max: 0.2, exp: 1.0 },
+                    ],
+                    ops: vec![
+                        OpDef::MovementBasic { gravity: [0.0; 3], drag: 0.2 },
+                        OpDef::AlphaFadeAndDecay {
+                            start_alpha: 0.0,
+                            end_alpha: 0.0,
+                            start_fade_in: 0.0,
+                            end_fade_in: 0.2,
+                            start_fade_out: 0.9,
+                            end_fade_out: 1.0,
+                        },
+                        OpDef::ColorFade {
+                            target: fade,
+                            start_time: 0.0,
+                            end_time: 1.0,
+                            ease_in_out: true,
+                        },
+                        OpDef::RotationSpinRoll {
+                            spin_deg_min: 0.0,
+                            spin_deg: 96.0,
+                        },
+                        OpDef::OscillateScalar {
+                            field: 3,
+                            rate_min: 50.0,
+                            rate_max: 50.0,
+                            freq_min: 1.0,
+                            freq_max: 1.0,
+                            proportional: false,
+                            start_end_proportional: true,
+                            start_time_min: 0.0,
+                            start_time_max: 0.0,
+                            end_time_min: 1.0,
+                            end_time_max: 1.0,
+                            osc_mult: 2.0,
+                            osc_add: 0.5,
+                        },
+                        OpDef::TwistAroundAxis {
+                            amount: 512.0,
+                            axis: [1.0, 0.0, 0.0],
+                            local_space: false,
+                        },
+                        OpDef::ConstrainDistanceToPath {
+                            path: PathParams {
+                                start_cp: 0,
+                                end_cp: 1,
+                                mid_point: 0.1,
+                                bulge: 1.3,
+                                bulge_control: 1,
+                            },
+                            min_dist: 16.0,
+                            max_dist0: 16.0,
+                            max_dist_mid: -1.0,
+                            max_dist1: -1.0,
+                            travel_time: 1.0,
+                        },
+                    ],
+                    renderers: sprite0(),
+                    has_collision: false,
+                    collision_bounce: 0.0,
+                    children: Vec::new(),
+                }
+            };
+
+        let make_invulnbright = |name: &str, c1: [f32; 3], c2: [f32; 3], fade: [f32; 3]| {
+            ParticleSystemDef {
+                name: name.into(),
+                mat_idx: glow_mat,
+                max_particles: 8,
+                default_radius: 5.0,
+                default_color: [1.0; 3],
+                default_alpha: 1.0,
+                sort_particles: true,
+                emitters: vec![EmitterDef::Continuous {
+                    rate: 5.0,
+                    start_time: 0.0,
+                    duration: 0.0,
+                }],
+                inits: vec![
+                    InitDef::ColorRandom { c1, c2 },
+                    InitDef::AlphaRandom {
+                        min: 128.0 / 255.0,
+                        max: 64.0 / 255.0,
+                        exp: 1.0,
+                    },
+                    InitDef::PositionWithinSphereCp1 {
+                        dist_min: 0.0,
+                        dist_max: 0.0,
+                        dist_bias: [1.0; 3],
+                        speed_min: 0.0,
+                        speed_max: 0.0,
+                        speed_exp: 1.0,
+                        local_coords: false,
+                    },
+                    InitDef::RadiusRandom { min: 3.0, max: 3.0, exp: 1.0 },
+                    InitDef::PositionModifyOffset {
+                        min: [0.0, 0.0, -50.0],
+                        max: [0.0, 0.0, -50.0],
+                        local_space: false,
+                    },
+                    InitDef::LifetimeRandom { min: 1.0, max: 1.0, exp: 1.0 },
+                ],
+                ops: vec![
+                    OpDef::MovementBasic { gravity: [0.0; 3], drag: 0.0 },
+                    OpDef::AlphaFadeAndDecay {
+                        start_alpha: 0.0,
+                        end_alpha: 0.0,
+                        start_fade_in: 0.0,
+                        end_fade_in: 0.5,
+                        start_fade_out: 0.5,
+                        end_fade_out: 1.0,
+                    },
+                    OpDef::ColorFade {
+                        target: fade,
+                        start_time: 0.0,
+                        end_time: 1.0,
+                        ease_in_out: true,
+                    },
+                    OpDef::MovementLockToCp1 {
+                        start_fadeout_min: 1.0,
+                        start_fadeout_max: 1.0,
+                        end_fadeout_min: 1.0,
+                        end_fadeout_max: 1.0,
+                        lock_rotation: false,
+                    },
+                    OpDef::RadiusScale {
+                        start_time: 0.0,
+                        end_time: 1.0,
+                        start_scale: 8.0,
+                        end_scale: 15.0,
+                        bias: 0.5,
+                        ease_in_out: false,
+                    },
+                ],
+                renderers: vec![RenderDef::AnimatedSprites {
+                    anim_rate: 0.1,
+                    use_fps: false,
+                    fit_lifetime: false,
+                    orientation_type: 2,
+                }],
+                has_collision: false,
+                collision_bounce: 0.0,
+                children: Vec::new(),
+            }
+        };
+
+        let make_fullcharge =
+            |name: &str, c1: [f32; 3], c2: [f32; 3], fade: [f32; 3], spin_deg: f32, muzzle_child: usize| {
+                let mut ops = vec![
+                    OpDef::MovementBasic { gravity: [0.0; 3], drag: 0.0 },
+                    OpDef::ColorFade {
+                        target: fade,
+                        start_time: 0.0,
+                        end_time: 1.0,
+                        ease_in_out: true,
+                    },
+                    OpDef::AlphaFadeAndDecay {
+                        start_alpha: 0.0,
+                        end_alpha: 0.0,
+                        start_fade_in: 0.0,
+                        end_fade_in: 0.1,
+                        start_fade_out: 0.6,
+                        end_fade_out: 1.0,
+                    },
+                    OpDef::RadiusScale {
+                        start_time: 0.0,
+                        end_time: 1.0,
+                        start_scale: 4.0,
+                        end_scale: 1.0,
+                        bias: 0.1,
+                        ease_in_out: false,
+                    },
+                    OpDef::MovementLockToCp {
+                        start_fadeout_min: 1.0,
+                        start_fadeout_max: 1.0,
+                        end_fadeout_min: 1.0,
+                        end_fadeout_max: 1.0,
+                        lock_rotation: false,
+                    },
+                ];
+                if spin_deg > 0.0 {
+                    ops.push(OpDef::RotationSpinRoll {
+                        spin_deg_min: 0.0,
+                        spin_deg,
+                    });
+                }
+                ParticleSystemDef {
+                    name: name.into(),
+                    mat_idx: elec_mat,
+                    max_particles: 10,
+                    default_radius: 5.0,
+                    default_color: [1.0; 3],
+                    default_alpha: 1.0,
+                    sort_particles: true,
+                    emitters: vec![EmitterDef::Continuous {
+                        rate: 8.0,
+                        start_time: 0.0,
+                        duration: 0.0,
+                    }],
+                    inits: vec![
+                        InitDef::PositionWithinSphere {
+                            dist_min: 0.0,
+                            dist_max: 0.0,
+                            dist_bias: [1.0; 3],
+                            speed_min: 12.0,
+                            speed_max: 12.0,
+                            speed_exp: 1.0,
+                            local_speed_min: [0.0; 3],
+                            local_speed_max: [0.0; 3],
+                            local_coords: false,
+                        },
+                        InitDef::LifetimeRandom { min: 0.1, max: 1.0, exp: 0.0 },
+                        InitDef::RadiusRandom { min: 2.0, max: 3.0, exp: 1.0 },
+                        InitDef::ColorRandom { c1, c2 },
+                        InitDef::AlphaRandom {
+                            min: 43.0 / 255.0,
+                            max: 1.0,
+                            exp: 1.0,
+                        },
+                        InitDef::RotationRandom {
+                            initial: 0.0,
+                            off_min: 0.0,
+                            off_max: 360.0,
+                            exp: 1.0,
+                        },
+                    ],
+                    ops,
+                    renderers: sprite0(),
+                    has_collision: false,
+                    collision_bounce: 0.0,
+                    children: vec![(muzzle_child, 0.0)],
+                }
+            };
+
+        let make_container = |name: &str, children: Vec<(usize, f32)>| ParticleSystemDef {
+            name: name.into(),
+            mat_idx: heal_mat,
+            max_particles: 0,
+            default_radius: 5.0,
+            default_color: [1.0; 3],
+            default_alpha: 1.0,
+            sort_particles: true,
+            emitters: Vec::new(),
+            inits: Vec::new(),
+            ops: Vec::new(),
+            renderers: Vec::new(),
+            has_collision: false,
+            collision_bounce: 0.0,
+            children,
+        };
+
+        // RED child systems
+        let r_drips = put_sys(
+            systems,
+            by_name,
+            "medicgun_beam_red_drips",
+            make_drips("medicgun_beam_red_drips", rgb(223, 0, 0), rgb(255, 102, 0), rgb(255, 90, 0), 1.0),
+        );
+        let r_muzzle = put_sys(
+            systems,
+            by_name,
+            "medicgun_beam_red_muzzle",
+            make_muzzle(
+                "medicgun_beam_red_muzzle",
+                rgb(255, 102, 55),
+                rgb(255, 50, 50),
+                rgb(255, 84, 0),
+                16.0 / 255.0,
+                64.0 / 255.0,
+            ),
+        );
+        let r_pluses = put_sys(
+            systems,
+            by_name,
+            "medicgun_beam_red_pluses",
+            make_pluses(
+                "medicgun_beam_red_pluses",
+                24,
+                12.0,
+                0.1,
+                1.0,
+                rgb(223, 0, 0),
+                rgb(255, 102, 0),
+                rgb(255, 90, 0),
+                16.0,
+                1.0,
+            ),
+        );
+        let r_healing = put_sys(
+            systems,
+            by_name,
+            "medicgun_beam_red_healing",
+            make_healing("medicgun_beam_red_healing", rgb(255, 106, 106), rgb(174, 0, 0), rgb(135, 0, 0)),
+        );
+        let r_s1 = put_sys(
+            systems,
+            by_name,
+            "medicgun_beam_red_trail_stage1",
+            make_trail(
+                "medicgun_beam_red_trail_stage1",
+                160, 750.0, 0.75, 0.2, 1.0,
+                rgb(255, 90, 90), rgb(255, 126, 93), rgb(255, 90, 0),
+                0.1, 1.0, 0.2, Some(0.75), 0.0, 1024.0, 1.2, 0.2,
+            ),
+        );
+        let r_s2 = put_sys(
+            systems,
+            by_name,
+            "medicgun_beam_red_trail_stage2",
+            make_trail(
+                "medicgun_beam_red_trail_stage2",
+                130, 300.0, 1.0, 0.4, 2.0,
+                rgb(255, 90, 90), rgb(255, 126, 93), rgb(255, 90, 0),
+                0.1, 1.0, 0.2, Some(1.0), 0.0, 512.0, 1.3, 0.5,
+            ),
+        );
+        let r_s3 = put_sys(
+            systems,
+            by_name,
+            "medicgun_beam_red_trail_stage3",
+            make_trail(
+                "medicgun_beam_red_trail_stage3",
+                166, 150.0, 0.0, 1.0, 2.0,
+                rgb(255, 90, 90), rgb(255, 126, 93), rgb(255, 90, 0),
+                0.5, 1.0, 0.2, None, 0.0, 512.0, 1.3, 1.0,
+            ),
+        );
+        let r_invunglow = put_sys(
+            systems,
+            by_name,
+            "medicgun_beam_red_invunglow",
+            make_invunglow(
+                "medicgun_beam_red_invunglow",
+                64,
+                rgb(255, 0, 0),
+                rgb(255, 96, 0),
+                rgb(255, 136, 48),
+            ),
+        );
+        let r_invulnbright = put_sys(
+            systems,
+            by_name,
+            "medicgun_beam_red_invulnbright",
+            make_invulnbright(
+                "medicgun_beam_red_invulnbright",
+                rgb(255, 144, 0),
+                rgb(255, 42, 0),
+                rgb(112, 0, 0),
+            ),
+        );
+
+        put_sys(
+            systems,
+            by_name,
+            "medicgun_beam_red",
+            make_container(
+                "medicgun_beam_red",
+                vec![
+                    (r_drips, 0.0),
+                    (r_muzzle, 0.0),
+                    (r_pluses, 0.0),
+                    (r_healing, 0.0),
+                    (r_s1, 0.0),
+                    (r_s2, 0.0),
+                    (r_s3, 0.0),
+                ],
+            ),
+        );
+        put_sys(
+            systems,
+            by_name,
+            "medicgun_beam_red_invun",
+            make_container(
+                "medicgun_beam_red_invun",
+                vec![
+                    (r_drips, 0.0),
+                    (r_pluses, 0.0),
+                    (r_muzzle, 0.0),
+                    (r_s1, 0.0),
+                    (r_s2, 0.0),
+                    (r_s3, 0.0),
+                    (r_invulnbright, 0.0),
+                    (r_invunglow, 0.0),
+                ],
+            ),
+        );
+        put_sys(
+            systems,
+            by_name,
+            "medicgun_invulnstatus_fullcharge_red",
+            make_fullcharge(
+                "medicgun_invulnstatus_fullcharge_red",
+                rgb(255, 108, 0),
+                rgb(255, 131, 131),
+                rgb(168, 0, 0),
+                0.0,
+                r_muzzle,
+            ),
+        );
+
+        // BLU child systems
+        let b_drips = put_sys(
+            systems,
+            by_name,
+            "medicgun_beam_blue_drips",
+            make_drips("medicgun_beam_blue_drips", rgb(0, 60, 255), rgb(0, 168, 255), rgb(95, 87, 255), 1.3),
+        );
+        let b_muzzle = put_sys(
+            systems,
+            by_name,
+            "medicgun_beam_blue_muzzle",
+            make_muzzle(
+                "medicgun_beam_blue_muzzle",
+                rgb(106, 141, 255),
+                rgb(131, 143, 255),
+                rgb(0, 120, 255),
+                64.0 / 255.0,
+                96.0 / 255.0,
+            ),
+        );
+        let b_pluses = put_sys(
+            systems,
+            by_name,
+            "medicgun_beam_blue_pluses",
+            make_pluses(
+                "medicgun_beam_blue_pluses",
+                16,
+                7.0,
+                0.5,
+                1.5,
+                rgb(5, 99, 255),
+                rgb(70, 87, 255),
+                rgb(0, 114, 255),
+                12.0,
+                1.3,
+            ),
+        );
+        let b_healing = put_sys(
+            systems,
+            by_name,
+            "medicgun_beam_blue_healing",
+            make_healing("medicgun_beam_blue_healing", rgb(106, 141, 255), rgb(131, 143, 255), rgb(0, 120, 255)),
+        );
+        let b_s1 = put_sys(
+            systems,
+            by_name,
+            "medicgun_beam_blue_trail_stage1",
+            make_trail(
+                "medicgun_beam_blue_trail_stage1",
+                160, 750.0, 0.75, 0.2, 1.0,
+                rgb(116, 152, 255), rgb(0, 159, 165), rgb(48, 141, 255),
+                0.1, 1.0, 0.2, Some(0.75), 0.0, 1024.0, 1.2, 0.2,
+            ),
+        );
+        let b_s2 = put_sys(
+            systems,
+            by_name,
+            "medicgun_beam_blue_trail_stage2",
+            make_trail(
+                "medicgun_beam_blue_trail_stage2",
+                130, 300.0, 1.0, 0.4, 2.0,
+                rgb(0, 159, 165), rgb(116, 152, 255), rgb(48, 141, 255),
+                0.1, 1.0, 0.2, Some(1.0), 0.0, 512.0, 1.3, 0.5,
+            ),
+        );
+        let b_s3 = put_sys(
+            systems,
+            by_name,
+            "medicgun_beam_blue_trail_stage3",
+            make_trail(
+                "medicgun_beam_blue_trail_stage3",
+                166, 150.0, 0.0, 1.0, 2.0,
+                rgb(116, 152, 255), rgb(0, 159, 165), rgb(48, 141, 255),
+                0.3, 2.5, 0.1, None, 96.0, 512.0, 1.3, 1.0,
+            ),
+        );
+        let b_invunglow = put_sys(
+            systems,
+            by_name,
+            "medicgun_beam_blue_invunglow",
+            make_invunglow(
+                "medicgun_beam_blue_invunglow",
+                55,
+                rgb(116, 172, 255),
+                rgb(0, 108, 255),
+                rgb(48, 141, 255),
+            ),
+        );
+        let b_invulnbright = put_sys(
+            systems,
+            by_name,
+            "medicgun_beam_blue_invulnbright",
+            make_invulnbright(
+                "medicgun_beam_blue_invulnbright",
+                rgb(0, 36, 255),
+                rgb(52, 93, 245),
+                rgb(0, 79, 168),
+            ),
+        );
+
+        put_sys(
+            systems,
+            by_name,
+            "medicgun_beam_blue",
+            make_container(
+                "medicgun_beam_blue",
+                vec![
+                    (b_healing, 0.0),
+                    (b_muzzle, 0.0),
+                    (b_pluses, 0.0),
+                    (b_drips, 0.0),
+                    (b_s1, 0.0),
+                    (b_s2, 0.0),
+                    (b_s3, 0.0),
+                ],
+            ),
+        );
+        put_sys(
+            systems,
+            by_name,
+            "medicgun_beam_blue_invun",
+            make_container(
+                "medicgun_beam_blue_invun",
+                vec![
+                    (b_drips, 0.0),
+                    (b_healing, 0.0),
+                    (b_pluses, 0.0),
+                    (b_muzzle, 0.0),
+                    (b_s1, 0.0),
+                    (b_s2, 0.0),
+                    (b_s3, 0.0),
+                    (b_invunglow, 0.0),
+                    (b_invulnbright, 0.0),
+                ],
+            ),
+        );
+        put_sys(
+            systems,
+            by_name,
+            "medicgun_invulnstatus_fullcharge_blue",
+            make_fullcharge(
+                "medicgun_invulnstatus_fullcharge_blue",
+                rgb(106, 141, 255),
+                rgb(131, 143, 255),
+                rgb(0, 120, 255),
+                6.0,
+                b_muzzle,
+            ),
+        );
+    }
+
+    if attrib_stripped {
+        let drip_mat = resolve_vmt("effects/glowdrip.vmt");
+        let make_overheal = |name: &str, fade: [f32; 3]| ParticleSystemDef {
+            name: name.into(),
+            mat_idx: drip_mat,
+            max_particles: 24,
+            default_radius: 5.0,
+            default_color: [1.0; 3],
+            default_alpha: 1.0,
+            sort_particles: true,
+            emitters: vec![EmitterDef::Continuous {
+                rate: 12.0,
+                start_time: 0.0,
+                duration: 0.0,
+            }],
+            inits: vec![
+                InitDef::PositionWithinSphere {
+                    dist_min: 3.0,
+                    dist_max: 4.0,
+                    dist_bias: [1.0; 3],
+                    speed_min: 0.0,
+                    speed_max: 0.0,
+                    speed_exp: 1.0,
+                    local_speed_min: [0.0; 3],
+                    local_speed_max: [0.0; 3],
+                    local_coords: true,
+                },
+                InitDef::LifetimeRandom { min: 1.5, max: 1.5, exp: 1.0 },
+                InitDef::AlphaRandom { min: 1.0, max: 1.0, exp: 1.0 },
+                InitDef::RadiusRandom { min: 0.1, max: 1.0, exp: 1.0 },
+                InitDef::ColorRandom {
+                    c1: rgb(223, 115, 0),
+                    c2: rgb(255, 252, 0),
+                },
+                InitDef::TrailLengthRandom { min: 0.05, max: 0.05, exp: 1.0 },
+            ],
+            ops: vec![
+                OpDef::MovementBasic { gravity: [0.0; 3], drag: 0.0 },
+                OpDef::RadiusScale {
+                    start_time: 0.0,
+                    end_time: 1.0,
+                    start_scale: 7.0,
+                    end_scale: 1.0,
+                    bias: 0.6,
+                    ease_in_out: false,
+                },
+                OpDef::AlphaFadeAndDecay {
+                    start_alpha: 0.0,
+                    end_alpha: 0.0,
+                    start_fade_in: 0.0,
+                    end_fade_in: 0.2,
+                    start_fade_out: 0.2,
+                    end_fade_out: 1.0,
+                },
+                OpDef::ColorFade {
+                    target: fade,
+                    start_time: 0.1,
+                    end_time: 0.7,
+                    ease_in_out: true,
+                },
+                OpDef::TwistAroundAxis {
+                    amount: 512.0,
+                    axis: [1.0, 0.0, 0.0],
+                    local_space: false,
+                },
+                OpDef::ConstrainDistanceToPath {
+                    path: PathParams {
+                        start_cp: 0,
+                        end_cp: 1,
+                        mid_point: 0.1,
+                        bulge: 1.0,
+                        bulge_control: 1,
+                    },
+                    min_dist: 1.0,
+                    max_dist0: 16.0,
+                    max_dist_mid: -1.0,
+                    max_dist1: -1.0,
+                    travel_time: 1.0,
+                },
+            ],
+            renderers: vec![RenderDef::SpriteTrail {
+                min_length: 6.0,
+                max_length: 6.0,
+                length_fade_in: 0.0,
+            }],
+            has_collision: false,
+            collision_bounce: 0.0,
+            children: Vec::new(),
+        };
+        put_sys(
+            systems,
+            by_name,
+            "medicgun_beam_attrib_overheal_red",
+            make_overheal("medicgun_beam_attrib_overheal_red", rgb(255, 96, 0)),
+        );
+        put_sys(
+            systems,
+            by_name,
+            "medicgun_beam_attrib_overheal_blue",
+            make_overheal("medicgun_beam_attrib_overheal_blue", rgb(0, 156, 255)),
+        );
+    }
+}
+
 // =============================================================================
 // 4. DETERMINISTIC TF2 PARTICLE SIMULATOR & WORLD MANAGER
 // =============================================================================
@@ -4639,6 +5960,81 @@ fn source_bias(x: f32, bias: f32) -> f32 {
 fn smoothstep01(t: f32) -> f32 {
     let x = t.clamp(0.0, 1.0);
     x * x * (3.0 - 2.0 * x)
+}
+
+/// Exact Source Engine `SinEst01SIMD` (`public/mathlib/ssemath.h:3023-3048`):
+/// parabolic sine approximation with period **2.0** (`s(0)=0, s(0.5)=+1, s(1)=0, s(1.5)=-1`).
+#[inline]
+fn sin_est_01(val: f32) -> f32 {
+    let r = val.abs().rem_euclid(2.0);
+    let odd = r >= 1.0;
+    let v = if odd { r - 1.0 } else { r };
+    let s = v * (4.0 - 4.0 * v);
+    if odd ^ (val < 0.0) { -s } else { s }
+}
+
+/// Exact Source Engine `CParticleCollection::CalculatePathValues` (`particles.cpp:2808-2855`).
+#[inline]
+fn calculate_path_values(
+    path: PathParams,
+    cp0: &ControlPoint0,
+    cp1: &ControlPoint0,
+    rng: &mut Rng,
+) -> ([f32; 3], [f32; 3], [f32; 3]) {
+    let start_cp = if path.start_cp == 1 { cp1 } else { cp0 };
+    let end_cp = if path.end_cp == 1 { cp1 } else { cp0 };
+    let start = start_cp.pos;
+    let end = end_cp.pos;
+    let mut mid = [
+        start[0] + (end[0] - start[0]) * path.mid_point,
+        start[1] + (end[1] - start[1]) * path.mid_point,
+        start[2] + (end[2] - start[2]) * path.mid_point,
+    ];
+    if path.bulge_control != 0 {
+        let vt = [end[0] - start[0], end[1] - start[1], end[2] - start[2]];
+        let fwd = if path.bulge_control == 2 {
+            end_cp.fwd
+        } else {
+            start_cp.fwd
+        };
+        let len = len3(vt);
+        let bulge_scale = if len > 1e-6 {
+            1.0 - (dot3(vt, fwd) / len).abs()
+        } else {
+            0.0
+        };
+        let flen = len3(fwd);
+        if flen > 1e-6 {
+            let s = (path.bulge * len * bulge_scale) / flen;
+            mid[0] += fwd[0] * s;
+            mid[1] += fwd[1] * s;
+            mid[2] += fwd[2] * s;
+        }
+    } else if path.bulge.abs() > 1e-6 {
+        mid[0] += rng.range(-path.bulge, path.bulge);
+        mid[1] += rng.range(-path.bulge, path.bulge);
+        mid[2] += rng.range(-path.bulge, path.bulge);
+    }
+    (start, mid, end)
+}
+
+#[inline]
+fn eval_quad_bezier(start: [f32; 3], mid: [f32; 3], end: [f32; 3], t: f32) -> [f32; 3] {
+    let l0 = [
+        start[0] + (mid[0] - start[0]) * t,
+        start[1] + (mid[1] - start[1]) * t,
+        start[2] + (mid[2] - start[2]) * t,
+    ];
+    let l1 = [
+        mid[0] + (end[0] - mid[0]) * t,
+        mid[1] + (end[1] - mid[1]) * t,
+        mid[2] + (end[2] - mid[2]) * t,
+    ];
+    [
+        l0[0] + (l1[0] - l0[0]) * t,
+        l0[1] + (l1[1] - l0[1]) * t,
+        l0[2] + (l1[2] - l0[2]) * t,
+    ]
 }
 
 /// Control Point 0 transform in Source world space (`forward, right, up` orthonormal basis).
@@ -5052,6 +6448,7 @@ impl ModelHitboxSet {
 struct Particle {
     pos: [f32; 3],
     prev_pos: [f32; 3],
+    creation_time: f32,
     age: f32,
     lifetime: f32,
     init_radius: f32,
@@ -5103,7 +6500,7 @@ impl SubSystemInstance {
         def: &ParticleSystemDef,
         mat: &ParticleMaterial,
         cp0: &ControlPoint0,
-        cp1_pos: [f32; 3],
+        cp1: &ControlPoint0,
         flame_sim: Option<&FlameManagerSim>,
         hitboxes: Option<&ModelHitboxSet>,
         emitting: bool,
@@ -5142,7 +6539,7 @@ impl SubSystemInstance {
                                     def,
                                     mat,
                                     cp0,
-                                    cp1_pos,
+                                    cp1,
                                     flame_sim,
                                     hitboxes,
                                     self.prev_dt.max(1e-6),
@@ -5175,24 +6572,24 @@ impl SubSystemInstance {
                             let avail = def.max_particles.saturating_sub(self.particles.len());
                             let n = want.min(avail);
                             for i in 0..n {
-                                // Sub-step spawn interpolation along moving CP0 so rocket trails
-                                // & fast flamethrower streams have zero clumping!
-                                let frac = if n > 1 {
-                                    i as f32 / n as f32
-                                } else {
-                                    0.0
-                                };
-                                let mut sub_cp = *cp0;
+                                // Exact Valve `C_OP_ContinuousEmitter::Emit` (`builtin_particle_emitters.cpp:531-542`):
+                                // evenly distribute sub-frame timestamps across `(step_start, step_end]`
+                                // so consecutive beam curls & rocket trails have zero gaps or clumping!
+                                let frac = (i as f32 + 1.0) / n as f32;
+                                let mut sub_cp0 = *cp0;
+                                let mut sub_cp1 = *cp1;
                                 for k in 0..3 {
-                                    sub_cp.pos[k] = cp0.prev_pos[k]
+                                    sub_cp0.pos[k] = cp0.prev_pos[k]
                                         + (cp0.pos[k] - cp0.prev_pos[k]) * frac;
+                                    sub_cp1.pos[k] = cp1.prev_pos[k]
+                                        + (cp1.pos[k] - cp1.prev_pos[k]) * frac;
                                 }
-                                let spawn_time = step_start + emit_dt * frac;
+                                let spawn_time = (step_start + emit_dt * frac).min(self.cur_time);
                                 self.spawn_one(
                                     def,
                                     mat,
-                                    &sub_cp,
-                                    cp1_pos,
+                                    &sub_cp0,
+                                    &sub_cp1,
                                     flame_sim,
                                     hitboxes,
                                     self.prev_dt.max(1e-6),
@@ -5213,13 +6610,88 @@ impl SubSystemInstance {
             cp0.pos[1] - cp0.prev_pos[1],
             cp0.pos[2] - cp0.prev_pos[2],
         ];
+        let cp1_delta = [
+            cp1.pos[0] - cp1.prev_pos[0],
+            cp1.pos[1] - cp1.prev_pos[1],
+            cp1.pos[2] - cp1.prev_pos[2],
+        ];
         let prev_dt = self.prev_dt.max(1e-6);
+
+        // Precompute per-frame path bezier triplets for any `ConstrainDistanceToPath` constraints
+        let mut path_constraints: [(
+            [f32; 3],
+            [f32; 3],
+            [f32; 3],
+            f32,
+            f32,
+            f32,
+            f32,
+            f32,
+        ); 2] = [([0.0; 3], [0.0; 3], [0.0; 3], 0.0, 0.0, -1.0, -1.0, 1.0); 2];
+        let mut n_path_constraints = 0usize;
+        let mut twist_forces: [(f32, [f32; 3]); 2] = [(0.0, [0.0, 0.0, 1.0]); 2];
+        let mut n_twist_forces = 0usize;
+        for op in &def.ops {
+            match *op {
+                OpDef::TwistAroundAxis {
+                    amount,
+                    axis,
+                    local_space,
+                } => {
+                    if n_twist_forces < twist_forces.len() && amount.abs() > 1e-4 {
+                        let a_ws = if local_space {
+                            cp0.transform_local(axis)
+                        } else {
+                            axis
+                        };
+                        let al = len3(a_ws);
+                        if al > 1e-5 {
+                            twist_forces[n_twist_forces] =
+                                (amount, [a_ws[0] / al, a_ws[1] / al, a_ws[2] / al]);
+                            n_twist_forces += 1;
+                        }
+                    }
+                }
+                OpDef::ConstrainDistanceToPath {
+                    path,
+                    min_dist,
+                    max_dist0,
+                    max_dist_mid,
+                    max_dist1,
+                    travel_time,
+                } => {
+                    if n_path_constraints < path_constraints.len() {
+                        let (s, m, e) = calculate_path_values(path, cp0, cp1, &mut self.rng);
+                        path_constraints[n_path_constraints] = (
+                            s,
+                            m,
+                            e,
+                            min_dist * scale,
+                            max_dist0 * scale,
+                            if max_dist_mid >= 0.0 {
+                                max_dist_mid * scale
+                            } else {
+                                -1.0
+                            },
+                            if max_dist1 >= 0.0 {
+                                max_dist1 * scale
+                            } else {
+                                -1.0
+                            },
+                            travel_time.max(0.001),
+                        );
+                        n_path_constraints += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
 
         let mut i = 0;
         while i < self.particles.len() {
             let p = &mut self.particles[i];
-            let is_first_step = p.age == 0.0;
-            p.age += eff_dt;
+            let is_first_step = p.age < 0.0;
+            p.age = (self.cur_time - p.creation_time).max(0.0);
             let life = p.lifetime.max(1e-4);
             let t = p.age / life;
             let mut dead = false;
@@ -5234,14 +6706,49 @@ impl SubSystemInstance {
                     match *op {
                         OpDef::MovementBasic { gravity, drag } => {
                             // Exact Source damped Verlet integration (`builtin_particle_ops.cpp:115`)
+                            // + per-particle force accumulators (`C_OP_TwistAroundAxis`) + post-step
+                            // constraints (`C_OP_ConstrainDistanceToPath`, without modifying `prev_pos`!).
                             let decay = (1.0 - drag.clamp(0.0, 0.99)).powf(eff_dt * 30.0);
                             let ratio = (eff_dt / prev_dt) * decay;
                             let dt2 = eff_dt * eff_dt;
                             let old_pos = p.pos;
+                            let mut acc = [
+                                gravity[0] * scale,
+                                gravity[1] * scale,
+                                gravity[2] * scale,
+                            ];
+                            for &(amount, axis_ws) in &twist_forces[..n_twist_forces] {
+                                // Exact `C_OP_TwistAroundAxis::AddForces` (`builtin_particle_forces.cpp:126-141`)
+                                let mut ofs = [
+                                    old_pos[0] - cp0.pos[0],
+                                    old_pos[1] - cp0.pos[1],
+                                    old_pos[2] - cp0.pos[2],
+                                ];
+                                let l2 = dot3(ofs, ofs);
+                                if l2 > 1e-6 {
+                                    let inv = 1.0 / l2.sqrt();
+                                    ofs = [ofs[0] * inv, ofs[1] * inv, ofs[2] * inv];
+                                    let par = dot3(ofs, axis_ws);
+                                    ofs = [
+                                        ofs[0] - ofs[0] * par,
+                                        ofs[1] - ofs[1] * par,
+                                        ofs[2] - ofs[2] * par,
+                                    ];
+                                    let pl2 = dot3(ofs, ofs);
+                                    if pl2 > 1e-6 {
+                                        let pinv = 1.0 / pl2.sqrt();
+                                        ofs = [ofs[0] * pinv, ofs[1] * pinv, ofs[2] * pinv];
+                                        let tang = cross3(ofs, axis_ws);
+                                        acc[0] += tang[0] * amount * scale;
+                                        acc[1] += tang[1] * amount * scale;
+                                        acc[2] += tang[2] * amount * scale;
+                                    }
+                                }
+                            }
                             let mut next = [0.0f32; 3];
                             for k in 0..3 {
                                 let disp = (old_pos[k] - p.prev_pos[k]) * ratio;
-                                next[k] = old_pos[k] + disp + gravity[k] * scale * dt2;
+                                next[k] = old_pos[k] + disp + acc[k] * dt2;
                             }
                             if def.has_collision {
                                 if let Some(tree) = bsp_tree {
@@ -5287,6 +6794,48 @@ impl SubSystemInstance {
                             }
                             p.prev_pos = old_pos;
                             p.pos = next;
+                            // Exact `C_OP_ConstrainDistanceToPath::EnforceConstraint`
+                            // (`builtin_constraints.cpp:176-309`): clamps `p.pos` only!
+                            for &(s_pt, m_pt, e_pt, min_d, max_d0, max_dm, max_d1, travel) in
+                                &path_constraints[..n_path_constraints]
+                            {
+                                let pt = ((self.cur_time - p.creation_time) / travel).clamp(0.0, 1.0);
+                                let center = eval_quad_bezier(s_pt, m_pt, e_pt, pt);
+                                let r_mid = if max_dm >= 0.0 { max_dm } else { max_d0 };
+                                let r_end = if max_d1 >= 0.0 { max_d1 } else { r_mid };
+                                let r0 = max_d0 + (r_mid - max_d0) * pt;
+                                let r1 = r_mid + (r_end - r_mid) * pt;
+                                let max_d = r0 + (r1 - r0) * pt;
+                                let pts = [
+                                    p.pos[0] - center[0],
+                                    p.pos[1] - center[1],
+                                    p.pos[2] - center[2],
+                                ];
+                                let d2 = dot3(pts, pts);
+                                if d2 > max_d * max_d {
+                                    let inv = max_d / d2.sqrt();
+                                    p.pos = [
+                                        center[0] + pts[0] * inv,
+                                        center[1] + pts[1] * inv,
+                                        center[2] + pts[2] * inv,
+                                    ];
+                                } else if d2 < min_d * min_d {
+                                    if d2 > 1e-10 {
+                                        let inv = min_d / d2.sqrt();
+                                        p.pos = [
+                                            center[0] + pts[0] * inv,
+                                            center[1] + pts[1] * inv,
+                                            center[2] + pts[2] * inv,
+                                        ];
+                                    } else {
+                                        p.pos = [
+                                            center[0] + cp0.fwd[0] * min_d,
+                                            center[1] + cp0.fwd[1] * min_d,
+                                            center[2] + cp0.fwd[2] * min_d,
+                                        ];
+                                    }
+                                }
+                            }
                         }
                         OpDef::RadiusScale {
                             start_time,
@@ -5396,14 +6945,38 @@ impl SubSystemInstance {
                             rate_max,
                             freq_min,
                             freq_max,
+                            proportional,
+                            start_end_proportional,
+                            start_time_min,
+                            start_time_max,
+                            end_time_min,
+                            end_time_max,
+                            osc_mult,
+                            osc_add,
                         } => {
-                            let h1 = (p.seed & 0xFFFF) as f32 / 65535.0;
-                            let h2 = ((p.seed >> 16) & 0xFFFF) as f32 / 65535.0;
-                            let r = rate_min + (rate_max - rate_min) * h1;
-                            let f = freq_min + (freq_max - freq_min) * h2;
-                            let osc = (p.age * f * std::f32::consts::TAU).sin() * r * eff_dt;
-                            if field == 4 {
-                                p.rotation_rad += osc;
+                            // Exact Source `C_OP_OscillateScalar::Operate` (`builtin_particle_ops.cpp:685-773`)
+                            let h_st = ((p.seed.wrapping_mul(1103515245)) & 0xFFFF) as f32 / 65535.0;
+                            let h_et = ((p.seed.wrapping_mul(214013)) & 0xFFFF) as f32 / 65535.0;
+                            let st = start_time_min + (start_time_max - start_time_min) * h_st;
+                            let et = end_time_min + (end_time_max - end_time_min) * h_et;
+                            let op_t = if start_end_proportional { t } else { p.age };
+                            if op_t >= st && op_t < et {
+                                let h1 = (p.seed & 0xFFFF) as f32 / 65535.0;
+                                let h2 = ((p.seed >> 16) & 0xFFFF) as f32 / 65535.0;
+                                let r = rate_min + (rate_max - rate_min) * h1;
+                                let f = freq_min + (freq_max - freq_min) * h2;
+                                let phase = if proportional {
+                                    osc_mult * t * f + osc_add
+                                } else {
+                                    (osc_mult * self.cur_time + osc_add) * f
+                                };
+                                let osc = sin_est_01(phase) * r * eff_dt;
+                                match field {
+                                    3 => p.radius += osc * scale,
+                                    4 => p.rotation_rad += osc,
+                                    7 => p.alpha = (p.alpha + osc).clamp(0.0, 1.0),
+                                    _ => {}
+                                }
                             }
                         }
                         OpDef::OscillateVector {
@@ -5470,6 +7043,29 @@ impl SubSystemInstance {
                                 }
                             }
                         }
+                        OpDef::MovementLockToCp1 { lock_rotation, .. } => {
+                            let has_rot = lock_rotation
+                                && (dot3(cp1.fwd, cp1.prev_fwd) < 0.99999
+                                    || dot3(cp1.up, cp1.prev_up) < 0.99999);
+                            if !is_first_step && (cp1_delta != [0.0; 3] || has_rot) {
+                                let lock = if t < p.lock_start {
+                                    1.0
+                                } else if t < p.lock_end {
+                                    let span = (p.lock_end - p.lock_start).max(1e-4);
+                                    1.0 - ((t - p.lock_start) / span).clamp(0.0, 1.0)
+                                } else {
+                                    0.0
+                                };
+                                if lock > 0.0 {
+                                    for k in 0..3 {
+                                        p.pos[k] += cp1_delta[k] * lock;
+                                        p.prev_pos[k] += cp1_delta[k] * lock;
+                                    }
+                                }
+                            }
+                        }
+                        OpDef::TwistAroundAxis { .. }
+                        | OpDef::ConstrainDistanceToPath { .. } => {}
                         OpDef::RemapScalar {
                             in_field,
                             in_min,
@@ -5481,7 +7077,9 @@ impl SubSystemInstance {
                             let in_v = match in_field {
                                 1 => p.lifetime,
                                 3 => p.radius,
+                                4 => p.rotation_rad,
                                 7 => p.alpha,
+                                8 => p.creation_time,
                                 10 => p.trail_length,
                                 _ => p.radius,
                             };
@@ -5494,6 +7092,7 @@ impl SubSystemInstance {
                             let out_v = out_min + (out_max - out_min) * u;
                             match out_field {
                                 3 => p.radius = out_v.max(0.05),
+                                4 => p.rotation_rad = out_v,
                                 7 => p.alpha = out_v.clamp(0.0, 1.0),
                                 10 => p.trail_length = out_v.max(0.005),
                                 _ => {}
@@ -5729,7 +7328,7 @@ impl SubSystemInstance {
         def: &ParticleSystemDef,
         mat: &ParticleMaterial,
         cp0: &ControlPoint0,
-        cp1_pos: [f32; 3],
+        cp1: &ControlPoint0,
         flame_sim: Option<&FlameManagerSim>,
         hitboxes: Option<&ModelHitboxSet>,
         dt: f32,
@@ -5740,7 +7339,8 @@ impl SubSystemInstance {
         let mut p = Particle {
             pos: cp0.pos,
             prev_pos: cp0.pos,
-            age: 0.0,
+            creation_time: spawn_time,
+            age: -1.0,
             lifetime: 1.0,
             init_radius: def.default_radius * scale,
             radius: def.default_radius * scale,
@@ -5938,6 +7538,7 @@ impl SubSystemInstance {
                     let in_v = match in_field {
                         1 => p.lifetime,
                         3 => p.init_radius,
+                        4 => p.rotation_rad,
                         7 => p.init_alpha,
                         8 => spawn_time,
                         10 => p.trail_length,
@@ -5966,6 +7567,15 @@ impl SubSystemInstance {
                             };
                             p.init_radius = v.max(0.05);
                             p.radius = p.init_radius;
+                        }
+                        4 => {
+                            // `PARTICLE_ATTRIBUTE_ROTATION` (radians; used by `medicgun_beam_*_trail_stage*`
+                            // to map `creation_time` [0..1000] -> [0..8000] rad spiral roll!)
+                            p.rotation_rad = if scale_initial {
+                                p.rotation_rad * out_v
+                            } else {
+                                out_v
+                            };
                         }
                         7 => {
                             let v = if scale_initial { p.init_alpha * out_v } else { out_v };
@@ -6049,11 +7659,24 @@ impl SubSystemInstance {
                     speed_min,
                     speed_max,
                     speed_exp,
+                    local_coords,
                 } => {
+                    // Exact Valve `C_INIT_CreateWithinSphere::InitNewParticlesScalar`
+                    // (`builtin_initializers.cpp:369-447`): bias before normalize!
                     let z = self.rng.range(-1.0, 1.0);
                     let phi = self.rng.range(0.0, std::f32::consts::TAU);
                     let rxy = (1.0 - z * z).max(0.0).sqrt();
-                    let dir = [rxy * phi.cos(), rxy * phi.sin(), z];
+                    let raw = [
+                        rxy * phi.cos() * dist_bias[0],
+                        rxy * phi.sin() * dist_bias[1],
+                        z * dist_bias[2],
+                    ];
+                    let rl = len3(raw);
+                    let dir = if rl > 1e-5 {
+                        [raw[0] / rl, raw[1] / rl, raw[2] / rl]
+                    } else {
+                        [1.0, 0.0, 0.0]
+                    };
 
                     let (dlo, dhi) = if dist_min <= dist_max {
                         (dist_min, dist_max)
@@ -6061,8 +7684,15 @@ impl SubSystemInstance {
                         (dist_max, dist_min)
                     };
                     let dist = self.rng.range(dlo, dhi) * scale;
+                    let has_bias = (dist_bias[0] - 1.0).abs() > 1e-4
+                        || (dist_bias[1] - 1.0).abs() > 1e-4
+                        || (dist_bias[2] - 1.0).abs() > 1e-4;
+                    let mut ofs = [dir[0] * dist, dir[1] * dist, dir[2] * dist];
+                    if has_bias && local_coords {
+                        ofs = cp1.transform_local(ofs);
+                    }
                     for k in 0..3 {
-                        p.pos[k] = cp1_pos[k] + dir[k] * dist * dist_bias[k];
+                        p.pos[k] = cp1.pos[k] + ofs[k];
                     }
                     if speed_min.abs() > 1e-4 || speed_max.abs() > 1e-4 {
                         let (slo, shi) = if speed_min <= speed_max {
@@ -6076,6 +7706,20 @@ impl SubSystemInstance {
                         }
                     }
                 }
+                InitDef::PositionAlongPathRandom { path, max_dist } => {
+                    // Exact Valve `C_INIT_CreateAlongPath` (`builtin_initializers.cpp:2376-2416`)
+                    let (start_p, mid_p, end_p) =
+                        calculate_path_values(path, cp0, cp1, &mut self.rng);
+                    let pt = self.rng.f01();
+                    let mut pos = eval_quad_bezier(start_p, mid_p, end_p, pt);
+                    if max_dist > 1e-4 {
+                        let md = max_dist * scale;
+                        pos[0] += self.rng.range(-md, md);
+                        pos[1] += self.rng.range(-md, md);
+                        pos[2] += self.rng.range(-md, md);
+                    }
+                    p.pos = pos;
+                }
                 InitDef::MoveBetweenPoints {
                     speed_min,
                     speed_max,
@@ -6085,7 +7729,7 @@ impl SubSystemInstance {
                     // Exact Valve `C_INIT_MoveBetweenPoints::InitNewParticlesScalar`
                     // (`builtin_initializers.cpp:2463-2522`): sets velocity along CP0->CP1 and
                     // exact lifetime = dist / speed so tracer dies the instant it hits CP1!
-                    let mut target = cp1_pos;
+                    let mut target = cp1.pos;
                     if end_spread > 1e-4 {
                         let z = self.rng.range(-1.0, 1.0);
                         let phi = self.rng.range(0.0, std::f32::consts::TAU);
@@ -6205,6 +7849,13 @@ impl SubSystemInstance {
                 end_fadeout_min,
                 end_fadeout_max,
                 ..
+            }
+            | OpDef::MovementLockToCp1 {
+                start_fadeout_min,
+                start_fadeout_max,
+                end_fadeout_min,
+                end_fadeout_max,
+                ..
             } = *op
             {
                 p.lock_start = self.rng.range(start_fadeout_min, start_fadeout_max);
@@ -6265,7 +7916,7 @@ impl SubSystemInstance {
 pub struct ActiveEffect {
     subs: Vec<SubSystemInstance>,
     cp0: ControlPoint0,
-    cp1_pos: [f32; 3],
+    cp1: ControlPoint0,
     attacker_vel: [f32; 3],
     flame_sim: Option<Box<FlameManagerSim>>,
     hitboxes: Option<ModelHitboxSet>,
@@ -6289,7 +7940,7 @@ impl ActiveEffect {
         Self {
             subs,
             cp0,
-            cp1_pos: cp0.pos,
+            cp1: cp0,
             attacker_vel: [0.0; 3],
             flame_sim: None,
             hitboxes: None,
@@ -6319,7 +7970,7 @@ impl ActiveEffect {
                     def,
                     mat,
                     &self.cp0,
-                    self.cp1_pos,
+                    &self.cp1,
                     sim_ref,
                     hb_ref,
                     self.emitting,
@@ -6330,6 +7981,7 @@ impl ActiveEffect {
                 );
             }
             self.cp0.prev_pos = self.cp0.pos;
+            self.cp1.prev_pos = self.cp1.pos;
             if let Some(ref mut hb) = self.hitboxes {
                 hb.prev_boxes.clone_from(&hb.boxes);
             }
@@ -6391,6 +8043,12 @@ pub enum EffectKey {
     MuzzleFlash(usize),
     MinigunMuzzle(u8),
     BulletTracer(usize, u8),
+    /// `(healer_eid, target_eid, variant_bits)` — `bit0 = charge_release`, `bit1 = pov_viewmodel`
+    MediBeam(u8, u8, u8),
+    /// `(healer_eid, target_eid, pov_viewmodel)` — Kritzkrieg/Quick-Fix/Vaccinator `medicgun_beam_attrib_overheal_*`
+    MediBeamCustom(u8, u8, u8),
+    /// `(healer_eid, pov_viewmodel)` — `medicgun_invulnstatus_fullcharge_red/blue` muzzle electricity
+    MediFullCharge(u8, u8),
 }
 
 /// Emitted particle quad ready to sort back-to-front and convert into 6 `FxVertex` vertices.
@@ -6540,7 +8198,7 @@ impl ParticleWorldManager {
             return;
         };
         let mut eff = ActiveEffect::spawn(bank, def_idx, cp0, seed, scale, None);
-        eff.cp1_pos = cp1_pos;
+        eff.cp1 = ControlPoint0::from_normal(cp1_pos, [1.0, 0.0, 0.0]);
         eff.touched_frame = frame_seq;
         let sim_target = age_secs.max(1.0 / 120.0).min(1.5);
         let mut rem = sim_target;
@@ -6590,6 +8248,51 @@ impl ParticleWorldManager {
         while rem > 1e-5 {
             let s = rem.min(step);
             eff.step(bank, s, bsp_tree);
+            rem -= s;
+        }
+        self.effects.insert(key, eff);
+    }
+
+    /// Ensure a continuous two-control-point effect (e.g. `medicgun_beam_red/blue`,
+    /// `medicgun_beam_red/blue_invun`, `medicgun_beam_attrib_overheal_red/blue`) exists and advances
+    /// smoothly between live `cp0` (muzzle attachment) and `cp1` (patient `origin + (0,0,50)`).
+    /// On first frame / seek / screenshot, warm-simulates `warm_secs` (up to `1.6s`) so freshly
+    /// attached beams show `stage1`/`stage2` lock-on bursts and steady beams show full `stage3` curls!
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_continuous_cp1(
+        &mut self,
+        bank: &ParticleBank,
+        key: EffectKey,
+        sys_name: &str,
+        cp0: ControlPoint0,
+        cp1: ControlPoint0,
+        dt: f32,
+        seed: u64,
+        scale: f32,
+        warm_secs: f32,
+    ) {
+        let frame_seq = self.frame_seq;
+        if let Some(eff) = self.effects.get_mut(&key) {
+            eff.touched_frame = frame_seq;
+            eff.emitting = true;
+            eff.cp0.update_transform(cp0);
+            eff.cp1.update_transform(cp1);
+            if dt > 0.0 {
+                eff.step(bank, dt, None);
+            }
+            return;
+        }
+        let Some(def_idx) = bank.find(sys_name) else {
+            return;
+        };
+        let mut eff = ActiveEffect::spawn(bank, def_idx, cp0, seed, scale, None);
+        eff.cp1 = cp1;
+        eff.touched_frame = frame_seq;
+        let mut rem = warm_secs.clamp(0.05, 2.2);
+        let step = 1.0 / 60.0;
+        while rem > 1e-5 {
+            let s = rem.min(step);
+            eff.step(bank, s, None);
             rem -= s;
         }
         self.effects.insert(key, eff);
@@ -7268,7 +8971,7 @@ mod tests {
         let mat = ParticleMaterial::default();
         let cp0 = ControlPoint0::from_normal([0.0; 3], [0.0, 0.0, 1.0]);
         let mut sub = SubSystemInstance::new(0, 0.0, 12345, 45);
-        sub.step(&def, &mat, &cp0, [0.0; 3], None, None, true, 1.0 / 60.0, 1.0, None, None);
+        sub.step(&def, &mat, &cp0, &cp0, None, None, true, 1.0 / 60.0, 1.0, None, None);
         assert_eq!(sub.particles.len(), 30);
     }
 
@@ -7328,7 +9031,7 @@ mod tests {
                 &systems[flash_idx],
                 &mat,
                 &cp0,
-                [0.0; 3],
+                &cp0,
                 None,
                 None,
                 true,
@@ -7379,13 +9082,14 @@ mod tests {
 
         let mat = ParticleMaterial::default();
         let cp0 = ControlPoint0::from_normal([100.0, 0.0, 50.0], [1.0, 0.0, 0.0]);
-        let cp1 = [600.0, 0.0, 50.0]; // 500 HU downrange -> 0.10s at 5000 HU/s
+        let cp1_pos = [600.0, 0.0, 50.0]; // 500 HU downrange -> 0.10s at 5000 HU/s
+        let cp1 = ControlPoint0::from_normal(cp1_pos, [1.0, 0.0, 0.0]);
 
         // Step at high-refresh 240Hz (`dt = 1/240s`) for 12 steps (0.05s = exact halfway -> x = 350!)
         let mut sub = SubSystemInstance::new(tr_idx, 0.0, 42, 4);
         let dt = 1.0 / 240.0;
         for _ in 0..12 {
-            sub.step(&systems[tr_idx], &mat, &cp0, cp1, None, None, true, dt, 1.0, None, None);
+            sub.step(&systems[tr_idx], &mat, &cp0, &cp1, None, None, true, dt, 1.0, None, None);
         }
         assert_eq!(sub.particles.len(), 1);
         let p = &sub.particles[0];
@@ -7398,7 +9102,7 @@ mod tests {
 
         // Step another 14 steps -> age > 0.10s -> tracer reaches CP1 and dies cleanly
         for _ in 0..14 {
-            sub.step(&systems[tr_idx], &mat, &cp0, cp1, None, None, true, dt, 1.0, None, None);
+            sub.step(&systems[tr_idx], &mat, &cp0, &cp1, None, None, true, dt, 1.0, None, None);
         }
         assert!(sub.particles.is_empty(), "tracer should die upon reaching CP1");
 
@@ -7426,7 +9130,7 @@ mod tests {
             0.0,
             42,
             1.0,
-            || Some((cp0, cp1)),
+            || Some((cp0, cp1_pos)),
         );
         // Step two 1000Hz frames (dt = 0.001s) -> total age = 0.050s
         for f in 1..=2 {
@@ -7462,7 +9166,7 @@ mod tests {
 
         // Impact sparks spawn at CP1 (x ~= 600), not CP0 (x = 100)!
         let mut imp = SubSystemInstance::new(imp_idx, 0.0, 99, 24);
-        imp.step(&systems[imp_idx], &mat, &cp0, cp1, None, None, true, 1.0 / 60.0, 1.0, None, None);
+        imp.step(&systems[imp_idx], &mat, &cp0, &cp1, None, None, true, 1.0 / 60.0, 1.0, None, None);
         assert_eq!(imp.particles.len(), 8);
         for sp in &imp.particles {
             assert!(
@@ -7527,7 +9231,7 @@ mod tests {
             &systems[blueglow_idx],
             &mat,
             &cp0,
-            [0.0; 3],
+            &cp0,
             None,
             Some(&hb_set),
             true,
@@ -7546,7 +9250,7 @@ mod tests {
             &systems[blueglow_idx],
             &mat,
             &cp0,
-            [0.0; 3],
+            &cp0,
             None,
             Some(&hb_set),
             false,
@@ -7575,7 +9279,7 @@ mod tests {
                 &systems[glow_idx],
                 &mat,
                 &cp0,
-                [0.0; 3],
+                &cp0,
                 None,
                 Some(&hb_set),
                 true,
@@ -7619,7 +9323,7 @@ mod tests {
                 &systems[red_idx],
                 &fire_mat,
                 &cp0,
-                [0.0; 3],
+                &cp0,
                 None,
                 Some(&hb_set),
                 true,
@@ -7644,5 +9348,189 @@ mod tests {
             r_sub.particles.iter().any(|p| p.seq == 1),
             "expected SequenceRandom to pick seq 1 (21 frames = 0.70s)"
         );
+    }
+
+    #[test]
+    fn sin_est_01_matches_valve_period_two_waveform() {
+        assert!((sin_est_01(0.0) - 0.0).abs() < 1e-5);
+        assert!((sin_est_01(0.5) - 1.0).abs() < 1e-5);
+        assert!((sin_est_01(1.0) - 0.0).abs() < 1e-5);
+        assert!((sin_est_01(1.5) + 1.0).abs() < 1e-5);
+        assert!((sin_est_01(2.0) - 0.0).abs() < 1e-5);
+        assert!((sin_est_01(-0.5) + 1.0).abs() < 1e-5);
+        // Period-2 wrap: sin_est_01(t + 2.0) == sin_est_01(t)
+        assert!((sin_est_01(0.37) - sin_est_01(2.37)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn calculate_path_values_scales_bulge_with_muzzle_forward() {
+        let params = PathParams {
+            start_cp: 0,
+            end_cp: 1,
+            bulge: 1.3,
+            mid_point: 0.1,
+            bulge_control: 1,
+        };
+        let mut rng = Rng::new(7);
+        // Straight ahead: muzzle points directly toward CP1 -> bulge dot == 1 -> mid lies along chord
+        let cp0_straight = ControlPoint0::from_normal([0.0, 0.0, 50.0], [1.0, 0.0, 0.0]);
+        let cp1 = ControlPoint0::from_normal([200.0, 0.0, 50.0], [1.0, 0.0, 0.0]);
+        let (s0, mid_straight, e0) = calculate_path_values(params, &cp0_straight, &cp1, &mut rng);
+        assert_eq!(s0, [0.0, 0.0, 50.0]);
+        assert_eq!(e0, [200.0, 0.0, 50.0]);
+        assert!(mid_straight[1].abs() < 1e-4, "straight aim should not curve sideways");
+        assert!((mid_straight[2] - 50.0).abs() < 1e-4);
+
+        // Perpendicular aim: muzzle points +Y while patient is at +X -> strong +Y Bezier bulge
+        let cp0_perp = ControlPoint0::from_normal([0.0, 0.0, 50.0], [0.0, 1.0, 0.0]);
+        let (_, mid_perp, _) = calculate_path_values(params, &cp0_perp, &cp1, &mut rng);
+        assert!(
+            mid_perp[1] > 100.0,
+            "perpendicular aim should bulge strongly along +Y, got {:?}",
+            mid_perp
+        );
+    }
+
+    #[test]
+    fn vanilla_medicgun_beam_simulates_curls_invun_glow_and_fullcharge() {
+        let mut systems = Vec::new();
+        let mut by_name = HashMap::new();
+        let mut resolve_vmt = |_vmt: &str| 0usize;
+        ensure_vanilla_medicgun_beam(&mut systems, &mut by_name, &mut resolve_vmt);
+
+        for name in [
+            "medicgun_beam_red",
+            "medicgun_beam_blue",
+            "medicgun_beam_red_invun",
+            "medicgun_beam_blue_invun",
+            "medicgun_invulnstatus_fullcharge_red",
+            "medicgun_invulnstatus_fullcharge_blue",
+            "medicgun_beam_attrib_overheal_red",
+            "medicgun_beam_attrib_overheal_blue",
+        ] {
+            assert!(by_name.contains_key(name), "missing vanilla system {name}");
+        }
+
+        let mut bank_mat = ParticleMaterial::default();
+        bank_mat.tex_id = 1;
+        let bank = ParticleBank {
+            textures: Vec::new(),
+            legacy_fx_tex_ids: [0; 6],
+            burn_tiled_tex_id: 0,
+            burn_tiled_meta: 0,
+            burn_screen_mask_tex_id: 0,
+            materials: vec![bank_mat],
+            systems,
+            by_name,
+        };
+
+        let cp0 = ControlPoint0::from_normal([0.0, 0.0, 55.0], [0.7071, 0.7071, 0.0]);
+        let cp1 = ControlPoint0::from_normal([220.0, 0.0, 50.0], [1.0, 0.0, 0.0]);
+
+        let mut mgr = ParticleWorldManager::new();
+        // Warm-simulate an active BLU Ubercharge beam for 1.6s (past stage1/stage2 fade-out!)
+        mgr.begin_frame(10.0);
+        mgr.update_continuous_cp1(
+            &bank,
+            EffectKey::MediBeam(1, 2, 1),
+            "medicgun_beam_blue_invun",
+            cp0,
+            cp1,
+            0.0,
+            1234,
+            1.0,
+            1.6,
+        );
+        mgr.update_continuous_cp1(
+            &bank,
+            EffectKey::MediFullCharge(1, 0),
+            "medicgun_invulnstatus_fullcharge_blue",
+            cp0,
+            cp0,
+            0.0,
+            5678,
+            1.0,
+            1.0,
+        );
+        mgr.update_continuous_cp1(
+            &bank,
+            EffectKey::MediBeamCustom(1, 2, 0),
+            "medicgun_beam_attrib_overheal_blue",
+            cp0,
+            cp1,
+            0.0,
+            9012,
+            1.0,
+            1.0,
+        );
+
+        let eff = mgr.effects.get(&EffectKey::MediBeam(1, 2, 1)).expect("beam effect missing");
+        let find_sub = |name: &str| {
+            let idx = *bank.by_name.get(name).unwrap();
+            eff.subs.iter().find(|s| s.def_idx == idx).expect(name)
+        };
+
+        // Stage 3 curls should populate the Bezier curve from CP0 to CP1 with varied spiral rotation
+        let s3 = find_sub("medicgun_beam_blue_trail_stage3");
+        assert!(
+            s3.particles.len() >= 100,
+            "expected rich steady-state stage3 curl stream, got {}",
+            s3.particles.len()
+        );
+        let min_x = s3.particles.iter().map(|p| p.pos[0]).fold(f32::MAX, f32::min);
+        let max_x = s3.particles.iter().map(|p| p.pos[0]).fold(f32::MIN, f32::max);
+        let max_y = s3.particles.iter().map(|p| p.pos[1]).fold(f32::MIN, f32::max);
+        assert!(
+            min_x < 40.0 && max_x > 180.0,
+            "stage3 curls should span CP0(0)..CP1(220), got {min_x:.1}..{max_x:.1}"
+        );
+        // Analytical Bezier peak for 45-deg muzzle aim: 0.5 * 0.7071 * (1.3 * 220 * (1 - 0.7071)) ~= 29.6 HU
+        assert!(
+            (26.0..=34.0).contains(&max_y),
+            "stage3 curls should follow muzzle-bulged Bezier (+Y peak ~29.6), got max_y={max_y:.1}"
+        );
+        let rot_span = s3.particles.iter().map(|p| p.rotation_rad).fold(f32::MIN, f32::max)
+            - s3.particles.iter().map(|p| p.rotation_rad).fold(f32::MAX, f32::min);
+        assert!(rot_span > 2.0, "stage3 curls should spiral smoothly, rot_span={rot_span:.2}");
+
+        // Stage 1 and Stage 2 must fade to 0 alpha at t=1.6s (RemapScalar on creation_time)
+        let s1 = find_sub("medicgun_beam_blue_trail_stage1");
+        assert!(
+            s1.particles.iter().all(|p| p.alpha <= 1e-3),
+            "stage1 should be faded out at t=1.6s"
+        );
+
+        // Ubercharge ground glow (`invulnbright`) must sit at patient feet (z ~= 0, i.e. CP1.z - 50)
+        let bright = find_sub("medicgun_beam_blue_invulnbright");
+        assert!(!bright.particles.is_empty(), "invulnbright should be alive");
+        for p in &bright.particles {
+            assert!(
+                (p.pos[0] - 220.0).abs() < 1.0 && p.pos[2].abs() < 1.0,
+                "invulnbright should stay at CP1+(0,0,-50)=(220,0,0), got {:?}",
+                p.pos
+            );
+        }
+
+        // Ubercharge `invunglow` should be oscillating radius along the beam
+        let invunglow = find_sub("medicgun_beam_blue_invunglow");
+        assert!(
+            invunglow.particles.len() >= 10,
+            "invunglow should have active orbs, got {}",
+            invunglow.particles.len()
+        );
+
+        // Quads should emit cleanly with all finite vertices
+        let quads = mgr.collect_sorted_quads(
+            &bank,
+            [110.0, -250.0, 90.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+        );
+        assert!(quads.len() >= 150, "expected >=150 quads, got {}", quads.len());
+        for q in quads {
+            for c in &q.corners {
+                assert!(c[0].is_finite() && c[1].is_finite() && c[2].is_finite());
+            }
+        }
     }
 }

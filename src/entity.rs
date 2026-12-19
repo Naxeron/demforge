@@ -247,6 +247,9 @@ pub struct MedigunState {
     pub owner_entity: u16,
     pub healing_target: u16,
     pub charge_level: f32,
+    pub charge_release: bool,
+    pub holstered: bool,
+    pub item_def_index: u16,
 }
 
 /// Tracked live weapon world-model index, clip, weapon state, & muzzle flash parity.
@@ -2033,6 +2036,11 @@ impl EntityWorld {
                 let m = self.mediguns[eid].get_or_insert_with(MedigunState::default);
                 match (slot, val) {
                     (TrackSlot::ChargeLevel, DecodedValue::Float(c)) => m.charge_level = c,
+                    (TrackSlot::ChargeRelease, DecodedValue::Int(b)) => m.charge_release = b != 0,
+                    (TrackSlot::MedigunHolstered, DecodedValue::Int(b)) => m.holstered = b != 0,
+                    (TrackSlot::ItemDefIndex, DecodedValue::Int(id)) => {
+                        m.item_def_index = id.clamp(0, u16::MAX as i32) as u16;
+                    }
                     (TrackSlot::OwnerEntity, DecodedValue::Int(h)) => {
                         m.owner_entity = (h as u32 & 0x7FF) as u16;
                     }

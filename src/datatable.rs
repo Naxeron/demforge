@@ -346,9 +346,12 @@ pub enum TrackSlot {
     Jumping,         // DT_TFPlayerShared::m_bJumping (true during jump arc, scene-tracked only)
     AirDash,         // DT_TFPlayerShared::m_iAirDash (Scout double-jump counter, scene-tracked only)
     // Medigun & weapon fields
-    ChargeLevel,     // m_flChargeLevel
-    OwnerEntity,     // m_hOwnerEntity / m_hOwner / m_hThrower
-    HealingTarget,   // m_hHealingTarget
+    ChargeLevel,      // m_flChargeLevel
+    ChargeRelease,    // CWeaponMedigun::m_bChargeRelease (active Uber/Kritz/QF/Vacc pop)
+    MedigunHolstered, // CWeaponMedigun::m_bHolstered (false when Medigun is active)
+    ItemDefIndex,     // CEconEntity::m_iItemDefinitionIndex (35=Kritz, 411=Quick-Fix, 998=Vaccinator)
+    OwnerEntity,      // m_hOwnerEntity / m_hOwner / m_hThrower
+    HealingTarget,    // m_hHealingTarget
     WorldModelIndex, // m_iWorldModelIndex (weapons)
     WeaponClip1,     // m_iClip1 (live magazine clip for POV HUD, scene-tracked only)
     WeaponState,     // m_iWeaponState (Flamethrower firing=2 / airblast=3, scene-tracked only)
@@ -1450,6 +1453,9 @@ fn classify_track_slot(
         },
         ClassKind::Medigun => match prop {
             "m_flChargeLevel" => TrackSlot::ChargeLevel,
+            "m_bChargeRelease" if track_scene => TrackSlot::ChargeRelease,
+            "m_bHolstered" if track_scene => TrackSlot::MedigunHolstered,
+            "m_iItemDefinitionIndex" if track_scene => TrackSlot::ItemDefIndex,
             "m_hOwnerEntity" | "m_hOwner" => TrackSlot::OwnerEntity,
             "m_hHealingTarget" => TrackSlot::HealingTarget,
             "m_iWorldModelIndex" => TrackSlot::WorldModelIndex,

@@ -1729,6 +1729,9 @@ impl ViewerApp {
             let mut atk1_burst_start = [i32::MIN / 2; 128];
             let mut healing_mask = 0u128;
             for beam in &self.sampled.medibeams {
+                if beam.target_entity == 0 {
+                    continue;
+                }
                 let h = beam.healer_entity as usize;
                 if h >= 1 && h < 128 {
                     healing_mask |= 1u128 << h;
@@ -2714,6 +2717,8 @@ impl ViewerApp {
                         cam_up,
                         cam_pitch,
                         cam_yaw,
+                        active_fov,
+                        self.gui.vm_fov_deg,
                         bsp_tree,
                         &self.player_muzzle_cp0,
                         &self.player_burn_hitboxes,
@@ -3527,6 +3532,42 @@ fn main() {
     event_loop.run_app(&mut app).expect("run event loop");
 }
 
+/// Exact Valve `FormatViewModelAttachment(..., bInverse=false)` (`c_baseviewmodel.cpp:49-93`):
+/// maps a viewmodel-FOV attachment point into world-FOV 3D coordinates projecting to the exact
+/// same screen pixel so world-space weapon effects (`medicgun_beam_*`, `medicgun_invulnstatus_*`)
+/// emerge pixel-locked from the first-person POV barrel tip!
+#[inline]
+fn format_viewmodel_attachment_to_world(
+    pos: [f32; 3],
+    cam_pos: [f32; 3],
+    cam_fwd: [f32; 3],
+    cam_right: [f32; 3],
+    cam_up: [f32; 3],
+    world_fov_deg: f32,
+    vm_fov_deg: f32,
+) -> [f32; 3] {
+    let world_x = (world_fov_deg * std::f32::consts::PI / 360.0).tan();
+    let view_x = (vm_fov_deg * std::f32::consts::PI / 360.0).tan();
+    let factor = if view_x.abs() > 1e-5 {
+        world_x / view_x
+    } else {
+        0.0
+    };
+    let tmp = [
+        pos[0] - cam_pos[0],
+        pos[1] - cam_pos[1],
+        pos[2] - cam_pos[2],
+    ];
+    let vx = (cam_right[0] * tmp[0] + cam_right[1] * tmp[1] + cam_right[2] * tmp[2]) * factor;
+    let vy = (cam_up[0] * tmp[0] + cam_up[1] * tmp[1] + cam_up[2] * tmp[2]) * factor;
+    let vz = cam_fwd[0] * tmp[0] + cam_fwd[1] * tmp[1] + cam_fwd[2] * tmp[2];
+    [
+        cam_pos[0] + cam_right[0] * vx + cam_up[0] * vy + cam_fwd[0] * vz,
+        cam_pos[1] + cam_right[1] * vx + cam_up[1] * vy + cam_fwd[1] * vz,
+        cam_pos[2] + cam_right[2] * vx + cam_up[2] * vy + cam_fwd[2] * vz,
+    ]
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_combat_fx(
     tl: &DemoTimeline,
@@ -3541,6 +3582,8 @@ fn emit_combat_fx(
     cam_up: [f32; 3],
     cam_pitch: f32,
     cam_yaw: f32,
+    world_fov_deg: f32,
+    vm_fov_deg: f32,
     bsp_tree: &BspTree,
     player_muzzle_cp0: &[Option<ControlPoint0>; 128],
     player_burn_hitboxes: &[Option<ModelHitboxSet>],
@@ -3562,74 +3605,233 @@ fn emit_combat_fx(
     };
     let bsp_opt = Some(bsp_tree);
 
-    // 1. Medigun Healing Beams (graceful cubic Bezier ribbon + muzzle/patient glow + dynamic team light!)
+    // 1. Authentic Valve TF2 Medigun Healing Beams (`particles/medicgun_beam.pcf` +
+    //    `particles/medicgun_attrib.pcf`, exact `CWeaponMedigun::UpdateEffects` & `ManageChargeEffect`)!
+    //    - CP0 attached to exact StudioMDL `"muzzle"` on `c_medigun` / `c_proto_medigun` / `c_medigun_defense`
+    //      (projected via `FormatViewModelAttachment` for first-person POV Medic!)
+    //    - CP1 attached to patient `origin + (0, 0, 50)` (`PATTACH_ABSORIGIN_FOLLOW`)
+    //    - Active `m_bChargeRelease` switches to `medicgun_beam_*_invun` (pulsing `invunglow` + ground `invulnbright`)
+    //    - Kritzkrieg / Quick-Fix / Vaccinator add `medicgun_beam_attrib_overheal_*` (`glowdrip` trails)
+    //    - Ready/popping unholstered Medigun adds `medicgun_invulnstatus_fullcharge_*` muzzle sparks
     for beam in &sampled.medibeams {
         let Some(healer) = sampled.players.iter().find(|p| p.entity_id == beam.healer_entity) else {
             continue;
         };
-        let Some(target) = sampled.players.iter().find(|p| p.entity_id == beam.target_entity) else {
-            continue;
-        };
-        let fwd = source_angles_forward(healer.pitch, healer.yaw);
-        let right = source_angles_right(healer.yaw);
-        let p0 = [
-            healer.origin[0] + fwd[0] * 24.0 + right[0] * 7.0,
-            healer.origin[1] + fwd[1] * 24.0 + right[1] * 7.0,
-            healer.origin[2] + 44.0 + fwd[2] * 18.0,
-        ];
-        let p3 = [target.origin[0], target.origin[1], target.origin[2] + 42.0];
-        let dx = p3[0] - p0[0];
-        let dy = p3[1] - p0[1];
-        let dz = p3[2] - p0[2];
-        let dist = (dx * dx + dy * dy + dz * dz).sqrt();
-        if !(8.0..=1200.0).contains(&dist) {
+        if !healer.is_alive() || (healer.is_stealthed() && !healer.is_pov()) {
             continue;
         }
-        let bend = (dist * 0.34).min(180.0);
-        let p1 = [p0[0] + fwd[0] * bend, p0[1] + fwd[1] * bend, p0[2] + fwd[2] * bend];
-        let p2 = [
-            p0[0] + dx * 0.72,
-            p0[1] + dy * 0.72,
-            p0[2] + dz * 0.72 + 10.0,
-        ];
-
-        let is_uber = beam.uber_pct >= 95;
-        let col = if is_uber {
-            if beam.team == 3 {
-                [0.55, 1.15, 2.35, 0.0]
-            } else {
-                [2.35, 0.75, 0.38, 0.0]
+        let is_pov_vm = cam_mode == CameraMode::Pov && healer.is_pov();
+        let heid = beam.healer_entity as usize;
+        let cp0 = if let Some(mut m) = player_muzzle_cp0.get(heid).and_then(|c| *c) {
+            if is_pov_vm {
+                let wpos = format_viewmodel_attachment_to_world(
+                    m.pos,
+                    cam_pos,
+                    cam_fwd,
+                    cam_right,
+                    cam_up,
+                    world_fov_deg,
+                    vm_fov_deg,
+                );
+                m.pos = wpos;
+                m.prev_pos = wpos;
             }
-        } else if beam.team == 3 {
-            [0.24, 0.68, 1.85, 0.0]
+            m
+        } else if is_pov_vm {
+            let p0 = [
+                cam_pos[0] + cam_fwd[0] * 28.0 + cam_right[0] * 8.0 - cam_up[0] * 8.0,
+                cam_pos[1] + cam_fwd[1] * 28.0 + cam_right[1] * 8.0 - cam_up[1] * 8.0,
+                cam_pos[2] + cam_fwd[2] * 28.0 + cam_right[2] * 8.0 - cam_up[2] * 8.0,
+            ];
+            ControlPoint0::from_angles(p0, cam_pitch, cam_yaw)
         } else {
-            [1.82, 0.28, 0.18, 0.0]
+            let fwd = source_angles_forward(healer.pitch, healer.yaw);
+            let right = source_angles_right(healer.yaw);
+            let p0 = [
+                healer.origin[0] + fwd[0] * 24.0 + right[0] * 7.0,
+                healer.origin[1] + fwd[1] * 24.0 + right[1] * 7.0,
+                healer.origin[2] + 44.0 + fwd[2] * 18.0,
+            ];
+            ControlPoint0::from_angles(p0, healer.pitch, healer.yaw)
         };
 
-        const SEGS: usize = 14;
-        let mut pts = [[0.0f32; 3]; SEGS + 1];
-        for (i, pt) in pts.iter_mut().enumerate() {
-            let t = i as f32 / SEGS as f32;
-            let u = 1.0 - t;
-            let b0 = u * u * u;
-            let b1 = 3.0 * u * u * t;
-            let b2 = 3.0 * u * t * t;
-            let b3 = t * t * t;
-            *pt = [
-                b0 * p0[0] + b1 * p1[0] + b2 * p2[0] + b3 * p3[0],
-                b0 * p0[1] + b1 * p1[1] + b2 * p2[1] + b3 * p3[1],
-                b0 * p0[2] + b1 * p1[2] + b2 * p2[2] + b3 * p3[2],
+        let is_blu = beam.team == 3;
+        let is_charge_release = beam.is_charge_release();
+
+        if has_pcf {
+            // 1a. Active healing beam (`medicgun_beam_red/blue[_invun]` + optional custom overheal overlay)
+            if beam.target_entity != 0 {
+                if let Some(target) = sampled
+                    .players
+                    .iter()
+                    .find(|p| p.entity_id == beam.target_entity && p.is_alive())
+                {
+                    let cp1_pos = [target.origin[0], target.origin[1], target.origin[2] + 50.0];
+                    let dx = cp1_pos[0] - cp0.pos[0];
+                    let dy = cp1_pos[1] - cp0.pos[1];
+                    let dz = cp1_pos[2] - cp0.pos[2];
+                    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                    if (4.0..=1400.0).contains(&dist) {
+                        let cp1 = ControlPoint0::from_angles(cp1_pos, 0.0, target.yaw);
+                        let sys_name = match (is_blu, is_charge_release) {
+                            (true, true) => "medicgun_beam_blue_invun",
+                            (true, false) => "medicgun_beam_blue",
+                            (false, true) => "medicgun_beam_red_invun",
+                            (false, false) => "medicgun_beam_red",
+                        };
+                        let variant_bits =
+                            (is_charge_release as u8) | ((is_pov_vm as u8) << 1);
+                        let key = EffectKey::MediBeam(
+                            beam.healer_entity,
+                            beam.target_entity,
+                            variant_bits,
+                        );
+                        let warm_secs = if pmgr.has_effect(key) {
+                            0.0
+                        } else {
+                            let age = tl.medibeam_age_secs(
+                                beam.healer_entity,
+                                beam.target_entity,
+                                is_charge_release,
+                                cur_tick,
+                                1.6,
+                            );
+                            // Preserve exact demo-clock 1 Hz oscillation phase (`invunglow`) on seeks/screenshots
+                            // once past the 1.0s `stage1`/`stage2` lock-on transition!
+                            if age >= 1.1 {
+                                1.1 + cur_time_f64.rem_euclid(1.0) as f32
+                            } else {
+                                age
+                            }
+                        };
+                        let seed = 0x4D45_4449_u64
+                            .wrapping_add((beam.healer_entity as u64) * 257)
+                            .wrapping_add((beam.target_entity as u64) * 17)
+                            .wrapping_add((variant_bits as u64) * 997);
+                        pmgr.update_continuous_cp1(
+                            pbank,
+                            key,
+                            sys_name,
+                            cp0,
+                            cp1,
+                            sim_dt,
+                            seed,
+                            1.0,
+                            warm_secs,
+                        );
+
+                        if beam.has_custom_overheal() {
+                            let csys = if is_blu {
+                                "medicgun_beam_attrib_overheal_blue"
+                            } else {
+                                "medicgun_beam_attrib_overheal_red"
+                            };
+                            let ckey = EffectKey::MediBeamCustom(
+                                beam.healer_entity,
+                                beam.target_entity,
+                                is_pov_vm as u8,
+                            );
+                            let cwarm = if pmgr.has_effect(ckey) {
+                                0.0
+                            } else {
+                                warm_secs.max(0.4)
+                            };
+                            pmgr.update_continuous_cp1(
+                                pbank,
+                                ckey,
+                                csys,
+                                cp0,
+                                cp1,
+                                sim_dt,
+                                seed ^ 0x51A7,
+                                1.0,
+                                cwarm,
+                            );
+                        }
+                    }
+                }
+            }
+
+            // 1b. Full-charge / Uber-release muzzle electricity (`CWeaponMedigun::ManageChargeEffect`)
+            if beam.is_full_charge_spark() {
+                let fc_sys = if is_blu {
+                    "medicgun_invulnstatus_fullcharge_blue"
+                } else {
+                    "medicgun_invulnstatus_fullcharge_red"
+                };
+                let fc_key = EffectKey::MediFullCharge(beam.healer_entity, is_pov_vm as u8);
+                let fc_seed = 0x0B32_F001_u64
+                    .wrapping_add((beam.healer_entity as u64) * 131)
+                    .wrapping_add(is_pov_vm as u64);
+                pmgr.update_continuous(
+                    pbank,
+                    fc_key,
+                    fc_sys,
+                    cp0,
+                    sim_dt,
+                    fc_seed,
+                    1.0,
+                    0.85,
+                    None,
+                    None,
+                );
+            }
+        } else if beam.target_entity != 0 {
+            // Legacy ribbon fallback when TF2 `.pcf` assets aren't present
+            let Some(target) = sampled.players.iter().find(|p| p.entity_id == beam.target_entity) else {
+                continue;
+            };
+            let p0 = cp0.pos;
+            let p3 = [target.origin[0], target.origin[1], target.origin[2] + 50.0];
+            let dx = p3[0] - p0[0];
+            let dy = p3[1] - p0[1];
+            let dz = p3[2] - p0[2];
+            let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+            if !(8.0..=1200.0).contains(&dist) {
+                continue;
+            }
+            let bend = (dist * 0.34).min(180.0);
+            let p1 = [
+                p0[0] + cp0.fwd[0] * bend,
+                p0[1] + cp0.fwd[1] * bend,
+                p0[2] + cp0.fwd[2] * bend,
             ];
+            let p2 = [
+                p0[0] + dx * 0.72,
+                p0[1] + dy * 0.72,
+                p0[2] + dz * 0.72 + 10.0,
+            ];
+            let col = if is_charge_release {
+                if is_blu {
+                    [0.55, 1.15, 2.35, 0.0]
+                } else {
+                    [2.35, 0.75, 0.38, 0.0]
+                }
+            } else if is_blu {
+                [0.24, 0.68, 1.85, 0.0]
+            } else {
+                [1.82, 0.28, 0.18, 0.0]
+            };
+            const SEGS: usize = 14;
+            let mut pts = [[0.0f32; 3]; SEGS + 1];
+            for (i, pt) in pts.iter_mut().enumerate() {
+                let t = i as f32 / SEGS as f32;
+                let u = 1.0 - t;
+                let b0 = u * u * u;
+                let b1 = 3.0 * u * u * t;
+                let b2 = 3.0 * u * t * t;
+                let b3 = t * t * t;
+                *pt = [
+                    b0 * p0[0] + b1 * p1[0] + b2 * p2[0] + b3 * p3[0],
+                    b0 * p0[1] + b1 * p1[1] + b2 * p2[1] + b3 * p3[1],
+                    b0 * p0[2] + b1 * p1[2] + b2 * p2[2] + b3 * p3[2],
+                ];
+            }
+            let width = if is_charge_release { 7.2 } else { 5.4 };
+            push_fx_ribbon(&pts, width, width * 1.15, cam_pos, col, 2, out);
+            push_fx_billboard(p0, 10.5, cam_right, cam_up, col, 0, out);
+            push_fx_billboard(p3, 14.5, cam_right, cam_up, col, 0, out);
         }
-        let width = if is_uber { 7.2 } else { 5.4 };
-        push_fx_ribbon(&pts, width, width * 1.15, cam_pos, col, 2, out);
-        push_fx_billboard(p0, 10.5, cam_right, cam_up, col, 0, out);
-        push_fx_billboard(p3, 14.5, cam_right, cam_up, col, 0, out);
-        dlights.push(DynamicLight {
-            pos: pts[SEGS / 2],
-            radius: 190.0,
-            color: [col[0] * 0.42, col[1] * 0.42, col[2] * 0.42],
-        });
     }
 
     // 2. Authentic TF2 Fire: Burning Players (`burningplayer_red/blue`) & Active Flamethrowers
@@ -4798,5 +5000,54 @@ fn push_fx_ribbon(
         prev_l = pl;
         prev_r = pr;
         prev_u = u;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_viewmodel_attachment_preserves_exact_screen_ndc() {
+        let cam_pos = [120.0f32, -45.0, 68.0];
+        let pitch = -12.0f32;
+        let yaw = 37.0f32;
+        let aspect = 16.0 / 9.0;
+        let world_fov = 75.0f32;
+        let vm_fov = 54.0f32;
+
+        let cam_fwd = source_angles_forward(pitch, yaw);
+        let mut cam_right = cross3(cam_fwd, [0.0, 0.0, 1.0]);
+        let rl = len3(cam_right);
+        cam_right = [cam_right[0] / rl, cam_right[1] / rl, cam_right[2] / rl];
+        let cam_up = cross3(cam_right, cam_fwd);
+
+        // Simulated POV Medigun nozzle 28 HU forward, 7 HU right, 6 HU down in viewmodel space
+        let vm_nozzle = [
+            cam_pos[0] + cam_fwd[0] * 28.0 + cam_right[0] * 7.0 - cam_up[0] * 6.0,
+            cam_pos[1] + cam_fwd[1] * 28.0 + cam_right[1] * 7.0 - cam_up[1] * 6.0,
+            cam_pos[2] + cam_fwd[2] * 28.0 + cam_right[2] * 7.0 - cam_up[2] * 6.0,
+        ];
+        let world_nozzle = format_viewmodel_attachment_to_world(
+            vm_nozzle, cam_pos, cam_fwd, cam_right, cam_up, world_fov, vm_fov,
+        );
+
+        let view = Mat4::look_from_source_angles(cam_pos, pitch, yaw);
+        let proj = Mat4::perspective_reverse_z_vk(world_fov, aspect, 1.0);
+        let vm_proj = Mat4::perspective_reverse_z_vk(vm_fov, aspect, 0.5);
+        let project = |vp: Mat4, p: [f32; 3]| -> [f32; 2] {
+            let m = vp.0;
+            let x = m[0][0] * p[0] + m[1][0] * p[1] + m[2][0] * p[2] + m[3][0];
+            let y = m[0][1] * p[0] + m[1][1] * p[1] + m[2][1] * p[2] + m[3][1];
+            let w = m[0][3] * p[0] + m[1][3] * p[1] + m[2][3] * p[2] + m[3][3];
+            [x / w, y / w]
+        };
+
+        let ndc_vm = project(vm_proj.mul(view), vm_nozzle);
+        let ndc_w = project(proj.mul(view), world_nozzle);
+        assert!(
+            (ndc_vm[0] - ndc_w[0]).abs() < 1e-4 && (ndc_vm[1] - ndc_w[1]).abs() < 1e-4,
+            "expected identical NDC: vm={ndc_vm:?} vs world={ndc_w:?}"
+        );
     }
 }
