@@ -18,7 +18,7 @@ use demforge::gui::{
 };
 use demforge::hud_assets::{PreloadedHudAssets, Tf2HudAssets};
 use demforge::math::{cross3, len3, source_angles_forward, source_angles_right, Mat4};
-use demforge::models::ClassModelPack;
+use demforge::models::{ClassModelPack, ModelBlendPass, ModelSlices};
 use demforge::pcf::{
     ControlPoint0, EffectKey, EmittedSpriteQuad, FlameHistorySample, HitboxWorldPose,
     ModelHitboxSet, ParticleBank, ParticleWorldManager,
@@ -1904,6 +1904,7 @@ impl ViewerApp {
                                 if sl.index_count > 0 {
                                     draws.push(ModelDraw {
                                         slice: sl,
+                                        blend: ModelBlendPass::Opaque,
                                         model_mat: m4,
                                         tint: [1.0, 1.0, 1.0],
                                         uber_glow,
@@ -1918,6 +1919,7 @@ impl ViewerApp {
                         } else {
                             draws.push(ModelDraw {
                                 slice: class_slice,
+                                blend: ModelBlendPass::Opaque,
                                 model_mat: m4,
                                 tint: [1.0, 1.0, 1.0],
                                 uber_glow,
@@ -2050,16 +2052,19 @@ impl ViewerApp {
                                             ),
                                             BoneMergeResult::Skinned(bo) => (world_p_mat4, bo),
                                         };
-                                        self.model_draws.push(ModelDraw {
-                                            slice: weap_slice,
-                                            model_mat: m4,
-                                            tint: [1.0, 1.0, 1.0],
-                                            uber_glow,
-                                            burn_level: 0.0,
-                                            amb_top,
-                                            sun_vis,
-                                            amb_bot,
-                                            bone_offset: boff,
+                                        weap_slice.for_each_non_empty(|slice, blend| {
+                                            self.model_draws.push(ModelDraw {
+                                                slice,
+                                                blend,
+                                                model_mat: m4,
+                                                tint: [1.0, 1.0, 1.0],
+                                                uber_glow,
+                                                burn_level: 0.0,
+                                                amb_top,
+                                                sun_vis,
+                                                amb_bot,
+                                                bone_offset: boff,
+                                            });
                                         });
                                     } else {
                                         let hand_m = if wm.use_left_hand {
@@ -2070,16 +2075,20 @@ impl ViewerApp {
                                         if let Some(hm) = hand_m {
                                             let weap_local = mul_mat3x4(hm, wm.root_pose_to_bone);
                                             let weap_world = mul_mat3x4(world_p_3x4, weap_local);
-                                            self.model_draws.push(ModelDraw {
-                                                slice: weap_slice,
-                                                model_mat: mat3x4_to_col_major_mat4(weap_world),
-                                                tint: [1.0, 1.0, 1.0],
-                                                uber_glow,
-                                                burn_level: 0.0,
-                                                amb_top,
-                                                sun_vis,
-                                                amb_bot,
-                                                bone_offset: u32::MAX,
+                                            let w_mat = mat3x4_to_col_major_mat4(weap_world);
+                                            weap_slice.for_each_non_empty(|slice, blend| {
+                                                self.model_draws.push(ModelDraw {
+                                                    slice,
+                                                    blend,
+                                                    model_mat: w_mat,
+                                                    tint: [1.0, 1.0, 1.0],
+                                                    uber_glow,
+                                                    burn_level: 0.0,
+                                                    amb_top,
+                                                    sun_vis,
+                                                    amb_bot,
+                                                    bone_offset: u32::MAX,
+                                                });
                                             });
                                         }
                                     }
@@ -2140,19 +2149,22 @@ impl ViewerApp {
                                             ),
                                             BoneMergeResult::Skinned(bo) => (world_p_mat4, bo),
                                         };
-                                        self.model_draws.push(ModelDraw {
-                                            slice: wr_slice,
-                                            model_mat: m4,
-                                            tint: wmesh.default_tint,
-                                            uber_glow,
-                                            // Exact Valve `CProxyBurnLevel::OnBind` (`c_tf_player.cpp:1848-1865`):
-                                            // only `C_TFPlayer` (including stock bodygroup hats) and `C_TFRagdoll`
-                                            // receive the burning skin `$detail` — separate `CTFWearable` entities do not!
-                                            burn_level: 0.0,
-                                            amb_top,
-                                            sun_vis,
-                                            amb_bot,
-                                            bone_offset: boff,
+                                        wr_slice.for_each_non_empty(|slice, blend| {
+                                            self.model_draws.push(ModelDraw {
+                                                slice,
+                                                blend,
+                                                model_mat: m4,
+                                                tint: wmesh.default_tint,
+                                                uber_glow,
+                                                // Exact Valve `CProxyBurnLevel::OnBind` (`c_tf_player.cpp:1848-1865`):
+                                                // only `C_TFPlayer` (including stock bodygroup hats) and `C_TFRagdoll`
+                                                // receive the burning skin `$detail` — separate `CTFWearable` entities do not!
+                                                burn_level: 0.0,
+                                                amb_top,
+                                                sun_vis,
+                                                amb_bot,
+                                                bone_offset: boff,
+                                            });
                                         });
                                     }
                                 }
@@ -2307,6 +2319,7 @@ impl ViewerApp {
                         if !arm_slice.is_empty() {
                             self.viewmodel_draws.push(ModelDraw {
                                 slice: arm_slice,
+                                blend: ModelBlendPass::Opaque,
                                 model_mat: world_vm_mat4,
                                 tint: [1.0, 1.0, 1.0],
                                 uber_glow: pov_uber_glow,
@@ -2356,16 +2369,19 @@ impl ViewerApp {
                                         ),
                                         BoneMergeResult::Skinned(bo) => (world_vm_mat4, bo),
                                     };
-                                    self.viewmodel_draws.push(ModelDraw {
-                                        slice: weap_slice,
-                                        model_mat: m4,
-                                        tint: [1.0, 1.0, 1.0],
-                                        uber_glow: pov_uber_glow,
-                                        burn_level: 0.0,
-                                        amb_top: vm_amb_top,
-                                        sun_vis: vm_sun_vis,
-                                        amb_bot: vm_amb_bot,
-                                        bone_offset: boff,
+                                    weap_slice.for_each_non_empty(|slice, blend| {
+                                        self.viewmodel_draws.push(ModelDraw {
+                                            slice,
+                                            blend,
+                                            model_mat: m4,
+                                            tint: [1.0, 1.0, 1.0],
+                                            uber_glow: pov_uber_glow,
+                                            burn_level: 0.0,
+                                            amb_top: vm_amb_top,
+                                            sun_vis: vm_sun_vis,
+                                            amb_bot: vm_amb_bot,
+                                            bone_offset: boff,
+                                        });
                                     });
                                 }
                             }
@@ -2583,18 +2599,23 @@ impl ViewerApp {
                         .precache_props
                         .get(&(pr.model_index, skin))
                         .or_else(|| self.model_pack.precache_props.get(&(pr.model_index, 0)))
-                        .copied()
                 } else {
                     None
                 };
 
-                let (slice, use_dir_orient) = if let Some(de) = dyn_entry {
-                    (de.slice, de.is_y_aligned_proj || pr.angles == [0.0; 3])
+                let (slices, use_dir_orient) = if let Some(de) = dyn_entry {
+                    (de.slices, de.is_y_aligned_proj || pr.angles == [0.0; 3])
                 } else {
-                    (fallback_rocket, true)
+                    (
+                        ModelSlices {
+                            opaque: fallback_rocket,
+                            ..Default::default()
+                        },
+                        true,
+                    )
                 };
 
-                if slice.index_count > 0 {
+                if !slices.is_empty() {
                     let (amb_top, amb_bot, sun_vis) =
                         bsp_tree.sample_entity_lighting(pr.origin, &bsp_env);
                     let tint = if pr.critical {
@@ -2614,17 +2635,21 @@ impl ViewerApp {
                     } else {
                         pr.angles
                     };
-                    let m = transform_3x4(pr.origin, angles_deg, 1.1);
-                    self.model_draws.push(ModelDraw {
-                        slice,
-                        model_mat: mat3x4_to_col_major_mat4(m),
-                        tint,
-                        uber_glow: if pr.critical { 1.0 } else { 0.35 },
-                        burn_level: 0.0,
-                        amb_top,
-                        sun_vis,
-                        amb_bot,
-                        bone_offset: u32::MAX,
+                    let m4 = mat3x4_to_col_major_mat4(transform_3x4(pr.origin, angles_deg, 1.1));
+                    let pr_uber = if pr.critical { 1.0 } else { 0.35 };
+                    slices.for_each_non_empty(|slice, blend| {
+                        self.model_draws.push(ModelDraw {
+                            slice,
+                            blend,
+                            model_mat: m4,
+                            tint,
+                            uber_glow: pr_uber,
+                            burn_level: 0.0,
+                            amb_top,
+                            sun_vis,
+                            amb_bot,
+                            bone_offset: u32::MAX,
+                        });
                     });
                 } else {
                     let col = if pr.critical {
@@ -2668,23 +2693,54 @@ impl ViewerApp {
                             .get(&(dp.model_index, dp.skin as i32))
                             .or_else(|| self.model_pack.precache_props.get(&(dp.model_index, 0)));
                         if let Some(de) = entry {
-                            if !de.slice.is_empty() {
+                            if de.has_any_geometry() {
                                 let (amb_top, amb_bot, sun_vis) = bsp_tree.sample_entity_lighting(
                                     [dp.origin[0], dp.origin[1], dp.origin[2] + 24.0],
                                     &bsp_env,
                                 );
-                                let m = transform_3x4(dp.origin, dp.angles, dp.scale);
-                                self.model_draws.push(ModelDraw {
-                                    slice: de.slice,
-                                    model_mat: mat3x4_to_col_major_mat4(m),
-                                    tint: [1.0, 1.0, 1.0],
-                                    uber_glow: 0.0,
-                                    burn_level: 0.0,
-                                    amb_top,
-                                    sun_vis,
-                                    amb_bot,
-                                    bone_offset: u32::MAX,
-                                });
+                                let m4 = mat3x4_to_col_major_mat4(transform_3x4(
+                                    dp.origin, dp.angles, dp.scale,
+                                ));
+                                let bone_offset = if let Some(ref idle_anim) = de.idle_anim {
+                                    if self.bone_mats.len() + idle_anim.mesh_bones.len()
+                                        <= MAX_BONE_MATRICES
+                                    {
+                                        idle_anim.evaluate(time_secs, &mut self.bone_mats)
+                                    } else {
+                                        u32::MAX
+                                    }
+                                } else {
+                                    u32::MAX
+                                };
+                                let mut emit_slices = |slices: ModelSlices| {
+                                    slices.for_each_non_empty(|slice, blend| {
+                                        self.model_draws.push(ModelDraw {
+                                            slice,
+                                            blend,
+                                            model_mat: m4,
+                                            tint: [1.0, 1.0, 1.0],
+                                            uber_glow: 0.0,
+                                            burn_level: 0.0,
+                                            amb_top,
+                                            sun_vis,
+                                            amb_bot,
+                                            bone_offset,
+                                        });
+                                    });
+                                };
+                                if !de.bodyparts.is_empty() {
+                                    for bp in &de.bodyparts {
+                                        if bp.variants.is_empty() {
+                                            continue;
+                                        }
+                                        let vi = ((dp.body as usize)
+                                            / (bp.base as usize).max(1))
+                                            % bp.variants.len();
+                                        emit_slices(bp.variants[vi]);
+                                    }
+                                } else {
+                                    emit_slices(de.slices);
+                                }
                                 if mpath.contains("sentry")
                                     || mpath.contains("dispenser")
                                     || mpath.contains("cart")

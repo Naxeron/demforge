@@ -13,7 +13,9 @@ use crate::bsp::{
     MAX_CUBEMAPS,
 };
 use crate::math::Mat4;
-use crate::models::{ClassModelPack, GpuModelMaterial, MeshSlice, ModelVertex, MAX_CHAR_TEXTURES};
+use crate::models::{
+    ClassModelPack, GpuModelMaterial, MeshSlice, ModelBlendPass, ModelVertex, MAX_CHAR_TEXTURES,
+};
 use crate::vtf::GpuTexFormat;
 use ash::vk;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
@@ -63,6 +65,7 @@ pub struct Sky3dView {
 #[derive(Debug, Clone, Copy)]
 pub struct ModelDraw {
     pub slice: MeshSlice,
+    pub blend: ModelBlendPass,
     pub model_mat: [[f32; 4]; 4], // column-major 4x4 transform
     pub tint: [f32; 3],
     pub uber_glow: f32,
@@ -490,6 +493,9 @@ pub struct VkRenderer {
     char_desc_sets: Vec<vk::DescriptorSet>,
     model_pipe_layout: vk::PipelineLayout,
     model_pipeline: vk::Pipeline,
+    model_translucent_pipeline: vk::Pipeline,
+    model_additive_pipeline: vk::Pipeline,
+    model_mod2x_pipeline: vk::Pipeline,
     class_meshes: [[MeshSlice; 2]; 10],
     rocket_mesh: MeshSlice,
     burn_detail_tex_id: u32,
@@ -1088,8 +1094,19 @@ impl VkRenderer {
                 create_sky_geom_pipeline(&device, desc_layout, HDR_FORMAT, msaa_samples)?;
             let (sky_bg_pipe_layout, sky_bg_pipeline) =
                 create_sky_bg_pipeline(&device, desc_layout, HDR_FORMAT, msaa_samples)?;
-            let (model_pipe_layout, model_pipeline) =
-                create_model_pipeline(&device, desc_layout, char_desc_layout, HDR_FORMAT, msaa_samples)?;
+            let (
+                model_pipe_layout,
+                model_pipeline,
+                model_translucent_pipeline,
+                model_additive_pipeline,
+                model_mod2x_pipeline,
+            ) = create_model_pipelines(
+                &device,
+                desc_layout,
+                char_desc_layout,
+                HDR_FORMAT,
+                msaa_samples,
+            )?;
             let (fx_pipe_layout, fx_pipeline) =
                 create_fx_pipeline(&device, desc_layout, HDR_FORMAT, msaa_samples)?;
             let (entity_pipe_layout, entity_pipeline) =
@@ -1288,6 +1305,9 @@ impl VkRenderer {
                 char_desc_sets,
                 model_pipe_layout,
                 model_pipeline,
+                model_translucent_pipeline,
+                model_additive_pipeline,
+                model_mod2x_pipeline,
                 class_meshes: init_pack.class_meshes,
                 rocket_mesh: init_pack.rocket_mesh,
                 burn_detail_tex_id: init_pack.burn_detail_tex_id,
@@ -3207,7 +3227,7 @@ impl VkRenderer {
                             vk::IndexType::UINT32,
                         );
                         for md in model_draws {
-                            if md.slice.index_count == 0 {
+                            if md.blend != ModelBlendPass::Opaque || md.slice.index_count == 0 {
                                 continue;
                             }
                             let ent_pos = [md.model_mat[3][0], md.model_mat[3][1], md.model_mat[3][2]];
@@ -3365,6 +3385,105 @@ impl VkRenderer {
                         }
                     }
 
+                    // 7b. Translucent, Additive (`UnLitTwoTexture` `$additive 1`), & Mod2x (`Modulate` `$mod2x 1`)
+                    //     dynamic models (control point holograms, sentry laser pulses, glass hats/weapons!).
+                    //     Drawn after world overlays/glass (depth-tested, depth-write OFF) in exact Valve order:
+                    //     Translucent -> Additive -> Mod2x!
+                    let mut has_model_trans = false;
+                    let mut has_model_add = false;
+                    let mut has_model_mod2x = false;
+                    for md in model_draws {
+                        if md.slice.index_count == 0 {
+                            continue;
+                        }
+                        match md.blend {
+                            ModelBlendPass::Opaque => {}
+                            ModelBlendPass::Translucent => has_model_trans = true,
+                            ModelBlendPass::Additive => has_model_add = true,
+                            ModelBlendPass::Mod2x => has_model_mod2x = true,
+                        }
+                    }
+                    if has_model_trans || has_model_add || has_model_mod2x {
+                        let sets = [self.desc_set, self.char_desc_sets[fi]];
+                        self.device.cmd_bind_descriptor_sets(
+                            cmd,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            self.model_pipe_layout,
+                            0,
+                            &sets,
+                            &[],
+                        );
+                        self.device
+                            .cmd_bind_vertex_buffers(cmd, 0, &[self.char_vb.buffer], &[0]);
+                        self.device.cmd_bind_index_buffer(
+                            cmd,
+                            self.char_ib.buffer,
+                            0,
+                            vk::IndexType::UINT32,
+                        );
+                        let blend_passes = [
+                            (has_model_trans, ModelBlendPass::Translucent, self.model_translucent_pipeline),
+                            (has_model_add, ModelBlendPass::Additive, self.model_additive_pipeline),
+                            (has_model_mod2x, ModelBlendPass::Mod2x, self.model_mod2x_pipeline),
+                        ];
+                        for (active, target_blend, pipe) in blend_passes {
+                            if !active {
+                                continue;
+                            }
+                            self.device.cmd_bind_pipeline(
+                                cmd,
+                                vk::PipelineBindPoint::GRAPHICS,
+                                pipe,
+                            );
+                            for md in model_draws {
+                                if md.blend != target_blend || md.slice.index_count == 0 {
+                                    continue;
+                                }
+                                let ent_pos =
+                                    [md.model_mat[3][0], md.model_mat[3][1], md.model_mat[3][2]];
+                                let mp = ModelPush {
+                                    model: md.model_mat,
+                                    tint_uber: [md.tint[0], md.tint[1], md.tint[2], md.uber_glow],
+                                    amb_top_sun: [
+                                        md.amb_top[0],
+                                        md.amb_top[1],
+                                        md.amb_top[2],
+                                        md.sun_vis,
+                                    ],
+                                    amb_bot_burn: [
+                                        md.amb_bot[0],
+                                        md.amb_bot[1],
+                                        md.amb_bot[2],
+                                        md.burn_level,
+                                    ],
+                                    bone_offset: md.bone_offset,
+                                    cubemap_id: self.bsp_tree.nearest_cubemap(ent_pos),
+                                    burn_tex_id: self.burn_detail_tex_id,
+                                    burn_meta: self.burn_detail_meta,
+                                };
+                                let mp_bytes = std::slice::from_raw_parts(
+                                    &mp as *const ModelPush as *const u8,
+                                    size_of::<ModelPush>(),
+                                );
+                                self.device.cmd_push_constants(
+                                    cmd,
+                                    self.model_pipe_layout,
+                                    vk::ShaderStageFlags::VERTEX,
+                                    0,
+                                    mp_bytes,
+                                );
+                                self.device.cmd_draw_indexed(
+                                    cmd,
+                                    md.slice.index_count,
+                                    1,
+                                    md.slice.first_index,
+                                    0,
+                                    0,
+                                );
+                            }
+                        }
+                    }
+
                     // 8. Real-time TF2 Combat FX pass (Medigun beams, rocket trails, crit sparks, explosions, tracers!)
                     if fx_count > 0 {
                         self.device.cmd_bind_pipeline(
@@ -3458,49 +3577,68 @@ impl VkRenderer {
                             0,
                             vk::IndexType::UINT32,
                         );
-                        for md in viewmodel_draws {
-                            if md.slice.index_count == 0 {
+                        let vm_passes = [
+                            (ModelBlendPass::Opaque, self.model_pipeline),
+                            (ModelBlendPass::Translucent, self.model_translucent_pipeline),
+                            (ModelBlendPass::Additive, self.model_additive_pipeline),
+                            (ModelBlendPass::Mod2x, self.model_mod2x_pipeline),
+                        ];
+                        for (target_blend, pipe) in vm_passes {
+                            if !viewmodel_draws
+                                .iter()
+                                .any(|md| md.blend == target_blend && md.slice.index_count > 0)
+                            {
                                 continue;
                             }
-                            let mp = ModelPush {
-                                model: md.model_mat,
-                                tint_uber: [md.tint[0], md.tint[1], md.tint[2], md.uber_glow],
-                                amb_top_sun: [
-                                    md.amb_top[0],
-                                    md.amb_top[1],
-                                    md.amb_top[2],
-                                    md.sun_vis,
-                                ],
-                                amb_bot_burn: [
-                                    md.amb_bot[0],
-                                    md.amb_bot[1],
-                                    md.amb_bot[2],
-                                    md.burn_level,
-                                ],
-                                bone_offset: md.bone_offset,
-                                cubemap_id: cam_cubemap,
-                                burn_tex_id: self.burn_detail_tex_id,
-                                burn_meta: self.burn_detail_meta,
-                            };
-                            let mp_bytes = std::slice::from_raw_parts(
-                                &mp as *const ModelPush as *const u8,
-                                size_of::<ModelPush>(),
-                            );
-                            self.device.cmd_push_constants(
+                            self.device.cmd_bind_pipeline(
                                 cmd,
-                                self.model_pipe_layout,
-                                vk::ShaderStageFlags::VERTEX,
-                                0,
-                                mp_bytes,
+                                vk::PipelineBindPoint::GRAPHICS,
+                                pipe,
                             );
-                            self.device.cmd_draw_indexed(
-                                cmd,
-                                md.slice.index_count,
-                                1,
-                                md.slice.first_index,
-                                0,
-                                0,
-                            );
+                            for md in viewmodel_draws {
+                                if md.blend != target_blend || md.slice.index_count == 0 {
+                                    continue;
+                                }
+                                let mp = ModelPush {
+                                    model: md.model_mat,
+                                    tint_uber: [md.tint[0], md.tint[1], md.tint[2], md.uber_glow],
+                                    amb_top_sun: [
+                                        md.amb_top[0],
+                                        md.amb_top[1],
+                                        md.amb_top[2],
+                                        md.sun_vis,
+                                    ],
+                                    amb_bot_burn: [
+                                        md.amb_bot[0],
+                                        md.amb_bot[1],
+                                        md.amb_bot[2],
+                                        md.burn_level,
+                                    ],
+                                    bone_offset: md.bone_offset,
+                                    cubemap_id: cam_cubemap,
+                                    burn_tex_id: self.burn_detail_tex_id,
+                                    burn_meta: self.burn_detail_meta,
+                                };
+                                let mp_bytes = std::slice::from_raw_parts(
+                                    &mp as *const ModelPush as *const u8,
+                                    size_of::<ModelPush>(),
+                                );
+                                self.device.cmd_push_constants(
+                                    cmd,
+                                    self.model_pipe_layout,
+                                    vk::ShaderStageFlags::VERTEX,
+                                    0,
+                                    mp_bytes,
+                                );
+                                self.device.cmd_draw_indexed(
+                                    cmd,
+                                    md.slice.index_count,
+                                    1,
+                                    md.slice.first_index,
+                                    0,
+                                    0,
+                                );
+                            }
                         }
                     }
 
@@ -4224,6 +4362,12 @@ impl Drop for VkRenderer {
             self.device.destroy_pipeline(self.sky_bg_pipeline, None);
             self.device.destroy_pipeline_layout(self.sky_bg_pipe_layout, None);
             self.device.destroy_pipeline(self.model_pipeline, None);
+            self.device
+                .destroy_pipeline(self.model_translucent_pipeline, None);
+            self.device
+                .destroy_pipeline(self.model_additive_pipeline, None);
+            self.device
+                .destroy_pipeline(self.model_mod2x_pipeline, None);
             self.device.destroy_pipeline_layout(self.model_pipe_layout, None);
             self.device.destroy_pipeline(self.fx_pipeline, None);
             self.device.destroy_pipeline_layout(self.fx_pipe_layout, None);
@@ -6757,13 +6901,22 @@ unsafe fn create_sky_bg_pipeline(
     }
 }
 
-unsafe fn create_model_pipeline(
+unsafe fn create_model_pipelines(
     device: &ash::Device,
     world_desc_layout: vk::DescriptorSetLayout,
     char_desc_layout: vk::DescriptorSetLayout,
     color_format: vk::Format,
     samples: vk::SampleCountFlags,
-) -> Result<(vk::PipelineLayout, vk::Pipeline), String> {
+) -> Result<
+    (
+        vk::PipelineLayout,
+        vk::Pipeline,
+        vk::Pipeline,
+        vk::Pipeline,
+        vk::Pipeline,
+    ),
+    String,
+> {
     unsafe {
         let vert = load_shader_module(device, include_bytes!(concat!(env!("OUT_DIR"), "/model.vert.spv")))?;
         let frag = load_shader_module(device, include_bytes!(concat!(env!("OUT_DIR"), "/model.frag.spv")))?;
@@ -6830,7 +6983,7 @@ unsafe fn create_model_pipeline(
                 offset: 44,
             },
         ];
-        let pipe = build_graphics_pipeline(
+        let opaque_pipe = build_graphics_pipeline_ex(
             device,
             layout,
             vert,
@@ -6841,11 +6994,62 @@ unsafe fn create_model_pipeline(
             vk::Format::D32_SFLOAT,
             samples,
             true,
+            true,
+            vk::CullModeFlags::NONE,
+            vk::FrontFace::CLOCKWISE,
             BlendMode::None,
+        )?;
+        let translucent_pipe = build_graphics_pipeline_ex(
+            device,
+            layout,
+            vert,
+            frag,
+            &binding,
+            &attrs,
+            color_format,
+            vk::Format::D32_SFLOAT,
+            samples,
+            true,
+            false,
+            vk::CullModeFlags::NONE,
+            vk::FrontFace::CLOCKWISE,
+            BlendMode::Alpha,
+        )?;
+        let additive_pipe = build_graphics_pipeline_ex(
+            device,
+            layout,
+            vert,
+            frag,
+            &binding,
+            &attrs,
+            color_format,
+            vk::Format::D32_SFLOAT,
+            samples,
+            true,
+            false,
+            vk::CullModeFlags::NONE,
+            vk::FrontFace::CLOCKWISE,
+            BlendMode::Additive,
+        )?;
+        let mod2x_pipe = build_graphics_pipeline_ex(
+            device,
+            layout,
+            vert,
+            frag,
+            &binding,
+            &attrs,
+            color_format,
+            vk::Format::D32_SFLOAT,
+            samples,
+            true,
+            false,
+            vk::CullModeFlags::NONE,
+            vk::FrontFace::CLOCKWISE,
+            BlendMode::Mod2x,
         )?;
         device.destroy_shader_module(vert, None);
         device.destroy_shader_module(frag, None);
-        Ok((layout, pipe))
+        Ok((layout, opaque_pipe, translucent_pipe, additive_pipe, mod2x_pipe))
     }
 }
 
@@ -7304,6 +7508,8 @@ enum BlendMode {
     DepthOnly,
     Alpha,
     Premultiplied,
+    Additive,
+    Mod2x,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7411,6 +7617,24 @@ unsafe fn build_graphics_pipeline_ex(
                 .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
                 .color_blend_op(vk::BlendOp::ADD)
                 .src_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_DST_ALPHA)
+                .dst_alpha_blend_factor(vk::BlendFactor::ONE)
+                .alpha_blend_op(vk::BlendOp::ADD)
+                .color_write_mask(vk::ColorComponentFlags::RGBA),
+            BlendMode::Additive => vk::PipelineColorBlendAttachmentState::default()
+                .blend_enable(true)
+                .src_color_blend_factor(vk::BlendFactor::ONE)
+                .dst_color_blend_factor(vk::BlendFactor::ONE)
+                .color_blend_op(vk::BlendOp::ADD)
+                .src_alpha_blend_factor(vk::BlendFactor::ZERO)
+                .dst_alpha_blend_factor(vk::BlendFactor::ONE)
+                .alpha_blend_op(vk::BlendOp::ADD)
+                .color_write_mask(vk::ColorComponentFlags::RGBA),
+            BlendMode::Mod2x => vk::PipelineColorBlendAttachmentState::default()
+                .blend_enable(true)
+                .src_color_blend_factor(vk::BlendFactor::DST_COLOR)
+                .dst_color_blend_factor(vk::BlendFactor::SRC_COLOR)
+                .color_blend_op(vk::BlendOp::ADD)
+                .src_alpha_blend_factor(vk::BlendFactor::ZERO)
                 .dst_alpha_blend_factor(vk::BlendFactor::ONE)
                 .alpha_blend_op(vk::BlendOp::ADD)
                 .color_write_mask(vk::ColorComponentFlags::RGBA),

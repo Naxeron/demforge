@@ -2645,6 +2645,131 @@ impl ViewModelAnimSet {
     }
 }
 
+/// Looping client-side `idle` animation evaluator for animated dynamic map props
+/// (e.g., TF2 `models/effects/cappoint_hologram.mdl` spinning its `spinner` bone at 4 FPS).
+#[derive(Debug, Clone)]
+pub struct PropIdleAnim {
+    pub mesh_bones: Vec<MdlBone>,
+    pub clip: AnimClip,
+}
+
+impl PropIdleAnim {
+    /// Decode the looping `idle` (or first looping multi-frame) sequence embedded in `mdl_path`.
+    pub fn load_idle(
+        assets: &AssetStore,
+        mdl_path: &str,
+        mesh_bones: Vec<MdlBone>,
+    ) -> Option<Self> {
+        if mesh_bones.is_empty() {
+            return None;
+        }
+        let norm = mdl_path
+            .replace('\\', "/")
+            .trim_start_matches('/')
+            .to_ascii_lowercase();
+        let mdl = assets.read_file(&norm)?;
+        if mdl.len() < 244 || &mdl[0..4] != b"IDST" {
+            return None;
+        }
+        let num_seq = i32_le(&mdl, 188).max(0) as usize;
+        let seq_idx = i32_le(&mdl, 192).max(0) as usize;
+        if num_seq == 0 {
+            return None;
+        }
+
+        let mut chosen_anim: Option<(usize, bool)> = None;
+        for j in 0..num_seq {
+            let so = seq_idx + j * MSTUDIO_SEQDESC_SIZE;
+            if so + MSTUDIO_SEQDESC_SIZE > mdl.len() {
+                break;
+            }
+            let lbl_off = i32_le(&mdl, so + 4);
+            let lbl = read_cstr_rel(&mdl, so, lbl_off).unwrap_or_default();
+            let flags = i32_le(&mdl, so + 12);
+            let looping = (flags & STUDIO_LOOPING) != 0;
+            let anim_idx_off = i32_le(&mdl, so + 60);
+            let Some(aid) = checked_rel(so, anim_idx_off, mdl.len(), 2)
+                .map(|o| i16_le(&mdl, o).max(0) as usize)
+            else {
+                continue;
+            };
+            if lbl.eq_ignore_ascii_case("idle") {
+                chosen_anim = Some((aid, looping));
+                break;
+            }
+            if chosen_anim.is_none() && looping {
+                chosen_anim = Some((aid, true));
+            }
+        }
+        let (anim_id, seq_looping) = chosen_anim?;
+
+        let abones = parse_mdl_bones(&mdl);
+        let mut by_name: HashMap<String, usize> = HashMap::with_capacity(abones.len());
+        for (i, b) in abones.iter().enumerate() {
+            by_name.insert(b.name.to_ascii_lowercase(), i);
+        }
+        let m2a: Vec<Option<usize>> = mesh_bones
+            .iter()
+            .map(|b| by_name.get(&b.name.to_ascii_lowercase()).copied())
+            .collect();
+
+        let mut clip = decode_anim_clip(&mdl, &abones, &mesh_bones, &m2a, anim_id)?;
+        if seq_looping {
+            clip.looping = true;
+        }
+        if clip.num_frames <= 1 || !clip.looping {
+            return None;
+        }
+        Some(Self { mesh_bones, clip })
+    }
+
+    /// Evaluate looping GPU skinning matrices at `time_secs` into `out_gpu_mats`.
+    /// Returns the starting `bone_offset` inside `out_gpu_mats`.
+    pub fn evaluate(&self, time_secs: f32, out_gpu_mats: &mut Vec<[[f32; 4]; 4]>) -> u32 {
+        let nb = self.mesh_bones.len();
+        let bone_offset = out_gpu_mats.len() as u32;
+        if nb == 0 {
+            return u32::MAX;
+        }
+        let span = (self.clip.num_frames.saturating_sub(1)).max(1) as f32;
+        let cycle = (time_secs.max(0.0) * self.clip.fps / span).rem_euclid(1.0);
+
+        let mut pos_stack = [[0.0f32; 3]; MAX_STACK_BONES];
+        let mut quat_stack = [[0.0f32, 0.0, 0.0, 1.0]; MAX_STACK_BONES];
+        let mut glob_stack = [IDENTITY_3X4; MAX_STACK_BONES];
+        let mut pos_heap = Vec::new();
+        let mut quat_heap = Vec::new();
+        let mut glob_heap = Vec::new();
+        let (lpos, lquat, globals): (&mut [[f32; 3]], &mut [[f32; 4]], &mut [[[f32; 4]; 3]]) =
+            if nb <= MAX_STACK_BONES {
+                (&mut pos_stack[..nb], &mut quat_stack[..nb], &mut glob_stack[..nb])
+            } else {
+                pos_heap.resize(nb, [0.0; 3]);
+                quat_heap.resize(nb, [0.0, 0.0, 0.0, 1.0]);
+                glob_heap.resize(nb, IDENTITY_3X4);
+                (&mut pos_heap, &mut quat_heap, &mut glob_heap)
+            };
+
+        self.clip.sample_cycle(cycle, lpos, lquat);
+        for i in 0..nb {
+            let local_m = quat_pos_to_mat3x4(lquat[i], lpos[i]);
+            let par = self.mesh_bones[i].parent;
+            globals[i] = if par >= 0 && (par as usize) < i {
+                mul_mat3x4(globals[par as usize], local_m)
+            } else {
+                local_m
+            };
+        }
+
+        out_gpu_mats.reserve(nb);
+        for i in 0..nb {
+            let skin = mul_mat3x4(globals[i], self.mesh_bones[i].pose_to_bone);
+            out_gpu_mats.push(mat3x4_to_col_major_mat4(skin));
+        }
+        bone_offset
+    }
+}
+
 // =============================================================================
 // STUDIOMDL V48 SEQUENCE, AIM-MATRIX & ANIMATION RLE DECODER
 // =============================================================================
@@ -4211,5 +4336,82 @@ mod tests {
         // N (move_x = +1) selects forward cell
         grid.sample_clamped(1.0, 1.0, 0.0, &mut p, &mut q);
         assert!((p[0][0] - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn prop_idle_anim_rotates_spinner_around_z_and_wraps_cleanly() {
+        // Mirror `cappoint_hologram.mdl`: base rotated +90 deg X, child spinner at local (0, 192, 0)
+        // spinning 360 deg around local Y (= model Z) over 5 frames at 4 fps (1.0 s revolution).
+        let q_base = [std::f32::consts::FRAC_1_SQRT_2, 0.0, 0.0, std::f32::consts::FRAC_1_SQRT_2];
+        let base_bone = MdlBone {
+            name: "base".into(),
+            parent: -1,
+            pos: [0.0; 3],
+            quat: q_base,
+            rot: [std::f32::consts::FRAC_PI_2, 0.0, 0.0],
+            pos_scale: [1.0; 3],
+            rot_scale: [1.0; 3],
+            pose_to_bone: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, -1.0, 0.0, 0.0],
+            ],
+        };
+        let spinner_bone = MdlBone {
+            name: "spinner".into(),
+            parent: 0,
+            pos: [0.0, 192.0, 0.0],
+            quat: [0.0, 0.0, 0.0, 1.0],
+            rot: [0.0; 3],
+            pos_scale: [1.0; 3],
+            rot_scale: [1.0; 3],
+            pose_to_bone: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, -192.0],
+                [0.0, -1.0, 0.0, 0.0],
+            ],
+        };
+        let mut pos = Vec::new();
+        let mut quat = Vec::new();
+        for f in 0..5 {
+            let ang = (f as f32) * std::f32::consts::FRAC_PI_2;
+            let (s, c) = (ang * 0.5).sin_cos();
+            pos.push([0.0, 0.0, 0.0]);
+            quat.push(q_base);
+            pos.push([0.0, 192.0, 0.0]);
+            quat.push([0.0, s, 0.0, c]);
+        }
+        let anim = PropIdleAnim {
+            mesh_bones: vec![base_bone, spinner_bone],
+            clip: AnimClip {
+                fps: 4.0,
+                num_frames: 5,
+                num_bones: 2,
+                looping: true,
+                pos,
+                quat,
+            },
+        };
+
+        let mut mats = Vec::new();
+        // t = 0.0 s -> identity skin matrix on spinner
+        let off0 = anim.evaluate(0.0, &mut mats) as usize;
+        let m0 = mats[off0 + 1];
+        assert!((m0[0][0] - 1.0).abs() < 1e-4 && m0[3][2].abs() < 1e-4);
+
+        // t = 0.5 s -> 180 deg rotation around Z: (10, 20, 150) -> (-10, -20, 150)
+        let off_half = anim.evaluate(0.5, &mut mats) as usize;
+        let mh = mats[off_half + 1];
+        let vx = mh[0][0] * 10.0 + mh[1][0] * 20.0 + mh[2][0] * 150.0 + mh[3][0];
+        let vy = mh[0][1] * 10.0 + mh[1][1] * 20.0 + mh[2][1] * 150.0 + mh[3][1];
+        let vz = mh[0][2] * 10.0 + mh[1][2] * 20.0 + mh[2][2] * 150.0 + mh[3][2];
+        assert!((vx + 10.0).abs() < 1e-3);
+        assert!((vy + 20.0).abs() < 1e-3);
+        assert!((vz - 150.0).abs() < 1e-3);
+
+        // t = 1.0 s -> wraps seamlessly back to identity
+        let off1 = anim.evaluate(1.0, &mut mats) as usize;
+        let m1 = mats[off1 + 1];
+        assert!((m1[0][0] - 1.0).abs() < 1e-4 && (m1[1][1] - 1.0).abs() < 1e-4);
     }
 }

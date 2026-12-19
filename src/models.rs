@@ -3,7 +3,7 @@
 //! bone-merged active weapons, projectiles, Engineer buildings, payload carts, and live demo dynamic props
 //! loaded directly from TF2's VPKs & BSP pakfiles via `src/mdl.rs` + `src/anim.rs`.
 
-use crate::anim::{ClassAnimSet, ViewModelAnimSet, IDENTITY_3X4};
+use crate::anim::{ClassAnimSet, PropIdleAnim, ViewModelAnimSet, IDENTITY_3X4};
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::mdl::{load_mdl, MdlAttachment, MdlBone, MdlHitbox, MdlSubmesh, ParsedMdl};
 use crate::timeline::{DemoTimeline, ModelStreamBatch, UsedDemoModels};
@@ -31,6 +31,24 @@ pub const MAT_EXTRA_RIMMASK: u32 = 1 << 1;
 pub const MAT_EXTRA_NORMAL_ALPHA_ENVMASK: u32 = 1 << 2;
 pub const MAT_EXTRA_BASE_ALPHA_ENVMASK: u32 = 1 << 3;
 pub const MAT_EXTRA_BURN_DETAIL: u32 = 1 << 4;
+pub const MAT_EXTRA_UNLIT: u32 = 1 << 5;
+pub const MAT_EXTRA_TWO_TEXTURE: u32 = 1 << 6;
+pub const MAT_EXTRA_ADDITIVE: u32 = 1 << 7;
+pub const MAT_EXTRA_TRANSLUCENT: u32 = 1 << 8;
+pub const MAT_EXTRA_MODULATE: u32 = 1 << 9;
+pub const MAT_EXTRA_MOD2X: u32 = 1 << 10;
+pub const MAT_EXTRA_SINE_COLOR: u32 = 1 << 11;
+pub const MAT_EXTRA_SINE_ALPHA: u32 = 1 << 12;
+
+/// Hardware Vulkan blend pass for a model submesh slice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ModelBlendPass {
+    #[default]
+    Opaque,
+    Translucent,
+    Additive,
+    Mod2x,
+}
 
 // TF2 `TFClass_*` enum order (1..=9):
 const CLASS_INFO: [(usize, &str, &str); 9] = [
@@ -45,7 +63,8 @@ const CLASS_INFO: [(usize, &str, &str); 9] = [
     (9, "engineer", "models/weapons/c_models/c_shotgun/c_shotgun.mdl"),
 ];
 
-/// Per-material DX9 TF2 `VertexLitGeneric` shading parameters uploaded to Set 1 binding 2 SSBO.
+/// Per-material DX9 TF2 `VertexLitGeneric` / `UnLitTwoTexture` / `Modulate` shading parameters
+/// uploaded to Set 1 binding 2 SSBO (128B exact `std430`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct GpuModelMaterial {
@@ -55,8 +74,16 @@ pub struct GpuModelMaterial {
     pub fresnel_rim: [f32; 4],
     /// `xyz = envmap_tint, w = rimlight_boost`
     pub env_rim_tint: [f32; 4],
-    /// `x = lightwarp_slot (0=none), y = phong_exp_tex_slot (0=none), z = MAT_EXTRA_*, w = selfillum_tint_rgb8`
+    /// `x = lightwarp_slot (0=none), y = phong_exp_tex_slot (0=none), z = MAT_EXTRA_*, w = selfillum_tint_rgb8 | (detail_scale_q4 << 24)`
     pub tex_slots: [u32; 4],
+    /// `xy = $basetexturetransform scroll vel, zw = $texture2transform scroll vel`
+    pub scroll_vel: [f32; 4],
+    /// `x = sine_period (0 = none), y = sine_min, z = sine_max, w = base $alpha`
+    pub fx_params: [f32; 4],
+    /// `xyz = VMT $color/$color2 tint, w = 1.0`
+    pub fx_color: [f32; 4],
+    /// `x = $texture2 slot (0=none), yzw = reserved`
+    pub fx_slots: [u32; 4],
 }
 
 impl Default for GpuModelMaterial {
@@ -66,6 +93,10 @@ impl Default for GpuModelMaterial {
             fresnel_rim: [0.05, 0.5, 1.0, 4.0],
             env_rim_tint: [0.35, 0.35, 0.35, 1.0],
             tex_slots: [0, 0, MAT_EXTRA_HALFLAMBERT, 0x00ff_ffff],
+            scroll_vel: [0.0; 4],
+            fx_params: [0.0, 1.0, 1.0, 1.0],
+            fx_color: [1.0, 1.0, 1.0, 1.0],
+            fx_slots: [0; 4],
         }
     }
 }
@@ -96,6 +127,61 @@ impl MeshSlice {
     }
 }
 
+/// Per-blend-pass GPU mesh slices for models containing opaque, translucent, additive, or mod2x submeshes.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ModelSlices {
+    pub opaque: MeshSlice,
+    pub translucent: MeshSlice,
+    pub additive: MeshSlice,
+    pub mod2x: MeshSlice,
+}
+
+impl ModelSlices {
+    #[inline]
+    pub fn is_empty(self) -> bool {
+        self.opaque.is_empty()
+            && self.translucent.is_empty()
+            && self.additive.is_empty()
+            && self.mod2x.is_empty()
+    }
+
+    #[inline]
+    pub fn shifted(self, idx_off: u32) -> Self {
+        let sh = |s: MeshSlice| {
+            if s.is_empty() {
+                s
+            } else {
+                MeshSlice {
+                    first_index: s.first_index + idx_off,
+                    index_count: s.index_count,
+                }
+            }
+        };
+        Self {
+            opaque: sh(self.opaque),
+            translucent: sh(self.translucent),
+            additive: sh(self.additive),
+            mod2x: sh(self.mod2x),
+        }
+    }
+
+    #[inline]
+    pub fn for_each_non_empty(self, mut f: impl FnMut(MeshSlice, ModelBlendPass)) {
+        if !self.opaque.is_empty() {
+            f(self.opaque, ModelBlendPass::Opaque);
+        }
+        if !self.translucent.is_empty() {
+            f(self.translucent, ModelBlendPass::Translucent);
+        }
+        if !self.additive.is_empty() {
+            f(self.additive, ModelBlendPass::Additive);
+        }
+        if !self.mod2x.is_empty() {
+            f(self.mod2x, ModelBlendPass::Mod2x);
+        }
+    }
+}
+
 /// Per-bodypart GPU mesh slices for live `m_nBody` bodygroup selection on TF2 player models
 /// (hiding default helmets/headphones/head under cosmetics, Gunslinger robot arm, Spy mask, etc.).
 #[derive(Debug, Clone)]
@@ -108,7 +194,7 @@ pub struct BodyPartSlices {
 /// Bone-merged TF2 weapon mesh (`c_model` / `w_model`) with full bone hierarchy & root inverse bind.
 #[derive(Debug, Clone)]
 pub struct WeaponMesh {
-    pub skins: [MeshSlice; 2], // 0 = RED/default, 1 = BLU
+    pub skins: [ModelSlices; 2], // 0 = RED/default, 1 = BLU
     pub bones: Vec<MdlBone>,
     pub root_pose_to_bone: [[f32; 4]; 3],
     pub use_left_hand: bool,
@@ -119,7 +205,7 @@ pub struct WeaponMesh {
 /// Bone-merged TF2 player cosmetic / hat / coat / backpack / shield (`CTFWearable`).
 #[derive(Debug, Clone)]
 pub struct WearableMesh {
-    pub skins: [MeshSlice; 2], // 0 = RED/default, 1 = BLU
+    pub skins: [ModelSlices; 2], // 0 = RED/default, 1 = BLU
     pub bones: Vec<MdlBone>,
     pub default_tint: [f32; 3],
 }
@@ -131,11 +217,35 @@ pub struct ViewModelArmPack {
     pub anim: ViewModelAnimSet,
 }
 
+/// One selectable `m_nBody` bodypart on a dynamic prop (e.g., `cappoint_hologram.mdl`
+/// choosing 0=neutral, 1=empty, 2=RED, 3=BLU via `CTeamControlPoint::SetBodygroup`).
+#[derive(Debug, Clone)]
+pub struct DynamicBodyPart {
+    pub base: u32,
+    /// Indexed by `variant = (body / base) % variants.len()`.
+    pub variants: Vec<ModelSlices>,
+}
+
 /// Dynamic demo entity or projectile mesh loaded from `modelprecache`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct DynamicModelEntry {
-    pub slice: MeshSlice,
+    pub slices: ModelSlices,
+    /// Non-empty when the MDL defines multi-variant `m_nBody` bodyparts.
+    pub bodyparts: Vec<DynamicBodyPart>,
+    /// Optional looping client-side idle animation (e.g., spinning `cappoint_hologram.mdl`).
+    pub idle_anim: Option<Arc<PropIdleAnim>>,
     pub is_y_aligned_proj: bool,
+}
+
+impl DynamicModelEntry {
+    #[inline]
+    pub fn has_any_geometry(&self) -> bool {
+        !self.slices.is_empty()
+            || self
+                .bodyparts
+                .iter()
+                .any(|bp| bp.variants.iter().any(|v| !v.is_empty()))
+    }
 }
 
 /// Complete packed geometry, textures, skeletal animation sets, cosmetics, viewmodels, weapons, and live demo models.
@@ -323,6 +433,8 @@ impl StockAssetCache {
     }
 }
 
+type MatCacheEntry = (u32, u32, ModelBlendPass);
+
 /// Session-cached base pack of all 9 animated TF2 classes + bodyparts + stock primary weapons + fallback rocket.
 /// Built ONCE per `tf_dir` across all CPU cores, then cloned in ~1.5 ms on every subsequent demo load!
 struct BaseModelCache {
@@ -331,7 +443,7 @@ struct BaseModelCache {
     textures: Vec<Arc<DecodedVtf>>,
     materials: Vec<GpuModelMaterial>,
     vtf_cache: FxHashMap<String, u32>,
-    mat_cache: FxHashMap<String, (u32, u32)>,
+    mat_cache: FxHashMap<String, MatCacheEntry>,
     colortint_cache: FxHashMap<String, [f32; 3]>,
     class_meshes: [[MeshSlice; 2]; 10],
     class_bodyparts: [Vec<BodyPartSlices>; 10],
@@ -555,7 +667,7 @@ impl BaseModelCache {
         let mut materials = vec![GpuModelMaterial::default()];
         let mut vtf_cache: FxHashMap<String, u32> = FxHashMap::default();
         vtf_cache.reserve(128);
-        let mut mat_cache: FxHashMap<String, (u32, u32)> = FxHashMap::default();
+        let mut mat_cache: FxHashMap<String, MatCacheEntry> = FxHashMap::default();
         mat_cache.reserve(128);
         let mut colortint_cache: FxHashMap<String, [f32; 3]> = FxHashMap::default();
 
@@ -707,7 +819,7 @@ impl BaseModelCache {
     ) -> (
         ClassModelPack,
         FxHashMap<String, u32>,
-        FxHashMap<String, (u32, u32)>,
+        FxHashMap<String, MatCacheEntry>,
         FxHashMap<String, [f32; 3]>,
     ) {
         let pack = ClassModelPack {
@@ -1487,8 +1599,9 @@ enum LoadedDemoModel {
         mi: u16,
         parsed: Arc<ParsedMdl>,
         y_aligned: bool,
-        /// `(skin, is_proj_entry, resolved_submesh_mats)`
-        skin_entries: Vec<(i32, bool, Vec<Option<String>>)>,
+        idle_anim: Option<Arc<PropIdleAnim>>,
+        /// `(skin, is_proj_entry, resolved_submesh_mats, optional_bp_mats[bp][var][sub])`
+        skin_entries: Vec<(i32, bool, Vec<Option<String>>, Option<Vec<Vec<Vec<Option<String>>>>>)>,
     },
 }
 
@@ -1606,20 +1719,46 @@ fn stage_a_load_demo_models(
                         } else {
                             (parsed_arc, false)
                         };
+                        let lower_path = path.to_ascii_lowercase();
+                        let idle_anim = if !*is_proj && lower_path.contains("hologram") {
+                            PropIdleAnim::load_idle(assets, path, parsed.bones.clone()).map(Arc::new)
+                        } else {
+                            None
+                        };
+                        let has_multi_bp =
+                            !*is_proj && parsed.bodyparts.iter().any(|bp| bp.variants.len() > 1);
                         let mut skin_entries =
                             Vec::with_capacity(proj_skins.len() + prop_skins.len());
                         for &sk in proj_skins {
                             let mats = resolve_submesh_mats(assets, &parsed, &parsed.submeshes, sk);
-                            skin_entries.push((sk, true, mats));
+                            skin_entries.push((sk, true, mats, None));
                         }
                         for &sk in prop_skins {
                             let mats = resolve_submesh_mats(assets, &parsed, &parsed.submeshes, sk);
-                            skin_entries.push((sk, false, mats));
+                            let bp_mats = if has_multi_bp {
+                                let mut all_bp = Vec::with_capacity(parsed.bodyparts.len());
+                                for bp in &parsed.bodyparts {
+                                    let mut vm = Vec::with_capacity(bp.variants.len());
+                                    for var_subs in &bp.variants {
+                                        if var_subs.is_empty() {
+                                            vm.push(Vec::new());
+                                        } else {
+                                            vm.push(resolve_submesh_mats(assets, &parsed, var_subs, sk));
+                                        }
+                                    }
+                                    all_bp.push(vm);
+                                }
+                                Some(all_bp)
+                            } else {
+                                None
+                            };
+                            skin_entries.push((sk, false, mats, bp_mats));
                         }
                         LoadedDemoModel::ProjOrProp {
                             mi: *mi,
                             parsed,
                             y_aligned,
+                            idle_anim,
                             skin_entries,
                         }
                     }),
@@ -1643,7 +1782,7 @@ fn process_demo_model_jobs(
     jobs: &[DemoModelJob],
     pack: &mut ClassModelPack,
     vtf_cache: &mut FxHashMap<String, u32>,
-    mat_cache: &mut FxHashMap<String, (u32, u32)>,
+    mat_cache: &mut FxHashMap<String, MatCacheEntry>,
     colortint_cache: &mut FxHashMap<String, [f32; 3]>,
     n_threads: usize,
     log_prof: bool,
@@ -1678,7 +1817,7 @@ fn finish_demo_models_stage_bc(
     loaded_models: Vec<LoadedDemoModel>,
     pack: &mut ClassModelPack,
     vtf_cache: &mut FxHashMap<String, u32>,
-    mat_cache: &mut FxHashMap<String, (u32, u32)>,
+    mat_cache: &mut FxHashMap<String, MatCacheEntry>,
     colortint_cache: &mut FxHashMap<String, [f32; 3]>,
     n_threads: usize,
     log_prof: bool,
@@ -1708,8 +1847,15 @@ fn finish_demo_models_stage_bc(
                 collect_mats(&skin_mats[1]);
             }
             LoadedDemoModel::ProjOrProp { skin_entries, .. } => {
-                for (_, _, mats) in skin_entries {
+                for (_, _, mats, bp_mats) in skin_entries {
                     collect_mats(mats);
+                    if let Some(bps) = bp_mats {
+                        for bp in bps {
+                            for var_mats in bp {
+                                collect_mats(var_mats);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1860,7 +2006,7 @@ fn finish_demo_models_stage_bc(
                                 .and_then(|o| o.as_ref())
                                 .and_then(|mp| ct_ref.get(mp).copied())
                                 .unwrap_or([1.0, 1.0, 1.0]);
-                            let s0 = append_submeshes_preresolved(
+                            let s0 = append_submeshes_by_pass(
                                 &parsed,
                                 &parsed.submeshes,
                                 &skin_mats[0],
@@ -1873,7 +2019,7 @@ fn finish_demo_models_stage_bc(
                                 None
                             } else {
                                 let s1 = if has_skin1 {
-                                    let s = append_submeshes_preresolved(
+                                    let s = append_submeshes_by_pass(
                                         &parsed,
                                         &parsed.submeshes,
                                         &skin_mats[1],
@@ -1900,18 +2046,25 @@ fn finish_demo_models_stage_bc(
                             mi,
                             parsed,
                             y_aligned,
+                            idle_anim,
                             skin_entries,
                         } => {
                             let mut entries = Vec::with_capacity(skin_entries.len());
-                            let mut emitted_by_mats: Vec<(Vec<Option<String>>, MeshSlice)> =
-                                Vec::with_capacity(skin_entries.len());
-                            for (skin, is_proj_entry, mats) in skin_entries {
-                                let slice = if let Some((_, existing)) =
-                                    emitted_by_mats.iter().find(|(m, _)| m == &mats)
+                            let mut emitted_by_mats: Vec<(
+                                Vec<Option<String>>,
+                                Option<Vec<Vec<Vec<Option<String>>>>>,
+                                ModelSlices,
+                                Vec<DynamicBodyPart>,
+                            )> = Vec::with_capacity(skin_entries.len());
+                            for (skin, is_proj_entry, mats, bp_mats) in skin_entries {
+                                let (slices, bodyparts) = if let Some((_, _, ex_s, ex_bp)) =
+                                    emitted_by_mats
+                                        .iter()
+                                        .find(|(m, bm, _, _)| m == &mats && bm == &bp_mats)
                                 {
-                                    *existing
+                                    (*ex_s, ex_bp.clone())
                                 } else {
-                                    let s = append_submeshes_preresolved(
+                                    let s = append_submeshes_by_pass(
                                         &parsed,
                                         &parsed.submeshes,
                                         &mats,
@@ -1920,23 +2073,54 @@ fn finish_demo_models_stage_bc(
                                         &mut li,
                                         &mut remap,
                                     );
-                                    if !s.is_empty() {
-                                        emitted_by_mats.push((mats, s));
+                                    let mut packed_bps = Vec::new();
+                                    if let Some(ref bps_mats) = bp_mats {
+                                        packed_bps.reserve(parsed.bodyparts.len());
+                                        for (bpi, bp) in parsed.bodyparts.iter().enumerate() {
+                                            let mut variants = Vec::with_capacity(bp.variants.len());
+                                            for (vi, var_subs) in bp.variants.iter().enumerate() {
+                                                if var_subs.is_empty() {
+                                                    variants.push(ModelSlices::default());
+                                                } else {
+                                                    let vs = append_submeshes_by_pass(
+                                                        &parsed,
+                                                        var_subs,
+                                                        &bps_mats[bpi][vi],
+                                                        mat_cache_ref,
+                                                        &mut lv,
+                                                        &mut li,
+                                                        &mut remap,
+                                                    );
+                                                    variants.push(vs);
+                                                }
+                                            }
+                                            packed_bps.push(DynamicBodyPart {
+                                                base: bp.base,
+                                                variants,
+                                            });
+                                        }
                                     }
-                                    s
+                                    let has_geom = !s.is_empty()
+                                        || packed_bps
+                                            .iter()
+                                            .any(|bp| bp.variants.iter().any(|v| !v.is_empty()));
+                                    if has_geom {
+                                        emitted_by_mats.push((mats, bp_mats, s, packed_bps.clone()));
+                                    }
+                                    (s, packed_bps)
                                 };
-                                if !slice.is_empty() {
-                                    entries.push((
-                                        skin,
-                                        DynamicModelEntry {
-                                            slice,
-                                            is_y_aligned_proj: if is_proj_entry {
-                                                y_aligned
-                                            } else {
-                                                false
-                                            },
-                                        },
-                                    ));
+                                let entry = DynamicModelEntry {
+                                    slices,
+                                    bodyparts,
+                                    idle_anim: idle_anim.clone(),
+                                    is_y_aligned_proj: if is_proj_entry {
+                                        y_aligned
+                                    } else {
+                                        false
+                                    },
+                                };
+                                if entry.has_any_geometry() {
+                                    entries.push((skin, entry));
                                 }
                             }
                             if entries.is_empty() {
@@ -2007,14 +2191,14 @@ fn finish_demo_models_stage_bc(
                 }
             }
             PackedModelMeta::Weapon { mi, mut wm } => {
-                wm.skins[0] = shift_slice(wm.skins[0], idx_off);
-                wm.skins[1] = shift_slice(wm.skins[1], idx_off);
+                wm.skins[0] = wm.skins[0].shifted(idx_off);
+                wm.skins[1] = wm.skins[1].shifted(idx_off);
                 pack.precache_weapons.insert(mi, wm);
                 pack.loaded_dynamic_models += 1;
             }
             PackedModelMeta::Wearable { mi, mut wm } => {
-                wm.skins[0] = shift_slice(wm.skins[0], idx_off);
-                wm.skins[1] = shift_slice(wm.skins[1], idx_off);
+                wm.skins[0] = wm.skins[0].shifted(idx_off);
+                wm.skins[1] = wm.skins[1].shifted(idx_off);
                 pack.precache_wearables.insert(mi, wm);
                 pack.loaded_wearables += 1;
             }
@@ -2023,7 +2207,12 @@ fn finish_demo_models_stage_bc(
                     if pack.precache_props.contains_key(&(mi, skin)) {
                         continue;
                     }
-                    entry.slice = shift_slice(entry.slice, idx_off);
+                    entry.slices = entry.slices.shifted(idx_off);
+                    for bp in &mut entry.bodyparts {
+                        for var in &mut bp.variants {
+                            *var = var.shifted(idx_off);
+                        }
+                    }
                     pack.precache_props.insert((mi, skin), entry);
                     pack.loaded_dynamic_models += 1;
                 }
@@ -2057,7 +2246,7 @@ fn resolve_and_load_materials_parallel(
     textures: &mut Vec<Arc<DecodedVtf>>,
     materials: &mut Vec<GpuModelMaterial>,
     vtf_cache: &mut FxHashMap<String, u32>,
-    mat_cache: &mut FxHashMap<String, (u32, u32)>,
+    mat_cache: &mut FxHashMap<String, MatCacheEntry>,
     colortint_cache: &mut FxHashMap<String, [f32; 3]>,
     n_threads: usize,
     tex_stream: Option<&mut TexStreamCtx<'_>>,
@@ -2108,7 +2297,10 @@ fn resolve_and_load_materials_parallel(
         }
     };
     for vmt in &resolved_vmts {
-        enqueue_vtf(vmt.basetexture.as_deref(), false);
+        // Valve `modulate_dx9.cpp:104` calls `LoadTexture(BASETEXTURE)` WITHOUT `TEXTUREFLAGS_SRGB`
+        // (raw UNORM fetch), whereas `UnLitTwoTexture`/`UnlitGeneric`/`VertexLitGeneric` read sRGB!
+        enqueue_vtf(vmt.basetexture.as_deref(), vmt.is_modulate);
+        enqueue_vtf(vmt.texture2.as_deref(), false);
         enqueue_vtf(vmt.bumpmap.as_deref(), true);
         enqueue_vtf(vmt.lightwarptexture.as_deref(), true);
         enqueue_vtf(vmt.phongexponenttexture.as_deref(), true);
@@ -2230,16 +2422,27 @@ fn resolve_and_load_materials_parallel(
         if let Some(ct) = vmt.colortint_base {
             colortint_cache.insert(mat_path.clone(), ct);
         }
-        let albedo_slot = lookup_vtf(vtf_cache, vmt.basetexture.as_deref(), false);
+        let albedo_slot = lookup_vtf(vtf_cache, vmt.basetexture.as_deref(), vmt.is_modulate);
+        let tex2_slot = lookup_vtf(vtf_cache, vmt.texture2.as_deref(), false);
         let bump_slot = lookup_vtf(vtf_cache, vmt.bumpmap.as_deref(), true);
         let lightwarp_slot = lookup_vtf(vtf_cache, vmt.lightwarptexture.as_deref(), true);
         let phong_exp_slot = lookup_vtf(vtf_cache, vmt.phongexponenttexture.as_deref(), true);
 
+        let blend_pass = if vmt.is_modulate {
+            ModelBlendPass::Mod2x
+        } else if vmt.additive {
+            ModelBlendPass::Additive
+        } else if vmt.translucent && !vmt.alphatest {
+            ModelBlendPass::Translucent
+        } else {
+            ModelBlendPass::Opaque
+        };
+
         let mut f = 0u32;
-        if vmt.alphatest || vmt.translucent {
+        if vmt.alphatest && blend_pass == ModelBlendPass::Opaque {
             f |= MODEL_FLAG_ALPHATEST;
         }
-        if vmt.selfillum || vmt.unlit {
+        if vmt.selfillum {
             f |= MODEL_FLAG_SELFILLUM;
         }
         if vmt.nocull {
@@ -2282,6 +2485,33 @@ fn resolve_and_load_materials_parallel(
         if has_burn_detail {
             extra |= MAT_EXTRA_BURN_DETAIL;
         }
+        if vmt.unlit {
+            extra |= MAT_EXTRA_UNLIT;
+        }
+        if vmt.is_two_texture {
+            extra |= MAT_EXTRA_TWO_TEXTURE;
+        }
+        if vmt.additive {
+            extra |= MAT_EXTRA_ADDITIVE;
+        }
+        if blend_pass == ModelBlendPass::Translucent {
+            extra |= MAT_EXTRA_TRANSLUCENT;
+        }
+        if vmt.is_modulate {
+            extra |= MAT_EXTRA_MODULATE;
+            if vmt.mod2x {
+                extra |= MAT_EXTRA_MOD2X;
+            }
+        }
+        let fx_params = if let Some([p, mn, mx]) = vmt.sine_color {
+            extra |= MAT_EXTRA_SINE_COLOR;
+            [p, mn, mx, vmt.alpha]
+        } else if let Some([p, mn, mx]) = vmt.sine_alpha {
+            extra |= MAT_EXTRA_SINE_ALPHA;
+            [p, mn, mx, vmt.alpha]
+        } else {
+            [0.0, 1.0, 1.0, vmt.alpha]
+        };
         let si_r = (vmt.selfillum_tint[0].clamp(0.0, 2.0) * 127.0).round() as u32;
         let si_g = (vmt.selfillum_tint[1].clamp(0.0, 2.0) * 127.0).round() as u32;
         let si_b = (vmt.selfillum_tint[2].clamp(0.0, 2.0) * 127.0).round() as u32;
@@ -2319,6 +2549,15 @@ fn resolve_and_load_materials_parallel(
                     vmt.rimlight_boost,
                 ],
                 tex_slots: [lightwarp_slot, phong_exp_slot, extra, si_packed],
+                scroll_vel: [
+                    vmt.scroll1_vel[0],
+                    vmt.scroll1_vel[1],
+                    vmt.scroll2_vel[0],
+                    vmt.scroll2_vel[1],
+                ],
+                fx_params,
+                fx_color: [vmt.color_tint[0], vmt.color_tint[1], vmt.color_tint[2], 1.0],
+                fx_slots: [tex2_slot, 0, 0, 0],
             });
             id
         } else {
@@ -2327,7 +2566,7 @@ fn resolve_and_load_materials_parallel(
 
         let packed_tex = (albedo_slot & 0xFFFF) | ((bump_slot & 0xFFFF) << 16);
         let packed_flags = (f & 0xFFFF) | ((mat_idx & 0xFFFF) << 16);
-        mat_cache.insert(mat_path.clone(), (packed_tex, packed_flags));
+        mat_cache.insert(mat_path.clone(), (packed_tex, packed_flags, blend_pass));
     }
 }
 
@@ -2337,7 +2576,7 @@ fn pack_weapon_mesh(
     path: &str,
     skin_mats: &[Vec<Option<String>>; 2],
     has_skin1: bool,
-    mat_cache: &FxHashMap<String, (u32, u32)>,
+    mat_cache: &FxHashMap<String, MatCacheEntry>,
     vertices: &mut Vec<ModelVertex>,
     indices: &mut Vec<u32>,
     remap: &mut ModelRemapScratch,
@@ -2351,7 +2590,7 @@ fn pack_weapon_mesh_ref(
     path: &str,
     skin_mats: &[Vec<Option<String>>; 2],
     has_skin1: bool,
-    mat_cache: &FxHashMap<String, (u32, u32)>,
+    mat_cache: &FxHashMap<String, MatCacheEntry>,
     vertices: &mut Vec<ModelVertex>,
     indices: &mut Vec<u32>,
     remap: &mut ModelRemapScratch,
@@ -2375,7 +2614,7 @@ fn pack_weapon_mesh_ref(
         (IDENTITY_3X4, false)
     };
 
-    let s0 = append_submeshes_preresolved(
+    let s0 = append_submeshes_by_pass(
         parsed,
         &parsed.submeshes,
         &skin_mats[0],
@@ -2388,7 +2627,7 @@ fn pack_weapon_mesh_ref(
         return None;
     }
     let s1 = if has_skin1 {
-        let s = append_submeshes_preresolved(
+        let s = append_submeshes_by_pass(
             parsed,
             &parsed.submeshes,
             &skin_mats[1],
@@ -2424,62 +2663,128 @@ fn pack_weapon_mesh_ref(
     })
 }
 
+fn append_submesh_one(
+    parsed: &ParsedMdl,
+    sub: &MdlSubmesh,
+    tex_id: u32,
+    flags: u32,
+    vertices: &mut Vec<ModelVertex>,
+    indices: &mut Vec<u32>,
+    remap: &mut ModelRemapScratch,
+) {
+    let n_verts = parsed.vertices.len();
+    let base_v = vertices.len() as u32;
+    remap.begin(n_verts);
+    let stamp_cur = remap.cur;
+    indices.reserve(sub.indices.len());
+
+    for &src_idx in &sub.indices {
+        let si = src_idx as usize;
+        let local = if remap.stamp[si] == stamp_cur {
+            remap.val[si]
+        } else {
+            let mv = parsed.vertices[si];
+            let id = (vertices.len() as u32) - base_v;
+            let bw = [
+                (mv.bone_weights[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                (mv.bone_weights[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                (mv.bone_weights[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                (mv.bone_weights[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+            ];
+            vertices.push(ModelVertex {
+                pos: mv.pos,
+                normal: mv.normal,
+                uv: mv.uv,
+                tex_id,
+                flags,
+                bone_ids: mv.bone_ids,
+                bone_weights: bw,
+            });
+            remap.stamp[si] = stamp_cur;
+            remap.val[si] = id;
+            id
+        };
+        indices.push(base_v + local);
+    }
+}
+
 fn append_submeshes_preresolved(
     parsed: &ParsedMdl,
     submeshes: &[MdlSubmesh],
     mat_paths: &[Option<String>],
-    mat_cache: &FxHashMap<String, (u32, u32)>,
+    mat_cache: &FxHashMap<String, MatCacheEntry>,
     vertices: &mut Vec<ModelVertex>,
     indices: &mut Vec<u32>,
     remap: &mut ModelRemapScratch,
 ) -> MeshSlice {
     let first_index = indices.len() as u32;
-    let n_verts = parsed.vertices.len();
     for (sub_i, sub) in submeshes.iter().enumerate() {
-        let (tex_id, flags) = mat_paths
+        let (tex_id, flags, _) = mat_paths
             .get(sub_i)
             .and_then(|o| o.as_ref())
             .and_then(|mp| mat_cache.get(mp).copied())
-            .unwrap_or((0, 0));
-
-        let base_v = vertices.len() as u32;
-        remap.begin(n_verts);
-        let stamp_cur = remap.cur;
-        indices.reserve(sub.indices.len());
-
-        for &src_idx in &sub.indices {
-            let si = src_idx as usize;
-            let local = if remap.stamp[si] == stamp_cur {
-                remap.val[si]
-            } else {
-                let mv = parsed.vertices[si];
-                let id = (vertices.len() as u32) - base_v;
-                let bw = [
-                    (mv.bone_weights[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-                    (mv.bone_weights[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-                    (mv.bone_weights[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-                    (mv.bone_weights[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-                ];
-                vertices.push(ModelVertex {
-                    pos: mv.pos,
-                    normal: mv.normal,
-                    uv: mv.uv,
-                    tex_id,
-                    flags,
-                    bone_ids: mv.bone_ids,
-                    bone_weights: bw,
-                });
-                remap.stamp[si] = stamp_cur;
-                remap.val[si] = id;
-                id
-            };
-            indices.push(base_v + local);
-        }
+            .unwrap_or((0, 0, ModelBlendPass::Opaque));
+        append_submesh_one(parsed, sub, tex_id, flags, vertices, indices, remap);
     }
     MeshSlice {
         first_index,
         index_count: (indices.len() as u32) - first_index,
     }
+}
+
+fn append_submeshes_by_pass(
+    parsed: &ParsedMdl,
+    submeshes: &[MdlSubmesh],
+    mat_paths: &[Option<String>],
+    mat_cache: &FxHashMap<String, MatCacheEntry>,
+    vertices: &mut Vec<ModelVertex>,
+    indices: &mut Vec<u32>,
+    remap: &mut ModelRemapScratch,
+) -> ModelSlices {
+    let mut out = ModelSlices::default();
+    let mut has_pass = [false; 4];
+    for sub_i in 0..submeshes.len() {
+        let pass = mat_paths
+            .get(sub_i)
+            .and_then(|o| o.as_ref())
+            .and_then(|mp| mat_cache.get(mp).map(|e| e.2))
+            .unwrap_or(ModelBlendPass::Opaque);
+        has_pass[pass as usize] = true;
+    }
+    let passes = [
+        ModelBlendPass::Opaque,
+        ModelBlendPass::Translucent,
+        ModelBlendPass::Additive,
+        ModelBlendPass::Mod2x,
+    ];
+    for target_pass in passes {
+        if !has_pass[target_pass as usize] {
+            continue;
+        }
+        let first_index = indices.len() as u32;
+        for (sub_i, sub) in submeshes.iter().enumerate() {
+            let (tex_id, flags, pass) = mat_paths
+                .get(sub_i)
+                .and_then(|o| o.as_ref())
+                .and_then(|mp| mat_cache.get(mp).copied())
+                .unwrap_or((0, 0, ModelBlendPass::Opaque));
+            if pass != target_pass {
+                continue;
+            }
+            append_submesh_one(parsed, sub, tex_id, flags, vertices, indices, remap);
+        }
+        let slice = MeshSlice {
+            first_index,
+            index_count: (indices.len() as u32) - first_index,
+        };
+        match target_pass {
+            ModelBlendPass::Opaque => out.opaque = slice,
+            ModelBlendPass::Translucent => out.translucent = slice,
+            ModelBlendPass::Additive => out.additive = slice,
+            ModelBlendPass::Mod2x => out.mod2x = slice,
+        }
+    }
+    out
 }
 
 fn is_longer_along_y(p: &ParsedMdl) -> bool {
@@ -2502,5 +2807,83 @@ fn rotate_y_forward_to_x(p: &mut ParsedMdl) {
     for v in &mut p.vertices {
         v.pos = [v.pos[1], -v.pos[0], v.pos[2]];
         v.normal = [v.normal[1], -v.normal[0], v.normal[2]];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mdl::MdlVertex;
+
+    #[test]
+    fn append_submeshes_by_pass_buckets_hologram_additive_and_mod2x() {
+        let v = MdlVertex {
+            pos: [0.0, 0.0, 0.0],
+            normal: [0.0, 0.0, 1.0],
+            uv: [0.0, 0.0],
+            bone_ids: [0; 4],
+            bone_weights: [1.0, 0.0, 0.0, 0.0],
+        };
+        let parsed = ParsedMdl {
+            checksum: 0,
+            vertices: vec![v, v, v],
+            submeshes: vec![
+                MdlSubmesh { material_slot: 0, indices: vec![0, 1, 2] },
+                MdlSubmesh { material_slot: 1, indices: vec![0, 1, 2] },
+                MdlSubmesh { material_slot: 2, indices: vec![0, 1, 2] },
+            ],
+            bodyparts: Vec::new(),
+            lod0_sg_vvd_indices: Vec::new(),
+            bones: Vec::new(),
+            attachments: Vec::new(),
+            hitboxes: Vec::new(),
+            texture_names: Vec::new(),
+            cd_textures: Vec::new(),
+            skin_table: Vec::new(),
+            num_skinref: 0,
+            num_skinfamilies: 0,
+        };
+        let mats = vec![
+            Some("models/effects/cappoint_beam_red".to_string()),
+            Some("models/effects/cappoint_logo_red".to_string()),
+            Some("models/effects/cappoint_logo_red_dark".to_string()),
+        ];
+        let mut mat_cache: FxHashMap<String, MatCacheEntry> = FxHashMap::default();
+        mat_cache.insert(
+            "models/effects/cappoint_beam_red".to_string(),
+            (1, 0, ModelBlendPass::Additive),
+        );
+        mat_cache.insert(
+            "models/effects/cappoint_logo_red".to_string(),
+            (2, 0, ModelBlendPass::Additive),
+        );
+        mat_cache.insert(
+            "models/effects/cappoint_logo_red_dark".to_string(),
+            (3, 0, ModelBlendPass::Mod2x),
+        );
+
+        let mut verts = Vec::new();
+        let mut indices = Vec::new();
+        let mut remap = ModelRemapScratch::new();
+        let slices = append_submeshes_by_pass(
+            &parsed,
+            &parsed.submeshes,
+            &mats,
+            &mat_cache,
+            &mut verts,
+            &mut indices,
+            &mut remap,
+        );
+        assert!(slices.opaque.is_empty());
+        assert!(slices.translucent.is_empty());
+        assert_eq!(slices.additive.first_index, 0);
+        assert_eq!(slices.additive.index_count, 6);
+        assert_eq!(slices.mod2x.first_index, 6);
+        assert_eq!(slices.mod2x.index_count, 3);
+
+        let shifted = slices.shifted(100);
+        assert!(shifted.opaque.is_empty());
+        assert_eq!(shifted.additive.first_index, 100);
+        assert_eq!(shifted.mod2x.first_index, 106);
     }
 }

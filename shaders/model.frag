@@ -31,7 +31,11 @@ struct GpuModelMaterial {
     vec4 phong_params;   // x = phong_exp, y = phong_boost, z = phong_exp_factor, w = phong_albedo_tint
     vec4 fresnel_rim;    // xyz = phong_fresnel_ranges, w = rimlight_exponent
     vec4 env_rim_tint;   // xyz = envmap_tint, w = rimlight_boost
-    uvec4 tex_slots;     // x = lightwarp_slot, y = phong_exp_tex_slot, z = extra_flags, w = selfillum_tint_rgb8
+    uvec4 tex_slots;     // x = lightwarp_slot, y = phong_exp_tex_slot, z = extra_flags, w = selfillum_tint_rgb8 | (detail_scale_q4 << 24)
+    vec4 scroll_vel;     // xy = $basetexturetransform scroll vel, zw = $texture2transform scroll vel
+    vec4 fx_params;      // x = sine_period (0 = none), y = sine_min, z = sine_max, w = base $alpha
+    vec4 fx_color;       // xyz = VMT $color/$color2 tint, w = 1.0
+    uvec4 fx_slots;      // x = $texture2 slot (0 = none), yzw = reserved
 };
 
 layout(set = 1, binding = 2, std430) readonly buffer ModelMaterials {
@@ -167,13 +171,106 @@ void main() {
     bool has_envmap          = (flags &  64u) != 0u;
     bool blend_tint_a        = (flags & 128u) != 0u;
 
-    bool use_halflambert     = (extra_flags & 1u) != 0u;
-    bool use_rimmask         = (extra_flags & 2u) != 0u;
-    bool norm_alpha_envmask  = (extra_flags & 4u) != 0u;
-    bool base_alpha_envmask  = (extra_flags & 8u) != 0u;
-    bool has_burn_detail     = (extra_flags & 16u) != 0u;
+    bool use_halflambert     = (extra_flags &    1u) != 0u;
+    bool use_rimmask         = (extra_flags &    2u) != 0u;
+    bool norm_alpha_envmask  = (extra_flags &    4u) != 0u;
+    bool base_alpha_envmask  = (extra_flags &    8u) != 0u;
+    bool has_burn_detail     = (extra_flags &   16u) != 0u;
+    bool is_unlit            = (extra_flags &   32u) != 0u;
+    bool is_two_texture      = (extra_flags &   64u) != 0u;
+    bool is_additive         = (extra_flags &  128u) != 0u;
+    bool is_translucent      = (extra_flags &  256u) != 0u;
+    bool is_modulate         = (extra_flags &  512u) != 0u;
+    bool is_mod2x            = (extra_flags & 1024u) != 0u;
+    bool sine_color          = (extra_flags & 2048u) != 0u;
+    bool sine_alpha          = (extra_flags & 4096u) != 0u;
 
-    vec4 albedo = texture(sampler2D(u_char_textures[nonuniformEXT(albedo_id)], u_world_sampler), v_uv);
+    // Exact Source Engine backface culling on blended passes (`$nocull 0` culls inward faces
+    // so additive/mod2x holograms & glass never double-draw their backfaces!).
+    if ((is_translucent || is_additive || is_modulate) && !is_nocull && !gl_FrontFacing) {
+        discard;
+    }
+
+    float cur_time = max(u_scene.cam_pos_pad.w, 0.0);
+    vec2 uv1 = v_uv + mat.scroll_vel.xy * cur_time;
+    vec2 uv2 = v_uv + mat.scroll_vel.zw * cur_time;
+
+    // Exact Valve `CSineProxy` (`mathproxy.cpp:412-414`)
+    float sine_val = 1.0;
+    float sine_period = mat.fx_params.x;
+    if (sine_period > 0.0001) {
+        float s01 = sin(6.28318530718 * (cur_time / sine_period)) * 0.5 + 0.5;
+        sine_val = mix(mat.fx_params.y, mat.fx_params.z, s01);
+    }
+    vec3 mat_col = mat.fx_color.rgb;
+    float mat_alpha = mat.fx_params.w;
+    if (sine_color) {
+        // Valve `SetModulationPixelShaderDynamicState_LinearColorSpace`: GammaToLinear
+        mat_col *= pow(clamp(sine_val, 0.0, 2.0), 2.2);
+    }
+    if (sine_alpha) {
+        mat_alpha = clamp(sine_val, 0.0, 1.0);
+    }
+
+    // Distance fog matching the map in linear HDR space
+    float dist = length(v_world_pos - u_scene.cam_pos_pad.xyz);
+    float fog_start = u_scene.sun_color_fog_start.w;
+    float fog_end = max(u_scene.ambient_fog_end.w, fog_start + 500.0);
+    float fog = clamp((dist - fog_start) / (fog_end - fog_start), 0.0, 1.0) * (u_scene.fog_color_density.w * 0.85);
+    float inv_exp = 1.0 / clamp(u_scene.shadow_col_exposure.w, 0.55, 1.25);
+
+    // Exact Valve `Modulate` shader (`modulate_dx9.cpp` + `modulate_ps2x.fxc`):
+    // Hardware blend is `(DST_COLOR, SRC_COLOR)` => `FB = 2 * out_rgb * FB` (`0.5` = identity).
+    // Texture is loaded UNORM (non-sRGB) matching Valve's `LoadTexture(BASETEXTURE)`!
+    if (is_modulate) {
+        vec4 tex = texture(sampler2D(u_char_textures[nonuniformEXT(albedo_id)], u_world_sampler), uv1);
+        vec4 mod_c = clamp(tex * vec4(mat_col * v_tint_uber.rgb, mat_alpha), 0.0, 1.0);
+        vec3 out_rgb = is_mod2x
+            ? mix(vec3(0.5), mod_c.rgb, mod_c.a)
+            : (0.5 * mix(vec3(1.0), mod_c.rgb, mod_c.a));
+        // Valve `FogToGrey()` for mod2x / neutral 0.5 for shared mod2x pipeline
+        out_color = vec4(mix(out_rgb, vec3(0.5), fog), 1.0);
+        return;
+    }
+
+    // Exact Valve `UnlitGeneric` / `UnLitTwoTexture` shader (`unlittwotexture_dx9.cpp` + `unlittwotexture_ps2x.fxc`)!
+    if (is_unlit) {
+        vec4 t0 = texture(sampler2D(u_char_textures[nonuniformEXT(albedo_id)], u_world_sampler), uv1);
+        vec3 rgb = t0.rgb * mat_col * v_tint_uber.rgb;
+        float a = t0.a * mat_alpha;
+        if (is_two_texture) {
+            uint tex2_id = mat.fx_slots.x;
+            if (tex2_id != 0u) {
+                vec4 t1 = texture(sampler2D(u_char_textures[nonuniformEXT(tex2_id)], u_world_sampler), uv2);
+                rgb *= t1.rgb;
+            }
+            // Exact Valve `unlittwotexture_ps2x.fxc:70`: `float alpha = 1.0f;`
+            a = 1.0;
+        }
+        // Compensate map tonemap exposure (`TONEMAP_SCALE_LINEAR` parity with `fx.frag`!)
+        rgb *= inv_exp;
+        if (is_additive) {
+            // Exact Valve `DefaultFog()`: additive fogs to BLACK `(0, 0, 0)`!
+            rgb *= clamp(a, 0.0, 1.0) * (1.0 - fog);
+            if (max(rgb.r, max(rgb.g, rgb.b)) < 0.001) {
+                discard;
+            }
+            out_color = vec4(rgb, 1.0);
+        } else {
+            if (is_alphatest && a < 0.35) {
+                discard;
+            }
+            float out_a = is_translucent ? clamp(a, 0.0, 1.0) : 1.0;
+            if (is_translucent && out_a < 0.01) {
+                discard;
+            }
+            vec3 fog_hdr = u_scene.fog_color_density.rgb * mix(1.0, inv_exp, 0.45);
+            out_color = vec4(mix(rgb, fog_hdr, fog), out_a);
+        }
+        return;
+    }
+
+    vec4 albedo = texture(sampler2D(u_char_textures[nonuniformEXT(albedo_id)], u_world_sampler), uv1);
 
     if (is_alphatest && !blend_tint_a && albedo.a < 0.35) {
         discard;
@@ -188,9 +285,9 @@ void main() {
     vec3 n = geo_n;
     float bump_alpha = 1.0;
     if (bump_id != 0u) {
-        vec4 bsample = texture(sampler2D(u_char_textures[nonuniformEXT(bump_id)], u_world_sampler), v_uv);
+        vec4 bsample = texture(sampler2D(u_char_textures[nonuniformEXT(bump_id)], u_world_sampler), uv1);
         vec3 ts_n = vec3(bsample.x * 2.0 - 1.0, -(bsample.y * 2.0 - 1.0), max(bsample.z * 2.0 - 1.0, 0.12));
-        n = perturb_normal_from_uv(geo_n, v_world_pos, v_uv, normalize(ts_n), 0.78);
+        n = perturb_normal_from_uv(geo_n, v_world_pos, uv1, normalize(ts_n), 0.78);
         bump_alpha = bsample.a;
     }
 
@@ -343,13 +440,21 @@ void main() {
         lit = mix(lit, base_rgb * si_tint * 2.05, glow);
     }
 
-    // Distance fog matching the map in linear HDR space
-    float dist = length(v_world_pos - u_scene.cam_pos_pad.xyz);
-    float fog_start = u_scene.sun_color_fog_start.w;
-    float fog_end = max(u_scene.ambient_fog_end.w, fog_start + 500.0);
-    float fog = clamp((dist - fog_start) / (fog_end - fog_start), 0.0, 1.0) * (u_scene.fog_color_density.w * 0.85);
-    float inv_exp = 1.0 / clamp(u_scene.shadow_col_exposure.w, 0.55, 1.25);
     vec3 fog_hdr = u_scene.fog_color_density.rgb * mix(1.0, inv_exp, 0.45);
 
-    out_color = vec4(mix(lit, fog_hdr, fog), 1.0);
+    if (is_additive) {
+        vec3 add_rgb = lit * clamp(albedo.a * mat_alpha, 0.0, 1.0) * (1.0 - fog);
+        if (max(add_rgb.r, max(add_rgb.g, add_rgb.b)) < 0.001) {
+            discard;
+        }
+        out_color = vec4(add_rgb, 1.0);
+    } else if (is_translucent) {
+        float out_a = clamp(albedo.a * mat_alpha, 0.0, 1.0);
+        if (out_a < 0.01) {
+            discard;
+        }
+        out_color = vec4(mix(lit, fog_hdr, fog), out_a);
+    } else {
+        out_color = vec4(mix(lit, fog_hdr, fog), 1.0);
+    }
 }

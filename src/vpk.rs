@@ -1001,6 +1001,7 @@ pub struct VmtInfo {
     pub hdr_basetexture: Option<String>,
     pub hdr_compressed_texture: Option<String>,
     pub basetexture2: Option<String>,
+    pub texture2: Option<String>,
     pub blendmodulatetexture: Option<String>,
     pub bumpmap: Option<String>,
     pub detail: Option<String>,
@@ -1031,6 +1032,9 @@ pub struct VmtInfo {
     pub translucent: bool,
     pub additive: bool,
     pub decal_modulate: bool,
+    pub is_modulate: bool,
+    pub mod2x: bool,
+    pub is_two_texture: bool,
     pub nocull: bool,
     pub selfillum: bool,
     pub selfillum_tint: [f32; 3],
@@ -1039,6 +1043,14 @@ pub struct VmtInfo {
     pub is_refract: bool,
     pub half_height_sky: bool,
     pub has_scroll: bool,
+    /// `TextureScroll` proxy velocity `[du/dt, dv/dt]` for `$basetexturetransform`.
+    pub scroll1_vel: [f32; 2],
+    /// `TextureScroll` proxy velocity `[du/dt, dv/dt]` for `$texture2transform`.
+    pub scroll2_vel: [f32; 2],
+    /// `Sine` proxy `[period_secs, min, max]` targeting `$color`.
+    pub sine_color: Option<[f32; 3]>,
+    /// `Sine` proxy `[period_secs, min, max]` targeting `$alpha`.
+    pub sine_alpha: Option<[f32; 3]>,
     pub blend_tint_by_base_alpha: bool,
     pub colortint_base: Option<[f32; 3]>,
     pub color_tint: [f32; 3],
@@ -1192,387 +1204,7 @@ impl AssetStore {
             return false;
         };
         let text = String::from_utf8_lossy(&bytes);
-
-        let mut include_target: Option<String> = None;
-        let mut saw_shader = false;
-        let mut water_fog_color: Option<[f32; 3]> = None;
-
-        // Track nested block depth so DX8/Pyrovision/srgb fallback sub-blocks don't pollute DX9 keys!
-        let mut depth_braces: i32 = 0;
-        let mut skip_depth: Option<i32> = None;
-        let mut pending_skip_block = false;
-        let mut in_proxies_depth: Option<i32> = None;
-        let mut pending_proxies_block = false;
-
-        for raw_line in text.lines() {
-            let line = strip_vmt_comment(raw_line).trim();
-            if line.is_empty() {
-                continue;
-            }
-
-            // Count braces on this line
-            let opens = line.chars().filter(|&c| c == '{').count() as i32;
-            let closes = line.chars().filter(|&c| c == '}').count() as i32;
-
-            if line == "{" {
-                depth_braces += 1;
-                if pending_skip_block {
-                    skip_depth = Some(depth_braces);
-                    pending_skip_block = false;
-                }
-                if pending_proxies_block {
-                    in_proxies_depth = Some(depth_braces);
-                    pending_proxies_block = false;
-                }
-                continue;
-            }
-            if line == "}" {
-                if skip_depth == Some(depth_braces) {
-                    skip_depth = None;
-                }
-                if in_proxies_depth == Some(depth_braces) {
-                    in_proxies_depth = None;
-                }
-                depth_braces = (depth_braces - 1).max(0);
-                continue;
-            }
-
-            // If we're inside a skipped fallback block (`<dx90`, `dx80`, `pyro_vision`, `hdr_dx8`, etc.), ignore
-            if let Some(sd) = skip_depth {
-                depth_braces += opens - closes;
-                if depth_braces < sd {
-                    skip_depth = None;
-                }
-                continue;
-            }
-
-            // Single-token header or sub-block name
-            if !line.contains(' ') && !line.contains('\t') && opens == 0 && closes == 0 {
-                let tok = line.trim_matches('"').to_ascii_lowercase();
-                if !saw_shader {
-                    saw_shader = true;
-                    if tok == "water" {
-                        out.is_water = true;
-                        out.translucent = true;
-                    } else if tok == "unlitgeneric" || tok == "unlittwotexture" {
-                        out.unlit = true;
-                    } else if tok == "refract" {
-                        out.is_refract = true;
-                        out.translucent = true;
-                    } else if tok == "decalmodulate" {
-                        out.decal_modulate = true;
-                        out.translucent = true;
-                    }
-                    continue;
-                }
-                // Check for DX8 / low-end / pyrovision sub-blocks to skip cleanly
-                if tok.contains("dx8")
-                    || tok.contains("dx7")
-                    || tok.contains("dx6")
-                    || tok.starts_with("<dx9")
-                    || tok.starts_with("<=dx8")
-                    || tok.contains("pyro_vision")
-                    || tok == "360?"
-                    || tok == "srgb?"
-                {
-                    pending_skip_block = true;
-                    continue;
-                }
-                if tok == "proxies" {
-                    pending_proxies_block = true;
-                    continue;
-                }
-                continue;
-            }
-
-            // Handle inline `{` / `}` on key-value lines
-            if opens > 0 || closes > 0 {
-                let stripped = line.replace('{', " ").replace('}', " ");
-                let tok = stripped.trim().trim_matches('"').to_ascii_lowercase();
-                if tok.contains("dx8") || tok.starts_with("<dx9") || tok.contains("pyro_vision") {
-                    if opens > closes {
-                        skip_depth = Some(depth_braces + 1);
-                    }
-                    depth_braces = (depth_braces + opens - closes).max(0);
-                    continue;
-                }
-                depth_braces = (depth_braces + opens - closes).max(0);
-                if let Some(pd) = in_proxies_depth {
-                    if depth_braces < pd {
-                        in_proxies_depth = None;
-                    }
-                }
-            }
-
-            // Inside Proxies, only check for TextureScroll rate
-            if in_proxies_depth.is_some() {
-                if let Some((k, v)) = parse_kv_slices(line) {
-                    if k.eq_ignore_ascii_case("texturescrollrate") {
-                        if let Ok(r) = v.trim().parse::<f32>() {
-                            if r.abs() > 0.01 {
-                                out.has_scroll = true;
-                            }
-                        }
-                    }
-                }
-                continue;
-            }
-
-            if let Some((k, v)) = parse_kv_slices(line) {
-                let mut kbuf = [0u8; 40];
-                let kb = k.as_bytes();
-                let kl = if kb.len() <= kbuf.len() {
-                    for (dst, &b) in kbuf.iter_mut().zip(kb.iter()) {
-                        *dst = b.to_ascii_lowercase();
-                    }
-                    std::str::from_utf8(&kbuf[..kb.len()]).unwrap_or("")
-                } else {
-                    ""
-                };
-                match kl {
-                    "$basetexture" if out.basetexture.is_none() => {
-                        out.basetexture = Some(normalize_vtf_path(v));
-                    }
-                    "$hdrbasetexture" if out.hdr_basetexture.is_none() => {
-                        out.hdr_basetexture = Some(normalize_vtf_path(v));
-                    }
-                    "$hdrcompressedtexture" if out.hdr_compressed_texture.is_none() => {
-                        out.hdr_compressed_texture = Some(normalize_vtf_path(v));
-                    }
-                    "$basetexture2" if out.basetexture2.is_none() => {
-                        out.basetexture2 = Some(normalize_vtf_path(v));
-                    }
-                    "$blendmodulatetexture" if out.blendmodulatetexture.is_none() => {
-                        out.blendmodulatetexture = Some(normalize_vtf_path(v));
-                    }
-                    "$bumpmap" if out.bumpmap.is_none() => {
-                        out.bumpmap = Some(normalize_vtf_path(v));
-                    }
-                    "$detail" if out.detail.is_none() => {
-                        out.detail = Some(normalize_vtf_path(v));
-                    }
-                    "$detailscale" => {
-                        if let Ok(sc) = v.trim().parse::<f32>() {
-                            if sc.is_finite() && sc > 0.05 {
-                                out.detail_scale = sc.clamp(0.25, 32.0);
-                            }
-                        }
-                    }
-                    "$detailblendfactor" => {
-                        if let Ok(f) = v.trim().parse::<f32>() {
-                            if f.is_finite() {
-                                out.detail_blend_factor = f.clamp(0.0, 2.0);
-                            }
-                        }
-                    }
-                    "$detailblendmode" => {
-                        if let Ok(m) = v.trim().parse::<i32>() {
-                            out.detail_blend_mode = m.clamp(0, 15) as u8;
-                        }
-                    }
-                    "$lightwarptexture" if out.lightwarptexture.is_none() => {
-                        out.lightwarptexture = Some(normalize_vtf_path(v));
-                    }
-                    "$phongexponenttexture" if out.phongexponenttexture.is_none() => {
-                        out.phongexponenttexture = Some(normalize_vtf_path(v));
-                    }
-                    "$ssbump" => {
-                        if parse_vmt_bool(v) {
-                            out.ssbump = true;
-                        }
-                    }
-                    "$phong" => {
-                        if parse_vmt_bool(v) {
-                            out.phong = true;
-                        }
-                    }
-                    "$phongexponent" => {
-                        if let Ok(e) = v.trim().parse::<f32>() {
-                            if e.is_finite() && e > 0.1 {
-                                out.phong_exponent = e.clamp(1.0, 256.0);
-                            }
-                        }
-                    }
-                    "$phongexponentfactor" => {
-                        if let Ok(e) = v.trim().parse::<f32>() {
-                            if e.is_finite() && e > 0.1 {
-                                out.phong_exponent_factor = e.clamp(1.0, 256.0);
-                            }
-                        }
-                    }
-                    "$phongboost" => {
-                        if let Ok(b) = v.trim().parse::<f32>() {
-                            if b.is_finite() {
-                                out.phong_boost = b.clamp(0.0, 16.0);
-                            }
-                        }
-                    }
-                    "$phongfresnelranges" => {
-                        if let Some(r) = parse_vmt_vec3(v) {
-                            out.phong_fresnel_ranges = [
-                                r[0].clamp(0.0, 10.0),
-                                r[1].clamp(0.0, 10.0),
-                                r[2].clamp(0.0, 16.0),
-                            ];
-                        }
-                    }
-                    "$phongalbedotint" => {
-                        if parse_vmt_bool(v) {
-                            out.phong_albedo_tint = true;
-                        }
-                    }
-                    "$basemapalphaphongmask" => {
-                        if parse_vmt_bool(v) {
-                            out.basemap_alpha_phong_mask = true;
-                        }
-                    }
-                    "$halflambert" => {
-                        if parse_vmt_bool(v) {
-                            out.halflambert = true;
-                        }
-                    }
-                    "$envmap" => {
-                        let vt = v.trim();
-                        if !vt.is_empty() && vt != "0" && !vt.eq_ignore_ascii_case("none") {
-                            out.envmap = true;
-                            if out.envmap_name.is_none() {
-                                out.envmap_name = Some(vt.replace('\\', "/").to_ascii_lowercase());
-                            }
-                        }
-                    }
-                    "$envmaptint" => {
-                        if let Some(c) = parse_vmt_color_raw(v, 0.0, 4.0) {
-                            out.envmap_tint = c;
-                        }
-                    }
-                    "$normalmapalphaenvmapmask" => {
-                        if parse_vmt_bool(v) {
-                            out.normalmap_alpha_envmap_mask = true;
-                        }
-                    }
-                    "$basealphaenvmapmask" => {
-                        if parse_vmt_bool(v) {
-                            out.basemap_alpha_envmap_mask = true;
-                        }
-                    }
-                    "$rimlight" => {
-                        if parse_vmt_bool(v) {
-                            out.rimlight = true;
-                        }
-                    }
-                    "$rimlightexponent" => {
-                        if let Ok(e) = v.trim().parse::<f32>() {
-                            if e.is_finite() && e > 0.1 {
-                                out.rimlight_exponent = e.clamp(0.5, 64.0);
-                            }
-                        }
-                    }
-                    "$rimlightboost" => {
-                        if let Ok(b) = v.trim().parse::<f32>() {
-                            if b.is_finite() {
-                                out.rimlight_boost = b.clamp(0.0, 12.0);
-                            }
-                        }
-                    }
-                    "$rimmask" => {
-                        if parse_vmt_bool(v) {
-                            out.rimmask = true;
-                        }
-                    }
-                    "$blendtintbybasealpha" => {
-                        if parse_vmt_bool(v) {
-                            out.blend_tint_by_base_alpha = true;
-                        }
-                    }
-                    "$colortint_base" => {
-                        if let Some(c) = parse_vmt_color(v) {
-                            out.colortint_base = Some(c);
-                        }
-                    }
-                    "texturescrollrate" => {
-                        if let Ok(r) = v.trim().parse::<f32>() {
-                            if r.abs() > 0.01 {
-                                out.has_scroll = true;
-                            }
-                        }
-                    }
-                    "$alphatest" => {
-                        if parse_vmt_bool(v) {
-                            out.alphatest = true;
-                        }
-                    }
-                    "$translucent" => {
-                        if parse_vmt_bool(v) {
-                            out.translucent = true;
-                        }
-                    }
-                    "$additive" => {
-                        if parse_vmt_bool(v) {
-                            out.additive = true;
-                            out.translucent = true;
-                        }
-                    }
-                    "$nocull" => {
-                        if parse_vmt_bool(v) {
-                            out.nocull = true;
-                        }
-                    }
-                    "$selfillum" => {
-                        if parse_vmt_bool(v) {
-                            out.selfillum = true;
-                        }
-                    }
-                    "$selfillumtint" => {
-                        if let Some(c) = parse_vmt_color_raw(v, 0.0, 8.0) {
-                            out.selfillum_tint = c;
-                        }
-                    }
-                    "%compilewater" => {
-                        if parse_vmt_bool(v) {
-                            out.is_water = true;
-                            out.translucent = true;
-                        }
-                    }
-                    "$alpha" => {
-                        if let Ok(a) = v.trim().parse::<f32>() {
-                            out.alpha = a.clamp(0.05, 1.0);
-                            if a < 0.99 {
-                                out.translucent = true;
-                            }
-                        }
-                    }
-                    "$fogcolor" | "$refracttint" if water_fog_color.is_none() => {
-                        if let Some(c) = parse_vmt_color(v) {
-                            water_fog_color = Some(c);
-                        }
-                    }
-                    "$basetexturetransform" => {
-                        let vl = v.to_ascii_lowercase();
-                        if vl.contains("scale 1 2") || vl.contains("scale 1.0 2.0") {
-                            out.half_height_sky = true;
-                        }
-                    }
-                    "$color" | "$color2" => {
-                        if let Some(c) = parse_vmt_color(v) {
-                            out.color_tint = c;
-                        }
-                    }
-                    "include" if include_target.is_none() => {
-                        include_target = Some(v.to_string());
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        if out.is_water {
-            if let Some(wc) = water_fog_color {
-                out.color_tint = wc;
-            } else if out.color_tint == [1.0, 1.0, 1.0] {
-                out.color_tint = [0.16, 0.34, 0.42];
-            }
-        }
-
+        let include_target = parse_vmt_text_into(&text, out);
         if let Some(inc) = include_target {
             self.resolve_vmt_recursive(&normalize_mat_path(&inc), depth + 1, out);
         }
@@ -1581,6 +1213,594 @@ impl AssetStore {
         }
         true
     }
+}
+
+fn parse_vmt_text_into(text: &str, out: &mut VmtInfo) -> Option<String> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ProxyKind {
+        None,
+        TextureScroll,
+        Sine,
+    }
+
+    let mut include_target: Option<String> = None;
+    let mut saw_shader = false;
+    let mut water_fog_color: Option<[f32; 3]> = None;
+
+    // Track nested block depth so DX8/Pyrovision/srgb fallback sub-blocks don't pollute DX9 keys!
+    let mut depth_braces: i32 = 0;
+    let mut skip_depth: Option<i32> = None;
+    let mut pending_skip_block = false;
+    let mut in_proxies_depth: Option<i32> = None;
+    let mut pending_proxies_block = false;
+
+    // Nested proxy sub-block state (`TextureScroll`, `Sine`)
+    let mut active_proxy = ProxyKind::None;
+    let mut active_proxy_depth: Option<i32> = None;
+    let mut pending_proxy = ProxyKind::None;
+    let mut ts_is_tex2: Option<bool> = None;
+    let mut ts_rate: f32 = 1.0;
+    let mut ts_angle: f32 = 0.0;
+    let mut sine_period: f32 = 1.0;
+    let mut sine_min: f32 = 0.0;
+    let mut sine_max: f32 = 1.0;
+    let mut sine_target: u8 = 0; // 1 = $color, 2 = $alpha
+
+    let flush_proxy = |kind: ProxyKind,
+                       ts_is_tex2: Option<bool>,
+                       ts_rate: f32,
+                       ts_angle: f32,
+                       sine_period: f32,
+                       sine_min: f32,
+                       sine_max: f32,
+                       sine_target: u8,
+                       out: &mut VmtInfo| {
+        match kind {
+            ProxyKind::TextureScroll => {
+                if ts_rate.is_finite() && ts_angle.is_finite() && ts_rate.abs() > 0.0001 {
+                    let rad = ts_angle.to_radians();
+                    let vel = [rad.cos() * ts_rate, rad.sin() * ts_rate];
+                    match ts_is_tex2 {
+                        Some(true) => out.scroll2_vel = vel,
+                        Some(false) => out.scroll1_vel = vel,
+                        None => {}
+                    }
+                    if ts_rate.abs() > 0.01 {
+                        out.has_scroll = true;
+                    }
+                }
+            }
+            ProxyKind::Sine => {
+                if sine_period.is_finite()
+                    && sine_min.is_finite()
+                    && sine_max.is_finite()
+                    && sine_period.abs() > 1e-4
+                {
+                    let params = [sine_period, sine_min, sine_max];
+                    if sine_target == 1 {
+                        out.sine_color = Some(params);
+                    } else if sine_target == 2 {
+                        out.sine_alpha = Some(params);
+                    }
+                }
+            }
+            ProxyKind::None => {}
+        }
+    };
+
+    let apply_shader_tok = |tok: &str, out: &mut VmtInfo| {
+        if tok == "water" {
+            out.is_water = true;
+            out.translucent = true;
+        } else if tok == "unlitgeneric" {
+            out.unlit = true;
+        } else if tok == "unlittwotexture" {
+            out.unlit = true;
+            out.is_two_texture = true;
+        } else if tok == "refract" {
+            out.is_refract = true;
+            out.translucent = true;
+        } else if tok == "decalmodulate" {
+            out.decal_modulate = true;
+            out.translucent = true;
+        } else if tok == "modulate" {
+            out.is_modulate = true;
+            out.translucent = true;
+        }
+    };
+
+    for raw_line in text.lines() {
+        let line = strip_vmt_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+
+        // Count braces on this line
+        let opens = line.chars().filter(|&c| c == '{').count() as i32;
+        let closes = line.chars().filter(|&c| c == '}').count() as i32;
+
+        if line == "{" {
+            depth_braces += 1;
+            if pending_skip_block {
+                skip_depth = Some(depth_braces);
+                pending_skip_block = false;
+            }
+            if pending_proxies_block {
+                in_proxies_depth = Some(depth_braces);
+                pending_proxies_block = false;
+            }
+            if pending_proxy != ProxyKind::None {
+                active_proxy = pending_proxy;
+                active_proxy_depth = Some(depth_braces);
+                pending_proxy = ProxyKind::None;
+                ts_is_tex2 = None;
+                ts_rate = 1.0;
+                ts_angle = 0.0;
+                sine_period = 1.0;
+                sine_min = 0.0;
+                sine_max = 1.0;
+                sine_target = 0;
+            }
+            continue;
+        }
+        if line == "}" {
+            if skip_depth == Some(depth_braces) {
+                skip_depth = None;
+            }
+            if active_proxy_depth == Some(depth_braces) {
+                flush_proxy(
+                    active_proxy,
+                    ts_is_tex2,
+                    ts_rate,
+                    ts_angle,
+                    sine_period,
+                    sine_min,
+                    sine_max,
+                    sine_target,
+                    out,
+                );
+                active_proxy = ProxyKind::None;
+                active_proxy_depth = None;
+            }
+            if in_proxies_depth == Some(depth_braces) {
+                in_proxies_depth = None;
+            }
+            depth_braces = (depth_braces - 1).max(0);
+            continue;
+        }
+
+        // If we're inside a skipped fallback block (`<dx90`, `dx80`, `pyro_vision`, `hdr_dx8`, etc.), ignore
+        if let Some(sd) = skip_depth {
+            depth_braces += opens - closes;
+            if depth_braces < sd {
+                skip_depth = None;
+            }
+            continue;
+        }
+
+        // Single-token header or sub-block name
+        if !line.contains(' ') && !line.contains('\t') && opens == 0 && closes == 0 {
+            let tok = line.trim_matches('"').to_ascii_lowercase();
+            if !saw_shader {
+                saw_shader = true;
+                apply_shader_tok(&tok, out);
+                continue;
+            }
+            if in_proxies_depth.is_some() {
+                if tok == "texturescroll" {
+                    pending_proxy = ProxyKind::TextureScroll;
+                } else if tok == "sine" {
+                    pending_proxy = ProxyKind::Sine;
+                } else {
+                    pending_proxy = ProxyKind::None;
+                }
+                continue;
+            }
+            // Check for DX8 / low-end / pyrovision sub-blocks to skip cleanly
+            if tok.contains("dx8")
+                || tok.contains("dx7")
+                || tok.contains("dx6")
+                || tok.starts_with("<dx9")
+                || tok.starts_with("<=dx8")
+                || tok.contains("pyro_vision")
+                || tok == "360?"
+                || tok == "srgb?"
+            {
+                pending_skip_block = true;
+                continue;
+            }
+            if tok == "proxies" {
+                pending_proxies_block = true;
+                continue;
+            }
+            continue;
+        }
+
+        // Handle inline `{` / `}` on key-value or header lines
+        if opens > 0 || closes > 0 {
+            let stripped = line.replace('{', " ").replace('}', " ");
+            let tok = stripped.trim().trim_matches('"').to_ascii_lowercase();
+            if !saw_shader && !tok.is_empty() && !tok.contains(' ') {
+                saw_shader = true;
+                apply_shader_tok(&tok, out);
+                depth_braces = (depth_braces + opens - closes).max(0);
+                continue;
+            }
+            if tok.contains("dx8") || tok.starts_with("<dx9") || tok.contains("pyro_vision") {
+                if opens > closes {
+                    skip_depth = Some(depth_braces + 1);
+                }
+                depth_braces = (depth_braces + opens - closes).max(0);
+                continue;
+            }
+            if in_proxies_depth.is_none() && tok == "proxies" && opens > closes {
+                depth_braces = (depth_braces + opens - closes).max(0);
+                in_proxies_depth = Some(depth_braces);
+                continue;
+            }
+            if in_proxies_depth.is_some() && opens > closes {
+                if tok == "texturescroll" {
+                    depth_braces = (depth_braces + opens - closes).max(0);
+                    active_proxy = ProxyKind::TextureScroll;
+                    active_proxy_depth = Some(depth_braces);
+                    ts_is_tex2 = None;
+                    ts_rate = 1.0;
+                    ts_angle = 0.0;
+                    continue;
+                } else if tok == "sine" {
+                    depth_braces = (depth_braces + opens - closes).max(0);
+                    active_proxy = ProxyKind::Sine;
+                    active_proxy_depth = Some(depth_braces);
+                    sine_period = 1.0;
+                    sine_min = 0.0;
+                    sine_max = 1.0;
+                    sine_target = 0;
+                    continue;
+                }
+            }
+            depth_braces = (depth_braces + opens - closes).max(0);
+            if let Some(apd) = active_proxy_depth {
+                if depth_braces < apd {
+                    flush_proxy(
+                        active_proxy,
+                        ts_is_tex2,
+                        ts_rate,
+                        ts_angle,
+                        sine_period,
+                        sine_min,
+                        sine_max,
+                        sine_target,
+                        out,
+                    );
+                    active_proxy = ProxyKind::None;
+                    active_proxy_depth = None;
+                }
+            }
+            if let Some(pd) = in_proxies_depth {
+                if depth_braces < pd {
+                    in_proxies_depth = None;
+                }
+            }
+        }
+
+        // Inside Proxies, parse TextureScroll and Sine parameters
+        if in_proxies_depth.is_some() {
+            if let Some((k, v)) = parse_kv_slices(line) {
+                if active_proxy == ProxyKind::TextureScroll {
+                    if k.eq_ignore_ascii_case("texturescrollvar") {
+                        let vl = v.trim().to_ascii_lowercase();
+                        if vl == "$texture2transform" {
+                            ts_is_tex2 = Some(true);
+                        } else if vl == "$basetexturetransform" {
+                            ts_is_tex2 = Some(false);
+                        }
+                    } else if k.eq_ignore_ascii_case("texturescrollrate") {
+                        if let Ok(r) = v.trim().parse::<f32>() {
+                            ts_rate = r;
+                            if r.abs() > 0.01 {
+                                out.has_scroll = true;
+                            }
+                        }
+                    } else if k.eq_ignore_ascii_case("texturescrollangle") {
+                        if let Ok(a) = v.trim().parse::<f32>() {
+                            ts_angle = a;
+                        }
+                    }
+                } else if active_proxy == ProxyKind::Sine {
+                    if k.eq_ignore_ascii_case("sineperiod") {
+                        if let Ok(p) = v.trim().parse::<f32>() {
+                            sine_period = p;
+                        }
+                    } else if k.eq_ignore_ascii_case("sinemin") {
+                        if let Ok(mn) = v.trim().parse::<f32>() {
+                            sine_min = mn;
+                        }
+                    } else if k.eq_ignore_ascii_case("sinemax") {
+                        if let Ok(mx) = v.trim().parse::<f32>() {
+                            sine_max = mx;
+                        }
+                    } else if k.eq_ignore_ascii_case("resultvar") {
+                        let vl = v.trim().to_ascii_lowercase();
+                        if vl == "$color" {
+                            sine_target = 1;
+                        } else if vl == "$alpha" {
+                            sine_target = 2;
+                        }
+                    }
+                } else if k.eq_ignore_ascii_case("texturescrollrate") {
+                    if let Ok(r) = v.trim().parse::<f32>() {
+                        if r.abs() > 0.01 {
+                            out.has_scroll = true;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        if let Some((k, v)) = parse_kv_slices(line) {
+            let mut kbuf = [0u8; 40];
+            let kb = k.as_bytes();
+            let kl = if kb.len() <= kbuf.len() {
+                for (dst, &b) in kbuf.iter_mut().zip(kb.iter()) {
+                    *dst = b.to_ascii_lowercase();
+                }
+                std::str::from_utf8(&kbuf[..kb.len()]).unwrap_or("")
+            } else {
+                ""
+            };
+            match kl {
+                "$basetexture" if out.basetexture.is_none() => {
+                    out.basetexture = Some(normalize_vtf_path(v));
+                }
+                "$hdrbasetexture" if out.hdr_basetexture.is_none() => {
+                    out.hdr_basetexture = Some(normalize_vtf_path(v));
+                }
+                "$hdrcompressedtexture" if out.hdr_compressed_texture.is_none() => {
+                    out.hdr_compressed_texture = Some(normalize_vtf_path(v));
+                }
+                "$basetexture2" if out.basetexture2.is_none() => {
+                    out.basetexture2 = Some(normalize_vtf_path(v));
+                }
+                "$texture2" if out.texture2.is_none() => {
+                    out.texture2 = Some(normalize_vtf_path(v));
+                }
+                "$blendmodulatetexture" if out.blendmodulatetexture.is_none() => {
+                    out.blendmodulatetexture = Some(normalize_vtf_path(v));
+                }
+                "$bumpmap" if out.bumpmap.is_none() => {
+                    out.bumpmap = Some(normalize_vtf_path(v));
+                }
+                "$detail" if out.detail.is_none() => {
+                    out.detail = Some(normalize_vtf_path(v));
+                }
+                "$detailscale" => {
+                    if let Ok(sc) = v.trim().parse::<f32>() {
+                        if sc.is_finite() && sc > 0.05 {
+                            out.detail_scale = sc.clamp(0.25, 32.0);
+                        }
+                    }
+                }
+                "$detailblendfactor" => {
+                    if let Ok(f) = v.trim().parse::<f32>() {
+                        if f.is_finite() {
+                            out.detail_blend_factor = f.clamp(0.0, 2.0);
+                        }
+                    }
+                }
+                "$detailblendmode" => {
+                    if let Ok(m) = v.trim().parse::<i32>() {
+                        out.detail_blend_mode = m.clamp(0, 15) as u8;
+                    }
+                }
+                "$lightwarptexture" if out.lightwarptexture.is_none() => {
+                    out.lightwarptexture = Some(normalize_vtf_path(v));
+                }
+                "$phongexponenttexture" if out.phongexponenttexture.is_none() => {
+                    out.phongexponenttexture = Some(normalize_vtf_path(v));
+                }
+                "$ssbump" => {
+                    if parse_vmt_bool(v) {
+                        out.ssbump = true;
+                    }
+                }
+                "$phong" => {
+                    if parse_vmt_bool(v) {
+                        out.phong = true;
+                    }
+                }
+                "$phongexponent" => {
+                    if let Ok(e) = v.trim().parse::<f32>() {
+                        if e.is_finite() && e > 0.1 {
+                            out.phong_exponent = e.clamp(1.0, 256.0);
+                        }
+                    }
+                }
+                "$phongexponentfactor" => {
+                    if let Ok(e) = v.trim().parse::<f32>() {
+                        if e.is_finite() && e > 0.1 {
+                            out.phong_exponent_factor = e.clamp(1.0, 256.0);
+                        }
+                    }
+                }
+                "$phongboost" => {
+                    if let Ok(b) = v.trim().parse::<f32>() {
+                        if b.is_finite() {
+                            out.phong_boost = b.clamp(0.0, 16.0);
+                        }
+                    }
+                }
+                "$phongfresnelranges" => {
+                    if let Some(r) = parse_vmt_vec3(v) {
+                        out.phong_fresnel_ranges = [
+                            r[0].clamp(0.0, 10.0),
+                            r[1].clamp(0.0, 10.0),
+                            r[2].clamp(0.0, 16.0),
+                        ];
+                    }
+                }
+                "$phongalbedotint" => {
+                    if parse_vmt_bool(v) {
+                        out.phong_albedo_tint = true;
+                    }
+                }
+                "$basemapalphaphongmask" => {
+                    if parse_vmt_bool(v) {
+                        out.basemap_alpha_phong_mask = true;
+                    }
+                }
+                "$halflambert" => {
+                    if parse_vmt_bool(v) {
+                        out.halflambert = true;
+                    }
+                }
+                "$envmap" => {
+                    let vt = v.trim();
+                    if !vt.is_empty() && vt != "0" && !vt.eq_ignore_ascii_case("none") {
+                        out.envmap = true;
+                        if out.envmap_name.is_none() {
+                            out.envmap_name = Some(vt.replace('\\', "/").to_ascii_lowercase());
+                        }
+                    }
+                }
+                "$envmaptint" => {
+                    if let Some(c) = parse_vmt_color_raw(v, 0.0, 4.0) {
+                        out.envmap_tint = c;
+                    }
+                }
+                "$normalmapalphaenvmapmask" => {
+                    if parse_vmt_bool(v) {
+                        out.normalmap_alpha_envmap_mask = true;
+                    }
+                }
+                "$basealphaenvmapmask" => {
+                    if parse_vmt_bool(v) {
+                        out.basemap_alpha_envmap_mask = true;
+                    }
+                }
+                "$rimlight" => {
+                    if parse_vmt_bool(v) {
+                        out.rimlight = true;
+                    }
+                }
+                "$rimlightexponent" => {
+                    if let Ok(e) = v.trim().parse::<f32>() {
+                        if e.is_finite() && e > 0.1 {
+                            out.rimlight_exponent = e.clamp(0.5, 64.0);
+                        }
+                    }
+                }
+                "$rimlightboost" => {
+                    if let Ok(b) = v.trim().parse::<f32>() {
+                        if b.is_finite() {
+                            out.rimlight_boost = b.clamp(0.0, 12.0);
+                        }
+                    }
+                }
+                "$rimmask" => {
+                    if parse_vmt_bool(v) {
+                        out.rimmask = true;
+                    }
+                }
+                "$blendtintbybasealpha" => {
+                    if parse_vmt_bool(v) {
+                        out.blend_tint_by_base_alpha = true;
+                    }
+                }
+                "$colortint_base" => {
+                    if let Some(c) = parse_vmt_color(v) {
+                        out.colortint_base = Some(c);
+                    }
+                }
+                "texturescrollrate" => {
+                    if let Ok(r) = v.trim().parse::<f32>() {
+                        if r.abs() > 0.01 {
+                            out.has_scroll = true;
+                        }
+                    }
+                }
+                "$alphatest" => {
+                    if parse_vmt_bool(v) {
+                        out.alphatest = true;
+                    }
+                }
+                "$translucent" => {
+                    if parse_vmt_bool(v) {
+                        out.translucent = true;
+                    }
+                }
+                "$additive" => {
+                    if parse_vmt_bool(v) {
+                        out.additive = true;
+                        out.translucent = true;
+                    }
+                }
+                "$mod2x" => {
+                    if parse_vmt_bool(v) {
+                        out.mod2x = true;
+                    }
+                }
+                "$nocull" => {
+                    if parse_vmt_bool(v) {
+                        out.nocull = true;
+                    }
+                }
+                "$selfillum" => {
+                    if parse_vmt_bool(v) {
+                        out.selfillum = true;
+                    }
+                }
+                "$selfillumtint" => {
+                    if let Some(c) = parse_vmt_color_raw(v, 0.0, 8.0) {
+                        out.selfillum_tint = c;
+                    }
+                }
+                "%compilewater" => {
+                    if parse_vmt_bool(v) {
+                        out.is_water = true;
+                        out.translucent = true;
+                    }
+                }
+                "$alpha" => {
+                    if let Ok(a) = v.trim().parse::<f32>() {
+                        out.alpha = a.clamp(0.05, 1.0);
+                        if a < 0.99 {
+                            out.translucent = true;
+                        }
+                    }
+                }
+                "$fogcolor" | "$refracttint" if water_fog_color.is_none() => {
+                    if let Some(c) = parse_vmt_color(v) {
+                        water_fog_color = Some(c);
+                    }
+                }
+                "$basetexturetransform" => {
+                    let vl = v.to_ascii_lowercase();
+                    if vl.contains("scale 1 2") || vl.contains("scale 1.0 2.0") {
+                        out.half_height_sky = true;
+                    }
+                }
+                "$color" | "$color2" => {
+                    if let Some(c) = parse_vmt_color(v) {
+                        out.color_tint = c;
+                    }
+                }
+                "include" if include_target.is_none() => {
+                    include_target = Some(v.to_string());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if out.is_water {
+        if let Some(wc) = water_fog_color {
+            out.color_tint = wc;
+        } else if out.color_tint == [1.0, 1.0, 1.0] {
+            out.color_tint = [0.16, 0.34, 0.42];
+        }
+    }
+    include_target
 }
 
 fn normalize_vtf_path(v: &str) -> String {
@@ -1708,5 +1928,122 @@ fn parse_kv_slices(line: &str) -> Option<(&str, &str)> {
         Some((toks[0], toks[1]))
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_vmt(text: &str) -> VmtInfo {
+        let mut info = VmtInfo {
+            color_tint: [1.0, 1.0, 1.0],
+            alpha: 1.0,
+            ..Default::default()
+        };
+        parse_vmt_text_into(text, &mut info);
+        info
+    }
+
+    #[test]
+    fn parses_cappoint_hologram_unlit_two_texture_and_proxies() {
+        let vmt = r#"
+"UnLitTwoTexture"
+{
+	"$basetexture"	"models/effects/cappoint_logo_red"
+	"$texture2"	"models/effects/cappoint_beam_lines_r"
+	"$additive" "1"
+	"$model" "1"
+//	"$nocull" "1"
+	"Proxies"
+	{
+		"TextureScroll"
+		{
+			"texturescrollvar" "$texture2transform"
+			"texturescrollrate" .1
+			"texturescrollangle" 90
+		}
+		"Sine"
+		{
+			"Sineperiod" "1"
+			"SineMax" "1"
+			"SineMin" ".8"
+			"resultVar" "$color"
+		}
+	}
+}
+"#;
+        let info = parse_vmt(vmt);
+        assert!(info.unlit);
+        assert!(info.is_two_texture);
+        assert!(info.additive);
+        assert!(!info.is_modulate);
+        assert!(!info.nocull);
+        assert_eq!(info.basetexture.as_deref(), Some("materials/models/effects/cappoint_logo_red.vtf"));
+        assert_eq!(info.texture2.as_deref(), Some("materials/models/effects/cappoint_beam_lines_r.vtf"));
+        assert!(info.scroll1_vel[0].abs() < 1e-5 && info.scroll1_vel[1].abs() < 1e-5);
+        assert!(info.scroll2_vel[0].abs() < 1e-5 && (info.scroll2_vel[1] - 0.1).abs() < 1e-5);
+        assert_eq!(info.sine_color, Some([1.0, 0.8, 1.0]));
+        assert_eq!(info.sine_alpha, None);
+    }
+
+    #[test]
+    fn parses_cappoint_beam_blue_base_scroll() {
+        let vmt = r#"
+"UnLitTwoTexture"
+{
+	"$basetexture"	"models/effects/cappoint_beam_lines"
+	"$texture2"	"models/effects/cappoint_beam_blue"
+	"$additive" "1"
+	"$model" "1"
+	"Proxies"
+	{
+		"TextureScroll"
+		{
+			"texturescrollvar" "$basetexturetransform"
+			"texturescrollrate" .2
+			"texturescrollangle" 90
+		}
+	}
+}
+"#;
+        let info = parse_vmt(vmt);
+        assert!(info.unlit && info.is_two_texture && info.additive);
+        assert_eq!(info.basetexture.as_deref(), Some("materials/models/effects/cappoint_beam_lines.vtf"));
+        assert_eq!(info.texture2.as_deref(), Some("materials/models/effects/cappoint_beam_blue.vtf"));
+        assert!(info.scroll1_vel[0].abs() < 1e-5 && (info.scroll1_vel[1] - 0.2).abs() < 1e-5);
+        assert!(info.scroll2_vel[0].abs() < 1e-5 && info.scroll2_vel[1].abs() < 1e-5);
+    }
+
+    #[test]
+    fn parses_cappoint_modulate_mod2x_sine_alpha() {
+        let vmt = r#"
+"Modulate"
+{
+	"$basetexture"	"models/effects/cappoint_logo_red"
+	"$alpha" "1"
+	"$modblend" ".43"
+	"$model" "1"
+	"$mod2x" "1"
+	"Proxies"
+	{
+		"Sine"
+		{
+			"Sineperiod" ".3"
+			"SineMax" ".5"
+			"SineMin" ".4"
+			"resultVar" "$alpha"
+		}
+	}
+}
+"#;
+        let info = parse_vmt(vmt);
+        assert!(info.is_modulate);
+        assert!(info.mod2x);
+        assert!(!info.additive);
+        assert!(!info.unlit);
+        assert_eq!(info.basetexture.as_deref(), Some("materials/models/effects/cappoint_logo_red.vtf"));
+        assert_eq!(info.sine_alpha, Some([0.3, 0.4, 0.5]));
+        assert_eq!(info.sine_color, None);
     }
 }
