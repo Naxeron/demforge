@@ -176,6 +176,7 @@ pub struct GuiState {
     pub show_viewmodel: bool,
     pub min_viewmodels: bool,
     pub show_wearables: bool,
+    pub show_player_shadows: bool,
     pub show_combat_fx: bool,
     pub show_bloom: bool,
     pub show_tf2_hud: bool,
@@ -1277,12 +1278,13 @@ fn draw_inspector_tab(
                 });
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut gui.show_wearables, "Cosmetics / Hats");
-                    ui.checkbox(&mut gui.show_combat_fx, "Combat FX");
+                    ui.checkbox(&mut gui.show_player_shadows, "Player Shadows");
                 });
                 ui.horizontal(|ui| {
+                    ui.checkbox(&mut gui.show_combat_fx, "Combat FX");
                     ui.checkbox(&mut gui.show_bloom, "HDR Bloom");
-                    ui.checkbox(&mut gui.show_tf2_hud, "TF2 HUD");
                 });
+                ui.checkbox(&mut gui.show_tf2_hud, "TF2 HUD");
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut gui.show_damage_numbers, "Damage Numbers");
                     ui.checkbox(&mut gui.batch_damage_numbers, "Batch");

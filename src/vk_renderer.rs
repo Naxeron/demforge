@@ -12,7 +12,7 @@ use crate::bsp::{
     BspEnvironment, BspTree, BspWorld, SkyCameraInfo, StageChunks, StageRanges, SubmodelRanges,
     WorldVertex, MAX_CUBEMAPS,
 };
-use crate::math::Mat4;
+use crate::math::{cross3, dot3, len3, Mat4};
 use crate::models::{
     ClassModelPack, GpuModelMaterial, MeshSlice, ModelBlendPass, ModelVertex, MAX_CHAR_CUBEMAPS,
     MAX_CHAR_TEXTURES,
@@ -37,6 +37,15 @@ const MAX_EGUI_INDICES: usize = 196608;
 const MAX_EGUI_TEXTURES: u32 = 64;
 const SCENE_UBO_STRIDE: u64 = 1024; // 4x256B aligned, exact fit for 1024B SceneUniforms + 16 dlights + 16 cubemap probes
 pub const MAX_DYNAMIC_LIGHTS: usize = 16;
+pub const MAX_PLAYER_SHADOWS: usize = 32;
+const SHADOW_ATLAS_COLS: u32 = 8;
+const SHADOW_ATLAS_ROWS: u32 = 4; // 8 * 4 = 32 player tiles
+const SHADOW_TILE_SIZE: u32 = 256;
+const SHADOW_ATLAS_WIDTH: u32 = SHADOW_ATLAS_COLS * SHADOW_TILE_SIZE; // 2048
+const SHADOW_ATLAS_HEIGHT: u32 = SHADOW_ATLAS_ROWS * SHADOW_TILE_SIZE; // 1024
+const SHADOW_GRID_RES: usize = 32; // 32x32 XY bitmask grid (4 KiB)
+const SHADOW_MAX_CAM_DIST: f32 = 2200.0;
+const SHADOW_FADE_START_DIST: f32 = 1700.0;
 const HDR_FALLBACK_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
 
 /// Conservative 6-plane Reverse-Z frustum extracted directly from `view_proj`.
@@ -274,6 +283,65 @@ struct SkyBgPush {
     cam_up: [f32; 4],
 }
 
+/// Living TF2 player shadow caster referencing its contiguous slice of `model_draws`
+/// (body + active weapon + wearables/hats).
+#[derive(Debug, Clone, Copy)]
+pub struct PlayerShadowCaster {
+    pub origin: [f32; 3],
+    pub ducking: bool,
+    pub first_draw: u32,
+    pub draw_count: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ShadowPush {
+    light_vp_model: [[f32; 4]; 4],
+    bone_offset: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct GpuPlayerShadow {
+    row_u: [f32; 4],
+    row_v: [f32; 4],
+    row_z: [f32; 4],
+    tile_falloff: [f32; 4],
+    params: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ShadowBufferData {
+    header: [u32; 4],
+    shadow_dir_pad: [f32; 4],
+    shadow_col_pad: [f32; 4],
+    grid_bounds: [f32; 4],
+    union_z_max: [f32; 4],
+    shadows: [GpuPlayerShadow; MAX_PLAYER_SHADOWS],
+    grid: [u32; SHADOW_GRID_RES * SHADOW_GRID_RES],
+}
+
+#[derive(Clone, Copy)]
+struct ShadowCandidate {
+    dist2: f32,
+    first_draw: u32,
+    draw_count: u32,
+    vol_mins: [f32; 3],
+    vol_maxs: [f32; 3],
+    light_vp: Mat4,
+    gpu: GpuPlayerShadow,
+}
+
+#[derive(Clone, Copy)]
+struct ActivePlayerShadow {
+    tile_col: u32,
+    tile_row: u32,
+    first_draw: u32,
+    draw_count: u32,
+    light_vp: Mat4,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct ModelPush {
@@ -499,6 +567,8 @@ struct FrameSync {
     hud_buf: GpuBuffer,
     bone_buf: GpuBuffer,
     fx_buf: GpuBuffer,
+    shadow_atlas: GpuImage,
+    shadow_buf: GpuBuffer,
     egui_vb: GpuBuffer,
     egui_ib: GpuBuffer,
     egui_calls: Vec<EguiDrawCall>,
@@ -627,6 +697,17 @@ pub struct VkRenderer {
     rocket_mesh: MeshSlice,
     burn_detail_tex_id: u32,
     burn_detail_meta: u32,
+
+    // Per-player hardware depth shadow atlas (2048x1024 = 8x4 tiles of 256x256) + 32x32 XY grid
+    shadow_sampler: vk::Sampler,
+    shadow_desc_layout: vk::DescriptorSetLayout,
+    shadow_desc_pool: vk::DescriptorPool,
+    shadow_desc_sets: Vec<vk::DescriptorSet>,
+    shadow_pipe_layout: vk::PipelineLayout,
+    shadow_pipeline: vk::Pipeline,
+    shadow_cands: Vec<ShadowCandidate>,
+    active_shadows: Vec<ActivePlayerShadow>,
+    model_shadow_slot: Vec<u8>,
 
     // Native Vulkan 1.3 egui overlay pass
     egui_desc_layout: vk::DescriptorSetLayout,
@@ -820,6 +901,19 @@ impl VkRenderer {
                 .allocate_command_buffers(&cmd_alloc)
                 .map_err(|e| format!("alloc cmds: {e}"))?;
 
+            let shadow_req = vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT
+                | vk::FormatFeatureFlags::SAMPLED_IMAGE
+                | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR;
+            let d16_props = instance.get_physical_device_format_properties(
+                phys_device,
+                vk::Format::D16_UNORM,
+            );
+            let shadow_format = if d16_props.optimal_tiling_features.contains(shadow_req) {
+                vk::Format::D16_UNORM
+            } else {
+                vk::Format::D32_SFLOAT
+            };
+
             let mut frames = Vec::with_capacity(FRAMES_IN_FLIGHT);
             for cmd in cmds {
                 let sem_info = vk::SemaphoreCreateInfo::default();
@@ -849,6 +943,21 @@ impl VkRenderer {
                     (MAX_FX_VERTS * size_of::<FxVertex>()) as u64,
                     vk::BufferUsageFlags::VERTEX_BUFFER,
                 )?;
+                let shadow_atlas = create_shadow_atlas_image(
+                    &device,
+                    &mem_props,
+                    SHADOW_ATLAS_WIDTH,
+                    SHADOW_ATLAS_HEIGHT,
+                    shadow_format,
+                )?;
+                let shadow_buf = create_dynamic_mapped_buffer(
+                    &device,
+                    &mem_props,
+                    size_of::<ShadowBufferData>() as u64,
+                    vk::BufferUsageFlags::STORAGE_BUFFER,
+                )?;
+                // Initialize shadow header.active_count = 0
+                std::ptr::write_bytes(shadow_buf.mapped, 0, size_of::<[u32; 4]>());
                 let egui_vb = create_dynamic_mapped_buffer(
                     &device,
                     &mem_props,
@@ -869,6 +978,8 @@ impl VkRenderer {
                     hud_buf,
                     bone_buf,
                     fx_buf,
+                    shadow_atlas,
+                    shadow_buf,
                     egui_vb,
                     egui_ib,
                     egui_calls: Vec::with_capacity(64),
@@ -876,6 +987,34 @@ impl VkRenderer {
                     egui_extent: (0, 0),
                 });
             }
+            // Transition per-frame shadow atlases into `SHADER_READ_ONLY_OPTIMAL` so bound
+            // descriptors are always in a valid layout even on frames with 0 active shadows.
+            one_shot(&device, cmd_pool, queue, |cmd| {
+                let bars: Vec<vk::ImageMemoryBarrier2> = frames
+                    .iter()
+                    .map(|f| {
+                        vk::ImageMemoryBarrier2::default()
+                            .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
+                            .src_access_mask(vk::AccessFlags2::NONE)
+                            .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                            .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
+                            .old_layout(vk::ImageLayout::UNDEFINED)
+                            .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                            .image(f.shadow_atlas.image)
+                            .subresource_range(vk::ImageSubresourceRange {
+                                aspect_mask: vk::ImageAspectFlags::DEPTH,
+                                base_mip_level: 0,
+                                level_count: 1,
+                                base_array_layer: 0,
+                                layer_count: 1,
+                            })
+                    })
+                    .collect();
+                device.cmd_pipeline_barrier2(
+                    cmd,
+                    &vk::DependencyInfo::default().image_memory_barriers(&bars),
+                );
+            })?;
 
             // Upload ALL static world buffers + unit cube + lightmap + 3D LUT + bindless textures
             // + cubemaps + initial class/demo models in ONE slab-allocated, single-submit transfer!
@@ -1232,9 +1371,94 @@ impl VkRenderer {
                 );
             }
 
+            // Per-player hardware depth shadow atlas sampler + descriptors (`sampler2DShadow` + SSBO)
+            let shadow_sampler = device
+                .create_sampler(
+                    &vk::SamplerCreateInfo::default()
+                        .mag_filter(vk::Filter::LINEAR)
+                        .min_filter(vk::Filter::LINEAR)
+                        .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+                        .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                        .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                        .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                        .compare_enable(true)
+                        .compare_op(vk::CompareOp::LESS_OR_EQUAL),
+                    None,
+                )
+                .map_err(|e| format!("shadow sampler: {e}"))?;
+            let shadow_bindings = [
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(0)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(1)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            ];
+            let shadow_desc_layout = device
+                .create_descriptor_set_layout(
+                    &vk::DescriptorSetLayoutCreateInfo::default().bindings(&shadow_bindings),
+                    None,
+                )
+                .map_err(|e| format!("shadow desc layout: {e}"))?;
+            let shadow_pool_sizes = [
+                vk::DescriptorPoolSize::default()
+                    .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .descriptor_count(FRAMES_IN_FLIGHT as u32),
+                vk::DescriptorPoolSize::default()
+                    .ty(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(FRAMES_IN_FLIGHT as u32),
+            ];
+            let shadow_desc_pool = device
+                .create_descriptor_pool(
+                    &vk::DescriptorPoolCreateInfo::default()
+                        .max_sets(FRAMES_IN_FLIGHT as u32)
+                        .pool_sizes(&shadow_pool_sizes),
+                    None,
+                )
+                .map_err(|e| format!("shadow desc pool: {e}"))?;
+            let shadow_layouts = vec![shadow_desc_layout; FRAMES_IN_FLIGHT];
+            let shadow_desc_sets = device
+                .allocate_descriptor_sets(
+                    &vk::DescriptorSetAllocateInfo::default()
+                        .descriptor_pool(shadow_desc_pool)
+                        .set_layouts(&shadow_layouts),
+                )
+                .map_err(|e| format!("alloc shadow desc sets: {e}"))?;
+            for (fi, &sds) in shadow_desc_sets.iter().enumerate() {
+                let atlas_info = [vk::DescriptorImageInfo::default()
+                    .sampler(shadow_sampler)
+                    .image_view(frames[fi].shadow_atlas.view)
+                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+                let sbuf_info = [vk::DescriptorBufferInfo::default()
+                    .buffer(frames[fi].shadow_buf.buffer)
+                    .offset(0)
+                    .range(size_of::<ShadowBufferData>() as u64)];
+                device.update_descriptor_sets(
+                    &[
+                        vk::WriteDescriptorSet::default()
+                            .dst_set(sds)
+                            .dst_binding(0)
+                            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                            .image_info(&atlas_info),
+                        vk::WriteDescriptorSet::default()
+                            .dst_set(sds)
+                            .dst_binding(1)
+                            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                            .buffer_info(&sbuf_info),
+                    ],
+                    &[],
+                );
+            }
+            let (shadow_pipe_layout, shadow_pipeline) =
+                create_shadow_pipeline(&device, char_desc_layout, shadow_format)?;
+
             // 3D HDR MSAA scene pipelines (`hdr_format` + `D32_SFLOAT` + `msaa_samples`)
             let (world_pipe_layout, world_pipeline, world_nocull_pipeline, world_translucent_pipeline) =
-                create_world_pipelines(&device, desc_layout, hdr_format, msaa_samples)?;
+                create_world_pipelines(&device, desc_layout, shadow_desc_layout, hdr_format, msaa_samples)?;
             let (sky_bg_pipe_layout, sky_bg_pipeline) =
                 create_sky_bg_pipeline(&device, desc_layout, hdr_format, msaa_samples)?;
             let (
@@ -1248,6 +1472,7 @@ impl VkRenderer {
                 &device,
                 desc_layout,
                 char_desc_layout,
+                shadow_desc_layout,
                 hdr_format,
                 msaa_samples,
             )?;
@@ -1474,6 +1699,15 @@ impl VkRenderer {
                 rocket_mesh: init_pack.rocket_mesh,
                 burn_detail_tex_id: init_pack.burn_detail_tex_id,
                 burn_detail_meta: init_pack.burn_detail_meta,
+                shadow_sampler,
+                shadow_desc_layout,
+                shadow_desc_pool,
+                shadow_desc_sets,
+                shadow_pipe_layout,
+                shadow_pipeline,
+                shadow_cands: Vec::with_capacity(64),
+                active_shadows: Vec::with_capacity(MAX_PLAYER_SHADOWS),
+                model_shadow_slot: Vec::with_capacity(128),
                 egui_desc_layout,
                 egui_desc_pool,
                 egui_pipe_layout,
@@ -2697,6 +2931,7 @@ impl VkRenderer {
         sky3d_view: Option<Sky3dView>,
         vm_view_proj: Option<Mat4>,
         model_draws: &[ModelDraw],
+        shadow_casters: &[PlayerShadowCaster],
         bone_mats: &[[[f32; 4]; 4]],
         fx_verts: &[FxVertex],
         vm_fx_verts: &[FxVertex],
@@ -2877,6 +3112,9 @@ impl VkRenderer {
                 self.model_pass_idx[bucket].push(i);
             }
 
+            // Build per-player hardware depth shadow atlas slots + 32x32 XY bitmask grid
+            self.prepare_player_shadows(fi, cam_pos, &frustum, model_draws, shadow_casters);
+
             PreparedFrame {
                 frustum,
                 cam_cubemap,
@@ -2887,6 +3125,253 @@ impl VkRenderer {
                 hud_count,
                 egui_screen,
             }
+        }
+    }
+
+    /// Build up to `MAX_PLAYER_SHADOWS` (32) tight per-player shadow atlas projections,
+    /// populate the `32x32` XY bitmask culling grid, and write `ShadowBufferData` linearly
+    /// into persistently mapped per-frame ReBAR memory.
+    unsafe fn prepare_player_shadows(
+        &mut self,
+        fi: usize,
+        cam_pos: [f32; 3],
+        frustum: &Frustum,
+        model_draws: &[ModelDraw],
+        shadow_casters: &[PlayerShadowCaster],
+    ) {
+        self.active_shadows.clear();
+        self.model_shadow_slot.clear();
+        self.model_shadow_slot.resize(model_draws.len(), 0);
+
+        let env = self.bsp_env;
+        if env.shadows_disabled || shadow_casters.is_empty() {
+            unsafe {
+                std::ptr::write_bytes(self.frames[fi].shadow_buf.mapped, 0, size_of::<[u32; 4]>());
+            }
+            return;
+        }
+
+        let fwd = env.shadow_dir;
+        let ref_up = if fwd[2].abs() > 0.98 {
+            [0.0f32, 1.0, 0.0]
+        } else {
+            [0.0f32, 0.0, 1.0]
+        };
+        let r_raw = cross3(ref_up, fwd);
+        let r_len = len3(r_raw).max(1e-6);
+        let right = [r_raw[0] / r_len, r_raw[1] / r_len, r_raw[2] / r_len];
+        let up = cross3(fwd, right);
+
+        let eff_dist = env.shadow_max_dist.clamp(56.0, 140.0);
+        let max_d2 = SHADOW_MAX_CAM_DIST * SHADOW_MAX_CAM_DIST;
+        let inv_fade_span = 1.0 / (SHADOW_MAX_CAM_DIST - SHADOW_FADE_START_DIST).max(1.0);
+
+        self.shadow_cands.clear();
+
+        for c in shadow_casters {
+            if c.draw_count == 0 {
+                continue;
+            }
+            let center_z = if c.ducking { 32.0 } else { 42.0 };
+            let hx = 56.0f32;
+            let hy = 56.0f32;
+            let hz = if c.ducking { 44.0 } else { 54.0 };
+            let box_center = [c.origin[0], c.origin[1], c.origin[2] + center_z];
+
+            let dx = box_center[0] - cam_pos[0];
+            let dy = box_center[1] - cam_pos[1];
+            let dz = box_center[2] - cam_pos[2];
+            let dist2 = dx * dx + dy * dy + dz * dz;
+            if dist2 >= max_d2 {
+                continue;
+            }
+
+            let half_x = hx * right[0].abs() + hy * right[1].abs() + hz * right[2].abs() + 6.0;
+            let half_y = hx * up[0].abs() + hy * up[1].abs() + hz * up[2].abs() + 6.0;
+            let half_z_caster = hx * fwd[0].abs() + hy * fwd[1].abs() + hz * fwd[2].abs();
+
+            let d_feet = -center_z * fwd[2];
+            let falloff_start_rel = half_z_caster.max(d_feet + 24.0);
+            let falloff_end_rel = falloff_start_rel + eff_dist;
+            let z_near_rel = -half_z_caster - 8.0;
+            let z_far_rel = falloff_end_rel + 4.0;
+            let z_span = (z_far_rel - z_near_rel).max(1.0);
+
+            // Oriented shadow volume world-space AABB for frustum culling & XY bitmask grid
+            let z_mid = 0.5 * (-half_z_caster + falloff_end_rel);
+            let z_half = 0.5 * (falloff_end_rel + half_z_caster);
+            let vc = [
+                box_center[0] + fwd[0] * z_mid,
+                box_center[1] + fwd[1] * z_mid,
+                box_center[2] + fwd[2] * z_mid,
+            ];
+            let ex = half_x * right[0].abs() + half_y * up[0].abs() + z_half * fwd[0].abs();
+            let ey = half_x * right[1].abs() + half_y * up[1].abs() + z_half * fwd[1].abs();
+            let ez = half_x * right[2].abs() + half_y * up[2].abs() + z_half * fwd[2].abs();
+            let vol_mins = [vc[0] - ex, vc[1] - ey, vc[2] - ez];
+            let vol_maxs = [vc[0] + ex, vc[1] + ey, vc[2] + ez];
+
+            if !frustum.aabb_visible(vol_mins, vol_maxs) {
+                continue;
+            }
+
+            let dist = dist2.sqrt();
+            let dist_fade = 1.0 - ((dist - SHADOW_FADE_START_DIST) * inv_fade_span).clamp(0.0, 1.0);
+            if dist_fade <= 0.005 {
+                continue;
+            }
+
+            let inv_hx = 1.0 / half_x;
+            let inv_hy = 1.0 / half_y;
+            let inv_zs = 1.0 / z_span;
+            let z_near_abs = dot3(box_center, fwd) + z_near_rel;
+
+            let light_vp = Mat4([
+                [right[0] * inv_hx, up[0] * inv_hy, fwd[0] * inv_zs, 0.0],
+                [right[1] * inv_hx, up[1] * inv_hy, fwd[1] * inv_zs, 0.0],
+                [right[2] * inv_hx, up[2] * inv_hy, fwd[2] * inv_zs, 0.0],
+                [
+                    -dot3(box_center, right) * inv_hx,
+                    -dot3(box_center, up) * inv_hy,
+                    -z_near_abs * inv_zs,
+                    1.0,
+                ],
+            ]);
+
+            let half_inv_hx = 0.5 * inv_hx;
+            let half_inv_hy = 0.5 * inv_hy;
+            let falloff_start_z = (falloff_start_rel - z_near_rel) * inv_zs;
+            let falloff_end_z = (falloff_end_rel - z_near_rel) * inv_zs;
+            let inv_falloff_span_z = 1.0 / (falloff_end_z - falloff_start_z).max(1e-4);
+
+            let gpu = GpuPlayerShadow {
+                row_u: [
+                    right[0] * half_inv_hx,
+                    right[1] * half_inv_hx,
+                    right[2] * half_inv_hx,
+                    0.5 - dot3(box_center, right) * half_inv_hx,
+                ],
+                row_v: [
+                    up[0] * half_inv_hy,
+                    up[1] * half_inv_hy,
+                    up[2] * half_inv_hy,
+                    0.5 - dot3(box_center, up) * half_inv_hy,
+                ],
+                row_z: [
+                    fwd[0] * inv_zs,
+                    fwd[1] * inv_zs,
+                    fwd[2] * inv_zs,
+                    -z_near_abs * inv_zs,
+                ],
+                tile_falloff: [0.0, 0.0, falloff_start_z, inv_falloff_span_z],
+                params: [0.85 * inv_zs, dist_fade, vol_mins[2], vol_maxs[2]],
+            };
+
+            self.shadow_cands.push(ShadowCandidate {
+                dist2,
+                first_draw: c.first_draw,
+                draw_count: c.draw_count,
+                vol_mins,
+                vol_maxs,
+                light_vp,
+                gpu,
+            });
+        }
+
+        if self.shadow_cands.is_empty() {
+            unsafe {
+                std::ptr::write_bytes(self.frames[fi].shadow_buf.mapped, 0, size_of::<[u32; 4]>());
+            }
+            return;
+        }
+
+        if self.shadow_cands.len() > MAX_PLAYER_SHADOWS {
+            self.shadow_cands
+                .sort_unstable_by(|a, b| a.dist2.total_cmp(&b.dist2));
+            self.shadow_cands.truncate(MAX_PLAYER_SHADOWS);
+        }
+
+        let mut umin = [f32::INFINITY; 3];
+        let mut umax = [f32::NEG_INFINITY; 3];
+        for c in &self.shadow_cands {
+            for k in 0..3 {
+                if c.vol_mins[k] < umin[k] {
+                    umin[k] = c.vol_mins[k];
+                }
+                if c.vol_maxs[k] > umax[k] {
+                    umax[k] = c.vol_maxs[k];
+                }
+            }
+        }
+
+        let span_x = (umax[0] - umin[0]).max(1.0);
+        let span_y = (umax[1] - umin[1]).max(1.0);
+        let inv_cell_x = (SHADOW_GRID_RES as f32) / span_x;
+        let inv_cell_y = (SHADOW_GRID_RES as f32) / span_y;
+
+        let mut sdata = ShadowBufferData {
+            header: [self.shadow_cands.len() as u32, SHADOW_GRID_RES as u32, 0, 0],
+            shadow_dir_pad: [fwd[0], fwd[1], fwd[2], 1.0 / (SHADOW_ATLAS_COLS as f32)],
+            shadow_col_pad: [
+                env.shadow_color[0],
+                env.shadow_color[1],
+                env.shadow_color[2],
+                1.0 / (SHADOW_ATLAS_ROWS as f32),
+            ],
+            grid_bounds: [umin[0], umin[1], inv_cell_x, inv_cell_y],
+            union_z_max: [umin[2], umax[2], umax[0], umax[1]],
+            shadows: [GpuPlayerShadow::default(); MAX_PLAYER_SHADOWS],
+            grid: [0u32; SHADOW_GRID_RES * SHADOW_GRID_RES],
+        };
+
+        let max_cell = (SHADOW_GRID_RES - 1) as i32;
+        for (si, c) in self.shadow_cands.iter().enumerate() {
+            let tile_col = (si as u32) % SHADOW_ATLAS_COLS;
+            let tile_row = (si as u32) / SHADOW_ATLAS_COLS;
+            let mut g = c.gpu;
+            g.tile_falloff[0] = (tile_col as f32) / (SHADOW_ATLAS_COLS as f32);
+            g.tile_falloff[1] = (tile_row as f32) / (SHADOW_ATLAS_ROWS as f32);
+            sdata.shadows[si] = g;
+
+            let gx0 = (((c.vol_mins[0] - umin[0]) * inv_cell_x).floor() as i32).clamp(0, max_cell)
+                as usize;
+            let gx1 = (((c.vol_maxs[0] - umin[0]) * inv_cell_x).floor() as i32).clamp(0, max_cell)
+                as usize;
+            let gy0 = (((c.vol_mins[1] - umin[1]) * inv_cell_y).floor() as i32).clamp(0, max_cell)
+                as usize;
+            let gy1 = (((c.vol_maxs[1] - umin[1]) * inv_cell_y).floor() as i32).clamp(0, max_cell)
+                as usize;
+            let bit = 1u32 << si;
+            for gy in gy0..=gy1 {
+                let row = gy * SHADOW_GRID_RES;
+                for gx in gx0..=gx1 {
+                    sdata.grid[row + gx] |= bit;
+                }
+            }
+
+            // Tag this player's body/weapon/wearable ModelDraws so `model.frag` excludes self-shadowing
+            let start = (c.first_draw as usize).min(self.model_shadow_slot.len());
+            let end = (start + c.draw_count as usize).min(self.model_shadow_slot.len());
+            let slot_tag = (si + 1) as u8;
+            for slot in &mut self.model_shadow_slot[start..end] {
+                *slot = slot_tag;
+            }
+
+            self.active_shadows.push(ActivePlayerShadow {
+                tile_col,
+                tile_row,
+                first_draw: c.first_draw,
+                draw_count: c.draw_count,
+                light_vp: c.light_vp,
+            });
+        }
+
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                &sdata as *const ShadowBufferData as *const u8,
+                self.frames[fi].shadow_buf.mapped,
+                size_of::<ShadowBufferData>(),
+            );
         }
     }
 
@@ -2904,6 +3389,7 @@ impl VkRenderer {
         submodel_draws: &[SubmodelDraw],
         model_draws: &[ModelDraw],
         viewmodel_draws: &[ModelDraw],
+        shadow_casters: &[PlayerShadowCaster],
         bone_mats: &[[[f32; 4]; 4]],
         fx_verts: &[FxVertex],
         vm_fx_verts: &[FxVertex],
@@ -2966,6 +3452,7 @@ impl VkRenderer {
                 sky3d_view,
                 vm_view_proj,
                 model_draws,
+                shadow_casters,
                 bone_mats,
                 fx_verts,
                 vm_fx_verts,
@@ -3103,6 +3590,171 @@ impl VkRenderer {
             let draw_3d = render_scene && vw > 0 && vh > 0;
 
             if draw_3d {
+                // =========================================================================
+                // PASS 0: Per-Player Hardware Depth Shadow Atlas (`2048x1024`, 1x depth-only)
+                // =========================================================================
+                if !self.active_shadows.is_empty() {
+                    let s_to_att = [vk::ImageMemoryBarrier2::default()
+                        .src_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                        .src_access_mask(vk::AccessFlags2::NONE)
+                        .dst_stage_mask(
+                            vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                                | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+                        )
+                        .dst_access_mask(
+                            vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE
+                                | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ,
+                        )
+                        .old_layout(vk::ImageLayout::UNDEFINED)
+                        .new_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+                        .image(frame.shadow_atlas.image)
+                        .subresource_range(vk::ImageSubresourceRange {
+                            aspect_mask: vk::ImageAspectFlags::DEPTH,
+                            base_mip_level: 0,
+                            level_count: 1,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        })];
+                    self.device.cmd_pipeline_barrier2(
+                        cmd,
+                        &vk::DependencyInfo::default().image_memory_barriers(&s_to_att),
+                    );
+
+                    // Clear only the rows/cols actually used by visible players this frame!
+                    let n_sh = self.active_shadows.len() as u32;
+                    let used_cols = n_sh.min(SHADOW_ATLAS_COLS);
+                    let used_rows = (n_sh + SHADOW_ATLAS_COLS - 1) / SHADOW_ATLAS_COLS;
+                    let sh_depth_att = vk::RenderingAttachmentInfo::default()
+                        .image_view(frame.shadow_atlas.view)
+                        .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+                        .load_op(vk::AttachmentLoadOp::CLEAR)
+                        .store_op(vk::AttachmentStoreOp::STORE)
+                        .clear_value(vk::ClearValue {
+                            depth_stencil: vk::ClearDepthStencilValue {
+                                depth: 1.0,
+                                stencil: 0,
+                            },
+                        });
+                    let sh_render_info = vk::RenderingInfo::default()
+                        .render_area(vk::Rect2D {
+                            offset: vk::Offset2D { x: 0, y: 0 },
+                            extent: vk::Extent2D {
+                                width: used_cols * SHADOW_TILE_SIZE,
+                                height: used_rows * SHADOW_TILE_SIZE,
+                            },
+                        })
+                        .layer_count(1)
+                        .depth_attachment(&sh_depth_att);
+                    self.device.cmd_begin_rendering(cmd, &sh_render_info);
+                    self.device.cmd_bind_pipeline(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.shadow_pipeline,
+                    );
+                    self.device.cmd_bind_descriptor_sets(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.shadow_pipe_layout,
+                        0,
+                        std::slice::from_ref(&self.char_desc_sets[fi]),
+                        &[],
+                    );
+                    self.device
+                        .cmd_bind_vertex_buffers(cmd, 0, &[self.char_vb.buffer], &[0]);
+                    self.device.cmd_bind_index_buffer(
+                        cmd,
+                        self.char_ib.buffer,
+                        0,
+                        vk::IndexType::UINT32,
+                    );
+
+                    for sh in &self.active_shadows {
+                        let tx = (sh.tile_col * SHADOW_TILE_SIZE) as i32;
+                        let ty = (sh.tile_row * SHADOW_TILE_SIZE) as i32;
+                        let vp = [vk::Viewport {
+                            x: tx as f32,
+                            y: ty as f32,
+                            width: SHADOW_TILE_SIZE as f32,
+                            height: SHADOW_TILE_SIZE as f32,
+                            min_depth: 0.0,
+                            max_depth: 1.0,
+                        }];
+                        // Keep a guaranteed 3-px empty border ring around every tile for bleed-free PCF
+                        let sc = [vk::Rect2D {
+                            offset: vk::Offset2D {
+                                x: tx + 3,
+                                y: ty + 3,
+                            },
+                            extent: vk::Extent2D {
+                                width: SHADOW_TILE_SIZE - 6,
+                                height: SHADOW_TILE_SIZE - 6,
+                            },
+                        }];
+                        self.device.cmd_set_viewport(cmd, 0, &vp);
+                        self.device.cmd_set_scissor(cmd, 0, &sc);
+
+                        let start = (sh.first_draw as usize).min(model_draws.len());
+                        let end = (start + sh.draw_count as usize).min(model_draws.len());
+                        for md in &model_draws[start..end] {
+                            if md.slice.index_count == 0
+                                || !matches!(
+                                    md.blend,
+                                    ModelBlendPass::Opaque | ModelBlendPass::OpaqueNoCull
+                                )
+                            {
+                                continue;
+                            }
+                            let sp = ShadowPush {
+                                light_vp_model: sh.light_vp.mul(Mat4(md.model_mat)).0,
+                                bone_offset: md.bone_offset,
+                            };
+                            let sp_bytes = std::slice::from_raw_parts(
+                                &sp as *const ShadowPush as *const u8,
+                                size_of::<ShadowPush>(),
+                            );
+                            self.device.cmd_push_constants(
+                                cmd,
+                                self.shadow_pipe_layout,
+                                vk::ShaderStageFlags::VERTEX,
+                                0,
+                                sp_bytes,
+                            );
+                            self.device.cmd_draw_indexed(
+                                cmd,
+                                md.slice.index_count,
+                                1,
+                                md.slice.first_index,
+                                0,
+                                0,
+                            );
+                        }
+                    }
+                    self.device.cmd_end_rendering(cmd);
+
+                    let s_to_read = [vk::ImageMemoryBarrier2::default()
+                        .src_stage_mask(
+                            vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                                | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+                        )
+                        .src_access_mask(vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE)
+                        .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                        .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
+                        .old_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+                        .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                        .image(frame.shadow_atlas.image)
+                        .subresource_range(vk::ImageSubresourceRange {
+                            aspect_mask: vk::ImageAspectFlags::DEPTH,
+                            base_mip_level: 0,
+                            level_count: 1,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        })];
+                    self.device.cmd_pipeline_barrier2(
+                        cmd,
+                        &vk::DependencyInfo::default().image_memory_barriers(&s_to_read),
+                    );
+                }
+
                 // =========================================================================
                 // PASS 1: 4x MSAA Linear HDR 3D Scene + Hardware Resolve -> hdr_resolve_image
                 // =========================================================================
@@ -3322,12 +3974,13 @@ impl VkRenderer {
                                 0,
                                 vk::IndexType::UINT32,
                             );
+                            let world_sets = [self.desc_set, self.shadow_desc_sets[fi]];
                             self.device.cmd_bind_descriptor_sets(
                                 cmd,
                                 vk::PipelineBindPoint::GRAPHICS,
                                 self.world_pipe_layout,
                                 0,
-                                std::slice::from_ref(&self.desc_set),
+                                &world_sets,
                                 &[sky3d_dyn_off],
                             );
                             self.device.cmd_push_constants(
@@ -3458,12 +4111,13 @@ impl VkRenderer {
                     let draw_world_solid =
                         !stage.opaque.is_empty() || !stage.nocull.is_empty() || has_sub_opaque || has_sub_nocull;
                     if draw_world_solid {
+                        let world_sets = [self.desc_set, self.shadow_desc_sets[fi]];
                         self.device.cmd_bind_descriptor_sets(
                             cmd,
                             vk::PipelineBindPoint::GRAPHICS,
                             self.world_pipe_layout,
                             0,
-                            std::slice::from_ref(&self.desc_set),
+                            &world_sets,
                             &[main_dyn_off],
                         );
                         self.device
@@ -3677,7 +4331,11 @@ impl VkRenderer {
                     // 6. GPU-skinned TF2 mercenaries, bone-merged weapons, buildings, payload cart,
                     //    live dynamic props, & oriented projectiles (Opaque Early-Z + OpaqueNoCull)!
                     if !self.model_pass_idx[0].is_empty() || !self.model_pass_idx[1].is_empty() {
-                        let sets = [self.desc_set, self.char_desc_sets[fi]];
+                        let sets = [
+                            self.desc_set,
+                            self.char_desc_sets[fi],
+                            self.shadow_desc_sets[fi],
+                        ];
                         self.device.cmd_bind_descriptor_sets(
                             cmd,
                             vk::PipelineBindPoint::GRAPHICS,
@@ -3731,7 +4389,10 @@ impl VkRenderer {
                                         self.burn_detail_meta,
                                     ),
                                     override_invuln: (md.override_mat_id as u32)
-                                        | ((md.invuln_state as u32) << 16),
+                                        | ((md.invuln_state as u32) << 16)
+                                        | ((self.model_shadow_slot.get(mi).copied().unwrap_or(0)
+                                            as u32)
+                                            << 24),
                                 };
                                 let mp_bytes = std::slice::from_raw_parts(
                                     &mp as *const ModelPush as *const u8,
@@ -3769,12 +4430,13 @@ impl VkRenderer {
                             vk::PipelineBindPoint::GRAPHICS,
                             self.world_translucent_pipeline,
                         );
+                        let world_sets = [self.desc_set, self.shadow_desc_sets[fi]];
                         self.device.cmd_bind_descriptor_sets(
                             cmd,
                             vk::PipelineBindPoint::GRAPHICS,
                             self.world_pipe_layout,
                             0,
-                            std::slice::from_ref(&self.desc_set),
+                            &world_sets,
                             &[main_dyn_off],
                         );
                         self.device
@@ -3853,7 +4515,11 @@ impl VkRenderer {
                         || !self.model_pass_idx[3].is_empty()
                         || !self.model_pass_idx[4].is_empty()
                     {
-                        let sets = [self.desc_set, self.char_desc_sets[fi]];
+                        let sets = [
+                            self.desc_set,
+                            self.char_desc_sets[fi],
+                            self.shadow_desc_sets[fi],
+                        ];
                         self.device.cmd_bind_descriptor_sets(
                             cmd,
                             vk::PipelineBindPoint::GRAPHICS,
@@ -3908,7 +4574,10 @@ impl VkRenderer {
                                         self.burn_detail_meta,
                                     ),
                                     override_invuln: (md.override_mat_id as u32)
-                                        | ((md.invuln_state as u32) << 16),
+                                        | ((md.invuln_state as u32) << 16)
+                                        | ((self.model_shadow_slot.get(mi).copied().unwrap_or(0)
+                                            as u32)
+                                            << 24),
                                 };
                                 let mp_bytes = std::slice::from_raw_parts(
                                     &mp as *const ModelPush as *const u8,
@@ -4004,7 +4673,11 @@ impl VkRenderer {
                         self.device
                             .cmd_clear_attachments(cmd, &clear_att, &clear_rect);
 
-                        let sets = [self.desc_set, self.char_desc_sets[fi]];
+                        let sets = [
+                            self.desc_set,
+                            self.char_desc_sets[fi],
+                            self.shadow_desc_sets[fi],
+                        ];
                         self.device.cmd_bind_descriptor_sets(
                             cmd,
                             vk::PipelineBindPoint::GRAPHICS,
@@ -4066,7 +4739,8 @@ impl VkRenderer {
                                         self.burn_detail_meta,
                                     ),
                                     override_invuln: (md.override_mat_id as u32)
-                                        | ((md.invuln_state as u32) << 16),
+                                        | ((md.invuln_state as u32) << 16)
+                                        | (0xFFu32 << 24),
                                 };
                                 let mp_bytes = std::slice::from_raw_parts(
                                     &mp as *const ModelPush as *const u8,
@@ -4627,6 +5301,7 @@ impl VkRenderer {
         submodel_draws: &[SubmodelDraw],
         model_draws: &[ModelDraw],
         viewmodel_draws: &[ModelDraw],
+        shadow_casters: &[PlayerShadowCaster],
         bone_mats: &[[[f32; 4]; 4]],
         fx_verts: &[FxVertex],
         vm_fx_verts: &[FxVertex],
@@ -4669,6 +5344,7 @@ impl VkRenderer {
                 sky3d_view,
                 vm_view_proj,
                 model_draws,
+                shadow_casters,
                 bone_mats,
                 fx_verts,
                 vm_fx_verts,
@@ -4783,6 +5459,8 @@ impl Drop for VkRenderer {
                 destroy_buffer(&self.device, &f.hud_buf);
                 destroy_buffer(&self.device, &f.bone_buf);
                 destroy_buffer(&self.device, &f.fx_buf);
+                destroy_image(&self.device, &f.shadow_atlas);
+                destroy_buffer(&self.device, &f.shadow_buf);
                 destroy_buffer(&self.device, &f.egui_vb);
                 destroy_buffer(&self.device, &f.egui_ib);
             }
@@ -4811,6 +5489,11 @@ impl Drop for VkRenderer {
             self.device
                 .destroy_pipeline(self.model_mod2x_pipeline, None);
             self.device.destroy_pipeline_layout(self.model_pipe_layout, None);
+            self.device.destroy_pipeline(self.shadow_pipeline, None);
+            self.device.destroy_pipeline_layout(self.shadow_pipe_layout, None);
+            self.device.destroy_descriptor_pool(self.shadow_desc_pool, None);
+            self.device.destroy_descriptor_set_layout(self.shadow_desc_layout, None);
+            self.device.destroy_sampler(self.shadow_sampler, None);
             self.device.destroy_pipeline(self.fx_pipeline, None);
             self.device.destroy_pipeline_layout(self.fx_pipe_layout, None);
             self.device.destroy_pipeline(self.entity_pipeline, None);
@@ -5058,6 +5741,74 @@ unsafe fn create_depth_image(
                 None,
             )
             .map_err(|e| format!("depth view: {e}"))?;
+        Ok(GpuImage {
+            image: img,
+            memory,
+            view,
+        })
+    }
+}
+
+unsafe fn create_shadow_atlas_image(
+    device: &ash::Device,
+    mem_props: &vk::PhysicalDeviceMemoryProperties,
+    width: u32,
+    height: u32,
+    format: vk::Format,
+) -> Result<GpuImage, String> {
+    unsafe {
+        let img = device
+            .create_image(
+                &vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(format)
+                    .extent(vk::Extent3D {
+                        width,
+                        height,
+                        depth: 1,
+                    })
+                    .mip_levels(1)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .usage(
+                        vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                            | vk::ImageUsageFlags::SAMPLED,
+                    )
+                    .initial_layout(vk::ImageLayout::UNDEFINED),
+                None,
+            )
+            .map_err(|e| format!("shadow atlas image: {e}"))?;
+        let req = device.get_image_memory_requirements(img);
+        let mem_type =
+            find_mem_type(mem_props, req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
+        let memory = device
+            .allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(req.size)
+                    .memory_type_index(mem_type),
+                None,
+            )
+            .map_err(|e| format!("shadow atlas alloc: {e}"))?;
+        device
+            .bind_image_memory(img, memory, 0)
+            .map_err(|e| e.to_string())?;
+        let view = device
+            .create_image_view(
+                &vk::ImageViewCreateInfo::default()
+                    .image(img)
+                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .format(format)
+                    .subresource_range(vk::ImageSubresourceRange {
+                        aspect_mask: vk::ImageAspectFlags::DEPTH,
+                        base_mip_level: 0,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    }),
+                None,
+            )
+            .map_err(|e| format!("shadow atlas view: {e}"))?;
         Ok(GpuImage {
             image: img,
             memory,
@@ -7345,9 +8096,110 @@ unsafe fn create_sampled_image_mips(
     }
 }
 
+unsafe fn create_shadow_pipeline(
+    device: &ash::Device,
+    char_desc_layout: vk::DescriptorSetLayout,
+    depth_format: vk::Format,
+) -> Result<(vk::PipelineLayout, vk::Pipeline), String> {
+    unsafe {
+        let vert = load_shader_module(
+            device,
+            include_bytes!(concat!(env!("OUT_DIR"), "/shadow.vert.spv")),
+        )?;
+        let push = [vk::PushConstantRange {
+            stage_flags: vk::ShaderStageFlags::VERTEX,
+            offset: 0,
+            size: size_of::<ShadowPush>() as u32,
+        }];
+        let layout = device
+            .create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default()
+                    .set_layouts(std::slice::from_ref(&char_desc_layout))
+                    .push_constant_ranges(&push),
+                None,
+            )
+            .map_err(|e| format!("shadow pipe layout: {e}"))?;
+
+        let binding = [vk::VertexInputBindingDescription {
+            binding: 0,
+            stride: size_of::<ModelVertex>() as u32,
+            input_rate: vk::VertexInputRate::VERTEX,
+        }];
+        let attrs = [
+            vk::VertexInputAttributeDescription {
+                location: 0,
+                binding: 0,
+                format: vk::Format::R32G32B32_SFLOAT,
+                offset: 0,
+            },
+            vk::VertexInputAttributeDescription {
+                location: 5,
+                binding: 0,
+                format: vk::Format::R8G8B8A8_UINT,
+                offset: 40,
+            },
+            vk::VertexInputAttributeDescription {
+                location: 6,
+                binding: 0,
+                format: vk::Format::R8G8B8A8_UNORM,
+                offset: 44,
+            },
+        ];
+
+        let stages = [vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::VERTEX)
+            .module(vert)
+            .name(c"main")];
+        let vi = vk::PipelineVertexInputStateCreateInfo::default()
+            .vertex_binding_descriptions(&binding)
+            .vertex_attribute_descriptions(&attrs);
+        let ia = vk::PipelineInputAssemblyStateCreateInfo::default()
+            .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+        let vp = vk::PipelineViewportStateCreateInfo::default()
+            .viewport_count(1)
+            .scissor_count(1);
+        let rast = vk::PipelineRasterizationStateCreateInfo::default()
+            .polygon_mode(vk::PolygonMode::FILL)
+            .cull_mode(vk::CullModeFlags::NONE)
+            .front_face(vk::FrontFace::CLOCKWISE)
+            .line_width(1.0);
+        let ms = vk::PipelineMultisampleStateCreateInfo::default()
+            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        let ds = vk::PipelineDepthStencilStateCreateInfo::default()
+            .depth_test_enable(true)
+            .depth_write_enable(true)
+            .depth_compare_op(vk::CompareOp::LESS);
+        let blend = vk::PipelineColorBlendStateCreateInfo::default();
+        let dyn_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+        let dyn_info = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
+        let mut rendering =
+            vk::PipelineRenderingCreateInfo::default().depth_attachment_format(depth_format);
+
+        let info = [vk::GraphicsPipelineCreateInfo::default()
+            .stages(&stages)
+            .vertex_input_state(&vi)
+            .input_assembly_state(&ia)
+            .viewport_state(&vp)
+            .rasterization_state(&rast)
+            .multisample_state(&ms)
+            .depth_stencil_state(&ds)
+            .color_blend_state(&blend)
+            .dynamic_state(&dyn_info)
+            .layout(layout)
+            .push_next(&mut rendering)];
+
+        let pipes = device
+            .create_graphics_pipelines(vk::PipelineCache::null(), &info, None)
+            .map_err(|(_, e)| format!("create_shadow_pipeline: {e}"))?;
+        device.destroy_shader_module(vert, None);
+        Ok((layout, pipes[0]))
+    }
+}
+
 unsafe fn create_world_pipelines(
     device: &ash::Device,
     desc_layout: vk::DescriptorSetLayout,
+    shadow_desc_layout: vk::DescriptorSetLayout,
     color_format: vk::Format,
     samples: vk::SampleCountFlags,
 ) -> Result<(vk::PipelineLayout, vk::Pipeline, vk::Pipeline, vk::Pipeline), String> {
@@ -7359,6 +8211,7 @@ unsafe fn create_world_pipelines(
         )?;
         let frag = load_shader_module(device, include_bytes!(concat!(env!("OUT_DIR"), "/world.frag.spv")))?;
 
+        let set_layouts = [desc_layout, shadow_desc_layout];
         let push = [vk::PushConstantRange {
             stage_flags: vk::ShaderStageFlags::VERTEX,
             offset: 0,
@@ -7367,7 +8220,7 @@ unsafe fn create_world_pipelines(
         let layout = device
             .create_pipeline_layout(
                 &vk::PipelineLayoutCreateInfo::default()
-                    .set_layouts(std::slice::from_ref(&desc_layout))
+                    .set_layouts(&set_layouts)
                     .push_constant_ranges(&push),
                 None,
             )
@@ -7535,6 +8388,7 @@ unsafe fn create_model_pipelines(
     device: &ash::Device,
     world_desc_layout: vk::DescriptorSetLayout,
     char_desc_layout: vk::DescriptorSetLayout,
+    shadow_desc_layout: vk::DescriptorSetLayout,
     color_format: vk::Format,
     samples: vk::SampleCountFlags,
 ) -> Result<
@@ -7555,7 +8409,7 @@ unsafe fn create_model_pipelines(
             include_bytes!(concat!(env!("OUT_DIR"), "/model_opaque.frag.spv")),
         )?;
         let frag = load_shader_module(device, include_bytes!(concat!(env!("OUT_DIR"), "/model.frag.spv")))?;
-        let set_layouts = [world_desc_layout, char_desc_layout];
+        let set_layouts = [world_desc_layout, char_desc_layout, shadow_desc_layout];
         let push = [vk::PushConstantRange {
             stage_flags: vk::ShaderStageFlags::VERTEX,
             offset: 0,

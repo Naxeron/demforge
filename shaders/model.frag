@@ -44,6 +44,27 @@ layout(set = 1, binding = 2, std430) readonly buffer ModelMaterials {
 
 layout(set = 1, binding = 3) uniform textureCube u_char_cubemaps[];
 
+// Per-player hardware depth shadow atlas + 32x32 XY bitmask grid (allows payload carts,
+// buildings, dynamic props, & other players to receive shadows with zero self-shadowing).
+struct GpuPlayerShadow {
+    vec4 row_u;
+    vec4 row_v;
+    vec4 row_z;
+    vec4 tile_falloff;
+    vec4 params;
+};
+
+layout(set = 2, binding = 0) uniform sampler2DShadow u_shadow_atlas;
+layout(set = 2, binding = 1, std430) readonly buffer ShadowData {
+    uvec4 header;
+    vec4 shadow_dir_pad;
+    vec4 shadow_col_pad;
+    vec4 grid_bounds;
+    vec4 union_z_max;
+    GpuPlayerShadow shadows[32];
+    uint grid[1024];
+} u_shadows;
+
 layout(location = 0) in vec3 v_world_pos;
 layout(location = 1) in vec3 v_normal;
 layout(location = 2) in vec2 v_uv;
@@ -158,11 +179,89 @@ vec3 eval_dlights(vec3 world_pos, vec3 n) {
     return acc;
 }
 
+vec3 eval_player_shadows(vec3 wp, vec3 geo_n, uint skip_slot) {
+    if (u_shadows.header.x == 0u || skip_slot == 0xFFu) {
+        return vec3(1.0);
+    }
+    float ndotl_s = dot(geo_n, -u_shadows.shadow_dir_pad.xyz);
+    if (ndotl_s <= 0.02) {
+        return vec3(1.0);
+    }
+    if (wp.x < u_shadows.grid_bounds.x || wp.x > u_shadows.union_z_max.z ||
+        wp.y < u_shadows.grid_bounds.y || wp.y > u_shadows.union_z_max.w ||
+        wp.z < u_shadows.union_z_max.x || wp.z > u_shadows.union_z_max.y) {
+        return vec3(1.0);
+    }
+    int gx = clamp(int((wp.x - u_shadows.grid_bounds.x) * u_shadows.grid_bounds.z), 0, 31);
+    int gy = clamp(int((wp.y - u_shadows.grid_bounds.y) * u_shadows.grid_bounds.w), 0, 31);
+    uint mask = u_shadows.grid[(gy << 5) + gx];
+    if (skip_slot != 0u && skip_slot <= 32u) {
+        mask &= ~(1u << (skip_slot - 1u));
+    }
+    if (mask == 0u) {
+        return vec3(1.0);
+    }
+
+    vec2 tile_scale = vec2(u_shadows.shadow_dir_pad.w, u_shadows.shadow_col_pad.w);
+    const float inv_tile = 1.0 / 256.0;
+    float slope_bias = 1.0 + 1.25 * (1.0 - ndotl_s);
+    float max_cov = 0.0;
+
+    while (mask != 0u) {
+        uint si = findLSB(mask);
+        mask &= mask - 1u;
+        GpuPlayerShadow s = u_shadows.shadows[si];
+        if (wp.z < s.params.z || wp.z > s.params.w) {
+            continue;
+        }
+        float u = dot(s.row_u.xyz, wp) + s.row_u.w;
+        float v = dot(s.row_v.xyz, wp) + s.row_v.w;
+        if (u <= 0.01 || u >= 0.99 || v <= 0.01 || v >= 0.99) {
+            continue;
+        }
+        float z_ndc = dot(s.row_z.xyz, wp) + s.row_z.w;
+        if (z_ndc <= 0.0 || z_ndc >= 1.0) {
+            continue;
+        }
+        float falloff = 1.0 - clamp((z_ndc - s.tile_falloff.z) * s.tile_falloff.w, 0.0, 1.0);
+        if (falloff <= 0.002) {
+            continue;
+        }
+        float ref_z = z_ndc - s.params.x * slope_bias;
+        float r = mix(1.75, 0.85, falloff) * inv_tile;
+        vec2 t0 = s.tile_falloff.xy;
+        vec2 auv = t0 + vec2(u, v) * tile_scale;
+        vec2 ao1 = vec2(0.95, 0.35) * (r * tile_scale);
+        vec2 ao2 = vec2(-0.35, 0.95) * (r * tile_scale);
+        vec2 lo = t0 + vec2(0.006) * tile_scale;
+        vec2 hi = t0 + vec2(0.994) * tile_scale;
+
+        float lit = texture(u_shadow_atlas, vec3(clamp(auv,       lo, hi), ref_z));
+        lit +=      texture(u_shadow_atlas, vec3(clamp(auv + ao1, lo, hi), ref_z));
+        lit +=      texture(u_shadow_atlas, vec3(clamp(auv - ao1, lo, hi), ref_z));
+        lit +=      texture(u_shadow_atlas, vec3(clamp(auv + ao2, lo, hi), ref_z));
+        lit +=      texture(u_shadow_atlas, vec3(clamp(auv - ao2, lo, hi), ref_z));
+
+        float cov = (1.0 - lit * 0.2) * falloff * s.params.y;
+        max_cov = max(max_cov, cov);
+        if (max_cov >= 0.995) {
+            break;
+        }
+    }
+
+    if (max_cov <= 0.001) {
+        return vec3(1.0);
+    }
+    float n_fade = smoothstep(0.02, 0.22, ndotl_s);
+    return mix(vec3(1.0), u_shadows.shadow_col_pad.rgb, max_cov * n_fade);
+}
+
 void main() {
     uint burn_packed     = v_burn_override.x;
     uint override_invuln = v_burn_override.y;
     uint override_mat_id = override_invuln & 0xFFFFu;
     uint invuln_state    = (override_invuln >> 16u) & 0xFFu;
+    uint shadow_slot     = (override_invuln >> 24u) & 0xFFu;
 
     uint tex_packed   = v_tex_id;
     uint flags_packed = v_flags;
@@ -425,8 +524,11 @@ void main() {
     float sun_scale = lm_scale * 0.50;
     vec3 sun_col = u_scene.sun_color_fog_start.rgb * sun_scale;
     vec3 dlight = eval_dlights(v_world_pos, n);
+    vec3 shadow_mul = (invuln_state == 0u && shadow_slot != 0xFFu)
+        ? eval_player_shadows(v_world_pos, geo_n, shadow_slot)
+        : vec3(1.0);
     // Authentic Source Engine model lighting (`skin_ps20b.fxc`): linear VRAD ambient + local worldlights + lightwarped key sun!
-    vec3 diffuse_light = vrad_amb + sun_col * (diffuse_warp * sun_vis) + dlight;
+    vec3 diffuse_light = (vrad_amb + sun_col * (diffuse_warp * sun_vis)) * shadow_mul + dlight;
 
     // 3. Exact Valve Phong Specular (`$phong` + `$phongexponenttexture` + `$phongfresnelranges` + `$phongalbedotint`)
     uint char_cm_slot = mat.fx_slots.y;
@@ -455,7 +557,7 @@ void main() {
         // real light sources (never `vrad_amb` or misdirected `dlight`), and skip synthetic zenith wash.
         vec3 key_spec_col = (char_cm_slot != 0u)
             ? (u_scene.sun_color_fog_start.rgb * (sun_vis * 0.50))
-            : (sun_col * sun_vis + vrad_amb * 0.45 + dlight * 0.75);
+            : ((sun_col * sun_vis + vrad_amb * 0.45) * shadow_mul + dlight * 0.75);
         float amb_spec = (char_cm_slot != 0u)
             ? 0.0
             : (pow(max(dot(refl_v, vec3(0.0, 0.0, 1.0)), 0.0), max(phong_exp * 0.45, 2.0)) * max(n.z * 0.5 + 0.5, 0.0));

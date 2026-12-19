@@ -1720,6 +1720,15 @@ pub struct BspEnvironment {
     pub lm_scale: f32,
     pub color_lut_weight: f32,
     pub shadow_color: [f32; 3],
+    /// Normalized direction shadow rays travel (pointing downward from light toward ground, `z < 0`).
+    /// Parsed from `shadow_control` (`angles`/`direction`) or derived from `-sun_dir`.
+    pub shadow_dir: [f32; 3],
+    /// Max shadow cast distance in Hammer Units from `shadow_control` (`distance`, default 50..75 HU).
+    pub shadow_max_dist: f32,
+    /// `shadow_control` `disableallshadows` flag.
+    pub shadows_disabled: bool,
+    /// True if the BSP explicitly contained a `shadow_control` entity.
+    pub has_shadow_control: bool,
     /// Stock TF2 FX sprite bindless slots in `BspWorld::textures`:
     /// `[0]=softglow, [1]=largesmoke, [2]=fire_cloud, [3]=medicbeam_curl, [4]=beam_generic, [5]=starflash`
     pub fx_tex_ids: [u32; 6],
@@ -1744,7 +1753,11 @@ impl Default for BspEnvironment {
             tonemap_bloom_scale: 0.50,
             lm_scale: 2.0,
             color_lut_weight: 0.0,
-            shadow_color: [0.14, 0.16, 0.22],
+            shadow_color: [0.16, 0.18, 0.24],
+            shadow_dir: norm3([0.1, 0.1, -1.0]),
+            shadow_max_dist: 75.0,
+            shadows_disabled: false,
+            has_shadow_control: false,
             fx_tex_ids: [0; 6],
         }
     }
@@ -3292,6 +3305,10 @@ where
         parsed_ents.env.sun_dir = norm3([-shine_n[0], -shine_n[1], (-shine_n[2]).max(0.08)]);
         parsed_ents.env.sun_color = sun_int;
     }
+    if !parsed_ents.env.has_shadow_control {
+        let sd = parsed_ents.env.sun_dir;
+        parsed_ents.env.shadow_dir = norm3([-sd[0], -sd[1], (-sd[2]).min(-0.45)]);
+    }
     if let Some(amb_int) = parsed_wl.skyambient {
         parsed_ents.env.ambient_color = amb_int;
     }
@@ -4610,7 +4627,9 @@ where
                 let p_u = grid_pos[(row + 1).min(side - 1) * side + col];
                 let tx = sub3(p_r, p_l);
                 let ty = sub3(p_u, p_d);
-                grid_n.push(norm3(cross3(ty, tx)));
+                // Source BSP displacement corners `(c0..c3)` wind clockwise from the front face,
+                // so `tx` (c0->c3) x `ty` (c0->c1) yields the outward-facing geometric normal!
+                grid_n.push(norm3(cross3(tx, ty)));
             }
         }
 
@@ -6880,8 +6899,46 @@ fn parse_entities(raw: &[u8]) -> ParsedEntities {
                 }
                 "shadow_control" if !got_shadow_ctrl => {
                     got_shadow_ctrl = true;
+                    env.has_shadow_control = true;
+                    // Exact Valve `CShadowControl` defaults (`game/server/shadowcontrol.cpp`)
+                    env.shadow_dir = norm3([0.2, 0.2, -2.0]);
+                    env.shadow_max_dist = 50.0;
                     if let Some(rgb) = cur.get("color").and_then(|v| parse_rgb255(v)) {
                         env.shadow_color = rgb;
+                    }
+                    if let Some(d) = cur
+                        .get("distance")
+                        .and_then(|v| v.trim().parse::<f32>().ok())
+                        .filter(|d| d.is_finite() && *d > 0.0)
+                    {
+                        env.shadow_max_dist = d.clamp(24.0, 256.0);
+                    }
+                    if cur
+                        .get("disableallshadows")
+                        .map(|v| v.trim() == "1")
+                        .unwrap_or(false)
+                    {
+                        env.shadows_disabled = true;
+                    }
+                    let mut got_angles = false;
+                    if let Some(mut ang) = cur.get("angles").and_then(|v| parse_vec3(v)) {
+                        got_angles = true;
+                        if ang[0] == 0.0 && ang[1] == 0.0 && ang[2] == 0.0 {
+                            ang = [80.0, 30.0, 0.0];
+                        }
+                        let p = ang[0].to_radians();
+                        let y = ang[1].to_radians();
+                        let dir = [p.cos() * y.cos(), p.cos() * y.sin(), -p.sin()];
+                        env.shadow_dir = norm3([dir[0], dir[1], dir[2].min(-0.25)]);
+                    }
+                    if !got_angles {
+                        if let Some(dir) = cur.get("direction").and_then(|v| parse_vec3(v)) {
+                            let len_sq = dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2];
+                            if len_sq > 1e-6 {
+                                let nd = norm3(dir);
+                                env.shadow_dir = norm3([nd[0], nd[1], nd[2].min(-0.25)]);
+                            }
+                        }
                     }
                 }
                 "color_correction" => {
@@ -6987,6 +7044,12 @@ fn parse_entities(raw: &[u8]) -> ParsedEntities {
         if let Some(&light_orig) = target_origins.get(&target_lower) {
             prop_lighting_origins.push((prop_orig, light_orig));
         }
+    }
+
+    if !got_shadow_ctrl {
+        let sd = env.sun_dir;
+        env.shadow_dir = norm3([-sd[0], -sd[1], (-sd[2]).min(-0.45)]);
+        env.shadow_max_dist = 75.0;
     }
 
     ParsedEntities {
@@ -7616,5 +7679,38 @@ mod tests {
             Some([1912.0, 6488.0, -6344.0])
         );
         assert_eq!(tree.resolve_prop_lighting_origin([0.0, 0.0, 0.0]), None);
+    }
+
+    #[test]
+    fn parse_entities_extracts_shadow_control_and_sun_fallback() {
+        let ents = br#"
+{
+"classname" "shadow_control"
+"angles" "35 29 0"
+"color" "140 125 166"
+"distance" "100"
+"disableallshadows" "0"
+}
+"#;
+        let parsed = parse_entities(ents);
+        assert!(parsed.env.has_shadow_control);
+        assert!(!parsed.env.shadows_disabled);
+        assert!((parsed.env.shadow_max_dist - 100.0).abs() < 1e-4);
+        assert!(parsed.env.shadow_dir[0] > 0.70 && parsed.env.shadow_dir[1] > 0.38);
+        assert!((parsed.env.shadow_dir[2] + 35.0f32.to_radians().sin()).abs() < 1e-4);
+        assert!(parsed.env.shadow_color[2] > parsed.env.shadow_color[0]);
+
+        // Without shadow_control, direction derives downward from -sun_dir
+        let no_sc = br#"
+{
+"classname" "light_environment"
+"pitch" "-37"
+"angles" "0 51 0"
+}
+"#;
+        let parsed2 = parse_entities(no_sc);
+        assert!(!parsed2.env.has_shadow_control);
+        assert!(parsed2.env.shadow_dir[2] <= -0.45);
+        assert!(dot3(parsed2.env.shadow_dir, parsed2.env.sun_dir) < -0.99);
     }
 }

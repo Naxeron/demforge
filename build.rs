@@ -32,6 +32,7 @@ fn main() {
         "shaders/sky.frag",
         "shaders/model.vert",
         "shaders/model.frag",
+        "shaders/shadow.vert",
         "shaders/fx.vert",
         "shaders/fx.frag",
         "shaders/entity.vert",

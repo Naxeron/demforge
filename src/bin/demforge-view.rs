@@ -32,8 +32,9 @@ use demforge::timeline::{
 use demforge::vpk::ZipPak;
 use demforge::vtf::DecodedVtf;
 use demforge::vk_renderer::{
-    DynamicLight, EguiDrawData, EntityInstance, FxVertex, HudVertex, ModelDraw, Sky3dView,
-    SkyCamBasis, SubmodelDraw, VkRenderer, MAX_BONE_MATRICES, MAX_DYNAMIC_LIGHTS,
+    DynamicLight, EguiDrawData, EntityInstance, FxVertex, HudVertex, ModelDraw,
+    PlayerShadowCaster, Sky3dView, SkyCamBasis, SubmodelDraw, VkRenderer, MAX_BONE_MATRICES,
+    MAX_DYNAMIC_LIGHTS,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -581,6 +582,7 @@ struct ViewerApp {
     submodel_draws: Vec<SubmodelDraw>,
     model_draws: Vec<ModelDraw>,
     viewmodel_draws: Vec<ModelDraw>,
+    player_shadow_casters: Vec<PlayerShadowCaster>,
     bone_mats: Vec<[[f32; 4]; 4]>,
     player_globals: Vec<[[f32; 4]; 3]>,
     vm_globals: Vec<[[f32; 4]; 3]>,
@@ -760,6 +762,7 @@ impl ViewerApp {
             show_viewmodel: true,
             min_viewmodels: false,
             show_wearables: true,
+            show_player_shadows: true,
             show_combat_fx: true,
             show_bloom: true,
             show_tf2_hud: true,
@@ -835,6 +838,7 @@ impl ViewerApp {
             submodel_draws: Vec::with_capacity(64),
             model_draws: Vec::with_capacity(512),
             viewmodel_draws: Vec::with_capacity(8),
+            player_shadow_casters: Vec::with_capacity(32),
             bone_mats: Vec::with_capacity(4096),
             player_globals: Vec::with_capacity(128),
             vm_globals: Vec::with_capacity(96),
@@ -1862,6 +1866,7 @@ impl ViewerApp {
         self.submodel_draws.clear();
         self.model_draws.clear();
         self.viewmodel_draws.clear();
+        self.player_shadow_casters.clear();
         self.bone_mats.clear();
         self.fx_verts.clear();
         self.vm_fx_verts.clear();
@@ -2055,11 +2060,6 @@ impl ViewerApp {
                 }
                 let t_pa = if prof_frame { Some(Instant::now()) } else { None };
 
-                // Emit grounded contact shadow disc beneath living players so feet feel planted!
-                if !airborne {
-                    push_ground_shadow(p.origin, 20.0, 0.46, &mut self.fx_verts);
-                }
-
                 // Note: live TF2 does NOT allocate dynamic lights for Ubered or burning players!
                 let burn_level = if p.is_burning() && !is_invuln && self.gui.show_combat_fx {
                     self.timeline
@@ -2076,6 +2076,7 @@ impl ViewerApp {
                     Default::default()
                 };
 
+                let player_first_draw = self.model_draws.len() as u32;
                 if class_slice.index_count > 0 {
                     // Resolve active weapon + weapon-slot-aware animation stance (PRIMARY / SECONDARY / MELEE)!
                     let weap_opt = self
@@ -2509,7 +2510,22 @@ impl ViewerApp {
                             mat3x4_to_col_major_mat4(m),
                         );
                     }
+                    if self.gui.show_player_shadows {
+                        let draw_count =
+                            (self.model_draws.len() as u32).saturating_sub(player_first_draw);
+                        if draw_count > 0 {
+                            self.player_shadow_casters.push(PlayerShadowCaster {
+                                origin: p.origin,
+                                ducking: p.is_ducking(),
+                                first_draw: player_first_draw,
+                                draw_count,
+                            });
+                        }
+                    }
                 } else {
+                    if !airborne && self.gui.show_player_shadows {
+                        push_ground_shadow(p.origin, 20.0, 0.46, &mut self.fx_verts);
+                    }
                     // Tactical hitbox fallback when class models aren't available or disabled
                     let base_col: [f32; 3] = match p.team {
                         2 => [0.88, 0.24, 0.20],
@@ -3314,6 +3330,7 @@ impl ViewerApp {
                     &self.submodel_draws,
                     &self.model_draws,
                     &self.viewmodel_draws,
+                    &self.player_shadow_casters,
                     &self.bone_mats,
                     &self.fx_verts,
                     &self.vm_fx_verts,
@@ -3350,6 +3367,7 @@ impl ViewerApp {
             &self.submodel_draws,
             &self.model_draws,
             &self.viewmodel_draws,
+            &self.player_shadow_casters,
             &self.bone_mats,
             &self.fx_verts,
             &self.vm_fx_verts,
@@ -3457,6 +3475,7 @@ impl ViewerApp {
                             &self.submodel_draws,
                             &self.model_draws,
                             &self.viewmodel_draws,
+                            &self.player_shadow_casters,
                             &self.bone_mats,
                             &self.fx_verts,
                             &self.vm_fx_verts,
