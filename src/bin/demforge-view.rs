@@ -2574,6 +2574,9 @@ impl ViewerApp {
                 Default::default()
             };
             for pr in &self.sampled.projectiles {
+                if pr.no_model() {
+                    continue;
+                }
                 let skin = if pr.team == 3 { 1 } else { 0 };
                 let dyn_entry = if self.gui.show_class_models {
                     self.model_pack
@@ -4058,11 +4061,13 @@ fn emit_combat_fx(
             .get(pr.model_index as usize)
             .map(|s| s.as_str())
             .unwrap_or("");
-        let is_fireball = mpath.contains("balloffire") || mpath.contains("fireball");
-        let is_rocket = pr.model_index == 0
-            || mpath.contains("rocket")
-            || mpath.contains("flare")
-            || mpath.contains("cannon");
+        let is_fireball =
+            pr.is_fireball() || mpath.contains("balloffire") || mpath.contains("fireball");
+        let is_rocket = !pr.no_model()
+            && (pr.model_index == 0
+                || mpath.contains("rocket")
+                || mpath.contains("flare")
+                || mpath.contains("cannon"));
         let is_sticky_or_pipe = mpath.contains("sticky")
             || mpath.contains("grenade")
             || mpath.contains("pipe");
@@ -4071,7 +4076,7 @@ fn emit_combat_fx(
             let cp0 = ControlPoint0::from_normal(pr.origin, pr.dir);
             pmgr.update_continuous(
                 pbank,
-                EffectKey::Fireball(pr.entity_id),
+                EffectKey::Fireball(pr.entity_id, pr.serial),
                 "projectile_fireball",
                 cp0,
                 sim_dt,
@@ -4099,12 +4104,12 @@ fn emit_combat_fx(
                 color: [1.15 * flicker, 0.56 * flicker, 0.16 * flicker],
             });
             if has_pcf {
-                tl.sample_projectile_trail(pr.entity_id, tail, cur_tick, 22, trail_pts);
+                tl.sample_projectile_trail(pr.entity_id, pr.serial, tail, cur_tick, 22, trail_pts);
                 trail_pts.reverse(); // oldest -> newest for trajectory warm-sim
                 let cp0 = ControlPoint0::from_normal(tail, [-pr.dir[0], -pr.dir[1], -pr.dir[2]]);
                 pmgr.update_continuous_along_trail(
                     pbank,
-                    EffectKey::RocketTrail(pr.entity_id),
+                    EffectKey::RocketTrail(pr.entity_id, pr.serial),
                     "rockettrail",
                     cp0,
                     trail_pts,
@@ -4123,7 +4128,7 @@ fn emit_combat_fx(
                     };
                     pmgr.update_continuous(
                         pbank,
-                        EffectKey::CritRocket(pr.entity_id),
+                        EffectKey::CritRocket(pr.entity_id, pr.serial),
                         csys,
                         ControlPoint0::from_normal(pr.origin, pr.dir),
                         sim_dt,
@@ -4145,7 +4150,7 @@ fn emit_combat_fx(
                     0,
                     out,
                 );
-                tl.sample_projectile_trail(pr.entity_id, tail, cur_tick, 14, trail_pts);
+                tl.sample_projectile_trail(pr.entity_id, pr.serial, tail, cur_tick, 14, trail_pts);
                 if trail_pts.len() >= 2 {
                     let smoke_col = if mpath.contains("flare") {
                         [1.05, 0.62, 0.30, 0.36]

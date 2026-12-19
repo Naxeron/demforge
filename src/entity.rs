@@ -12,6 +12,8 @@ use crate::demo::DemoError;
 use crate::stringtable::StringTableStore;
 
 pub const MAX_EDICTS: usize = 2048;
+/// Power-of-two ring size matching Valve's `CClientFrameManager` (`MAX_CLIENT_FRAMES = 64`, with 2x loss headroom).
+const FRAME_TRANSMIT_RING_LEN: usize = 128;
 pub const FL_ONGROUND: i32 = 1 << 0;
 pub const FL_DUCKING: i32 = 1 << 1;
 pub const FL_INWATER: i32 = 1 << 10;
@@ -333,6 +335,9 @@ pub struct ProjectileState {
     pub model_index: u16,
     pub owner_entity: u16,
     pub team: u8,
+    pub deflected: u8,
+    pub render_mode: u8,
+    pub effects: u16,
     pub spawn_tick: i32,
     pub spawn_origin: [f32; 3],
     pub origin: [f32; 3],
@@ -492,8 +497,12 @@ pub struct EntityWorld {
     other_bl_dirty_bits: [BitSet2048; 2],
     pub entities_decoded: u64,
     pub props_decoded: u64,
-    /// Latest `net_Tick` server tick count (used to unwrap `m_flSimulationTime`).
+    /// Latest `net_Tick` server tick count (used to unwrap `m_flSimulationTime` and key `frame_transmits`).
     pub server_tick: i32,
+    /// Recent `(server_tick, transmit_entity)` snapshots for exact Valve `CL_MarkEntitiesOutOfPVS`.
+    frame_transmits: Vec<(i32, BitSet2048)>,
+    frame_transmit_head: usize,
+    cur_transmit: BitSet2048,
     /// Weapon entities whose `m_nMuzzleFlashParity` changed during this packet (`(weapon_eid, style)`).
     pub fired_weapons: Vec<(u16, MuzzleFlashStyle)>,
 }
@@ -538,14 +547,24 @@ impl EntityWorld {
             entities_decoded: 0,
             props_decoded: 0,
             server_tick: 0,
+            frame_transmits: vec![(i32::MIN, BitSet2048::default()); FRAME_TRANSMIT_RING_LEN],
+            frame_transmit_head: 0,
+            cur_transmit: BitSet2048::default(),
             fired_weapons: Vec::with_capacity(8),
         }
     }
 
-    /// Record the latest `net_Tick` server tick count for `m_flSimulationTime` unwrapping.
+    /// Record the latest `net_Tick` server tick count for `m_flSimulationTime` unwrapping
+    /// and `CClientFrame::transmit_entity` delta lookup.
     #[inline]
     pub fn set_server_tick(&mut self, server_tick: i32) {
         self.server_tick = server_tick;
+    }
+
+    /// Current 10-bit Source entity serial number for `eid` (distinguishes reused edict slots).
+    #[inline]
+    pub fn entity_serial(&self, eid: usize) -> u16 {
+        self.slots.get(eid).map_or(0, |s| s.serial)
     }
 
     /// Resolve a player's active weapon `modelprecache` index (prefers `m_iWorldModelIndex`).
@@ -804,10 +823,12 @@ impl EntityWorld {
     }
 
     /// Decode a `svc_PacketEntities` payload and update tracked player/medigun/projectile states.
+    #[allow(clippy::too_many_arguments)]
     pub fn apply_packet_entities(
         &mut self,
         tick: i32,
         is_delta: bool,
+        delta_from: i32,
         baseline: u8,
         update_baseline: bool,
         updated_entries: u16,
@@ -841,8 +862,34 @@ impl EntityWorld {
             }
         }
 
-        // Non-delta full snapshot: entities omitted from this packet are no longer in PVS.
-        if !is_delta {
+        // Exact Valve `CL_ProcessPacketEntities` (`cl_ents_parse.cpp:589-672`):
+        // Start `new_transmit` from the historical `CClientFrame` at `delta_from` (typically 1-6 ticks back),
+        // or empty on a non-delta full snapshot. Entities present in `cur_transmit` but absent from
+        // `new_transmit` after decoding this delta have left PVS (e.g., short-lived rockets that
+        // spawned after `delta_from` and already detonated before this tick!).
+        let mut has_delta_base = false;
+        let mut new_transmit = self.cur_transmit;
+        if is_delta {
+            let mut idx = self.frame_transmit_head;
+            for _ in 0..FRAME_TRANSMIT_RING_LEN {
+                idx = (idx + FRAME_TRANSMIT_RING_LEN - 1) & (FRAME_TRANSMIT_RING_LEN - 1);
+                let (st_tick, tx) = self.frame_transmits[idx];
+                if st_tick == i32::MIN {
+                    break;
+                }
+                if st_tick == delta_from {
+                    new_transmit = tx;
+                    has_delta_base = true;
+                    break;
+                }
+            }
+        } else {
+            new_transmit = BitSet2048::default();
+            for entry in &mut self.frame_transmits {
+                entry.0 = i32::MIN;
+            }
+            self.frame_transmit_head = 0;
+            // Non-delta full snapshot: entities omitted from this packet are no longer in PVS.
             let snap_slots = self.active_slots;
             for eid in snap_slots.iter_ones() {
                 if self.slots[eid].active {
@@ -865,6 +912,7 @@ impl EntityWorld {
 
             // 2-bit update header: bit0 = leave_pvs, bit1 = enter_pvs (or delete if leave_pvs)
             if !leave_pvs {
+                new_transmit.insert(eid);
                 if second_bit {
                     let class_id = r.read_u32(dt.class_bits)? as u16;
                     let serial = r.read_u32(10)? as u16;
@@ -1082,6 +1130,7 @@ impl EntityWorld {
                     self.entities_decoded += 1;
                 }
             } else {
+                new_transmit.remove(eid);
                 self.leave_or_delete(eid, second_bit);
             }
         }
@@ -1090,6 +1139,7 @@ impl EntityWorld {
             while r.read_bit()? {
                 let del_id = r.read_u32(11)? as usize;
                 if del_id < MAX_EDICTS {
+                    new_transmit.remove(del_id);
                     self.leave_or_delete(del_id, true);
                 }
             }
@@ -1100,6 +1150,47 @@ impl EntityWorld {
                 "PacketEntities trailing {} unconsumed bits at tick {tick}",
                 r.bits_left()
             )));
+        }
+
+        // Exact Valve `CL_MarkEntitiesOutOfPVS(&newFrame->transmit_entity)` (`cl_ents_parse.cpp:512-541`):
+        // Reconcile per-entity PVS membership against the true `delta_from`-based `new_transmit` set.
+        if is_delta && has_delta_base {
+            let old_tx = self.cur_transmit;
+            let mut summary = old_tx.summary | new_transmit.summary;
+            while summary != 0 {
+                let wi = summary.trailing_zeros() as usize;
+                summary &= summary - 1;
+                let old_w = old_tx.words[wi];
+                let new_w = new_transmit.words[wi];
+                if old_w == new_w {
+                    continue;
+                }
+                let base = wi << 6;
+                let mut left = old_w & !new_w;
+                while left != 0 {
+                    let eid = base + left.trailing_zeros() as usize;
+                    left &= left - 1;
+                    let slot = self.slots[eid];
+                    if slot.active && self.is_entity_in_pvs(eid, slot.kind) {
+                        self.leave_or_delete(eid, false);
+                    }
+                }
+                let mut entered = new_w & !old_w;
+                while entered != 0 {
+                    let eid = base + entered.trailing_zeros() as usize;
+                    entered &= entered - 1;
+                    let slot = self.slots[eid];
+                    if slot.active && !self.is_entity_in_pvs(eid, slot.kind) {
+                        self.mark_in_pvs(eid, slot.kind);
+                    }
+                }
+            }
+        }
+        self.cur_transmit = new_transmit;
+        if self.server_tick != i32::MIN {
+            let h = self.frame_transmit_head;
+            self.frame_transmits[h] = (self.server_tick, new_transmit);
+            self.frame_transmit_head = (h + 1) & (FRAME_TRANSMIT_RING_LEN - 1);
         }
 
         // Update continuous airborne tick counters for active players in PVS
@@ -1227,8 +1318,11 @@ impl EntityWorld {
                 }
             }
             ClassKind::Wearable => {
-                self.wearables[eid].active = true;
-                self.active_wearables.insert(eid);
+                if !self.wearables[eid].active {
+                    self.wearables[eid].active = true;
+                    self.active_wearables.insert(eid);
+                    self.wearables_dirty = true;
+                }
             }
             ClassKind::ViewModel => {
                 self.viewmodels[eid].active = true;
@@ -1404,6 +1498,9 @@ impl EntityWorld {
                     model_index: 0,
                     owner_entity: 0,
                     team: 0,
+                    deflected: 0,
+                    render_mode: 0,
+                    effects: 0,
                     spawn_tick: tick,
                     spawn_origin: [0.0; 3],
                     origin: [0.0; 3],
@@ -2107,11 +2204,23 @@ impl EntityWorld {
                         pr.origin[0] = x;
                         pr.origin[1] = y;
                     }
+                    (TrackSlot::OriginZ, DecodedValue::Float(z)) => {
+                        pr.origin[2] = z;
+                    }
                     (TrackSlot::InitialVel, DecodedValue::Vec3(v)) => pr.initial_vel = v,
                     (TrackSlot::OwnerEntity, DecodedValue::Int(h)) => {
                         pr.owner_entity = (h as u32 & 0x7FF) as u16;
                     }
                     (TrackSlot::Critical, DecodedValue::Int(c)) => pr.critical = c != 0,
+                    (TrackSlot::Deflected, DecodedValue::Int(d)) => {
+                        pr.deflected = d.clamp(0, 255) as u8;
+                    }
+                    (TrackSlot::RenderMode, DecodedValue::Int(rm)) => {
+                        pr.render_mode = rm.clamp(0, 255) as u8;
+                    }
+                    (TrackSlot::Effects, DecodedValue::Int(ef)) => {
+                        pr.effects = (ef as u32 & 0xFFFF) as u16;
+                    }
                     (TrackSlot::ModelIndex, DecodedValue::Int(mi)) => {
                         pr.model_index = if mi > 0 { mi as u16 } else { 0 };
                     }
@@ -2784,12 +2893,16 @@ pub fn read_usercmd_buttons(r: &mut BitReader<'_>) -> Result<u32, DemoError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_simulation_tick, decode_temp_entities, read_usercmd_buttons, DecodedTempEvent};
+    use super::{
+        decode_simulation_tick, decode_temp_entities, read_usercmd_buttons, DecodedTempEvent,
+        EntityWorld,
+    };
     use crate::bitreader::PaddedBuf;
     use crate::datatable::{
         BulletTracerStyle, ClassKind, CompiledClass, CompiledProp, DataTables, MuzzleFlashStyle,
         PropDecoder, TrackSlot,
     };
+    use crate::stringtable::StringTableStore;
 
     struct BitWriter {
         bytes: Vec<u8>,
@@ -2822,6 +2935,20 @@ mod tests {
         }
         fn write_prop_end(&mut self) {
             self.write_bits(0, 1);
+        }
+        fn write_entity_header(&mut self, delta: u32, leave_pvs: bool, second: bool) {
+            if delta < 16 {
+                self.write_bits(0, 2);
+                self.write_bits(delta, 4);
+            } else if delta < 256 {
+                self.write_bits(1, 2);
+                self.write_bits(delta, 8);
+            } else {
+                self.write_bits(2, 2);
+                self.write_bits(delta, 12);
+            }
+            self.write_bits(leave_pvs as u32, 1);
+            self.write_bits(second as u32, 1);
         }
         fn finish(self) -> PaddedBuf {
             PaddedBuf::from_vec(self.bytes)
@@ -3021,5 +3148,108 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn packet_entities_evicts_short_lived_projectile_on_rtt_delta_from() {
+        // Reproduces exact Valve RTT networking when a rocket spawns and detonates within 1 RTT:
+        //   srv=100 (full):  no rocket
+        //   srv=101 (d=100): no rocket
+        //   srv=102 (d=100): ENTER_PVS eid=789 (rocket spawns)
+        //   srv=103 (d=101): rocket already detonated on server; absent in both 101 and 103 so
+        //                    packet omits eid=789 entirely -> CL_MarkEntitiesOutOfPVS must evict it!
+        //   srv=104 (d=102): server finally sends LEAVE_PVS delete=true for eid=789.
+        let rkt_props = vec![CompiledProp {
+            table_name: "DT_TFProjectile_Rocket".into(),
+            prop_name: "m_iTeamNum".into(),
+            decoder: PropDecoder::Int {
+                bits: 6,
+                unsigned: false,
+                varint: false,
+            },
+            track: TrackSlot::TeamNum,
+        }];
+        let (rkt_fast, rkt_tracked) = CompiledClass::build_fast_tables(&rkt_props, true);
+        let dt = DataTables {
+            classes: vec![CompiledClass {
+                class_id: 0,
+                class_name: "CTFProjectile_Rocket".into(),
+                dt_name: "DT_TFProjectile_Rocket".into(),
+                kind: ClassKind::Projectile,
+                muzzle_style: MuzzleFlashStyle::None,
+                tracer_style: BulletTracerStyle::None,
+                fast_props: rkt_fast,
+                tracked_props: rkt_tracked,
+                props: rkt_props,
+            }],
+            class_bits: 1,
+        };
+        let st = StringTableStore::default();
+        let mut world = EntityWorld::new();
+
+        // srv=100: full empty snapshot
+        world.set_server_tick(100);
+        let buf0 = BitWriter::new().finish();
+        let mut r0 = buf0.bit_reader();
+        world
+            .apply_packet_entities(10, false, -1, 0, false, 0, &dt, &st, &mut r0)
+            .unwrap();
+        assert!(!world.active_projectiles.contains(789));
+
+        // srv=101: delta from 100, still empty (explicit-delete terminator bit = 0)
+        world.set_server_tick(101);
+        let mut w1 = BitWriter::new();
+        w1.write_bits(0, 1);
+        let buf1 = w1.finish();
+        let mut r1 = buf1.bit_reader();
+        world
+            .apply_packet_entities(11, true, 100, 0, false, 0, &dt, &st, &mut r1)
+            .unwrap();
+        assert!(!world.active_projectiles.contains(789));
+
+        // srv=102: delta from 100, ENTER_PVS eid=789 (class 0, serial 42, team=3)
+        world.set_server_tick(102);
+        let mut w2 = BitWriter::new();
+        w2.write_entity_header(789, false, true); // delta=789 => eid=789, EnterPVS
+        w2.write_bits(0, 1); // class_id = 0
+        w2.write_bits(42, 10); // serial = 42
+        w2.write_prop_delta(0);
+        w2.write_bits(3, 6); // m_iTeamNum = 3
+        w2.write_prop_end();
+        w2.write_bits(0, 1); // no explicit deletes
+        let buf2 = w2.finish();
+        let mut r2 = buf2.bit_reader();
+        world
+            .apply_packet_entities(12, true, 100, 0, false, 1, &dt, &st, &mut r2)
+            .unwrap();
+        assert!(world.active_projectiles.contains(789));
+        assert_eq!(world.entity_serial(789), 42);
+        assert_eq!(world.projectiles[789].team, 3);
+
+        // srv=103: delta from 101 (where eid=789 did NOT exist!), rocket exploded -> 0 updated entries!
+        world.set_server_tick(103);
+        let mut w3 = BitWriter::new();
+        w3.write_bits(0, 1); // no explicit deletes
+        let buf3 = w3.finish();
+        let mut r3 = buf3.bit_reader();
+        world
+            .apply_packet_entities(13, true, 101, 0, false, 0, &dt, &st, &mut r3)
+            .unwrap();
+        assert!(
+            !world.active_projectiles.contains(789) && !world.projectiles[789].active,
+            "short-lived rocket must leave PVS immediately on explosion tick instead of lingering as a ghost"
+        );
+
+        // srv=104: delta from 102 (where eid=789 DID exist), server sends delayed LEAVE_PVS delete=true
+        world.set_server_tick(104);
+        let mut w4 = BitWriter::new();
+        w4.write_entity_header(789, true, true); // LeavePVS + delete
+        w4.write_bits(0, 1); // no explicit deletes
+        let buf4 = w4.finish();
+        let mut r4 = buf4.bit_reader();
+        world
+            .apply_packet_entities(14, true, 102, 0, false, 1, &dt, &st, &mut r4)
+            .unwrap();
+        assert!(!world.active_projectiles.contains(789));
     }
 }

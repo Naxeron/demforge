@@ -7,6 +7,7 @@ use crate::datatable::{BulletTracerStyle, ClassKind, DataTables, MuzzleFlashStyl
 use crate::demo::{parse_header, DemoError, DemoFrame, DemoHeader, FrameIter};
 use crate::entity::{
     decode_temp_entities, iter_u128_ones, read_usercmd_buttons, DecodedTempEvent, EntityWorld,
+    ProjectileState,
 };
 use crate::gameevent::{
     parse_building_healed, parse_npc_hurt, parse_player_death, parse_player_healed,
@@ -19,6 +20,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 const EF_BONEMERGE: u16 = 0x0001;
 const EF_NODRAW: u16 = 0x0020;
+const K_RENDER_NONE: u8 = 10;
+
+/// `ProjectileSnapshot::flags` bitmask.
+pub const PROJ_FLAG_NO_MODEL: u8 = 1 << 0; // `kRenderNone` (e.g. Dragon's Fury fireball / Bison ring)
+pub const PROJ_FLAG_FIREBALL: u8 = 1 << 1; // `CTFProjectile_BallOfFire` (`projectile_fireball` PCF)
 
 /// Compact per-player snapshot stored contiguously in a single flat buffer.
 #[derive(Debug, Clone, Copy)]
@@ -115,12 +121,26 @@ impl PlayerSnapshot {
 #[derive(Debug, Clone, Copy)]
 pub struct ProjectileSnapshot {
     pub entity_id: u16,
+    pub serial: u16,
     pub model_index: u16,
     pub team: u8,
     pub critical: bool,
+    pub flags: u8,
     pub origin: [f32; 3],
     pub dir: [f32; 3],
     pub angles: [f32; 3],
+}
+
+impl ProjectileSnapshot {
+    #[inline]
+    pub fn no_model(self) -> bool {
+        (self.flags & PROJ_FLAG_NO_MODEL) != 0
+    }
+
+    #[inline]
+    pub fn is_fireball(self) -> bool {
+        (self.flags & PROJ_FLAG_FIREBALL) != 0
+    }
 }
 
 /// Compact live dynamic entity snapshot (payload cart, sentries, dispensers, moving doors, ammo/health).
@@ -667,6 +687,7 @@ impl DemoTimeline {
         let mut p_builders: Vec<PlayerTrackBuilder> =
             (0..128).map(|_| PlayerTrackBuilder::new()).collect();
         let mut projectiles_flat: Vec<ProjectileSnapshot> = Vec::with_capacity(est_ticks * 2);
+        let mut proj_meta: Vec<u8> = Vec::with_capacity(est_ticks * 2);
         let mut prop_tracks: Vec<DynamicPropTrack> = Vec::with_capacity(128);
         let mut prop_track_idx: Vec<u16> = vec![u16::MAX; 2048];
         let mut wearables_flat: Vec<WearableSnapshot> = Vec::with_capacity((est_ticks / 4).max(4096).min(256_000));
@@ -681,8 +702,9 @@ impl DemoTimeline {
         let mut last_minigun_mf_tick = [i32::MIN / 2; 128];
         let mut last_pov_minigun_shot_tick = i32::MIN / 2;
         let mut prev_weapon_state = [0u8; 128];
-        let mut prev_projs: Vec<(u16, [f32; 3], u8, bool, u16)> = Vec::with_capacity(16);
-        let mut vanished_scratch: Vec<(u16, [f32; 3], u8, bool, u16)> = Vec::with_capacity(16);
+        let mut prev_projs: Vec<(u16, u16, [f32; 3], u8, bool, u16, u8)> = Vec::with_capacity(16);
+        let mut vanished_scratch: Vec<(u16, u16, [f32; 3], u8, bool, u16, u8)> =
+            Vec::with_capacity(16);
         let mut kills: Vec<KillMarker> = Vec::with_capacity(256);
         let mut anim_events: Vec<PlayerAnimEvent> = Vec::with_capacity(2048);
         let mut te_scratch: Vec<DecodedTempEvent> = Vec::with_capacity(16);
@@ -801,6 +823,7 @@ impl DemoTimeline {
                             }
                             NetMessage::PacketEntities {
                                 is_delta,
+                                delta_from,
                                 baseline,
                                 updated_entries,
                                 update_baseline,
@@ -811,6 +834,7 @@ impl DemoTimeline {
                                     world.apply_packet_entities(
                                         tick,
                                         is_delta,
+                                        delta_from,
                                         baseline,
                                         update_baseline,
                                         updated_entries,
@@ -1017,7 +1041,7 @@ impl DemoTimeline {
                                                     let mut team = 0u8;
                                                     let mut is_crit = false;
                                                     let mut best_d2 = 96.0f32 * 96.0;
-                                                    for &(_, ppos, pteam, pcrit, _) in &prev_projs {
+                                                    for &(_, _, ppos, pteam, pcrit, _, _) in &prev_projs {
                                                         let d2 = dist3_sq(ppos, origin);
                                                         if d2 < best_d2 {
                                                             best_d2 = d2;
@@ -1636,7 +1660,10 @@ impl DemoTimeline {
                         let proj_start = projectiles_flat.len() as u32;
                         for eid in world.active_projectiles.iter_ones() {
                             let pr = &world.projectiles[eid];
-                            if !pr.active || pr.origin == [0.0; 3] {
+                            if !pr.active
+                                || pr.origin == [0.0; 3]
+                                || (pr.effects & EF_NODRAW) != 0
+                            {
                                 continue;
                             }
                             if let Some(pov_eid) = pov_entity_id {
@@ -1681,13 +1708,31 @@ impl DemoTimeline {
                                     pending_has_new = true;
                                 }
                             }
+                            let (init_dir, has_exact_iv) = compute_projectile_intrinsic_dir(pr);
+                            let cls_opt = dt.get_class(pr.class_id);
+                            let is_straight = cls_opt.is_some_and(|c| c.is_straight_projectile());
+                            let is_fireball = cls_opt
+                                .is_some_and(|c| c.class_name == "CTFProjectile_BallOfFire");
+                            let is_no_model = pr.render_mode == K_RENDER_NONE
+                                || is_fireball
+                                || cls_opt.is_some_and(|c| {
+                                    c.class_name == "CTFProjectile_EnergyRing"
+                                });
+                            let pflags = (if is_no_model { PROJ_FLAG_NO_MODEL } else { 0 })
+                                | (if is_fireball { PROJ_FLAG_FIREBALL } else { 0 });
+                            let meta = (if is_straight { PMETA_STRAIGHT } else { 0 })
+                                | (if has_exact_iv { PMETA_HAS_EXACT_IV } else { 0 })
+                                | (pr.deflected.min(15) << 4);
+                            proj_meta.push(meta);
                             projectiles_flat.push(ProjectileSnapshot {
                                 entity_id: eid as u16,
+                                serial: world.entity_serial(eid),
                                 model_index: pr.model_index,
                                 team: owner_team,
                                 critical: pr.critical,
+                                flags: pflags,
                                 origin: pr.origin,
-                                dir: [1.0, 0.0, 0.0],
+                                dir: init_dir,
                                 angles: pr.angles,
                             });
                         }
@@ -1863,14 +1908,21 @@ impl DemoTimeline {
                             let cur_slice = &projectiles_flat
                                 [proj_start as usize..proj_start as usize + proj_len as usize];
                             vanished_scratch.clear();
-                            for &(peid, ppos, pteam, pcrit, pmi) in &prev_projs {
-                                if !cur_slice.iter().any(|p| p.entity_id == peid) {
-                                    vanished_scratch.push((peid, ppos, pteam, pcrit, pmi));
+                            for &(peid, pserial, ppos, pteam, pcrit, pmi, pflags) in &prev_projs {
+                                if !cur_slice
+                                    .iter()
+                                    .any(|p| p.entity_id == peid && p.serial == pserial)
+                                {
+                                    vanished_scratch
+                                        .push((peid, pserial, ppos, pteam, pcrit, pmi, pflags));
                                 }
                             }
                             // Guard against round-restart mass entity cleanup
                             if !vanished_scratch.is_empty() && vanished_scratch.len() <= 4 {
-                                for &(_, ppos, pteam, pcrit, pmi) in &vanished_scratch {
+                                for &(_, _, ppos, pteam, pcrit, pmi, pflags) in &vanished_scratch {
+                                    if (pflags & PROJ_FLAG_NO_MODEL) != 0 {
+                                        continue;
+                                    }
                                     let mpath = st
                                         .model_precache
                                         .get(pmi as usize)
@@ -1915,10 +1967,12 @@ impl DemoTimeline {
                             for pr in cur_slice {
                                 prev_projs.push((
                                     pr.entity_id,
+                                    pr.serial,
                                     pr.origin,
                                     pr.team,
                                     pr.critical,
                                     pr.model_index,
+                                    pr.flags,
                                 ));
                             }
                         }
@@ -2301,6 +2355,8 @@ impl DemoTimeline {
             tick_interval,
         );
         drop(track_sim_ticks);
+        finalize_projectile_directions(&ticks, &mut projectiles_flat, &proj_meta);
+        drop(proj_meta);
         crate::prof::mark("tl.smooth_and_jumps", t_smooth);
 
         let pov_bob_keys = compute_pov_viewmodel_bob_track(
@@ -2505,24 +2561,35 @@ impl DemoTimeline {
         let prb = &self.projectiles_flat[b.proj_start as usize..b.proj_start as usize + b.proj_len as usize];
         for &sa in pra {
             let mut snap = sa;
-            if let Some(&sb) = prb.iter().find(|x| x.entity_id == sa.entity_id) {
+            if let Some(&sb) = prb
+                .iter()
+                .find(|x| x.entity_id == sa.entity_id && x.serial == sa.serial)
+            {
                 let dsq = dist3_sq(sa.origin, sb.origin);
-                if dsq < 256.0 * 256.0 {
-                    if alpha > 0.0 {
-                        snap.origin = lerp3(sa.origin, sb.origin, alpha);
+                if dsq < 256.0 * 256.0 && alpha > 0.0 {
+                    snap.origin = lerp3(sa.origin, sb.origin, alpha);
+                    if sa.team == sb.team {
                         snap.angles = [
                             lerp_angle(sa.angles[0], sb.angles[0], alpha),
                             lerp_angle(sa.angles[1], sb.angles[1], alpha),
                             lerp_angle(sa.angles[2], sb.angles[2], alpha),
                         ];
-                    }
-                    if dsq > 1e-4 {
-                        let inv = 1.0 / dsq.sqrt();
-                        snap.dir = [
-                            (sb.origin[0] - sa.origin[0]) * inv,
-                            (sb.origin[1] - sa.origin[1]) * inv,
-                            (sb.origin[2] - sa.origin[2]) * inv,
-                        ];
+                        let dot = sa.dir[0] * sb.dir[0]
+                            + sa.dir[1] * sb.dir[1]
+                            + sa.dir[2] * sb.dir[2];
+                        if dot > 0.0 {
+                            let d = lerp3(sa.dir, sb.dir, alpha);
+                            let lsq = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+                            if lsq > 1e-6 {
+                                let inv = 1.0 / lsq.sqrt();
+                                snap.dir = [d[0] * inv, d[1] * inv, d[2] * inv];
+                            }
+                        } else if alpha >= 0.5 {
+                            snap.dir = sb.dir;
+                        }
+                    } else if alpha >= 0.5 {
+                        snap.angles = sb.angles;
+                        snap.dir = sb.dir;
                     }
                 }
             }
@@ -2676,6 +2743,7 @@ impl DemoTimeline {
     pub fn sample_projectile_trail(
         &self,
         entity_id: u16,
+        serial: u16,
         cur_pos: [f32; 3],
         tick_f: f64,
         max_pts: usize,
@@ -2704,7 +2772,10 @@ impl DemoTimeline {
             }
             let pr_slice = &self.projectiles_flat
                 [tk.proj_start as usize..tk.proj_start as usize + tk.proj_len as usize];
-            if let Some(p) = pr_slice.iter().find(|x| x.entity_id == entity_id) {
+            if let Some(p) = pr_slice
+                .iter()
+                .find(|x| x.entity_id == entity_id && x.serial == serial)
+            {
                 let dsq = dist3_sq(last, p.origin);
                 if dsq > 256.0 * 256.0 {
                     break;
@@ -3627,6 +3698,261 @@ fn compute_pchip_tangents_5ch(
     }
 }
 
+const PMETA_STRAIGHT: u8 = 1 << 0;
+const PMETA_HAS_EXACT_IV: u8 = 1 << 1;
+
+#[inline]
+fn source_angles_forward_local(pitch_deg: f32, yaw_deg: f32) -> [f32; 3] {
+    let (sp, cp) = pitch_deg.to_radians().sin_cos();
+    let (sy, cy) = yaw_deg.to_radians().sin_cos();
+    [cp * cy, cp * sy, -sp]
+}
+
+/// Compute a projectile's intrinsic unit forward direction from its 12-bit `m_vInitialVelocity`
+/// (valid when undeflected) and 6-bit `m_angRotation` (updated on airblast deflection).
+/// Returns `(unit_dir, has_exact_iv)`.
+#[inline]
+fn compute_projectile_intrinsic_dir(pr: &ProjectileState) -> ([f32; 3], bool) {
+    let ang_valid = pr.angles != [0.0; 3];
+    let ang_fwd = if ang_valid {
+        source_angles_forward_local(pr.angles[0], pr.angles[1])
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    if pr.deflected == 0 {
+        let iv = pr.initial_vel;
+        let lsq = iv[0] * iv[0] + iv[1] * iv[1] + iv[2] * iv[2];
+        if lsq > 1.0 {
+            let inv = 1.0 / lsq.sqrt();
+            let iv_dir = [iv[0] * inv, iv[1] * inv, iv[2] * inv];
+            if !ang_valid {
+                return (iv_dir, true);
+            }
+            let dot = iv_dir[0] * ang_fwd[0] + iv_dir[1] * ang_fwd[1] + iv_dir[2] * ang_fwd[2];
+            if dot > 0.90 {
+                return (iv_dir, true);
+            }
+            return (ang_fwd, false);
+        }
+    }
+    (ang_fwd, false)
+}
+
+struct ActiveProjLeg {
+    entity_id: u16,
+    serial: u16,
+    team: u8,
+    deflected: u8,
+    is_straight: bool,
+    has_exact_iv: bool,
+    last_tick: i32,
+    last_origin: [f32; 3],
+    indices: Vec<u32>,
+}
+
+fn flush_proj_leg(leg: &ActiveProjLeg, projs: &mut [ProjectileSnapshot]) {
+    let m = leg.indices.len();
+    if m <= 1 {
+        // Single-tick projectile already retains its intrinsic `m_vInitialVelocity`/`m_angRotation` dir.
+        return;
+    }
+
+    if leg.is_straight {
+        let first = projs[leg.indices[0] as usize];
+        let last = projs[leg.indices[m - 1] as usize];
+        let td = [
+            last.origin[0] - first.origin[0],
+            last.origin[1] - first.origin[1],
+            last.origin[2] - first.origin[2],
+        ];
+        let tlen_sq = td[0] * td[0] + td[1] * td[1] + td[2] * td[2];
+        let candidate = if leg.has_exact_iv {
+            Some(first.dir)
+        } else if tlen_sq >= 16.0 {
+            let inv = 1.0 / tlen_sq.sqrt();
+            Some([td[0] * inv, td[1] * inv, td[2] * inv])
+        } else {
+            None
+        };
+        if let Some(cdir) = candidate {
+            // Confirm straight-line flight (guards against custom-server homing rockets).
+            let mut is_linear = true;
+            if tlen_sq >= 16.0 {
+                let inv = 1.0 / tlen_sq.sqrt();
+                let tdir = [td[0] * inv, td[1] * inv, td[2] * inv];
+                if tdir[0] * cdir[0] + tdir[1] * cdir[1] + tdir[2] * cdir[2] < 0.90 {
+                    is_linear = false;
+                }
+            }
+            if is_linear {
+                for k in 0..m - 1 {
+                    let a = projs[leg.indices[k] as usize].origin;
+                    let b = projs[leg.indices[k + 1] as usize].origin;
+                    let sd = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+                    let slsq = sd[0] * sd[0] + sd[1] * sd[1] + sd[2] * sd[2];
+                    if slsq > 144.0 {
+                        let dot = (sd[0] * cdir[0] + sd[1] * cdir[1] + sd[2] * cdir[2])
+                            / slsq.sqrt();
+                        if dot < 0.80 {
+                            is_linear = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if is_linear {
+                for &fi in &leg.indices {
+                    projs[fi as usize].dir = cdir;
+                }
+                return;
+            }
+        }
+    }
+
+    // Curved / ballistic projectiles (flares, arrows, pipes, stickies, homing rockets):
+    // compute forward tangent along moving steps, carrying forward the last valid flight
+    // direction onto stationary ticks and the final tick before detonation.
+    let mut last_valid_dir: Option<[f32; 3]> = None;
+    for k in 0..m {
+        let fi = leg.indices[k] as usize;
+        if k + 1 < m {
+            let a = projs[fi].origin;
+            let b = projs[leg.indices[k + 1] as usize].origin;
+            let sd = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+            let slsq = sd[0] * sd[0] + sd[1] * sd[1] + sd[2] * sd[2];
+            if slsq > 1.0 {
+                let inv = 1.0 / slsq.sqrt();
+                let d = [sd[0] * inv, sd[1] * inv, sd[2] * inv];
+                projs[fi].dir = d;
+                last_valid_dir = Some(d);
+            } else if let Some(prev_d) = last_valid_dir {
+                projs[fi].dir = prev_d;
+            }
+        } else if let Some(prev_d) = last_valid_dir {
+            projs[fi].dir = prev_d;
+        }
+    }
+}
+
+/// Populate exact, non-snapping `ProjectileSnapshot::dir` vectors for every live projectile tick
+/// (including final ticks before detonation, steep vertical rocket jumps, stationary stickies/arrows,
+/// and Pyro airblast deflection legs) in O(N) time.
+fn finalize_projectile_directions(
+    ticks: &[TimelineTick],
+    projs: &mut [ProjectileSnapshot],
+    proj_meta: &[u8],
+) {
+    if ticks.is_empty() || projs.is_empty() {
+        return;
+    }
+    let mut slot_leg = vec![u16::MAX; 2048];
+    let mut seen_stamp = vec![0u32; 2048];
+    let mut legs: Vec<ActiveProjLeg> = Vec::with_capacity(32);
+    let mut free_legs: Vec<u16> = Vec::with_capacity(32);
+    let mut active_eids: Vec<u16> = Vec::with_capacity(32);
+
+    for (ti, tk) in ticks.iter().enumerate() {
+        let stamp = (ti as u32) + 1;
+        let start = tk.proj_start as usize;
+        let end = start + tk.proj_len as usize;
+        for flat_idx in start..end {
+            let p = projs[flat_idx];
+            let eid = p.entity_id as usize;
+            if eid >= 2048 {
+                continue;
+            }
+            seen_stamp[eid] = stamp;
+            let meta = proj_meta.get(flat_idx).copied().unwrap_or(0);
+            let is_straight = (meta & PMETA_STRAIGHT) != 0;
+            let has_exact_iv = (meta & PMETA_HAS_EXACT_IV) != 0;
+            let deflected = meta >> 4;
+
+            let cur_li = slot_leg[eid];
+            if cur_li != u16::MAX {
+                let leg = &mut legs[cur_li as usize];
+                let continuous = leg.serial == p.serial
+                    && leg.team == p.team
+                    && leg.deflected == deflected
+                    && tk.tick - leg.last_tick <= 4
+                    && dist3_sq(leg.last_origin, p.origin) < 256.0 * 256.0;
+                if continuous {
+                    leg.last_tick = tk.tick;
+                    leg.last_origin = p.origin;
+                    leg.indices.push(flat_idx as u32);
+                } else {
+                    flush_proj_leg(leg, projs);
+                    leg.serial = p.serial;
+                    leg.team = p.team;
+                    leg.deflected = deflected;
+                    leg.is_straight = is_straight;
+                    leg.has_exact_iv = has_exact_iv;
+                    leg.last_tick = tk.tick;
+                    leg.last_origin = p.origin;
+                    leg.indices.clear();
+                    leg.indices.push(flat_idx as u32);
+                }
+            } else {
+                let li = if let Some(recycled) = free_legs.pop() {
+                    let leg = &mut legs[recycled as usize];
+                    leg.entity_id = p.entity_id;
+                    leg.serial = p.serial;
+                    leg.team = p.team;
+                    leg.deflected = deflected;
+                    leg.is_straight = is_straight;
+                    leg.has_exact_iv = has_exact_iv;
+                    leg.last_tick = tk.tick;
+                    leg.last_origin = p.origin;
+                    leg.indices.clear();
+                    leg.indices.push(flat_idx as u32);
+                    recycled
+                } else {
+                    let idx = legs.len() as u16;
+                    let mut indices = Vec::with_capacity(16);
+                    indices.push(flat_idx as u32);
+                    legs.push(ActiveProjLeg {
+                        entity_id: p.entity_id,
+                        serial: p.serial,
+                        team: p.team,
+                        deflected,
+                        is_straight,
+                        has_exact_iv,
+                        last_tick: tk.tick,
+                        last_origin: p.origin,
+                        indices,
+                    });
+                    idx
+                };
+                slot_leg[eid] = li;
+                active_eids.push(p.entity_id);
+            }
+        }
+
+        // Flush any projectile leg absent from this tick (detonated / left PVS).
+        let mut i = 0;
+        while i < active_eids.len() {
+            let eid = active_eids[i] as usize;
+            if seen_stamp[eid] != stamp {
+                let li = slot_leg[eid];
+                slot_leg[eid] = u16::MAX;
+                if li != u16::MAX {
+                    flush_proj_leg(&legs[li as usize], projs);
+                    free_legs.push(li);
+                }
+                active_eids.swap_remove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    for &eid_u16 in &active_eids {
+        let li = slot_leg[eid_u16 as usize];
+        if li != u16::MAX {
+            flush_proj_leg(&legs[li as usize], projs);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4274,6 +4600,224 @@ mod tests {
         tl.sample_into(150.0, &mut out);
         tl.sample_into(84.6, &mut out);
         assert_eq!(out.pov_bob, fwd);
+    }
+
+    #[test]
+    fn rocket_direction_holds_steady_on_final_tick_vertical_jump_and_airblast() {
+        let dot3 = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+
+        // 1. Steep downward rocket jump (integer-quantized coords would wobble yaw wildly)
+        //    followed by detonation at tick 14 (rocket disappears at tick 14) AND immediate
+        //    edict reuse by a brand-new rocket with a different serial at tick 14!
+        let rkt_iv = [33.0f32, -119.4, -1093.8];
+        let rkt_iv_len = (rkt_iv[0] * rkt_iv[0] + rkt_iv[1] * rkt_iv[1] + rkt_iv[2] * rkt_iv[2]).sqrt();
+        let rkt_true_dir = [rkt_iv[0] / rkt_iv_len, rkt_iv[1] / rkt_iv_len, rkt_iv[2] / rkt_iv_len];
+
+        let mut pr_state = ProjectileState {
+            active: true,
+            team: 2,
+            angles: [85.7, 285.7, 0.0],
+            initial_vel: rkt_iv,
+            ..ProjectileState::default()
+        };
+        let (init_dir, has_exact_iv) = compute_projectile_intrinsic_dir(&pr_state);
+        assert!(has_exact_iv);
+        assert!(dot3(init_dir, rkt_true_dir) > 0.9999);
+
+        // 2. Airblasted rocket (eid=200, serial=7): flies -X on ticks 10..12, deflected to +X on 13..15
+        let pre_iv = [-1020.0f32, -410.0, 0.0];
+        let pre_len = (pre_iv[0] * pre_iv[0] + pre_iv[1] * pre_iv[1]).sqrt();
+        let pre_true_dir = [pre_iv[0] / pre_len, pre_iv[1] / pre_len, 0.0];
+        pr_state.angles = [0.0, 200.0, 0.0];
+        pr_state.initial_vel = pre_iv;
+        let (air_pre_dir, air_pre_iv) = compute_projectile_intrinsic_dir(&pr_state);
+        assert!(air_pre_iv);
+        pr_state.deflected = 1;
+        pr_state.angles = [0.0, 17.1, 0.0];
+        let (air_post_init_dir, air_post_iv) = compute_projectile_intrinsic_dir(&pr_state);
+        assert!(!air_post_iv, "deflected rocket must ignore stale m_vInitialVelocity");
+
+        // 3. Curved ballistic flare (eid=300, serial=9) that arcs and disappears at tick 14
+        let flare_init_dir = [0.0, 0.98, 0.2];
+
+        let mut ticks = Vec::new();
+        let mut projs = Vec::new();
+        let mut meta = Vec::new();
+
+        let rkt_positions = [
+            [559.0, 1007.0, -899.0],
+            [559.0, 1005.0, -916.0],
+            [560.0, 1003.0, -932.0],
+            [560.0, 1001.0, -948.0],
+        ];
+        let air_positions = [
+            (2u8, 0u8, [1160.0, 883.0, -921.0], [0.0, 200.0, 0.0], air_pre_dir, PMETA_STRAIGHT | PMETA_HAS_EXACT_IV),
+            (2, 0, [1145.0, 877.0, -922.0], [0.0, 200.0, 0.0], air_pre_dir, PMETA_STRAIGHT | PMETA_HAS_EXACT_IV),
+            (2, 0, [1129.0, 871.0, -923.0], [0.0, 200.0, 0.0], air_pre_dir, PMETA_STRAIGHT | PMETA_HAS_EXACT_IV),
+            (3, 1, [1145.0, 876.0, -925.0], [0.0, 17.1, 0.0], air_post_init_dir, PMETA_STRAIGHT | (1 << 4)),
+            (3, 1, [1160.0, 882.0, -926.0], [0.0, 17.1, 0.0], air_post_init_dir, PMETA_STRAIGHT | (1 << 4)),
+            (3, 1, [1176.0, 887.0, -927.0], [0.0, 17.1, 0.0], air_post_init_dir, PMETA_STRAIGHT | (1 << 4)),
+        ];
+        let flare_positions = [
+            [0.0, 0.0, 100.0],
+            [0.0, 20.0, 104.0],
+            [0.0, 40.0, 104.0],
+            [0.0, 60.0, 100.0],
+        ];
+
+        for t_off in 0..6usize {
+            let start = projs.len() as u32;
+            if t_off < 4 {
+                projs.push(ProjectileSnapshot {
+                    entity_id: 100,
+                    serial: 11,
+                    model_index: 1,
+                    team: 2,
+                    critical: false,
+                    flags: 0,
+                    origin: rkt_positions[t_off],
+                    dir: init_dir,
+                    angles: [85.7, 285.7, 0.0],
+                });
+                meta.push(PMETA_STRAIGHT | PMETA_HAS_EXACT_IV);
+            } else if t_off == 4 {
+                // New rocket reuses eid=100 immediately with serial=12 nearby (<256 HU)
+                projs.push(ProjectileSnapshot {
+                    entity_id: 100,
+                    serial: 12,
+                    model_index: 1,
+                    team: 3,
+                    critical: false,
+                    flags: 0,
+                    origin: [500.0, 1000.0, -900.0],
+                    dir: [0.0, 1.0, 0.0],
+                    angles: [0.0, 90.0, 0.0],
+                });
+                meta.push(PMETA_STRAIGHT | PMETA_HAS_EXACT_IV);
+            }
+            let (at, _ad, apos, aang, adir, ameta) = air_positions[t_off];
+            projs.push(ProjectileSnapshot {
+                entity_id: 200,
+                serial: 7,
+                model_index: 1,
+                team: at,
+                critical: false,
+                flags: 0,
+                origin: apos,
+                dir: adir,
+                angles: aang,
+            });
+            meta.push(ameta);
+            if t_off < 4 {
+                projs.push(ProjectileSnapshot {
+                    entity_id: 300,
+                    serial: 9,
+                    model_index: 2,
+                    team: 2,
+                    critical: false,
+                    flags: 0,
+                    origin: flare_positions[t_off],
+                    dir: flare_init_dir,
+                    angles: [0.0, 90.0, 0.0],
+                });
+                meta.push(0);
+            }
+            let mut tk = mk_tick(10 + t_off as i32);
+            tk.proj_start = start;
+            tk.proj_len = (projs.len() as u32 - start) as u16;
+            ticks.push(tk);
+        }
+        // Final empty tick 16 so tick 15 is the airblasted rocket's final tick before detonation
+        ticks.push(mk_tick(16));
+
+        finalize_projectile_directions(&ticks, &mut projs, &meta);
+
+        let tl = DemoTimeline {
+            header: DemoHeader {
+                demo_protocol: 3,
+                network_protocol: 24,
+                server_name: String::new(),
+                client_name: String::new(),
+                map_name: String::new(),
+                game_directory: String::new(),
+                playback_time: 1.0,
+                playback_ticks: 16,
+                playback_frames: 16,
+                signon_length: 0,
+            },
+            tick_interval: 0.015,
+            is_stv: false,
+            pov_entity_id: None,
+            player_names: Vec::new(),
+            model_precache: Vec::new(),
+            ticks,
+            pov_bob_keys: Vec::new(),
+            player_tracks: Vec::new(),
+            projectiles_flat: projs,
+            prop_tracks: Vec::new(),
+            wearables_flat: Vec::new(),
+            medibeams_flat: Vec::new(),
+            explosions: Vec::new(),
+            damage_numbers: Vec::new(),
+            airblasts: Vec::new(),
+            muzzle_flashes: Vec::new(),
+            tracers: Vec::new(),
+            sniper_rails: Vec::new(),
+            kills: Vec::new(),
+            anim_events: Vec::new(),
+            highlights: Vec::new(),
+            clips: Vec::new(),
+            used_models: UsedDemoModels::default(),
+        };
+
+        let mut out = SampledFrame::default();
+        // Steep downward rocket on its FINAL tick (13.5, just before detonation + eid reuse at 14):
+        // must hold exact flight direction & origin (NO snap to [1,0,0] and NO interpolation to serial=12!).
+        tl.sample_into(13.5, &mut out);
+        let rkt = out
+            .projectiles
+            .iter()
+            .find(|p| p.entity_id == 100 && p.serial == 11)
+            .expect("rocket present on final alive tick 13.5");
+        assert!(
+            dot3(rkt.dir, rkt_true_dir) > 0.9999,
+            "rocket snapped direction on final tick: got {:?}, expected {:?}",
+            rkt.dir,
+            rkt_true_dir
+        );
+        assert_eq!(
+            rkt.origin, rkt_positions[3],
+            "must not interpolate across serial boundary when eid=100 is reused"
+        );
+
+        // Airblasted rocket: pre-deflection at 11.5 matches pre_true_dir; post-deflection final tick
+        // 15.5 matches reflected +X flight direction (NOT stale -X m_vInitialVelocity or [1,0,0]!).
+        tl.sample_into(11.5, &mut out);
+        let air_pre = out.projectiles.iter().find(|p| p.entity_id == 200).unwrap();
+        assert!(dot3(air_pre.dir, pre_true_dir) > 0.9999);
+
+        tl.sample_into(15.5, &mut out);
+        let air_post = out.projectiles.iter().find(|p| p.entity_id == 200).unwrap();
+        let expected_post = [31.0f32, 11.0, -2.0];
+        let ep_len = (expected_post[0].powi(2) + expected_post[1].powi(2) + expected_post[2].powi(2)).sqrt();
+        let expected_post_dir = [expected_post[0] / ep_len, expected_post[1] / ep_len, expected_post[2] / ep_len];
+        assert!(
+            dot3(air_post.dir, expected_post_dir) > 0.999,
+            "airblasted rocket snapped on final tick: got {:?}, expected {:?}",
+            air_post.dir,
+            expected_post_dir
+        );
+
+        // Curved flare on final tick 13.5 carries forward downward arc tangent (0, 20, -4) instead of [1, 0, 0]
+        tl.sample_into(13.5, &mut out);
+        let fl = out.projectiles.iter().find(|p| p.entity_id == 300).unwrap();
+        let fl_exp = [0.0f32, 20.0 / 416.0f32.sqrt(), -4.0 / 416.0f32.sqrt()];
+        assert!(
+            dot3(fl.dir, fl_exp) > 0.999,
+            "curved flare snapped on final tick: got {:?}, expected {:?}",
+            fl.dir,
+            fl_exp
+        );
     }
 }
 

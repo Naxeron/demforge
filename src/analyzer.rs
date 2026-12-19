@@ -406,6 +406,9 @@ pub fn analyze_buffer(
                 while let Some(msg) = read_net_message_fast(&mut payload)? {
                     total_net_msgs += 1;
                     match msg {
+                        NetMessage::Tick { tick: srv_tick, .. } => {
+                            world.set_server_tick(srv_tick);
+                        }
                         NetMessage::ServerInfo(info) => {
                             if info.tick_interval > 0.0 {
                                 tick_interval = info.tick_interval;
@@ -452,6 +455,7 @@ pub fn analyze_buffer(
                         }
                         NetMessage::PacketEntities {
                             is_delta,
+                            delta_from,
                             baseline,
                             updated_entries,
                             update_baseline,
@@ -462,6 +466,7 @@ pub fn analyze_buffer(
                                 world.apply_packet_entities(
                                     tick,
                                     is_delta,
+                                    delta_from,
                                     baseline,
                                     update_baseline,
                                     updated_entries,

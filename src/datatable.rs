@@ -358,8 +358,10 @@ pub enum TrackSlot {
     FlameIsFiring,   // CTFFlameManager::m_bIsFiring (Jungle Inferno+ flamethrower firing state)
     FlameAttacker,   // CTFFlameManager::m_hAttacker (EHandle)
     // Projectile & dynamic prop fields
-    InitialVel,      // m_vInitialVelocity
+    InitialVel,      // m_vInitialVelocity / m_vecInitialVelocity
     Critical,        // m_bCritical
+    Deflected,       // m_iDeflected (Pyro airblast deflection counter)
+    RenderMode,      // m_nRenderMode (kRenderNone = 10 for BallOfFire / EnergyRing)
     ModelIndex,      // m_nModelIndex
     Angles,          // m_angRotation (Vector / QAngle)
     Skin,            // m_nSkin
@@ -1137,6 +1139,22 @@ pub struct CompiledClass {
 }
 
 impl CompiledClass {
+    /// Returns `true` for zero-gravity, straight-line TF2 projectiles (rockets, sentry rockets,
+    /// Cow Mangler energy balls, Bison/Pomson rings, Dragon's Fury fireballs, Short Circuit orbs)
+    /// whose velocity remains constant along a straight line until deflected or detonated.
+    #[inline]
+    pub fn is_straight_projectile(&self) -> bool {
+        matches!(
+            self.class_name.as_str(),
+            "CTFProjectile_Rocket"
+                | "CTFProjectile_SentryRocket"
+                | "CTFProjectile_EnergyBall"
+                | "CTFProjectile_EnergyRing"
+                | "CTFProjectile_BallOfFire"
+                | "CTFProjectile_MechanicalArmOrb"
+        )
+    }
+
     /// Build compact L1-friendly `(fast_props, tracked_props)` tables from flattened `CompiledProp`s.
     pub fn build_fast_tables(
         flat: &[CompiledProp],
@@ -1480,9 +1498,15 @@ fn classify_track_slot(
         ClassKind::Projectile => match (prop, ty) {
             ("m_vecOrigin", SendPropType::Vector) => TrackSlot::OriginVec3,
             ("m_vecOrigin", SendPropType::VectorXy) => TrackSlot::OriginXY,
-            ("m_vInitialVelocity", SendPropType::Vector) => TrackSlot::InitialVel,
+            ("m_vecOrigin[2]", SendPropType::Float) => TrackSlot::OriginZ,
+            ("m_vInitialVelocity" | "m_vecInitialVelocity", SendPropType::Vector) => {
+                TrackSlot::InitialVel
+            }
             ("m_hOwnerEntity" | "m_hThrower" | "m_hLauncher", _) => TrackSlot::OwnerEntity,
             ("m_bCritical", _) => TrackSlot::Critical,
+            ("m_iDeflected", _) => TrackSlot::Deflected,
+            ("m_nRenderMode", _) => TrackSlot::RenderMode,
+            ("m_fEffects", _) => TrackSlot::Effects,
             ("m_nModelIndex", _) => TrackSlot::ModelIndex,
             ("m_angRotation", SendPropType::Vector) => TrackSlot::Angles,
             ("m_iTeamNum", _) => TrackSlot::TeamNum,
