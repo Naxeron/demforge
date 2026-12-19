@@ -2,6 +2,7 @@
 //! loose `tf/` + `tf/download/` filesystem overlay, and DX9 VMT material resolver.
 
 use crate::fxhash::{hash_bytes, FxHashMap};
+use crate::mmap::{hint_hugepage, MappedFile, SharedBytes};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::File;
@@ -51,6 +52,53 @@ mod sys_lzma {
     const LZMA_RUN: u32 = 0;
     const LZMA_FINISH: u32 = 3;
 
+    #[repr(C)]
+    struct LzmaAllocator {
+        alloc: unsafe extern "C" fn(*mut c_void, usize, usize) -> *mut c_void,
+        free: unsafe extern "C" fn(*mut c_void, *mut c_void),
+        opaque: *mut c_void,
+    }
+    // SAFETY: `THP_ALLOCATOR` has null `opaque` and pure thread-safe allocator callbacks.
+    unsafe impl Sync for LzmaAllocator {}
+
+    #[cfg(target_os = "linux")]
+    unsafe extern "C" {
+        fn posix_memalign(memptr: *mut *mut c_void, alignment: usize, size: usize) -> i32;
+        fn malloc(size: usize) -> *mut c_void;
+        fn free(ptr: *mut c_void);
+    }
+
+    #[cfg(target_os = "linux")]
+    unsafe extern "C" fn thp_lzma_alloc(_opaque: *mut c_void, nmemb: usize, size: usize) -> *mut c_void {
+        let Some(total) = nmemb.checked_mul(size) else {
+            return std::ptr::null_mut();
+        };
+        const TWO_MIB: usize = 2 * 1024 * 1024;
+        if total >= TWO_MIB {
+            let mut p: *mut c_void = std::ptr::null_mut();
+            let rc = unsafe { posix_memalign(&mut p, TWO_MIB, total) };
+            if rc == 0 && !p.is_null() {
+                super::hint_hugepage(p as *mut u8, total);
+                return p;
+            }
+        }
+        unsafe { malloc(total.max(1)) }
+    }
+
+    #[cfg(target_os = "linux")]
+    unsafe extern "C" fn thp_lzma_free(_opaque: *mut c_void, ptr: *mut c_void) {
+        if !ptr.is_null() {
+            unsafe { free(ptr) };
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    static THP_ALLOCATOR: LzmaAllocator = LzmaAllocator {
+        alloc: thp_lzma_alloc,
+        free: thp_lzma_free,
+        opaque: std::ptr::null_mut(),
+    };
+
     unsafe extern "C" {
         fn lzma_alone_decoder(strm: *mut LzmaStream, memlimit: u64) -> u32;
         fn lzma_code(strm: *mut LzmaStream, action: u32) -> u32;
@@ -63,6 +111,10 @@ mod sys_lzma {
 
     impl ReusableStream {
         fn new() -> Self {
+            #[cfg(target_os = "linux")]
+            let allocator = (&THP_ALLOCATOR as *const LzmaAllocator) as *const c_void;
+            #[cfg(not(target_os = "linux"))]
+            let allocator = std::ptr::null();
             Self {
                 strm: LzmaStream {
                     next_in: std::ptr::null(),
@@ -71,7 +123,7 @@ mod sys_lzma {
                     next_out: std::ptr::null_mut(),
                     avail_out: 0,
                     total_out: 0,
-                    allocator: std::ptr::null(),
+                    allocator,
                     internal: std::ptr::null_mut(),
                     reserved_ptr1: std::ptr::null_mut(),
                     reserved_ptr2: std::ptr::null_mut(),
@@ -108,15 +160,18 @@ mod sys_lzma {
         if uncomp_size == 0 {
             return Ok(Vec::new());
         }
-        // Clamp dictionary size to uncompressed size (>= 4 KiB) so Valve's 16 MiB dict_size
-        // header on tiny .vhv/.vmt files doesn't allocate/page-fault 16 MiB per stream!
+        // Clamp & bucket dictionary size so Valve's 16 MiB dict header on tiny .vhv/.vmt files
+        // neither allocates 16 MiB nor reallocates/frees the internal dict on every tiny file!
         let mut hdr = [0u8; 13];
         hdr[0] = props[0];
         let orig_dict = u32::from_le_bytes([props[1], props[2], props[3], props[4]]);
         let clamped_dict = if uncomp_size != u64::MAX {
-            orig_dict
-                .min(uncomp_size.max(4096).min(u32::MAX as u64) as u32)
-                .max(4096)
+            let bucketed = uncomp_size
+                .max(64 * 1024)
+                .checked_next_power_of_two()
+                .unwrap_or(u64::MAX)
+                .min(u32::MAX as u64) as u32;
+            orig_dict.min(bucketed).max(4096)
         } else {
             orig_dict.max(4096)
         };
@@ -134,6 +189,9 @@ mod sys_lzma {
 
                 let cap = uncomp_size.min(512 * 1024 * 1024) as usize;
                 let mut out: Vec<u8> = Vec::with_capacity(cap);
+                if cap >= 4 * 1024 * 1024 {
+                    super::hint_hugepage(out.as_mut_ptr(), cap);
+                }
 
                 // Phase 1: feed 13-byte header without copying `compressed`.
                 strm.next_in = hdr.as_ptr();
@@ -327,7 +385,7 @@ pub struct VpkArchive {
     dir_path: PathBuf,
     prefix: PathBuf,
     data_section_offset: u64,
-    dir_data: Vec<u8>,
+    dir_data: SharedBytes,
     index: FlatPathIndex,
     entries: Vec<VpkEntry>,
     dir_file: OnceLock<Option<File>>,
@@ -365,9 +423,9 @@ fn push_ascii_lower_arena(dst: &mut Vec<u8>, src: &[u8]) {
 }
 
 impl VpkArchive {
-    /// Open and index a `*_dir.vpk` archive with zero per-entry heap allocations.
+    /// Open and index a `*_dir.vpk` archive with zero-copy `mmap` and zero per-entry heap allocations.
     pub fn open(dir_path: &Path) -> std::io::Result<Self> {
-        let data = std::fs::read(dir_path)?;
+        let data = SharedBytes::open_file(dir_path)?;
         if data.len() < 12 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -591,9 +649,9 @@ struct ZipEntry {
 }
 
 /// Read-only index over a BSP's embedded `LUMP_PAKFILE` (standard ZIP archive).
-/// Supports zero-copy slicing over an `Arc<Vec<u8>>` BSP buffer with flat-arena FxHash lookup!
+/// Supports zero-copy slicing over an `mmap`'d or `Arc<Vec<u8>>` BSP buffer with flat-arena FxHash lookup!
 pub struct ZipPak {
-    backing: Arc<Vec<u8>>,
+    backing: SharedBytes,
     base: usize,
     len: usize,
     index: FlatPathIndex,
@@ -603,10 +661,14 @@ pub struct ZipPak {
 impl ZipPak {
     pub fn from_bytes(data: Vec<u8>) -> Self {
         let len = data.len();
-        Self::from_arc_slice(Arc::new(data), 0, len)
+        Self::from_shared_slice(SharedBytes::Vec(Arc::new(data)), 0, len)
     }
 
     pub fn from_arc_slice(backing: Arc<Vec<u8>>, base: usize, len: usize) -> Self {
+        Self::from_shared_slice(SharedBytes::Vec(backing), base, len)
+    }
+
+    pub fn from_shared_slice(backing: SharedBytes, base: usize, len: usize) -> Self {
         let end_bound = base.saturating_add(len).min(backing.len());
         let data = &backing[base.min(end_bound)..end_bound];
         let mut index = FlatPathIndex::with_capacity(0, 0);
@@ -675,24 +737,23 @@ impl ZipPak {
         }
     }
 
-    /// Read ONLY `LUMP_PAKFILE` (lump 40) from a `.bsp` file without reading the rest of the map!
+    /// Zero-copy `mmap` ONLY `LUMP_PAKFILE` (lump 40) from a `.bsp` file without copying!
     pub fn open_from_bsp(bsp_path: &Path) -> Option<Arc<Self>> {
-        let mut f = File::open(bsp_path).ok()?;
-        let mut hdr = [0u8; 1036];
-        f.read_exact(&mut hdr).ok()?;
-        if &hdr[0..4] != b"VBSP" {
+        let mapped = Arc::new(MappedFile::open(bsp_path).ok()?);
+        if mapped.len() < 1036 || &mapped[0..4] != b"VBSP" {
             return None;
         }
         let base = 8 + 40 * 16;
-        let ofs = u32::from_le_bytes(hdr[base..base + 4].try_into().ok()?) as u64;
-        let len = u32::from_le_bytes(hdr[base + 4..base + 8].try_into().ok()?) as usize;
-        if len == 0 {
+        let ofs = u32::from_le_bytes(mapped[base..base + 4].try_into().ok()?) as usize;
+        let len = u32::from_le_bytes(mapped[base + 4..base + 8].try_into().ok()?) as usize;
+        if len == 0 || ofs.saturating_add(len) > mapped.len() {
             return None;
         }
-        let mut buf = vec![0u8; len];
-        f.seek(SeekFrom::Start(ofs)).ok()?;
-        f.read_exact(&mut buf).ok()?;
-        Some(Arc::new(Self::from_bytes(buf)))
+        Some(Arc::new(Self::from_shared_slice(
+            SharedBytes::Mmap(mapped),
+            ofs,
+            len,
+        )))
     }
 
     #[inline]
@@ -861,10 +922,13 @@ impl VpkBundle {
         }
 
         let t_vpk = std::time::Instant::now();
+        // Restrict VPK parser workers off active critical cores (LZMA / DemoTimeline)!
+        let _vpk_guard = crate::sched::restrict_worker_live();
         // Parse all 4 VPK directory trees + index loose asset dirs IN PARALLEL!
         let (vpks, loose_files) = std::thread::scope(|s| {
             let roots_ref = &loose_roots;
             let h_loose = s.spawn(move || {
+                let _g = crate::sched::restrict_worker_live();
                 let mut map = FxHashMap::default();
                 for root in roots_ref {
                     for sub in ["materials", "models", "scripts"] {
@@ -878,7 +942,12 @@ impl VpkBundle {
             });
             let handles: Vec<_> = paths
                 .iter()
-                .map(|p| s.spawn(move || VpkArchive::open(p).ok()))
+                .map(|p| {
+                    s.spawn(move || {
+                        let _g = crate::sched::restrict_worker_live();
+                        VpkArchive::open(p).ok()
+                    })
+                })
                 .collect();
             let vpks: Vec<VpkArchive> = handles
                 .into_iter()

@@ -14,11 +14,14 @@
 
 use crate::fxhash::FxHashMap;
 use crate::mdl::{load_mdl, ParsedMdl};
+use crate::mmap::{MappedFile, SharedBytes};
+use crate::sched::CriticalSlotLease;
 use crate::vpk::{decompress_lzma1, shared_tf2_vpks, AssetStore, VmtInfo, ZipPak};
 use crate::vtf::{
     decode_vtf, decode_vtf_cubemap, decode_vtf_linear, decode_vtf_rgbs_hdr, f32_to_ufloat10,
     f32_to_ufloat11, pack_r11g11b10f, DecodedCubemap, DecodedVtf, GpuTexFormat,
 };
+use std::borrow::Cow;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -683,6 +686,9 @@ pub struct BspWorld {
     pub submodels: Vec<SubmodelRanges>,
     pub bsp_tree: BspTree,
     pub textures: Vec<DecodedVtf>,
+    /// Number of world textures already streamed incrementally to Vulkan during BSP Stage 3.
+    /// When `> 0`, `textures` is empty and Vulkan reuses the already-uploaded prefix slots!
+    pub streamed_texture_count: usize,
     pub cubemaps: Vec<DecodedCubemap>,
     pub lightmap_width: u32,
     pub lightmap_height: u32,
@@ -715,6 +721,7 @@ impl BspWorld {
             submodels: Vec::new(),
             bsp_tree: BspTree::default(),
             textures: vec![DecodedVtf::solid_rgba8(1, 1, vec![255, 255, 255, 255], true)],
+            streamed_texture_count: 0,
             cubemaps: vec![fallback_cubemap()],
             lightmap_width: 1,
             lightmap_height: 1,
@@ -1380,7 +1387,7 @@ pub fn load_bsp_with_pak_hook<F>(
     on_pak_ready: F,
 ) -> Result<(BspWorld, Option<Arc<ZipPak>>), String>
 where
-    F: FnOnce(Option<Arc<ZipPak>>),
+    F: FnOnce(Option<Arc<ZipPak>>) + Send,
 {
     let mut world_slot: Option<BspWorld> = None;
     let (lm_opt, pak) = load_bsp_streaming(bsp_path, tf_dir, on_pak_ready, |w| {
@@ -1409,46 +1416,88 @@ pub fn load_bsp_streaming<Fp, Fw>(
     on_world_ready: Fw,
 ) -> Result<(Option<ReadyLightmap>, Option<Arc<ZipPak>>), String>
 where
-    Fp: FnOnce(Option<Arc<ZipPak>>),
+    Fp: FnOnce(Option<Arc<ZipPak>>) + Send,
     Fw: FnOnce(BspWorld),
 {
-    // Peek the 1036-byte VBSP header FIRST (~0.01 ms!) so we can immediately launch
-    // `LUMP_LIGHTING(_HDR)` LZMA decompression on a background thread WHILE reading the rest
-    // of the 100+ MB BSP file (hiding 25–55 ms of disk/page-cache read time behind LZMA)!
-    let (hdr_lumps, file_len) = {
-        use std::io::Read;
-        let mut f = std::fs::File::open(bsp_path)
-            .map_err(|e| format!("open {}: {e}", bsp_path.display()))?;
-        let flen = f
-            .metadata()
-            .map_err(|e| format!("stat {}: {e}", bsp_path.display()))?
-            .len() as usize;
-        if flen < 1036 {
-            return Err(format!("{} is not a VBSP file", bsp_path.display()));
-        }
-        let mut hdr = [0u8; 1036];
-        f.read_exact(&mut hdr)
-            .map_err(|e| format!("read header {}: {e}", bsp_path.display()))?;
-        if &hdr[0..4] != b"VBSP" {
-            return Err(format!("{} is not a VBSP file", bsp_path.display()));
-        }
-        let version = i32::from_le_bytes(hdr[4..8].try_into().unwrap());
-        if !(19..=21).contains(&version) {
-            return Err(format!("unsupported VBSP version {version}"));
-        }
-        let mut lumps = [LumpDir { ofs: 0, len: 0 }; 64];
-        for i in 0..64 {
-            let base = 8 + i * 16;
-            lumps[i] = LumpDir {
-                ofs: u32::from_le_bytes(hdr[base..base + 4].try_into().unwrap()) as usize,
-                len: u32::from_le_bytes(hdr[base + 4..base + 8].try_into().unwrap()) as usize,
-            };
-        }
-        (lumps, flen)
-    };
-    let lumps = hdr_lumps;
+    load_bsp_streaming_with_lease(bsp_path, tf_dir, None, on_pak_ready, on_world_ready)
+}
 
-    // Determine HDR vs SDR lump choices upfront so `LUMP_LIGHTING(_HDR)` starts AT t=0!
+/// Same as `load_bsp_streaming`, accepting a pre-reserved critical core 0 lease so no worker
+/// thread launched at `t = 0` can ever schedule onto the LZMA core's SMT sibling during startup.
+pub fn load_bsp_streaming_with_lease<Fp, Fw>(
+    bsp_path: &Path,
+    tf_dir: &Path,
+    lit_lease: Option<CriticalSlotLease>,
+    on_pak_ready: Fp,
+    on_world_ready: Fw,
+) -> Result<(Option<ReadyLightmap>, Option<Arc<ZipPak>>), String>
+where
+    Fp: FnOnce(Option<Arc<ZipPak>>) + Send,
+    Fw: FnOnce(BspWorld),
+{
+    let mut lm_out: Option<ReadyLightmap> = None;
+    let pak = load_bsp_streaming_full(
+        bsp_path,
+        tf_dir,
+        lit_lease,
+        on_pak_ready,
+        None::<fn(Vec<DecodedVtf>)>,
+        on_world_ready,
+        |lm| {
+            lm_out = Some(lm);
+        },
+    )?;
+    Ok((lm_out, pak))
+}
+
+/// Full pipelined BSP loader with:
+/// 1. `on_pak_ready`: fires in ~1-2 ms as soon as embedded `ZipPak` index finishes
+/// 2. `on_world_tex_chunk`: optional incremental world-texture streamer fired DURING Stage 3
+///    in strict prefix slot order (slot 0..N) so Vulkan uploads 100% of world textures while
+///    Stage 3 / static prop baking / geometry packing are still running!
+/// 3. `on_world_ready`: fires as soon as geometry/cubemaps/LUT finish (BEFORE joining LZMA!)
+/// 4. `on_lightmap_ready`: fires immediately after `decode_parallel` (BEFORE dropping `lighting_raw`!)
+pub fn load_bsp_streaming_full<Fp, Ft, Fw, Fl>(
+    bsp_path: &Path,
+    tf_dir: &Path,
+    lit_lease: Option<CriticalSlotLease>,
+    on_pak_ready: Fp,
+    on_world_tex_chunk: Option<Ft>,
+    on_world_ready: Fw,
+    on_lightmap_ready: Fl,
+) -> Result<Option<Arc<ZipPak>>, String>
+where
+    Fp: FnOnce(Option<Arc<ZipPak>>) + Send,
+    Ft: FnMut(Vec<DecodedVtf>) + Send,
+    Fw: FnOnce(BspWorld),
+    Fl: FnOnce(ReadyLightmap),
+{
+    // Zero-copy read-only `mmap` of the entire `.bsp` (~0.05 ms instead of 40-55 ms `fs::read`!).
+    let t_read = std::time::Instant::now();
+    let file = Arc::new(
+        MappedFile::open(bsp_path).map_err(|e| format!("mmap {}: {e}", bsp_path.display()))?,
+    );
+    crate::prof::mark("bsp.fs_read", t_read);
+
+    let file_len = file.len();
+    if file_len < 1036 || &file[0..4] != b"VBSP" {
+        return Err(format!("{} is not a VBSP file", bsp_path.display()));
+    }
+    let version = i32::from_le_bytes(file[4..8].try_into().unwrap());
+    if !(19..=21).contains(&version) {
+        return Err(format!("unsupported VBSP version {version}"));
+    }
+    let mut lumps = [LumpDir { ofs: 0, len: 0 }; 64];
+    for i in 0..64 {
+        let base = 8 + i * 16;
+        lumps[i] = LumpDir {
+            ofs: u32::from_le_bytes(file[base..base + 4].try_into().unwrap()) as usize,
+            len: u32::from_le_bytes(file[base + 4..base + 8].try_into().unwrap()) as usize,
+        };
+    }
+
+    // Determine HDR vs SDR lump choices upfront so `LUMP_LIGHTING(_HDR)` and
+    // `LUMP_LEAF_AMBIENT_LIGHTING(_HDR)` start AT t=0!
     let is_hdr_lighting = lumps[LUMP_FACES_HDR].len > 0 && lumps[LUMP_LIGHTING_HDR].len > 0;
     let faces_lump = if is_hdr_lighting { LUMP_FACES_HDR } else { LUMP_FACES };
     let lighting_lump = if is_hdr_lighting { LUMP_LIGHTING_HDR } else { LUMP_LIGHTING };
@@ -1467,35 +1516,31 @@ where
         (LUMP_LEAF_AMBIENT_INDEX, LUMP_LEAF_AMBIENT_LIGHTING)
     };
 
-    // Launch `LUMP_LIGHTING(_HDR)` read + LZMA decompression IMMEDIATELY on a dedicated thread!
+    // Reserve critical core slot 0 SYNCHRONOUSLY before spawning ANY workers so no Stage 1/2/3
+    // or model/HUD thread can ever land on the LZMA core's SMT sibling!
     let lighting_dir = lumps[lighting_lump];
     let lighting_handle = if lighting_dir.len > 0 {
         if lighting_dir.ofs + lighting_dir.len > file_len {
             return Err(format!("lump {lighting_lump} out of bounds"));
         }
-        let bsp_bg = bsp_path.to_path_buf();
-        let ofs = lighting_dir.ofs as u64;
+        let lease = lit_lease.unwrap_or_else(|| crate::sched::reserve_critical_slot(0));
+        let file_bg = Arc::clone(&file);
+        let ofs = lighting_dir.ofs;
         let len = lighting_dir.len;
         Some(std::thread::spawn(move || -> Result<Vec<u8>, String> {
-            let _pin = crate::sched::pin_critical_slot(0);
+            let _pin = lease.pin();
             let t_lit = std::time::Instant::now();
-            use std::io::{Read, Seek, SeekFrom};
-            let mut f = std::fs::File::open(&bsp_bg)
-                .map_err(|e| format!("open {} for lighting: {e}", bsp_bg.display()))?;
-            f.seek(SeekFrom::Start(ofs))
-                .map_err(|e| format!("seek lighting lump: {e}"))?;
-            let mut raw = vec![0u8; len];
-            f.read_exact(&mut raw)
-                .map_err(|e| format!("read lighting lump: {e}"))?;
+            let raw = &file_bg[ofs..ofs + len];
             let res = if raw.len() >= 17 && &raw[0..4] == b"LZMA" {
-                decompress_valve_lzma(&raw)
+                decompress_valve_lzma(raw)
             } else {
-                Ok(raw)
+                Ok(raw.to_vec())
             };
             crate::prof::mark("bsp.lighting_lzma_thread", t_lit);
             res
         }))
     } else {
+        drop(lit_lease);
         None
     };
 
@@ -1503,11 +1548,36 @@ where
     // are currently active; as soon as a critical core finishes, it unlocks immediately!
     let _bsp_worker_guard = crate::sched::restrict_worker_live();
 
-    let t_read = std::time::Instant::now();
-    let file = Arc::new(
-        std::fs::read(bsp_path).map_err(|e| format!("read {}: {e}", bsp_path.display()))?,
-    );
-    crate::prof::mark("bsp.fs_read", t_read);
+    // Launch `LUMP_LEAF_AMBIENT_{INDEX,LIGHTING}(_HDR)` decompression + parsing asynchronously
+    // off critical cores! It is only needed in `bake_static_props` (15-55 ms later), so keeping
+    // it out of Stage 1 eliminates the biggest Stage 1 barrier stall on modern TF2 maps!
+    let la_idx_dir = lumps[la_idx_lump];
+    let la_lit_dir = lumps[la_lit_lump];
+    let leaf_ambient_handle = if la_idx_dir.len > 0
+        && la_lit_dir.len > 0
+        && la_idx_dir.ofs + la_idx_dir.len <= file_len
+        && la_lit_dir.ofs + la_lit_dir.len <= file_len
+    {
+        let file_la = Arc::clone(&file);
+        Some(std::thread::spawn(move || -> Vec<Option<AmbientCube>> {
+            let _g = crate::sched::restrict_worker_live();
+            let idx_slice = &file_la[la_idx_dir.ofs..la_idx_dir.ofs + la_idx_dir.len];
+            let idx_cow: Cow<'_, [u8]> = if idx_slice.len() >= 17 && &idx_slice[0..4] == b"LZMA" {
+                Cow::Owned(decompress_valve_lzma(idx_slice).unwrap_or_default())
+            } else {
+                Cow::Borrowed(idx_slice)
+            };
+            let lit_slice = &file_la[la_lit_dir.ofs..la_lit_dir.ofs + la_lit_dir.len];
+            let lit_cow: Cow<'_, [u8]> = if lit_slice.len() >= 17 && &lit_slice[0..4] == b"LZMA" {
+                Cow::Owned(decompress_valve_lzma(lit_slice).unwrap_or_default())
+            } else {
+                Cow::Borrowed(lit_slice)
+            };
+            parse_leaf_ambient_raw(&idx_cow, &lit_cow)
+        }))
+    } else {
+        None
+    };
 
     // Determine exact uncompressed length of `LUMP_LIGHTING(_HDR)` upfront from its 17-byte header
     // so lightmap layout + ALL brush/disp/overlay geometry & index packing can run BEFORE joining LZMA!
@@ -1563,7 +1633,7 @@ where
         Vpks,
     }
 
-    // Fixed slot IDs for decompressed lumps (SL_LIGHTING runs asynchronously above)
+    // Fixed slot IDs for decompressed lumps (SL_LIGHTING & LA_LIT run asynchronously above)
     const SL_ENTITIES: usize = 0;
     const SL_PLANES: usize = 1;
     const SL_VERTEXES: usize = 2;
@@ -1582,13 +1652,11 @@ where
     const SL_WORLDLIGHTS: usize = 15;
     const SL_DISPINFO: usize = 16;
     const SL_DISPVERTS: usize = 17;
-    const SL_LA_IDX: usize = 18;
-    const SL_LA_LIT: usize = 19;
-    const SL_CUBEMAPS: usize = 20;
-    const SL_OVERLAYS: usize = 21;
-    const NUM_LUMP_SLOTS: usize = 22;
+    const SL_CUBEMAPS: usize = 18;
+    const SL_OVERLAYS: usize = 19;
+    const NUM_LUMP_SLOTS: usize = 20;
 
-    let lump_specs: [(usize, usize, bool); 21] = [
+    let lump_specs: [(usize, usize, bool); 19] = [
         (SL_ENTITIES, LUMP_ENTITIES, false),
         (SL_PLANES, LUMP_PLANES, true),
         (SL_VERTEXES, LUMP_VERTEXES, true),
@@ -1606,8 +1674,6 @@ where
         (SL_VIS, LUMP_VISIBILITY, false),
         (SL_DISPINFO, LUMP_DISPINFO, true),
         (SL_DISPVERTS, LUMP_DISP_VERTS, true),
-        (SL_LA_IDX, la_idx_lump, false),
-        (SL_LA_LIT, la_lit_lump, false),
         (SL_CUBEMAPS, LUMP_CUBEMAPS, false),
         (SL_OVERLAYS, LUMP_OVERLAYS, false),
     ];
@@ -1652,10 +1718,11 @@ where
         s1_jobs.push((len, Stage1Job::Sprp { ofs, len, allow_lzma }));
     }
     let pak_lump = lumps[LUMP_PAKFILE];
-    if pak_lump.len > 0 && pak_lump.ofs + pak_lump.len <= file.len() {
-        // Give Pak high priority so it finishes alongside LUMP_LIGHTING_HDR
+    let has_pak_job = pak_lump.len > 0 && pak_lump.ofs + pak_lump.len <= file.len();
+    if has_pak_job {
+        // Run Pak indexing FIRST so `on_pak_ready` unblocks ClassModelPack in ~1-2 ms!
         s1_jobs.push((
-            pak_lump.len,
+            usize::MAX,
             Stage1Job::Pak {
                 ofs: pak_lump.ofs,
                 len: pak_lump.len,
@@ -1665,73 +1732,93 @@ where
     s1_jobs.push((usize::MAX / 2, Stage1Job::Vpks));
     s1_jobs.sort_by(|a, b| b.0.cmp(&a.0));
 
-    let lump_out: Vec<Mutex<Option<Result<Vec<u8>, String>>>> =
+    let lump_out: Vec<Mutex<Option<Result<Cow<'_, [u8]>, String>>>> =
         (0..NUM_LUMP_SLOTS).map(|_| Mutex::new(None)).collect();
-    let sprp_out: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+    let sprp_out: Mutex<Option<Cow<'_, [u8]>>> = Mutex::new(None);
     let pak_out: Mutex<Option<Arc<ZipPak>>> = Mutex::new(None);
+    let on_pak_cb: Mutex<Option<Fp>> = Mutex::new(Some(on_pak_ready));
     let next_s1 = AtomicUsize::new(0);
 
+    if !has_pak_job {
+        if let Some(cb) = on_pak_cb.lock().unwrap().take() {
+            cb(None);
+        }
+    }
+
     std::thread::scope(|s| {
-        let file_ref = &file;
+        let file_ref: &Arc<MappedFile> = &file;
         let jobs_ref = &s1_jobs;
         let lump_out_ref = &lump_out;
         let sprp_out_ref = &sprp_out;
         let pak_out_ref = &pak_out;
+        let on_pak_ref = &on_pak_cb;
         let next_ref = &next_s1;
         let workers = n_threads.min(jobs_ref.len()).max(1);
         for _ in 0..workers {
-            s.spawn(move || loop {
-                let ji = next_ref.fetch_add(1, Ordering::Relaxed);
-                if ji >= jobs_ref.len() {
-                    break;
-                }
-                match jobs_ref[ji].1 {
-                    Stage1Job::Lump { slot, ofs, len, required } => {
-                        let raw = &file_ref[ofs..ofs + len];
-                        let res = if raw.len() >= 17 && &raw[0..4] == b"LZMA" {
-                            decompress_valve_lzma(raw)
-                        } else {
-                            Ok(raw.to_vec())
-                        };
-                        let final_res = if required {
-                            res
-                        } else {
-                            Ok(res.unwrap_or_default())
-                        };
-                        *lump_out_ref[slot].lock().unwrap() = Some(final_res);
+            s.spawn(move || {
+                let _g = crate::sched::restrict_worker_live();
+                loop {
+                    let ji = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if ji >= jobs_ref.len() {
+                        break;
                     }
-                    Stage1Job::Sprp { ofs, len, allow_lzma } => {
-                        let raw = &file_ref[ofs..ofs + len];
-                        let res = if allow_lzma && raw.len() >= 17 && &raw[0..4] == b"LZMA" {
-                            decompress_valve_lzma(raw).ok()
-                        } else {
-                            Some(raw.to_vec())
-                        };
-                        *sprp_out_ref.lock().unwrap() = res;
-                    }
-                    Stage1Job::Pak { ofs, len } => {
-                        let p = Arc::new(ZipPak::from_arc_slice(Arc::clone(file_ref), ofs, len));
-                        *pak_out_ref.lock().unwrap() = Some(p);
-                    }
-                    Stage1Job::Vpks => {
-                        let _ = shared_tf2_vpks(tf_dir);
+                    match jobs_ref[ji].1 {
+                        Stage1Job::Lump { slot, ofs, len, required } => {
+                            let raw: &[u8] = &file_ref[ofs..ofs + len];
+                            let res = if raw.len() >= 17 && &raw[0..4] == b"LZMA" {
+                                decompress_valve_lzma(raw).map(Cow::Owned)
+                            } else {
+                                Ok(Cow::Borrowed(raw))
+                            };
+                            let final_res = if required {
+                                res
+                            } else {
+                                Ok(res.unwrap_or(Cow::Borrowed(&[])))
+                            };
+                            *lump_out_ref[slot].lock().unwrap() = Some(final_res);
+                        }
+                        Stage1Job::Sprp { ofs, len, allow_lzma } => {
+                            let raw: &[u8] = &file_ref[ofs..ofs + len];
+                            let res = if allow_lzma && raw.len() >= 17 && &raw[0..4] == b"LZMA" {
+                                decompress_valve_lzma(raw).ok().map(Cow::Owned)
+                            } else {
+                                Some(Cow::Borrowed(raw))
+                            };
+                            *sprp_out_ref.lock().unwrap() = res;
+                        }
+                        Stage1Job::Pak { ofs, len } => {
+                            let p = Arc::new(ZipPak::from_shared_slice(
+                                SharedBytes::Mmap(Arc::clone(file_ref)),
+                                ofs,
+                                len,
+                            ));
+                            *pak_out_ref.lock().unwrap() = Some(Arc::clone(&p));
+                            if let Some(cb) = on_pak_ref.lock().unwrap().take() {
+                                cb(Some(p));
+                            }
+                        }
+                        Stage1Job::Vpks => {
+                            let _ = shared_tf2_vpks(tf_dir);
+                        }
                     }
                 }
             });
         }
     });
 
-    let take_lump = |slot: usize| -> Result<Vec<u8>, String> {
+    let take_lump = |slot: usize| -> Result<Cow<'_, [u8]>, String> {
         match lump_out[slot].lock().unwrap().take() {
             Some(Ok(v)) => Ok(v),
             Some(Err(e)) => Err(e),
-            None => Ok(Vec::new()),
+            None => Ok(Cow::Borrowed(&[])),
         }
     };
 
     let pak = pak_out.into_inner().unwrap();
+    if let Some(cb) = on_pak_cb.into_inner().unwrap() {
+        cb(pak.clone());
+    }
     crate::prof::mark("bsp.stage1_lumps_pak_vpks", t_s1);
-    on_pak_ready(pak.clone());
     let assets = AssetStore::with_shared_pak(tf_dir, pak.clone());
     let sprp_raw_opt = sprp_out.into_inner().unwrap();
     let sprp_version = sprp_loc.map(|x| x.3).unwrap_or(0);
@@ -1754,8 +1841,6 @@ where
     let worldlights_raw = take_lump(SL_WORLDLIGHTS)?;
     let disp_raw = take_lump(SL_DISPINFO)?;
     let disp_verts_raw = take_lump(SL_DISPVERTS)?;
-    let la_idx_raw = take_lump(SL_LA_IDX)?;
-    let la_lit_raw = take_lump(SL_LA_LIT)?;
     let cubemaps_raw = take_lump(SL_CUBEMAPS)?;
     let overlays_raw = take_lump(SL_OVERLAYS)?;
 
@@ -1988,13 +2073,11 @@ where
         (0..cube_targets.len()).map(|_| Mutex::new(None)).collect();
     let pvs_out: Mutex<Option<(BspTree, usize, Vec<i16>, Option<SkyCameraInfo>)>> = Mutex::new(None);
     let wl_out: Mutex<Vec<WorldLight>> = Mutex::new(Vec::new());
-    let la_out: Mutex<Vec<Option<AmbientCube>>> = Mutex::new(Vec::new());
     let lut_out: Mutex<Option<(Vec<u8>, f32)>> = Mutex::new(None);
 
     enum Stage2Job {
         Pvs,
         WorldLights,
-        LeafAmbient,
         ColorLut,
         PropMdl(usize),
         Cubemap(usize),
@@ -2002,9 +2085,8 @@ where
     }
 
     let mut s2_jobs: Vec<Stage2Job> =
-        Vec::with_capacity(4 + used_prop_types.len() + cube_targets.len() + unique_world_mats.len());
+        Vec::with_capacity(3 + used_prop_types.len() + cube_targets.len() + unique_world_mats.len());
     s2_jobs.push(Stage2Job::Pvs);
-    s2_jobs.push(Stage2Job::LeafAmbient);
     s2_jobs.push(Stage2Job::WorldLights);
     if parsed_ents.color_lut_file.is_some() {
         s2_jobs.push(Stage2Job::ColorLut);
@@ -2025,14 +2107,12 @@ where
         let next = &next_s2;
         let assets_ref = &assets;
         let planes_ref = &planes;
-        let nodes_ref = &nodes_raw;
-        let leaves_ref = &leaves_raw;
-        let leaffaces_ref = &leaffaces_raw;
-        let vis_ref = &vis_raw;
+        let nodes_ref: &[u8] = &nodes_raw;
+        let leaves_ref: &[u8] = &leaves_raw;
+        let leaffaces_ref: &[u8] = &leaffaces_raw;
+        let vis_ref: &[u8] = &vis_raw;
         let sky_cams_ref = &parsed_ents.sky_cameras;
-        let wl_raw_ref = &worldlights_raw;
-        let la_idx_ref = &la_idx_raw;
-        let la_lit_ref = &la_lit_raw;
+        let wl_raw_ref: &[u8] = &worldlights_raw;
         let lut_cfg_ref = &parsed_ents.color_lut_file;
         let sprp_ref = &parsed_sprp;
         let cube_dirs_ref = &cube_map_dirs;
@@ -2040,7 +2120,6 @@ where
         let world_mats_ref = &unique_world_mats;
         let pvs_o = &pvs_out;
         let wl_o = &wl_out;
-        let la_o = &la_out;
         let lut_o = &lut_out;
         let mdls_o = &prop_mdls_out;
         let cubes_o = &cube_decoded_out;
@@ -2071,9 +2150,6 @@ where
                     }
                     Stage2Job::WorldLights => {
                         *wl_o.lock().unwrap() = parse_world_lights_raw(wl_raw_ref);
-                    }
-                    Stage2Job::LeafAmbient => {
-                        *la_o.lock().unwrap() = parse_leaf_ambient_raw(la_idx_ref, la_lit_ref);
                     }
                     Stage2Job::ColorLut => {
                         if let Some((path, weight)) = lut_cfg_ref.as_ref() {
@@ -2114,7 +2190,6 @@ where
     let (mut bsp_tree, num_stages, face_stage, primary_sky_camera) =
         pvs_out.into_inner().unwrap().unwrap();
     bsp_tree.world_lights = wl_out.into_inner().unwrap();
-    let leaf_ambient = la_out.into_inner().unwrap();
     let color_lut_rgba = lut_out.into_inner().unwrap().map(|(rgba, weight)| {
         parsed_ents.env.color_lut_weight = weight;
         rgba
@@ -2426,59 +2501,155 @@ where
     vtf_order.sort_unstable_by(|a, b| b.0.cmp(&a.0));
 
     // Decode ALL skybox + FX + world + prop VTFs in parallel across all worker cores!
-    let vtf_decoded_out: Vec<Mutex<Option<DecodedVtf>>> =
-        (0..vtf_jobs.len()).map(|_| Mutex::new(None)).collect();
-    if !vtf_jobs.is_empty() {
-        let next_vtf = AtomicUsize::new(0);
-        std::thread::scope(|s| {
-            let jobs = &vtf_jobs;
-            let order = &vtf_order;
-            let assets_ref = &assets;
-            let out = &vtf_decoded_out;
-            let next = &next_vtf;
-            let workers = bsp_worker_threads().min(jobs.len()).max(1);
-            for _ in 0..workers {
-                s.spawn(move || {
-                    let mut last_crit = crate::sched::critical_active_mask();
-                    let _g = crate::sched::restrict_worker_live();
-                    loop {
-                        let wi = next.fetch_add(1, Ordering::Relaxed);
-                        if wi >= order.len() {
-                            break;
-                        }
-                        if (wi & 15) == 0 {
-                            let cur_crit = crate::sched::critical_active_mask();
-                            if cur_crit != last_crit {
-                                last_crit = cur_crit;
-                                crate::sched::refresh_worker_live();
-                            }
-                        }
-                        let i = order[wi].1;
-                        let (ref path, kind, _) = jobs[i];
-                        if let Some(bytes) = assets_ref.read_file(path) {
-                            let dec = match kind {
-                                VtfJobKind::Srgb => decode_vtf(&bytes),
-                                VtfJobKind::Linear => decode_vtf_linear(&bytes),
-                                VtfJobKind::RgbsHdr(tint) => decode_vtf_rgbs_hdr(&bytes, tint),
-                            };
-                            if let Some(d) = dec {
-                                *out[i].lock().unwrap() = Some(d);
-                            }
-                        }
-                    }
-                });
-            }
-        });
-    }
+    // When `on_world_tex_chunk` is provided, stream decoded textures to Vulkan incrementally
+    // in strict prefix slot order (every ~32 MiB / 64 textures) DURING Stage 3 so the GPU
+    // uploads 100% of world textures while Stage 3 & prop baking are still running!
+    let mut tex_meta: Vec<(GpuTexFormat, u32, u32)> = Vec::with_capacity(vtf_jobs.len() + 1);
+    tex_meta.push((textures[0].format, textures[0].width, textures[0].height));
+    let mut streamed_texture_count = 0usize;
 
-    for ((_, _, key), slot_opt) in vtf_jobs.into_iter().zip(vtf_decoded_out.into_iter()) {
-        if textures.len() >= MAX_WORLD_TEXTURES {
-            break;
+    if let Some(mut tex_cb) = on_world_tex_chunk {
+        struct StreamWorldTexState<F> {
+            next_slot: usize,
+            vtf_cache: FxHashMap<String, u32>,
+            tex_meta: Vec<(GpuTexFormat, u32, u32)>,
+            pending_chunk: Vec<DecodedVtf>,
+            pending_bytes: usize,
+            cb: F,
         }
-        if let Some(dec) = slot_opt.into_inner().unwrap() {
-            let slot = textures.len() as u32;
-            textures.push(dec);
-            vtf_cache.insert(key, slot);
+        let seed_chunk = std::mem::take(&mut textures);
+        let state_mtx = Mutex::new(StreamWorldTexState {
+            next_slot: seed_chunk.len(),
+            vtf_cache: std::mem::take(&mut vtf_cache),
+            tex_meta: std::mem::take(&mut tex_meta),
+            pending_bytes: seed_chunk.iter().map(|t| t.data.len()).sum(),
+            pending_chunk: seed_chunk,
+            cb: tex_cb,
+        });
+        if !vtf_jobs.is_empty() {
+            let next_vtf = AtomicUsize::new(0);
+            std::thread::scope(|s| {
+                let jobs = &vtf_jobs;
+                let order = &vtf_order;
+                let assets_ref = &assets;
+                let state_ref = &state_mtx;
+                let next = &next_vtf;
+                let workers = bsp_worker_threads().min(jobs.len()).max(1);
+                for _ in 0..workers {
+                    s.spawn(move || {
+                        let mut last_crit = crate::sched::critical_active_mask();
+                        let _g = crate::sched::restrict_worker_live();
+                        loop {
+                            let wi = next.fetch_add(1, Ordering::Relaxed);
+                            if wi >= order.len() {
+                                break;
+                            }
+                            if (wi & 15) == 0 {
+                                let cur_crit = crate::sched::critical_active_mask();
+                                if cur_crit != last_crit {
+                                    last_crit = cur_crit;
+                                    crate::sched::refresh_worker_live();
+                                }
+                            }
+                            let i = order[wi].1;
+                            let (ref path, kind, ref key) = jobs[i];
+                            if let Some(bytes) = assets_ref.read_file(path) {
+                                let dec = match kind {
+                                    VtfJobKind::Srgb => decode_vtf(&bytes),
+                                    VtfJobKind::Linear => decode_vtf_linear(&bytes),
+                                    VtfJobKind::RgbsHdr(tint) => decode_vtf_rgbs_hdr(&bytes, tint),
+                                };
+                                if let Some(d) = dec {
+                                    let mut st = state_ref.lock().unwrap();
+                                    if st.next_slot < MAX_WORLD_TEXTURES {
+                                        let slot = st.next_slot as u32;
+                                        st.next_slot += 1;
+                                        st.vtf_cache.insert(key.clone(), slot);
+                                        st.tex_meta.push((d.format, d.width, d.height));
+                                        st.pending_bytes += d.data.len();
+                                        st.pending_chunk.push(d);
+                                        if st.pending_bytes >= 32 * 1024 * 1024
+                                            || st.pending_chunk.len() >= 64
+                                        {
+                                            let chunk = std::mem::take(&mut st.pending_chunk);
+                                            st.pending_bytes = 0;
+                                            // Send under mutex so receiver observes strictly ordered slots!
+                                            (st.cb)(chunk);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+        }
+        let mut st = state_mtx.into_inner().unwrap();
+        if !st.pending_chunk.is_empty() {
+            let chunk = std::mem::take(&mut st.pending_chunk);
+            (st.cb)(chunk);
+        }
+        streamed_texture_count = st.next_slot;
+        vtf_cache = st.vtf_cache;
+        tex_meta = st.tex_meta;
+        tex_cb = st.cb;
+        drop(tex_cb);
+    } else {
+        let vtf_decoded_out: Vec<Mutex<Option<DecodedVtf>>> =
+            (0..vtf_jobs.len()).map(|_| Mutex::new(None)).collect();
+        if !vtf_jobs.is_empty() {
+            let next_vtf = AtomicUsize::new(0);
+            std::thread::scope(|s| {
+                let jobs = &vtf_jobs;
+                let order = &vtf_order;
+                let assets_ref = &assets;
+                let out = &vtf_decoded_out;
+                let next = &next_vtf;
+                let workers = bsp_worker_threads().min(jobs.len()).max(1);
+                for _ in 0..workers {
+                    s.spawn(move || {
+                        let mut last_crit = crate::sched::critical_active_mask();
+                        let _g = crate::sched::restrict_worker_live();
+                        loop {
+                            let wi = next.fetch_add(1, Ordering::Relaxed);
+                            if wi >= order.len() {
+                                break;
+                            }
+                            if (wi & 15) == 0 {
+                                let cur_crit = crate::sched::critical_active_mask();
+                                if cur_crit != last_crit {
+                                    last_crit = cur_crit;
+                                    crate::sched::refresh_worker_live();
+                                }
+                            }
+                            let i = order[wi].1;
+                            let (ref path, kind, _) = jobs[i];
+                            if let Some(bytes) = assets_ref.read_file(path) {
+                                let dec = match kind {
+                                    VtfJobKind::Srgb => decode_vtf(&bytes),
+                                    VtfJobKind::Linear => decode_vtf_linear(&bytes),
+                                    VtfJobKind::RgbsHdr(tint) => decode_vtf_rgbs_hdr(&bytes, tint),
+                                };
+                                if let Some(d) = dec {
+                                    *out[i].lock().unwrap() = Some(d);
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+        }
+
+        for ((_, _, key), slot_opt) in vtf_jobs.into_iter().zip(vtf_decoded_out.into_iter()) {
+            if textures.len() >= MAX_WORLD_TEXTURES {
+                break;
+            }
+            if let Some(dec) = slot_opt.into_inner().unwrap() {
+                let slot = textures.len() as u32;
+                tex_meta.push((dec.format, dec.width, dec.height));
+                textures.push(dec);
+                vtf_cache.insert(key, slot);
+            }
         }
     }
 
@@ -2491,14 +2662,14 @@ where
         for (i, (key_opt, half_flag)) in sky_keys.iter().enumerate() {
             if let Some(slot) = key_opt.as_deref().and_then(|k| vtf_cache.get(k).copied()) {
                 ids[i] = slot;
-                let tex = &textures[slot as usize];
+                let (fmt, w, h) = tex_meta[slot as usize];
                 if matches!(
-                    tex.format,
+                    fmt,
                     GpuTexFormat::Rgba16Sfloat | GpuTexFormat::B10G11R11Ufloat
                 ) {
                     any_hdr = true;
                 }
-                let is_half = i < 4 && (*half_flag || tex.height * 2 == tex.width);
+                let is_half = i < 4 && (*half_flag || h * 2 == w);
                 scales[i] = if is_half { 2.0 } else { 1.0 };
                 loaded += 1;
             }
@@ -2808,6 +2979,11 @@ where
 
     // Source Engine applies `cOverbright = 2.0` to linear VRAD HDR lightmaps (and 4.0 to SDR-only lightmaps).
     let lm_scale = if is_hdr_lighting { 2.0 } else { 3.5 };
+
+    // Join async `LUMP_LEAF_AMBIENT_LIGHTING_HDR` (launched at t=0, already done by now!)
+    let leaf_ambient: Vec<Option<AmbientCube>> = leaf_ambient_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
 
     // Bake static props IN PARALLEL right now — BEFORE joining `lighting_handle`!
     // Static props only use `.vhv` + `leaf_ambient` + `world_lights` (never `LUMP_LIGHTING_HDR`),
@@ -3716,6 +3892,7 @@ where
             submodels,
             bsp_tree,
             textures,
+            streamed_texture_count,
             cubemaps,
             lightmap_width: lm_layout.width,
             lightmap_height: final_lm_h,
@@ -3730,11 +3907,11 @@ where
             overlay_count,
             missing_textures,
         });
-        return Ok((None, pak));
+        return Ok(pak);
     }
 
     // LZMA is still running! Ship the full world (with 1x1 placeholder lightmap) NOW so the GPU
-    // can upload all meshes, textures, and cubemaps while LZMA finishes!
+    // can upload all meshes, cubemaps, and any unstreamed textures while LZMA finishes!
     on_world_ready(BspWorld {
         vertices,
         indices,
@@ -3746,6 +3923,7 @@ where
         submodels,
         bsp_tree,
         textures,
+        streamed_texture_count,
         cubemaps,
         lightmap_width: 1,
         lightmap_height: 1,
@@ -3761,6 +3939,26 @@ where
         missing_textures,
     });
 
+    // Drop heavy BSP intermediates DURING `join_lighting_wait` (free CPU idle time while LZMA
+    // finishes) instead of stalling for 3-12 ms AFTER `lightmap_decode_parallel`!
+    drop(mdl_cache);
+    drop(vmt_cache);
+    drop(prop_mat_map);
+    drop(vtf_cache);
+    drop(tex_meta);
+    drop(world_vmts);
+    drop(texdata_resolved);
+    drop(parsed_sprp);
+    drop(faces);
+    drop(edges);
+    drop(surfedges);
+    drop(verts);
+    drop(texinfos);
+    drop(texdatas);
+    drop(disp_verts);
+    drop(assets);
+    drop(file);
+
     let t_lit_join = std::time::Instant::now();
     let lighting_raw = match lighting_handle {
         Some(h) => h.join().map_err(|_| "lighting thread panicked".to_string())??,
@@ -3771,14 +3969,15 @@ where
     let pixels = lm_layout.decode_parallel(&lighting_raw, lm_scale, n_threads);
     crate::prof::mark("bsp.lightmap_decode_parallel", t_lm_dec);
 
-    Ok((
-        Some(ReadyLightmap {
-            width: lm_layout.width,
-            height: final_lm_h,
-            pixels,
-        }),
-        pak,
-    ))
+    // Emit the decoded HDR lightmap IMMEDIATELY before dropping `lighting_raw` (51 MiB) and
+    // `lm_layout`, so `vk.update_lightmap` runs concurrently with cleanup!
+    on_lightmap_ready(ReadyLightmap {
+        width: lm_layout.width,
+        height: final_lm_h,
+        pixels,
+    });
+
+    Ok(pak)
 }
 
 // =============================================================================

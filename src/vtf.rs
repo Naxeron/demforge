@@ -322,26 +322,50 @@ fn decode_vtf_with_srgb(bytes: &[u8], srgb: bool) -> Option<DecodedVtf> {
         });
     }
 
-    // Fast direct-copy path for native RGBA8888 / BGRA8888 (zero swizzle, zero temp Vecs!)
-    if matches!(hdr.image_fmt, FMT_RGBA8888 | FMT_BGRA8888) {
+    // Fast direct-copy path for native RGBA8888 / BGRA8888 / BGRX8888 (zero swizzle, zero temp Vecs!)
+    if matches!(hdr.image_fmt, FMT_RGBA8888 | FMT_BGRA8888 | FMT_BGRX8888) {
         let total: usize = chain.iter().map(|&(_, _, _, sz)| sz).sum();
         let mut data = Vec::with_capacity(total);
         let mut mips = Vec::with_capacity(chain.len());
-        for (mw, mh, off, sz) in chain {
-            let dst_off = data.len();
-            data.extend_from_slice(bytes.get(off..off + sz)?);
-            mips.push(DecodedMip {
-                width: mw,
-                height: mh,
-                offset: dst_off,
-                size: sz,
-            });
+        if hdr.image_fmt == FMT_BGRX8888 {
+            for (mw, mh, off, sz) in chain {
+                let src = bytes.get(off..off + sz)?;
+                let dst_off = data.len();
+                let n = sz & !3;
+                data.reserve(n);
+                let spare = &mut data.spare_capacity_mut()[..n];
+                for (s, d) in src.chunks_exact(4).zip(spare.chunks_exact_mut(4)) {
+                    d[0].write(s[0]);
+                    d[1].write(s[1]);
+                    d[2].write(s[2]);
+                    d[3].write(255);
+                }
+                // SAFETY: Every byte in `0..n` was written above.
+                unsafe { data.set_len(dst_off + n); }
+                mips.push(DecodedMip {
+                    width: mw,
+                    height: mh,
+                    offset: dst_off,
+                    size: n,
+                });
+            }
+        } else {
+            for (mw, mh, off, sz) in chain {
+                let dst_off = data.len();
+                data.extend_from_slice(bytes.get(off..off + sz)?);
+                mips.push(DecodedMip {
+                    width: mw,
+                    height: mh,
+                    offset: dst_off,
+                    size: sz,
+                });
+            }
         }
         let format = match (hdr.image_fmt, srgb) {
             (FMT_RGBA8888, true) => GpuTexFormat::Rgba8Srgb,
             (FMT_RGBA8888, false) => GpuTexFormat::Rgba8Unorm,
-            (FMT_BGRA8888, true) => GpuTexFormat::Bgra8Srgb,
-            (FMT_BGRA8888, false) => GpuTexFormat::Bgra8Unorm,
+            (FMT_BGRA8888 | FMT_BGRX8888, true) => GpuTexFormat::Bgra8Srgb,
+            (FMT_BGRA8888 | FMT_BGRX8888, false) => GpuTexFormat::Bgra8Unorm,
             _ => unreachable!(),
         };
         return Some(DecodedVtf {
@@ -531,45 +555,87 @@ fn convert_slice_into_rgba8(
             Some(())
         }
         FMT_BGRA8888 => {
+            let src = raw.get(..px * 4)?;
+            let base = out.len();
             out.reserve(px * 4);
-            for c in raw.get(..px * 4)?.chunks_exact(4) {
-                out.extend_from_slice(&[c[2], c[1], c[0], c[3]]);
+            let dst = &mut out.spare_capacity_mut()[..px * 4];
+            for (c, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+                d[0].write(c[2]);
+                d[1].write(c[1]);
+                d[2].write(c[0]);
+                d[3].write(c[3]);
             }
+            unsafe { out.set_len(base + px * 4); }
             Some(())
         }
         FMT_BGRX8888 => {
+            let src = raw.get(..px * 4)?;
+            let base = out.len();
             out.reserve(px * 4);
-            for c in raw.get(..px * 4)?.chunks_exact(4) {
-                out.extend_from_slice(&[c[2], c[1], c[0], 255]);
+            let dst = &mut out.spare_capacity_mut()[..px * 4];
+            for (c, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+                d[0].write(c[2]);
+                d[1].write(c[1]);
+                d[2].write(c[0]);
+                d[3].write(255);
             }
+            unsafe { out.set_len(base + px * 4); }
             Some(())
         }
         FMT_ABGR8888 => {
+            let src = raw.get(..px * 4)?;
+            let base = out.len();
             out.reserve(px * 4);
-            for c in raw.get(..px * 4)?.chunks_exact(4) {
-                out.extend_from_slice(&[c[3], c[2], c[1], c[0]]);
+            let dst = &mut out.spare_capacity_mut()[..px * 4];
+            for (c, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+                d[0].write(c[3]);
+                d[1].write(c[2]);
+                d[2].write(c[1]);
+                d[3].write(c[0]);
             }
+            unsafe { out.set_len(base + px * 4); }
             Some(())
         }
         FMT_ARGB8888 => {
+            let src = raw.get(..px * 4)?;
+            let base = out.len();
             out.reserve(px * 4);
-            for c in raw.get(..px * 4)?.chunks_exact(4) {
-                out.extend_from_slice(&[c[1], c[2], c[3], c[0]]);
+            let dst = &mut out.spare_capacity_mut()[..px * 4];
+            for (c, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+                d[0].write(c[1]);
+                d[1].write(c[2]);
+                d[2].write(c[3]);
+                d[3].write(c[0]);
             }
+            unsafe { out.set_len(base + px * 4); }
             Some(())
         }
         FMT_RGB888 => {
+            let src = raw.get(..px * 3)?;
+            let base = out.len();
             out.reserve(px * 4);
-            for c in raw.get(..px * 3)?.chunks_exact(3) {
-                out.extend_from_slice(&[c[0], c[1], c[2], 255]);
+            let dst = &mut out.spare_capacity_mut()[..px * 4];
+            for (c, d) in src.chunks_exact(3).zip(dst.chunks_exact_mut(4)) {
+                d[0].write(c[0]);
+                d[1].write(c[1]);
+                d[2].write(c[2]);
+                d[3].write(255);
             }
+            unsafe { out.set_len(base + px * 4); }
             Some(())
         }
         FMT_BGR888 => {
+            let src = raw.get(..px * 3)?;
+            let base = out.len();
             out.reserve(px * 4);
-            for c in raw.get(..px * 3)?.chunks_exact(3) {
-                out.extend_from_slice(&[c[2], c[1], c[0], 255]);
+            let dst = &mut out.spare_capacity_mut()[..px * 4];
+            for (c, d) in src.chunks_exact(3).zip(dst.chunks_exact_mut(4)) {
+                d[0].write(c[2]);
+                d[1].write(c[1]);
+                d[2].write(c[0]);
+                d[3].write(255);
             }
+            unsafe { out.set_len(base + px * 4); }
             Some(())
         }
         FMT_RGB565 => {
@@ -848,13 +914,19 @@ pub fn decode_vtf_rgbs_hdr(bytes: &[u8], tint: [f32; 3]) -> Option<DecodedVtf> {
     let s_r = inv255 * inv255 * 8.0 * tint[0];
     let s_g = inv255 * inv255 * 8.0 * tint[1];
     let s_b = inv255 * inv255 * 8.0 * tint[2];
-    for px in rgba.chunks_exact(4) {
+    let spare = &mut packed.spare_capacity_mut()[..texels * 4];
+    for (px, dst) in rgba.chunks_exact(4).zip(spare.chunks_exact_mut(4)) {
         let a = px[3] as f32;
         let r = px[0] as f32 * a * s_r;
         let g = px[1] as f32 * a * s_g;
         let b = px[2] as f32 * a * s_b;
-        packed.extend_from_slice(&pack_r11g11b10f(r, g, b).to_le_bytes());
+        let b4 = pack_r11g11b10f(r, g, b).to_le_bytes();
+        dst[0].write(b4[0]);
+        dst[1].write(b4[1]);
+        dst[2].write(b4[2]);
+        dst[3].write(b4[3]);
     }
+    unsafe { packed.set_len(texels * 4); }
     let size = packed.len();
     Some(DecodedVtf {
         width: w,

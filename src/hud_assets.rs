@@ -45,7 +45,7 @@ pub struct PreloadedHudAssets {
 impl PreloadedHudAssets {
     /// Load and decode all TF2 HUD assets off the main thread (strictly off critical cores).
     pub fn load_bg(tf_dir: &Path) -> Self {
-        crate::sched::restrict_worker_off_critical(2);
+        let _hud_guard = crate::sched::restrict_worker_live();
         let t0 = std::time::Instant::now();
 
         let tf2build_ttf = std::fs::read(tf_dir.join("resource/tf2build.ttf")).ok();
@@ -86,7 +86,7 @@ impl PreloadedHudAssets {
             let ricons_ref = &result_icons;
 
             let run_worker = move || {
-                crate::sched::restrict_worker_off_critical(2);
+                let _w_guard = crate::sched::restrict_worker_live();
                 loop {
                     let task = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     match task {

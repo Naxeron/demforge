@@ -381,10 +381,12 @@ pub struct VkRenderer {
     composite_pipeline: vk::Pipeline,
 
     cmd_pool: vk::CommandPool,
+    staging_ring: Option<StagingRing>,
     frames: Vec<FrameSync>,
     frame_idx: usize,
     has_rendered_frame: bool,
     char_tex_streaming_active: bool,
+    world_tex_streaming_active: bool,
 
     // Bindless world resources (PVS stages + 16x 3D skybox + dynamic brush submodels)
     world_vb: GpuBuffer,
@@ -409,7 +411,8 @@ pub struct VkRenderer {
     world_textures: Vec<GpuImage>,
     world_cubemaps: Vec<GpuImage>,
     color_lut_img: GpuImage,
-    world_image_slabs: Vec<vk::DeviceMemory>,
+    world_tex_slabs: Vec<vk::DeviceMemory>,
+    world_misc_slabs: Vec<vk::DeviceMemory>,
 
     desc_layout: vk::DescriptorSetLayout,
     desc_pool: vk::DescriptorPool,
@@ -709,6 +712,7 @@ impl VkRenderer {
                 &mem_props,
                 cmd_pool,
                 queue,
+                None,
                 bsp,
                 Some((&box_verts, &box_indices)),
                 Some(init_pack),
@@ -724,7 +728,8 @@ impl VkRenderer {
             let world_textures = uploaded.world_textures;
             let world_cubemaps = uploaded.world_cubemaps;
             let color_lut_img = uploaded.color_lut_img;
-            let world_image_slabs = uploaded.world_image_slabs;
+            let world_tex_slabs = uploaded.world_tex_slabs;
+            let world_misc_slabs = uploaded.world_misc_slabs;
             let (char_vb, char_ib, char_mat_buf, char_textures, char_image_slabs) =
                 uploaded.models.unwrap();
 
@@ -1166,10 +1171,12 @@ impl VkRenderer {
                 bloom_pipeline,
                 composite_pipeline,
                 cmd_pool,
+                staging_ring: None,
                 frames,
                 frame_idx: 0,
                 has_rendered_frame: false,
                 char_tex_streaming_active: false,
+                world_tex_streaming_active: false,
                 world_vb,
                 world_ib,
                 world_index_count: bsp.indices.len() as u32,
@@ -1192,7 +1199,8 @@ impl VkRenderer {
                 world_textures,
                 world_cubemaps,
                 color_lut_img,
-                world_image_slabs,
+                world_tex_slabs,
+                world_misc_slabs,
                 desc_layout,
                 desc_pool,
                 desc_set,
@@ -1325,6 +1333,9 @@ impl VkRenderer {
         unsafe {
             let t_up = std::time::Instant::now();
             self.char_tex_streaming_active = false;
+            if let Some(ref mut ring) = self.staging_ring {
+                ring.wait_all(&self.device)?;
+            }
             if self.has_rendered_frame {
                 let _ = self.device.device_wait_idle();
             }
@@ -1340,11 +1351,18 @@ impl VkRenderer {
             }
 
             let mats_len = pack.materials.len().max(1);
+            let ring = ensure_staging_ring(
+                &mut self.staging_ring,
+                &self.device,
+                &self.mem_props,
+                self.cmd_pool,
+            )?;
             let (vb, ib, mat_buf, textures, slabs) = upload_models_batched(
                 &self.device,
                 &self.mem_props,
                 self.cmd_pool,
                 self.queue,
+                Some(ring),
                 pack,
                 0,
             )?;
@@ -1390,9 +1408,25 @@ impl VkRenderer {
         }
     }
 
+    /// Pre-allocate and single-thread pre-fault the persistent double-buffered `StagingRing`
+    /// during idle startup (~t=20 ms, before the first texture chunk arrives). Eliminates the
+    /// 45–65 ms multi-threaded `ttm_bo_vm_fault` / `mmap_lock` storm on first touch!
+    pub fn warm_staging_ring(&mut self) -> Result<(), String> {
+        unsafe {
+            let ring = ensure_staging_ring(
+                &mut self.staging_ring,
+                &self.device,
+                &self.mem_props,
+                self.cmd_pool,
+            )?;
+            ring.pre_fault();
+            Ok(())
+        }
+    }
+
     /// Incrementally upload a newly decoded slice of `ClassModelPack` textures to VRAM DURING
-    /// `DemoTimeline`'s frame loop (overlapping GPU staging & texture layout transitions with
-    /// demo parsing!). Call `finalize_class_models` once the full `ClassModelPack` finishes.
+    /// `DemoTimeline`'s frame loop using the persistent double-buffered `StagingRing` (zero
+    /// per-chunk `vkAllocateMemory`/`vkFreeMemory` TLB shootdowns, async GPU DMA!).
     pub fn append_char_textures(
         &mut self,
         new_textures: &[std::sync::Arc<crate::vtf::DecodedVtf>],
@@ -1403,6 +1437,9 @@ impl VkRenderer {
         unsafe {
             let t_ap = std::time::Instant::now();
             if !self.char_tex_streaming_active {
+                if let Some(ref mut ring) = self.staging_ring {
+                    ring.wait_all(&self.device)?;
+                }
                 if self.has_rendered_frame {
                     let _ = self.device.device_wait_idle();
                 }
@@ -1416,12 +1453,21 @@ impl VkRenderer {
                 self.char_tex_streaming_active = true;
             }
             let start_idx = self.char_textures.len();
-            let (imgs, slabs) = upload_char_textures_chunk(
+            let ring = ensure_staging_ring(
+                &mut self.staging_ring,
+                &self.device,
+                &self.mem_props,
+                self.cmd_pool,
+            )?;
+            let refs: Vec<&crate::vtf::DecodedVtf> = new_textures.iter().map(|a| a.as_ref()).collect();
+            let (imgs, slabs) = upload_textures_chunk_ring(
                 &self.device,
                 &self.mem_props,
                 self.cmd_pool,
                 self.queue,
-                new_textures,
+                ring,
+                &refs,
+                "char_tex_chunk",
             )?;
             let infos: Vec<vk::DescriptorImageInfo> = imgs
                 .iter()
@@ -1445,6 +1491,76 @@ impl VkRenderer {
                 );
             }
             crate::prof::mark("vk.append_char_textures", t_ap);
+            Ok(())
+        }
+    }
+
+    /// Incrementally upload a newly decoded slice of BSP world/prop/skybox textures to VRAM
+    /// DURING BSP Stage 3 using the persistent double-buffered `StagingRing`!
+    pub fn append_world_textures(
+        &mut self,
+        new_textures: &[crate::vtf::DecodedVtf],
+    ) -> Result<(), String> {
+        if new_textures.is_empty() {
+            return Ok(());
+        }
+        unsafe {
+            let t_ap = std::time::Instant::now();
+            if !self.world_tex_streaming_active {
+                if let Some(ref mut ring) = self.staging_ring {
+                    ring.wait_all(&self.device)?;
+                }
+                if self.has_rendered_frame {
+                    let _ = self.device.device_wait_idle();
+                }
+                for t in &self.world_textures {
+                    destroy_image(&self.device, t);
+                }
+                self.world_textures.clear();
+                for mem in self.world_tex_slabs.drain(..) {
+                    self.device.free_memory(mem, None);
+                }
+                self.world_tex_streaming_active = true;
+            }
+            let start_idx = self.world_textures.len();
+            let ring = ensure_staging_ring(
+                &mut self.staging_ring,
+                &self.device,
+                &self.mem_props,
+                self.cmd_pool,
+            )?;
+            let refs: Vec<&crate::vtf::DecodedVtf> = new_textures.iter().collect();
+            let (imgs, slabs) = upload_textures_chunk_ring(
+                &self.device,
+                &self.mem_props,
+                self.cmd_pool,
+                self.queue,
+                ring,
+                &refs,
+                "world_tex_chunk",
+            )?;
+            let infos: Vec<vk::DescriptorImageInfo> = imgs
+                .iter()
+                .map(|t| {
+                    vk::DescriptorImageInfo::default()
+                        .image_view(t.view)
+                        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                })
+                .collect();
+            self.world_textures.extend(imgs);
+            self.world_tex_slabs.extend(slabs);
+            for ds in [self.desc_set, self.sky3d_desc_set, self.vm_desc_set] {
+                self.device.update_descriptor_sets(
+                    &[vk::WriteDescriptorSet::default()
+                        .dst_set(ds)
+                        .dst_binding(2)
+                        .dst_array_element(start_idx as u32)
+                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                        .image_info(&infos)],
+                    &[],
+                );
+            }
+            crate::prof::mark("vk.append_world_textures", t_ap);
             Ok(())
         }
     }
@@ -1477,11 +1593,18 @@ impl VkRenderer {
             destroy_buffer(&self.device, &self.char_mat_buf);
 
             let mats_len = pack.materials.len().max(1);
+            let ring = ensure_staging_ring(
+                &mut self.staging_ring,
+                &self.device,
+                &self.mem_props,
+                self.cmd_pool,
+            )?;
             let (vb, ib, mat_buf, tail_textures, tail_slabs) = upload_models_batched(
                 &self.device,
                 &self.mem_props,
                 self.cmd_pool,
                 self.queue,
+                Some(ring),
                 pack,
                 uploaded_tex_count,
             )?;
@@ -1594,12 +1717,13 @@ impl VkRenderer {
         unsafe {
             let t_lm = std::time::Instant::now();
             if self.has_rendered_frame {
+                if let Some(ref mut ring) = self.staging_ring {
+                    ring.wait_all(&self.device)?;
+                }
                 let _ = self.device.device_wait_idle();
             }
             destroy_image(&self.device, &self.lightmap_img);
             let lm_bytes = as_bytes(pixels);
-            let (staging, _) =
-                create_staging_buffer(&self.device, &self.mem_props, lm_bytes.len() as u64)?;
             let new_img = create_dedicated_image_2d(
                 &self.device,
                 &self.mem_props,
@@ -1608,10 +1732,6 @@ impl VkRenderer {
                 1,
                 vk::Format::B10G11R11_UFLOAT_PACK32,
             )?;
-            let mut copies = Vec::with_capacity(8);
-            enqueue_direct_copy(&mut copies, lm_bytes, staging.mapped);
-            parallel_stage_copy_direct(&copies, lm_bytes.len() as u64);
-
             let region = [vk::BufferImageCopy::default()
                 .buffer_offset(0)
                 .image_subresource(vk::ImageSubresourceLayers {
@@ -1625,7 +1745,7 @@ impl VkRenderer {
                     height,
                     depth: 1,
                 })];
-            one_shot(&self.device, self.cmd_pool, self.queue, |cmd| {
+            let record_lm = |device: &ash::Device, cmd: vk::CommandBuffer, src_buf: vk::Buffer| {
                 let to_dst = [image_barrier_range(
                     new_img.image,
                     vk::ImageLayout::UNDEFINED,
@@ -1637,13 +1757,13 @@ impl VkRenderer {
                     1,
                     1,
                 )];
-                self.device.cmd_pipeline_barrier2(
+                device.cmd_pipeline_barrier2(
                     cmd,
                     &vk::DependencyInfo::default().image_memory_barriers(&to_dst),
                 );
-                self.device.cmd_copy_buffer_to_image(
+                device.cmd_copy_buffer_to_image(
                     cmd,
-                    staging.buffer,
+                    src_buf,
                     new_img.image,
                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                     &region,
@@ -1659,12 +1779,37 @@ impl VkRenderer {
                     1,
                     1,
                 )];
-                self.device.cmd_pipeline_barrier2(
+                device.cmd_pipeline_barrier2(
                     cmd,
                     &vk::DependencyInfo::default().image_memory_barriers(&to_read),
                 );
-            })?;
-            destroy_buffer(&self.device, &staging);
+            };
+            if (lm_bytes.len() as u64) <= STAGING_SLOT_SIZE {
+                let ring = ensure_staging_ring(
+                    &mut self.staging_ring,
+                    &self.device,
+                    &self.mem_props,
+                    self.cmd_pool,
+                )?;
+                let slot = ring.acquire_slot(&self.device)?;
+                let mut copies = Vec::with_capacity(8);
+                enqueue_direct_copy(&mut copies, lm_bytes, ring.bufs[slot].mapped);
+                parallel_stage_copy_direct(&copies, lm_bytes.len() as u64);
+                let src_buf = ring.bufs[slot].buffer;
+                let dev = &self.device;
+                ring.submit_slot(dev, self.queue, slot, |cmd| record_lm(dev, cmd, src_buf))?;
+            } else {
+                let (staging, _) =
+                    create_staging_buffer(&self.device, &self.mem_props, lm_bytes.len() as u64)?;
+                let mut copies = Vec::with_capacity(8);
+                enqueue_direct_copy(&mut copies, lm_bytes, staging.mapped);
+                parallel_stage_copy_direct(&copies, lm_bytes.len() as u64);
+                let dev = &self.device;
+                one_shot(dev, self.cmd_pool, self.queue, |cmd| {
+                    record_lm(dev, cmd, staging.buffer)
+                })?;
+                destroy_buffer(&self.device, &staging);
+            }
             self.lightmap_img = new_img;
 
             let lm_info = [vk::DescriptorImageInfo::default()
@@ -1691,8 +1836,20 @@ impl VkRenderer {
     ) -> Result<(), String> {
         unsafe {
             let t_rep = std::time::Instant::now();
+            let reuse_streamed_world_tex = self.world_tex_streaming_active
+                && bsp.textures.is_empty()
+                && bsp.streamed_texture_count > 0
+                && bsp.streamed_texture_count == self.world_textures.len();
+            self.world_tex_streaming_active = false;
             if self.has_rendered_frame {
+                if let Some(ref mut ring) = self.staging_ring {
+                    ring.wait_all(&self.device)?;
+                }
                 let _ = self.device.device_wait_idle();
+            } else if !reuse_streamed_world_tex || models_opt.is_some() {
+                if let Some(ref mut ring) = self.staging_ring {
+                    ring.wait_all(&self.device)?;
+                }
             }
             destroy_buffer(&self.device, &self.world_vb);
             destroy_buffer(&self.device, &self.world_ib);
@@ -1700,15 +1857,20 @@ impl VkRenderer {
             destroy_buffer(&self.device, &self.sky_ib);
             destroy_image(&self.device, &self.lightmap_img);
             destroy_image(&self.device, &self.color_lut_img);
-            for t in &self.world_textures {
-                destroy_image(&self.device, t);
+            if !reuse_streamed_world_tex {
+                for t in &self.world_textures {
+                    destroy_image(&self.device, t);
+                }
+                self.world_textures.clear();
+                for mem in self.world_tex_slabs.drain(..) {
+                    self.device.free_memory(mem, None);
+                }
             }
-            self.world_textures.clear();
             for cm in &self.world_cubemaps {
                 destroy_image(&self.device, cm);
             }
             self.world_cubemaps.clear();
-            for mem in self.world_image_slabs.drain(..) {
+            for mem in self.world_misc_slabs.drain(..) {
                 self.device.free_memory(mem, None);
             }
 
@@ -1726,11 +1888,18 @@ impl VkRenderer {
                 }
             }
 
+            let ring = ensure_staging_ring(
+                &mut self.staging_ring,
+                &self.device,
+                &self.mem_props,
+                self.cmd_pool,
+            )?;
             let uploaded = upload_world_and_models_batched(
                 &self.device,
                 &self.mem_props,
                 self.cmd_pool,
                 self.queue,
+                Some(ring),
                 bsp,
                 None,
                 models_opt,
@@ -1749,24 +1918,18 @@ impl VkRenderer {
             self.last_stage = 0;
             self.bsp_env = bsp.env;
             self.lightmap_img = uploaded.lightmap_img;
-            self.world_textures = uploaded.world_textures;
+            if !reuse_streamed_world_tex {
+                self.world_textures = uploaded.world_textures;
+                self.world_tex_slabs = uploaded.world_tex_slabs;
+            }
             self.world_cubemaps = uploaded.world_cubemaps;
             self.color_lut_img = uploaded.color_lut_img;
-            self.world_image_slabs = uploaded.world_image_slabs;
+            self.world_misc_slabs = uploaded.world_misc_slabs;
 
             let lm_info = [vk::DescriptorImageInfo::default()
                 .sampler(self.lm_sampler)
                 .image_view(self.lightmap_img.view)
                 .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-            let tex_infos: Vec<vk::DescriptorImageInfo> = self
-                .world_textures
-                .iter()
-                .map(|t| {
-                    vk::DescriptorImageInfo::default()
-                        .image_view(t.view)
-                        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                })
-                .collect();
             let cube_infos: Vec<vk::DescriptorImageInfo> = self
                 .world_cubemaps
                 .iter()
@@ -1776,25 +1939,52 @@ impl VkRenderer {
                         .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
                 })
                 .collect();
-            for ds in [self.desc_set, self.sky3d_desc_set, self.vm_desc_set] {
-                let writes = [
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(ds)
-                        .dst_binding(1)
-                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                        .image_info(&lm_info),
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(ds)
-                        .dst_binding(2)
-                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                        .image_info(&tex_infos),
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(ds)
-                        .dst_binding(5)
-                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                        .image_info(&cube_infos),
-                ];
-                self.device.update_descriptor_sets(&writes, &[]);
+            if reuse_streamed_world_tex {
+                for ds in [self.desc_set, self.sky3d_desc_set, self.vm_desc_set] {
+                    let writes = [
+                        vk::WriteDescriptorSet::default()
+                            .dst_set(ds)
+                            .dst_binding(1)
+                            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                            .image_info(&lm_info),
+                        vk::WriteDescriptorSet::default()
+                            .dst_set(ds)
+                            .dst_binding(5)
+                            .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                            .image_info(&cube_infos),
+                    ];
+                    self.device.update_descriptor_sets(&writes, &[]);
+                }
+            } else {
+                let tex_infos: Vec<vk::DescriptorImageInfo> = self
+                    .world_textures
+                    .iter()
+                    .map(|t| {
+                        vk::DescriptorImageInfo::default()
+                            .image_view(t.view)
+                            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                    })
+                    .collect();
+                for ds in [self.desc_set, self.sky3d_desc_set, self.vm_desc_set] {
+                    let writes = [
+                        vk::WriteDescriptorSet::default()
+                            .dst_set(ds)
+                            .dst_binding(1)
+                            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                            .image_info(&lm_info),
+                        vk::WriteDescriptorSet::default()
+                            .dst_set(ds)
+                            .dst_binding(2)
+                            .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                            .image_info(&tex_infos),
+                        vk::WriteDescriptorSet::default()
+                            .dst_set(ds)
+                            .dst_binding(5)
+                            .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                            .image_info(&cube_infos),
+                    ];
+                    self.device.update_descriptor_sets(&writes, &[]);
+                }
             }
             if let (Some(pack), Some((vb, ib, mat_buf, textures, slabs))) =
                 (models_opt, uploaded.models)
@@ -2044,6 +2234,9 @@ impl VkRenderer {
         render_scene: bool,
     ) -> Result<(u32, u32, Vec<u8>), String> {
         unsafe {
+            if let Some(ref mut ring) = self.staging_ring {
+                ring.wait_all(&self.device)?;
+            }
             self.has_rendered_frame = true;
             let _ = self.device.device_wait_idle();
             let (w, h) = self.extent();
@@ -3552,6 +3745,11 @@ impl VkRenderer {
         render_scene: bool,
     ) -> Result<(), String> {
         unsafe {
+            if let Some(ref mut ring) = self.staging_ring {
+                if ring.any_in_flight() {
+                    ring.wait_all(&self.device)?;
+                }
+            }
             self.has_rendered_frame = true;
             if let Some(st) = self.bsp_tree.stage_for_pos(cam_pos) {
                 if st < self.stages.len() {
@@ -3764,13 +3962,19 @@ impl Drop for VkRenderer {
             self.device.destroy_sampler(self.lm_sampler, None);
             destroy_image(&self.device, &self.lightmap_img);
             destroy_image(&self.device, &self.color_lut_img);
+            if let Some(mut ring) = self.staging_ring.take() {
+                ring.destroy(&self.device, self.cmd_pool);
+            }
             for t in &self.world_textures {
                 destroy_image(&self.device, t);
             }
             for cm in &self.world_cubemaps {
                 destroy_image(&self.device, cm);
             }
-            for &mem in &self.world_image_slabs {
+            for &mem in &self.world_tex_slabs {
+                self.device.free_memory(mem, None);
+            }
+            for &mem in &self.world_misc_slabs {
                 self.device.free_memory(mem, None);
             }
             destroy_buffer(&self.device, &self.world_vb);
@@ -4235,8 +4439,189 @@ struct UploadedWorldBatch {
     world_textures: Vec<GpuImage>,
     world_cubemaps: Vec<GpuImage>,
     color_lut_img: GpuImage,
-    world_image_slabs: Vec<vk::DeviceMemory>,
+    world_tex_slabs: Vec<vk::DeviceMemory>,
+    world_misc_slabs: Vec<vk::DeviceMemory>,
     models: Option<(GpuBuffer, GpuBuffer, GpuBuffer, Vec<GpuImage>, Vec<vk::DeviceMemory>)>,
+}
+
+const STAGING_RING_SLOTS: usize = 2;
+const STAGING_SLOT_SIZE: u64 = 32 * 1024 * 1024; // 32 MiB per slot (2x32 MiB persistent ring)
+
+/// Persistent double-buffered mapped Vulkan staging ring with reusable command buffers & fences.
+/// Eliminates repeated `vkAllocateMemory`/`vkMapMemory`/`vkFreeMemory` (`ttm_bo_vm_fault` storms
+/// and `munmap` TLB shootdown IPIs) AND overlaps CPU staging copy N+1 with GPU DMA copy N!
+struct StagingRing {
+    bufs: [GpuBuffer; STAGING_RING_SLOTS],
+    cmds: [vk::CommandBuffer; STAGING_RING_SLOTS],
+    fences: [vk::Fence; STAGING_RING_SLOTS],
+    in_flight: [bool; STAGING_RING_SLOTS],
+    cur: usize,
+    slot_size: u64,
+    pre_faulted: bool,
+}
+
+impl StagingRing {
+    unsafe fn new(
+        device: &ash::Device,
+        mem_props: &vk::PhysicalDeviceMemoryProperties,
+        cmd_pool: vk::CommandPool,
+    ) -> Result<Self, String> {
+        unsafe {
+            let (b0, _) = create_staging_buffer(device, mem_props, STAGING_SLOT_SIZE)?;
+            let (b1, _) = match create_staging_buffer(device, mem_props, STAGING_SLOT_SIZE) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    destroy_buffer(device, &b0);
+                    return Err(e);
+                }
+            };
+            let cmds_vec = device
+                .allocate_command_buffers(
+                    &vk::CommandBufferAllocateInfo::default()
+                        .command_pool(cmd_pool)
+                        .level(vk::CommandBufferLevel::PRIMARY)
+                        .command_buffer_count(STAGING_RING_SLOTS as u32),
+                )
+                .map_err(|e| format!("staging ring cmds: {e}"))?;
+            let f0 = device
+                .create_fence(&vk::FenceCreateInfo::default(), None)
+                .map_err(|e| format!("staging ring fence 0: {e}"))?;
+            let f1 = device
+                .create_fence(&vk::FenceCreateInfo::default(), None)
+                .map_err(|e| format!("staging ring fence 1: {e}"))?;
+            Ok(Self {
+                bufs: [b0, b1],
+                cmds: [cmds_vec[0], cmds_vec[1]],
+                fences: [f0, f1],
+                in_flight: [false; STAGING_RING_SLOTS],
+                cur: 0,
+                slot_size: STAGING_SLOT_SIZE,
+                pre_faulted: false,
+            })
+        }
+    }
+
+    /// Touch 1 byte per 4 KiB page on a single thread while the main thread is idle at startup,
+    /// populating all TTM/ReBAR PTEs before texture chunks arrive (turns first 64 MiB copy from
+    /// 30-45 ms down to ~2.5-3.5 ms with zero multi-thread `mmap_lock` contention!).
+    unsafe fn pre_fault(&mut self) {
+        if self.pre_faulted {
+            return;
+        }
+        let t0 = std::time::Instant::now();
+        let len = self.slot_size as usize;
+        unsafe {
+            for b in &self.bufs {
+                if !b.mapped.is_null() {
+                    let mut off = 0usize;
+                    while off < len {
+                        std::ptr::write_volatile(b.mapped.add(off), 0);
+                        off += 4096;
+                    }
+                }
+            }
+        }
+        self.pre_faulted = true;
+        crate::prof::mark("vk.pre_fault_staging_ring", t0);
+    }
+
+    #[inline(always)]
+    fn any_in_flight(&self) -> bool {
+        self.in_flight[0] || self.in_flight[1]
+    }
+
+    unsafe fn wait_slot(&mut self, device: &ash::Device, slot: usize) -> Result<(), String> {
+        unsafe {
+            if self.in_flight[slot] {
+                device
+                    .wait_for_fences(&[self.fences[slot]], true, u64::MAX)
+                    .map_err(|e| format!("staging ring wait: {e}"))?;
+                device
+                    .reset_fences(&[self.fences[slot]])
+                    .map_err(|e| format!("staging ring reset fence: {e}"))?;
+                self.in_flight[slot] = false;
+            }
+            Ok(())
+        }
+    }
+
+    unsafe fn wait_all(&mut self, device: &ash::Device) -> Result<(), String> {
+        unsafe {
+            for s in 0..STAGING_RING_SLOTS {
+                self.wait_slot(device, s)?;
+            }
+            Ok(())
+        }
+    }
+
+    unsafe fn acquire_slot(&mut self, device: &ash::Device) -> Result<usize, String> {
+        unsafe {
+            let s = self.cur;
+            self.wait_slot(device, s)?;
+            Ok(s)
+        }
+    }
+
+    unsafe fn submit_slot<F: FnOnce(vk::CommandBuffer)>(
+        &mut self,
+        device: &ash::Device,
+        queue: vk::Queue,
+        slot: usize,
+        record: F,
+    ) -> Result<(), String> {
+        unsafe {
+            let cmd = self.cmds[slot];
+            device
+                .reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
+                .map_err(|e| format!("staging ring reset cmd: {e}"))?;
+            device
+                .begin_command_buffer(
+                    cmd,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )
+                .map_err(|e| format!("staging ring begin cmd: {e}"))?;
+            record(cmd);
+            device
+                .end_command_buffer(cmd)
+                .map_err(|e| format!("staging ring end cmd: {e}"))?;
+            let cmds = [cmd];
+            let sub = [vk::SubmitInfo::default().command_buffers(&cmds)];
+            device
+                .queue_submit(queue, &sub, self.fences[slot])
+                .map_err(|e| format!("staging ring submit: {e}"))?;
+            self.in_flight[slot] = true;
+            self.cur = (slot + 1) % STAGING_RING_SLOTS;
+            Ok(())
+        }
+    }
+
+    unsafe fn destroy(&mut self, device: &ash::Device, cmd_pool: vk::CommandPool) {
+        unsafe {
+            let _ = self.wait_all(device);
+            for s in 0..STAGING_RING_SLOTS {
+                device.destroy_fence(self.fences[s], None);
+                destroy_buffer(device, &self.bufs[s]);
+            }
+            device.free_command_buffers(cmd_pool, &self.cmds);
+        }
+    }
+}
+
+unsafe fn ensure_staging_ring<'a>(
+    ring_opt: &'a mut Option<StagingRing>,
+    device: &ash::Device,
+    mem_props: &vk::PhysicalDeviceMemoryProperties,
+    cmd_pool: vk::CommandPool,
+) -> Result<&'a mut StagingRing, String> {
+    unsafe {
+        if ring_opt.is_none() {
+            let t_ring = std::time::Instant::now();
+            *ring_opt = Some(StagingRing::new(device, mem_props, cmd_pool)?);
+            crate::prof::mark("vk.init_staging_ring", t_ring);
+        }
+        Ok(ring_opt.as_mut().unwrap())
+    }
 }
 
 unsafe fn create_unbound_image_2d(
@@ -4741,18 +5126,18 @@ unsafe fn alloc_static_buf<'a>(
     usage: vk::BufferUsageFlags,
     direct_copies: &mut Vec<DirectCopy>,
     total_direct_bytes: &mut u64,
-    unmap_after: &mut Vec<vk::DeviceMemory>,
+    _unmap_after: &mut Vec<vk::DeviceMemory>,
     staged_bufs: &mut Vec<(&'a [u8], vk::Buffer)>,
 ) -> Result<GpuBuffer, String> {
     unsafe {
         if !data.is_empty() {
-            if let Some(mut rb) =
+            if let Some(rb) =
                 try_create_rebar_buffer(device, mem_props, data.len() as u64, usage)?
             {
                 enqueue_direct_copy(direct_copies, data, rb.mapped);
                 *total_direct_bytes += data.len() as u64;
-                unmap_after.push(rb.memory);
-                rb.mapped = std::ptr::null_mut();
+                // Keep `rb.mapped` intact until `destroy_buffer` (on map switch / drop) to avoid
+                // synchronous `munmap` TLB shootdown IPIs across all 16 threads during startup!
                 return Ok(rb);
             }
         }
@@ -4780,6 +5165,7 @@ unsafe fn upload_world_and_models_batched(
     mem_props: &vk::PhysicalDeviceMemoryProperties,
     cmd_pool: vk::CommandPool,
     queue: vk::Queue,
+    mut ring_opt: Option<&mut StagingRing>,
     bsp: &BspWorld,
     box_geom: Option<(&[BoxVertex], &[u16])>,
     initial_models: Option<&ClassModelPack>,
@@ -4968,13 +5354,33 @@ unsafe fn upload_world_and_models_batched(
         }
 
         let t_stage_alloc = std::time::Instant::now();
-        let (staging, _) = create_staging_buffer(device, mem_props, total_staging)?;
+        let use_ring_slot = if let Some(ref mut ring) = ring_opt {
+            if total_staging <= ring.slot_size {
+                Some(ring.acquire_slot(device)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let owned_staging = if use_ring_slot.is_none() {
+            Some(create_staging_buffer(device, mem_props, total_staging)?.0)
+        } else {
+            None
+        };
+        let (staging_buffer, staging_mapped) = if let Some(slot) = use_ring_slot {
+            let r = ring_opt.as_ref().unwrap();
+            (r.bufs[slot].buffer, r.bufs[slot].mapped)
+        } else {
+            let s = owned_staging.as_ref().unwrap();
+            (s.buffer, s.mapped)
+        };
         crate::prof::mark("vk.up.alloc_staging", t_stage_alloc);
 
         let mut offset = 0u64;
         let mut buf_copies: Vec<(vk::Buffer, vk::BufferCopy)> = Vec::with_capacity(staged_bufs.len());
         for (data, dst_buf) in staged_bufs {
-            enqueue_direct_copy(&mut direct_copies, data, staging.mapped.add(offset as usize));
+            enqueue_direct_copy(&mut direct_copies, data, staging_mapped.add(offset as usize));
             buf_copies.push((
                 dst_buf,
                 vk::BufferCopy {
@@ -4986,7 +5392,8 @@ unsafe fn upload_world_and_models_batched(
             offset += align64(data.len() as u64);
         }
 
-        // 2. Create dedicated `lightmap_img` (for fast `update_lightmap`) and bind all other world images in slabs!
+        // 2. Create dedicated `lightmap_img`, bind LUT + cubemaps in `world_misc_slabs`, and bind
+        //    any unstreamed `bsp.textures` separately in `world_tex_slabs`!
         let lightmap_img = create_dedicated_image_2d(
             device,
             mem_props,
@@ -4995,26 +5402,32 @@ unsafe fn upload_world_and_models_batched(
             1,
             vk::Format::B10G11R11_UFLOAT_PACK32,
         )?;
-        let mut world_pending = Vec::with_capacity(1 + bsp.textures.len() + bsp.cubemaps.len());
-        world_pending.push(create_unbound_lut3d(device, 32)?);
-        for t in &bsp.textures {
-            let vk_fmt = gpu_tex_vk_format(t.format);
-            let mip_cnt = (t.mips.len() as u32).max(1);
-            world_pending.push(create_unbound_image_2d(
-                device, t.width, t.height, mip_cnt, vk_fmt,
-            )?);
-        }
+        let mut misc_pending = Vec::with_capacity(1 + bsp.cubemaps.len());
+        misc_pending.push(create_unbound_lut3d(device, 32)?);
         for cm in &bsp.cubemaps {
             let vk_fmt = gpu_tex_vk_format(cm.format);
             let mip_cnt = (cm.mips.len() as u32).max(1);
-            world_pending.push(create_unbound_cubemap(device, cm.size, mip_cnt, vk_fmt)?);
+            misc_pending.push(create_unbound_cubemap(device, cm.size, mip_cnt, vk_fmt)?);
         }
-        let (mut all_world_imgs, world_image_slabs) =
-            bind_images_in_slabs(device, mem_props, world_pending)?;
-        let mut w_drain = all_world_imgs.drain(..);
-        let color_lut_img = w_drain.next().unwrap();
-        let world_textures: Vec<GpuImage> = w_drain.by_ref().take(bsp.textures.len()).collect();
-        let world_cubemaps: Vec<GpuImage> = w_drain.collect();
+        let (mut misc_imgs, world_misc_slabs) =
+            bind_images_in_slabs(device, mem_props, misc_pending)?;
+        let mut m_drain = misc_imgs.drain(..);
+        let color_lut_img = m_drain.next().unwrap();
+        let world_cubemaps: Vec<GpuImage> = m_drain.collect();
+
+        let (world_textures, world_tex_slabs) = if bsp.textures.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            let mut tex_pending = Vec::with_capacity(bsp.textures.len());
+            for t in &bsp.textures {
+                let vk_fmt = gpu_tex_vk_format(t.format);
+                let mip_cnt = (t.mips.len() as u32).max(1);
+                tex_pending.push(create_unbound_image_2d(
+                    device, t.width, t.height, mip_cnt, vk_fmt,
+                )?);
+            }
+            bind_images_in_slabs(device, mem_props, tex_pending)?
+        };
 
         let mut img_copies: Vec<(vk::Image, u32, u32, Vec<vk::BufferImageCopy>)> =
             Vec::with_capacity(
@@ -5025,7 +5438,7 @@ unsafe fn upload_world_and_models_batched(
 
         // Lightmap
         if !lm_bytes.is_empty() {
-            enqueue_direct_copy(&mut direct_copies, lm_bytes, staging.mapped.add(offset as usize));
+            enqueue_direct_copy(&mut direct_copies, lm_bytes, staging_mapped.add(offset as usize));
             img_copies.push((
                 lightmap_img.image,
                 1,
@@ -5048,7 +5461,7 @@ unsafe fn upload_world_and_models_batched(
         }
 
         // 3D Color LUT
-        enqueue_direct_copy(&mut direct_copies, lut_bytes, staging.mapped.add(offset as usize));
+        enqueue_direct_copy(&mut direct_copies, lut_bytes, staging_mapped.add(offset as usize));
         img_copies.push((
             color_lut_img.image,
             1,
@@ -5072,7 +5485,7 @@ unsafe fn upload_world_and_models_batched(
         // 2D World Textures
         for (t, img) in bsp.textures.iter().zip(world_textures.iter()) {
             let mip_cnt = (t.mips.len() as u32).max(1);
-            enqueue_direct_copy(&mut direct_copies, &t.data, staging.mapped.add(offset as usize));
+            enqueue_direct_copy(&mut direct_copies, &t.data, staging_mapped.add(offset as usize));
             let regions: Vec<vk::BufferImageCopy> = t
                 .mips
                 .iter()
@@ -5100,7 +5513,7 @@ unsafe fn upload_world_and_models_batched(
         // 6-Face Cubemaps
         for (cm, img) in bsp.cubemaps.iter().zip(world_cubemaps.iter()) {
             let mip_cnt = (cm.mips.len() as u32).max(1);
-            enqueue_direct_copy(&mut direct_copies, &cm.data, staging.mapped.add(offset as usize));
+            enqueue_direct_copy(&mut direct_copies, &cm.data, staging_mapped.add(offset as usize));
             let regions: Vec<vk::BufferImageCopy> = cm
                 .mips
                 .iter()
@@ -5141,7 +5554,7 @@ unsafe fn upload_world_and_models_batched(
                 bind_images_in_slabs(device, mem_props, char_pending)?;
             for (t, img) in pack.textures.iter().zip(char_textures.iter()) {
                 let mip_cnt = (t.mips.len() as u32).max(1);
-                enqueue_direct_copy(&mut direct_copies, &t.data, staging.mapped.add(offset as usize));
+                enqueue_direct_copy(&mut direct_copies, &t.data, staging_mapped.add(offset as usize));
                 let regions: Vec<vk::BufferImageCopy> = t
                     .mips
                     .iter()
@@ -5179,10 +5592,9 @@ unsafe fn upload_world_and_models_batched(
         crate::prof::mark("vk.up.parallel_stage_copy", t_memcpy);
         let t_oneshot = std::time::Instant::now();
 
-        // 4. ONE single `one_shot` transfer command buffer for all images (and any non-ReBAR buffers)!
-        one_shot(device, cmd_pool, queue, |cmd| {
+        let record_all = |cmd: vk::CommandBuffer| {
             for &(dst_buf, reg) in &buf_copies {
-                device.cmd_copy_buffer(cmd, staging.buffer, dst_buf, std::slice::from_ref(&reg));
+                device.cmd_copy_buffer(cmd, staging_buffer, dst_buf, std::slice::from_ref(&reg));
             }
             let to_dst: Vec<_> = img_copies
                 .iter()
@@ -5209,7 +5621,7 @@ unsafe fn upload_world_and_models_batched(
             for (img, _, _, regs) in &img_copies {
                 device.cmd_copy_buffer_to_image(
                     cmd,
-                    staging.buffer,
+                    staging_buffer,
                     *img,
                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                     regs,
@@ -5237,10 +5649,20 @@ unsafe fn upload_world_and_models_batched(
                     &vk::DependencyInfo::default().image_memory_barriers(&to_read),
                 );
             }
-        })?;
+        };
+
+        if let Some(slot) = use_ring_slot {
+            ring_opt
+                .unwrap()
+                .submit_slot(device, queue, slot, record_all)?;
+        } else {
+            one_shot(device, cmd_pool, queue, record_all)?;
+            if let Some(ref st) = owned_staging {
+                destroy_buffer(device, st);
+            }
+        }
 
         crate::prof::mark("vk.up.one_shot_gpu_copy", t_oneshot);
-        destroy_buffer(device, &staging);
         Ok(UploadedWorldBatch {
             world_vb,
             world_ib,
@@ -5251,19 +5673,25 @@ unsafe fn upload_world_and_models_batched(
             world_textures,
             world_cubemaps,
             color_lut_img,
-            world_image_slabs,
+            world_tex_slabs,
+            world_misc_slabs,
             models,
         })
     }
 }
 
-/// Upload a slice of `ClassModelPack` textures incrementally in one staging buffer + tight slabs.
-unsafe fn upload_char_textures_chunk(
+/// Upload a slice of 2D textures incrementally through the persistent double-buffered `StagingRing`.
+/// Overlaps CPU staging copy N+1 with GPU DMA copy N and returns asynchronously without stalling
+/// on the final fence!
+#[allow(clippy::too_many_arguments)]
+unsafe fn upload_textures_chunk_ring(
     device: &ash::Device,
     mem_props: &vk::PhysicalDeviceMemoryProperties,
     cmd_pool: vk::CommandPool,
     queue: vk::Queue,
-    tex_slice: &[std::sync::Arc<crate::vtf::DecodedVtf>],
+    ring: &mut StagingRing,
+    tex_slice: &[&crate::vtf::DecodedVtf],
+    label: &str,
 ) -> Result<(Vec<GpuImage>, Vec<vk::DeviceMemory>), String> {
     unsafe {
         if tex_slice.is_empty() {
@@ -5271,19 +5699,14 @@ unsafe fn upload_char_textures_chunk(
         }
         let align64 = |v: u64| (v + 63) & !63;
         let t_slabs = std::time::Instant::now();
-        let mut total_staging = 0u64;
-        for t in tex_slice {
-            total_staging += align64(t.data.len() as u64);
-        }
         if crate::prof::enabled() {
             let ct: usize = tex_slice.iter().map(|t| t.data.len()).sum();
             eprintln!(
-                "[PROF] char_tex_chunk staging={:.1}MiB ({} tex)",
+                "[PROF] {label} staging={:.1}MiB ({} tex)",
                 ct as f64 / 1048576.0,
                 tex_slice.len(),
             );
         }
-        let (staging, _) = create_staging_buffer(device, mem_props, total_staging)?;
         let mut pending = Vec::with_capacity(tex_slice.len());
         for t in tex_slice {
             let vk_fmt = gpu_tex_vk_format(t.format);
@@ -5293,106 +5716,205 @@ unsafe fn upload_char_textures_chunk(
             )?);
         }
         let (imgs, slabs) = bind_images_in_slabs(device, mem_props, pending)?;
-
-        let mut direct_copies: Vec<DirectCopy> = Vec::with_capacity(tex_slice.len());
-        let mut copies: Vec<(vk::Image, u32, Vec<vk::BufferImageCopy>)> =
-            Vec::with_capacity(tex_slice.len());
-        let mut offset = 0u64;
-        for (t, img) in tex_slice.iter().zip(imgs.iter()) {
-            let mip_cnt = (t.mips.len() as u32).max(1);
-            enqueue_direct_copy(&mut direct_copies, &t.data, staging.mapped.add(offset as usize));
-            let regions: Vec<vk::BufferImageCopy> = t
-                .mips
-                .iter()
-                .enumerate()
-                .map(|(lvl, m)| {
-                    vk::BufferImageCopy::default()
-                        .buffer_offset(offset + m.offset as u64)
-                        .image_subresource(vk::ImageSubresourceLayers {
-                            aspect_mask: vk::ImageAspectFlags::COLOR,
-                            mip_level: lvl as u32,
-                            base_array_layer: 0,
-                            layer_count: 1,
-                        })
-                        .image_extent(vk::Extent3D {
-                            width: m.width,
-                            height: m.height,
-                            depth: 1,
-                        })
-                })
-                .collect();
-            copies.push((img.image, mip_cnt, regions));
-            offset += align64(t.data.len() as u64);
-        }
         crate::prof::mark("vk.chunk.slabs", t_slabs);
-        let t_cp = std::time::Instant::now();
-        parallel_stage_copy_direct_capped(&direct_copies, total_staging, 2);
-        crate::prof::mark("vk.chunk.stage_copy", t_cp);
-        let t_os = std::time::Instant::now();
-        one_shot(device, cmd_pool, queue, |cmd| {
-            let to_dst: Vec<_> = copies
-                .iter()
-                .map(|&(img, mips, _)| {
-                    image_barrier_range(
-                        img,
+
+        let mut idx = 0usize;
+        while idx < tex_slice.len() {
+            let first_sz = align64(tex_slice[idx].data.len() as u64);
+            if first_sz > ring.slot_size {
+                // Rare gigantic single texture > 64 MiB: one-off fallback staging
+                let t = tex_slice[idx];
+                let img = &imgs[idx];
+                let mip_cnt = (t.mips.len() as u32).max(1);
+                let (staging, _) = create_staging_buffer(device, mem_props, first_sz)?;
+                let mut dc = Vec::with_capacity(8);
+                enqueue_direct_copy(&mut dc, &t.data, staging.mapped);
+                parallel_stage_copy_direct_capped(&dc, first_sz, 2);
+                let regs: Vec<vk::BufferImageCopy> = t
+                    .mips
+                    .iter()
+                    .enumerate()
+                    .map(|(lvl, m)| {
+                        vk::BufferImageCopy::default()
+                            .buffer_offset(m.offset as u64)
+                            .image_subresource(vk::ImageSubresourceLayers {
+                                aspect_mask: vk::ImageAspectFlags::COLOR,
+                                mip_level: lvl as u32,
+                                base_array_layer: 0,
+                                layer_count: 1,
+                            })
+                            .image_extent(vk::Extent3D {
+                                width: m.width,
+                                height: m.height,
+                                depth: 1,
+                            })
+                    })
+                    .collect();
+                one_shot(device, cmd_pool, queue, |cmd| {
+                    let to_dst = [image_barrier_range(
+                        img.image,
                         vk::ImageLayout::UNDEFINED,
                         vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                         vk::PipelineStageFlags2::TOP_OF_PIPE,
                         vk::AccessFlags2::NONE,
                         vk::PipelineStageFlags2::COPY,
                         vk::AccessFlags2::TRANSFER_WRITE,
-                        mips,
+                        mip_cnt,
                         1,
-                    )
-                })
-                .collect();
-            device.cmd_pipeline_barrier2(
-                cmd,
-                &vk::DependencyInfo::default().image_memory_barriers(&to_dst),
-            );
-            for (img, _, regs) in &copies {
-                device.cmd_copy_buffer_to_image(
-                    cmd,
-                    staging.buffer,
-                    *img,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    regs,
-                );
-            }
-            let to_read: Vec<_> = copies
-                .iter()
-                .map(|&(img, mips, _)| {
-                    image_barrier_range(
-                        img,
+                    )];
+                    device.cmd_pipeline_barrier2(
+                        cmd,
+                        &vk::DependencyInfo::default().image_memory_barriers(&to_dst),
+                    );
+                    device.cmd_copy_buffer_to_image(
+                        cmd,
+                        staging.buffer,
+                        img.image,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &regs,
+                    );
+                    let to_read = [image_barrier_range(
+                        img.image,
                         vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                         vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                         vk::PipelineStageFlags2::COPY,
                         vk::AccessFlags2::TRANSFER_WRITE,
                         vk::PipelineStageFlags2::FRAGMENT_SHADER,
                         vk::AccessFlags2::SHADER_SAMPLED_READ,
-                        mips,
+                        mip_cnt,
                         1,
-                    )
-                })
-                .collect();
-            device.cmd_pipeline_barrier2(
-                cmd,
-                &vk::DependencyInfo::default().image_memory_barriers(&to_read),
-            );
-        })?;
-        crate::prof::mark("vk.chunk.one_shot", t_os);
-        destroy_buffer(device, &staging);
+                    )];
+                    device.cmd_pipeline_barrier2(
+                        cmd,
+                        &vk::DependencyInfo::default().image_memory_barriers(&to_read),
+                    );
+                })?;
+                destroy_buffer(device, &staging);
+                idx += 1;
+                continue;
+            }
+
+            // Pack as many consecutive textures as fit into the next 64 MiB ring slot
+            let mut end = idx;
+            let mut batch_bytes = 0u64;
+            while end < tex_slice.len() {
+                let sz = align64(tex_slice[end].data.len() as u64);
+                if batch_bytes + sz > ring.slot_size {
+                    break;
+                }
+                batch_bytes += sz;
+                end += 1;
+            }
+
+            let slot = ring.acquire_slot(device)?;
+            let mapped = ring.bufs[slot].mapped;
+            let src_buf = ring.bufs[slot].buffer;
+            let mut direct_copies: Vec<DirectCopy> = Vec::with_capacity(end - idx);
+            let mut copies: Vec<(vk::Image, u32, Vec<vk::BufferImageCopy>)> =
+                Vec::with_capacity(end - idx);
+            let mut offset = 0u64;
+            for k in idx..end {
+                let t = tex_slice[k];
+                let img = &imgs[k];
+                let mip_cnt = (t.mips.len() as u32).max(1);
+                enqueue_direct_copy(&mut direct_copies, &t.data, mapped.add(offset as usize));
+                let regions: Vec<vk::BufferImageCopy> = t
+                    .mips
+                    .iter()
+                    .enumerate()
+                    .map(|(lvl, m)| {
+                        vk::BufferImageCopy::default()
+                            .buffer_offset(offset + m.offset as u64)
+                            .image_subresource(vk::ImageSubresourceLayers {
+                                aspect_mask: vk::ImageAspectFlags::COLOR,
+                                mip_level: lvl as u32,
+                                base_array_layer: 0,
+                                layer_count: 1,
+                            })
+                            .image_extent(vk::Extent3D {
+                                width: m.width,
+                                height: m.height,
+                                depth: 1,
+                            })
+                    })
+                    .collect();
+                copies.push((img.image, mip_cnt, regions));
+                offset += align64(t.data.len() as u64);
+            }
+
+            let t_cp = std::time::Instant::now();
+            parallel_stage_copy_direct_capped(&direct_copies, batch_bytes, 2);
+            crate::prof::mark("vk.chunk.stage_copy", t_cp);
+
+            let t_os = std::time::Instant::now();
+            ring.submit_slot(device, queue, slot, |cmd| {
+                let to_dst: Vec<_> = copies
+                    .iter()
+                    .map(|&(img, mips, _)| {
+                        image_barrier_range(
+                            img,
+                            vk::ImageLayout::UNDEFINED,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            vk::PipelineStageFlags2::TOP_OF_PIPE,
+                            vk::AccessFlags2::NONE,
+                            vk::PipelineStageFlags2::COPY,
+                            vk::AccessFlags2::TRANSFER_WRITE,
+                            mips,
+                            1,
+                        )
+                    })
+                    .collect();
+                device.cmd_pipeline_barrier2(
+                    cmd,
+                    &vk::DependencyInfo::default().image_memory_barriers(&to_dst),
+                );
+                for (img, _, regs) in &copies {
+                    device.cmd_copy_buffer_to_image(
+                        cmd,
+                        src_buf,
+                        *img,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        regs,
+                    );
+                }
+                let to_read: Vec<_> = copies
+                    .iter()
+                    .map(|&(img, mips, _)| {
+                        image_barrier_range(
+                            img,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                            vk::PipelineStageFlags2::COPY,
+                            vk::AccessFlags2::TRANSFER_WRITE,
+                            vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                            vk::AccessFlags2::SHADER_SAMPLED_READ,
+                            mips,
+                            1,
+                        )
+                    })
+                    .collect();
+                device.cmd_pipeline_barrier2(
+                    cmd,
+                    &vk::DependencyInfo::default().image_memory_barriers(&to_read),
+                );
+            })?;
+            crate::prof::mark("vk.chunk.one_shot", t_os);
+
+            idx = end;
+        }
         Ok((imgs, slabs))
     }
 }
 
 /// Upload `ClassModelPack` static buffers (direct ReBAR VRAM when available!) + `textures[tex_start..]`
-/// in ONE staging buffer, tight 64 MiB slabs, and ONE `one_shot` transfer submission!
+/// using the persistent `StagingRing` when staging fits in one 64 MiB slot!
+#[allow(clippy::too_many_arguments)]
 unsafe fn upload_models_batched(
     device: &ash::Device,
     mem_props: &vk::PhysicalDeviceMemoryProperties,
     cmd_pool: vk::CommandPool,
     queue: vk::Queue,
+    mut ring_opt: Option<&mut StagingRing>,
     pack: &ClassModelPack,
     tex_start: usize,
 ) -> Result<(GpuBuffer, GpuBuffer, GpuBuffer, Vec<GpuImage>, Vec<vk::DeviceMemory>), String> {
@@ -5480,13 +6002,33 @@ unsafe fn upload_models_batched(
         }
 
         let t_stage_alloc = std::time::Instant::now();
-        let (staging, _) = create_staging_buffer(device, mem_props, total_staging)?;
+        let use_ring_slot = if let Some(ref mut ring) = ring_opt {
+            if total_staging <= ring.slot_size {
+                Some(ring.acquire_slot(device)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let owned_staging = if use_ring_slot.is_none() {
+            Some(create_staging_buffer(device, mem_props, total_staging)?.0)
+        } else {
+            None
+        };
+        let (staging_buffer, staging_mapped) = if let Some(slot) = use_ring_slot {
+            let r = ring_opt.as_ref().unwrap();
+            (r.bufs[slot].buffer, r.bufs[slot].mapped)
+        } else {
+            let s = owned_staging.as_ref().unwrap();
+            (s.buffer, s.mapped)
+        };
         crate::prof::mark("vk.up.alloc_staging", t_stage_alloc);
 
         let mut offset = 0u64;
         let mut buf_copies: Vec<(vk::Buffer, vk::BufferCopy)> = Vec::with_capacity(staged_bufs.len());
         for (data, dst_buf) in staged_bufs {
-            enqueue_direct_copy(&mut direct_copies, data, staging.mapped.add(offset as usize));
+            enqueue_direct_copy(&mut direct_copies, data, staging_mapped.add(offset as usize));
             buf_copies.push((
                 dst_buf,
                 vk::BufferCopy {
@@ -5512,7 +6054,7 @@ unsafe fn upload_models_batched(
             Vec::with_capacity(tex_slice.len());
         for (t, img) in tex_slice.iter().zip(imgs.iter()) {
             let mip_cnt = (t.mips.len() as u32).max(1);
-            enqueue_direct_copy(&mut direct_copies, &t.data, staging.mapped.add(offset as usize));
+            enqueue_direct_copy(&mut direct_copies, &t.data, staging_mapped.add(offset as usize));
             let regions: Vec<vk::BufferImageCopy> = t
                 .mips
                 .iter()
@@ -5546,9 +6088,9 @@ unsafe fn upload_models_batched(
         crate::prof::mark("vk.up.parallel_stage_copy", t_memcpy);
         let t_oneshot = std::time::Instant::now();
 
-        one_shot(device, cmd_pool, queue, |cmd| {
+        let record_mods = |cmd: vk::CommandBuffer| {
             for &(dst_buf, reg) in &buf_copies {
-                device.cmd_copy_buffer(cmd, staging.buffer, dst_buf, std::slice::from_ref(&reg));
+                device.cmd_copy_buffer(cmd, staging_buffer, dst_buf, std::slice::from_ref(&reg));
             }
             let to_dst: Vec<_> = copies
                 .iter()
@@ -5575,7 +6117,7 @@ unsafe fn upload_models_batched(
             for (img, _, regs) in &copies {
                 device.cmd_copy_buffer_to_image(
                     cmd,
-                    staging.buffer,
+                    staging_buffer,
                     *img,
                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                     regs,
@@ -5603,10 +6145,20 @@ unsafe fn upload_models_batched(
                     &vk::DependencyInfo::default().image_memory_barriers(&to_read),
                 );
             }
-        })?;
+        };
+
+        if let Some(slot) = use_ring_slot {
+            ring_opt
+                .unwrap()
+                .submit_slot(device, queue, slot, record_mods)?;
+        } else {
+            one_shot(device, cmd_pool, queue, record_mods)?;
+            if let Some(ref st) = owned_staging {
+                destroy_buffer(device, st);
+            }
+        }
 
         crate::prof::mark("vk.up.one_shot_gpu_copy", t_oneshot);
-        destroy_buffer(device, &staging);
         Ok((char_vb, char_ib, char_mat_buf, imgs, slabs))
     }
 }

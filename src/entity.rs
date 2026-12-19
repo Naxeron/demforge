@@ -49,6 +49,23 @@ impl BitSet2048 {
     }
 
     #[inline(always)]
+    pub fn contains(&self, idx: usize) -> bool {
+        let wi = idx >> 6;
+        (self.words[wi] & (1u64 << (idx & 63))) != 0
+    }
+
+    #[inline(always)]
+    pub fn clear(&mut self) {
+        let mut s = self.summary;
+        while s != 0 {
+            let wi = s.trailing_zeros() as usize;
+            s &= s - 1;
+            self.words[wi] = 0;
+        }
+        self.summary = 0;
+    }
+
+    #[inline(always)]
     pub fn is_empty(&self) -> bool {
         self.summary == 0
     }
@@ -60,6 +77,22 @@ impl BitSet2048 {
             cur_word: 0,
             cur_base: 0,
             words: &self.words,
+        }
+    }
+
+    #[inline(always)]
+    pub fn for_each_union<F: FnMut(usize)>(&self, other: &BitSet2048, mut f: F) {
+        let mut s = self.summary | other.summary;
+        while s != 0 {
+            let wi = s.trailing_zeros() as usize;
+            s &= s - 1;
+            let mut bits = self.words[wi] | other.words[wi];
+            let base = wi << 6;
+            while bits != 0 {
+                let tz = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                f(base + tz);
+            }
         }
     }
 }
@@ -396,18 +429,22 @@ pub struct EntityWorld {
     pub active_wearables: BitSet2048,
     pub active_viewmodels: BitSet2048,
     pub active_wearable_vms: BitSet2048,
+    /// Per-entity dirty bitset for `DynamicProp` updates since last timeline snapshot (O(changed)!)
+    pub dirty_props: BitSet2048,
+    /// Active `DynamicProp` entities that currently have a non-zero `move_parent` (usually 0..3).
+    pub parented_props: BitSet2048,
     /// Dirty flags set whenever any `DynamicProp` or `Wearable` entity changes in `apply_packet_entities`,
     /// allowing `DemoTimeline::load` to reuse unchanged snapshot slices in O(1) without duplicating data!
     pub props_dirty: bool,
     pub wearables_dirty: bool,
     /// Double-buffered Source Engine per-entity static baselines (`baseline` 0|1, `update_baseline`).
-    /// Without these, any entity re-entering PVS gets reset to class `instancebaseline`
-    /// (which for `CTFPlayer` sets `m_lifeState=2`, `m_iTeamNum=0`, `m_iClass=0`).
+    /// Dirty-tracked per slot so `CopyEntityBaseline(bl_idx -> upd_idx)` syncs ONLY the 0..10 entities
+    /// modified since the previous `update_baseline` instead of copying hundreds of unchanged slots!
     player_baselines: [Vec<Option<PlayerBaseline>>; 2],
-    max_player_bl: usize,
+    player_bl_dirty_mask: [u128; 2],
     other_baselines: [Vec<Option<OtherBaseline>>; 2],
-    other_bl_known: [u64; MAX_EDICTS / 64],
-    other_bl_eids: Vec<u16>,
+    other_bl_dirty: [Vec<u16>; 2],
+    other_bl_dirty_bits: [BitSet2048; 2],
     pub entities_decoded: u64,
     pub props_decoded: u64,
     /// Latest `net_Tick` server tick count (used to unwrap `m_flSimulationTime`).
@@ -440,13 +477,15 @@ impl EntityWorld {
             active_wearables: BitSet2048::default(),
             active_viewmodels: BitSet2048::default(),
             active_wearable_vms: BitSet2048::default(),
+            dirty_props: BitSet2048::default(),
+            parented_props: BitSet2048::default(),
             props_dirty: true,
             wearables_dirty: true,
             player_baselines: [vec![None; 128], vec![None; 128]],
-            max_player_bl: 0,
+            player_bl_dirty_mask: [0u128; 2],
             other_baselines: [vec![None; MAX_EDICTS], vec![None; MAX_EDICTS]],
-            other_bl_known: [0u64; MAX_EDICTS / 64],
-            other_bl_eids: Vec::with_capacity(256),
+            other_bl_dirty: [Vec::with_capacity(64), Vec::with_capacity(64)],
+            other_bl_dirty_bits: [BitSet2048::default(), BitSet2048::default()],
             entities_decoded: 0,
             props_decoded: 0,
             server_tick: 0,
@@ -477,6 +516,26 @@ impl EntityWorld {
             }
         }
         0
+    }
+
+    /// Resolve both a player's active weapon `modelprecache` index and `m_iClip1` in ONE lookup.
+    #[inline(always)]
+    pub fn player_weapon_model_and_clip(&self, active_weapon_ehandle: u32) -> (u16, i16) {
+        if active_weapon_ehandle == 0 || active_weapon_ehandle == 0x1F_FFFF {
+            return (0, -1);
+        }
+        let weid = (active_weapon_ehandle & 0x7FF) as usize;
+        if let Some(w) = self.weapons.get(weid) {
+            let mi = if w.world_model_index != 0 {
+                w.world_model_index
+            } else {
+                w.model_index
+            };
+            let clip = if w.active { w.clip1 } else { -1 };
+            (mi, clip)
+        } else {
+            (0, -1)
+        }
     }
 
     /// Resolve world-space `(origin, angles_deg)` for a dynamic prop, walking `moveparent` chains
@@ -657,16 +716,25 @@ impl EntityWorld {
         let upd_idx = 1 - bl_idx;
 
         // Exact Valve `CBaseClientState::CopyEntityBaseline(m_nBaseline, nUpdateBaseline)`:
-        // before processing entries, duplicate the active baseline table into the alternating slot
-        // so EnterPVS updates in this packet can overwrite only the entities that entered.
+        // Sync ONLY the entities that diverged between slot 0 and slot 1 since the last copy
+        // (100% equivalent to copying all active baselines, ~100x fewer copies!).
         if update_baseline {
-            let n = self.max_player_bl.min(self.players.len());
-            for eid in 0..n {
-                self.player_baselines[upd_idx][eid] = self.player_baselines[bl_idx][eid];
+            let pmask = self.player_bl_dirty_mask[0] | self.player_bl_dirty_mask[1];
+            if pmask != 0 {
+                for eid in iter_u128_ones(pmask) {
+                    self.player_baselines[upd_idx][eid] = self.player_baselines[bl_idx][eid];
+                }
+                self.player_bl_dirty_mask = [0u128; 2];
             }
-            for &eid in &self.other_bl_eids {
-                let e = eid as usize;
-                self.other_baselines[upd_idx][e] = self.other_baselines[bl_idx][e];
+            if !self.other_bl_dirty[0].is_empty() || !self.other_bl_dirty[1].is_empty() {
+                for slot_i in 0..2 {
+                    for &eid in &self.other_bl_dirty[slot_i] {
+                        let e = eid as usize;
+                        self.other_baselines[upd_idx][e] = self.other_baselines[bl_idx][e];
+                    }
+                    self.other_bl_dirty[slot_i].clear();
+                    self.other_bl_dirty_bits[slot_i].clear();
+                }
             }
         }
 
@@ -683,7 +751,7 @@ impl EntityWorld {
         let mut entity_id: i32 = -1;
 
         for _ in 0..updated_entries {
-            let delta = r.read_ubitvar()?;
+            let (delta, leave_pvs, second_bit) = r.read_entity_header()?;
             entity_id += 1 + delta as i32;
             if entity_id < 0 || (entity_id as usize) >= MAX_EDICTS {
                 return Err(DemoError::Protocol(format!(
@@ -693,10 +761,8 @@ impl EntityWorld {
             let eid = entity_id as usize;
 
             // 2-bit update header: bit0 = leave_pvs, bit1 = enter_pvs (or delete if leave_pvs)
-            let leave_pvs = r.read_bit()?;
             if !leave_pvs {
-                let enter_pvs = r.read_bit()?;
-                if enter_pvs {
+                if second_bit {
                     let class_id = r.read_u32(dt.class_bits)? as u16;
                     let serial = r.read_u32(10)? as u16;
                     let class = dt.get_class(class_id).ok_or_else(|| {
@@ -741,6 +807,7 @@ impl EntityWorld {
 
                     if class.kind == ClassKind::DynamicProp {
                         self.props_dirty = true;
+                        self.dirty_props.insert(eid);
                     } else if class.kind == ClassKind::Wearable {
                         self.wearables_dirty = true;
                     }
@@ -752,7 +819,7 @@ impl EntityWorld {
                             self.init_tracked_entity(eid, class_id, class.kind, tick);
                             if let Some(base_buf) = st.get_instance_baseline(class_id) {
                                 let mut br = base_buf.bit_reader();
-                                self.decode_prop_list(eid, class, tick, &mut br)?;
+                                self.decode_entity_props(eid, class, tick, &mut br)?;
                             }
                             if class.kind == ClassKind::Player && eid < self.players.len() {
                                 // Don't treat class-wide `instancebaseline` simulation time (0) as a real update
@@ -761,11 +828,7 @@ impl EntityWorld {
                             }
                         }
                         // Decode delta props on top of baseline
-                        if class.kind == ClassKind::Player {
-                            self.decode_player_prop_list(eid, class, tick, r)?;
-                        } else {
-                            self.decode_prop_list(eid, class, tick, r)?;
-                        }
+                        self.decode_entity_props(eid, class, tick, r)?;
                     } else {
                         self.skip_prop_list(class, tick, r)?;
                     }
@@ -786,6 +849,12 @@ impl EntityWorld {
                             p.airborne_ticks = 0;
                             p.launch_z = p.origin[2];
                             p.peak_z = p.origin[2];
+                        }
+                    } else if class.kind == ClassKind::DynamicProp {
+                        if self.dynamic_props[eid].move_parent != 0 {
+                            self.parented_props.insert(eid);
+                        } else {
+                            self.parented_props.remove(eid);
                         }
                     } else if class.kind == ClassKind::ViewModel {
                         if was_in_pvs {
@@ -814,38 +883,61 @@ impl EntityWorld {
                     }
                     self.entities_decoded += 1;
                 } else {
-                    // Delta update on existing entity (also marks in-PVS in case an earlier
-                    // RTT-window LeavePVS cleared `in_pvs` right before a delta from `delta_from`)
+                    // Delta update on existing entity
                     let slot = self.slots[eid];
                     if !slot.active {
                         return Err(DemoError::Protocol(format!(
                             "delta update for inactive entity {eid} at tick {tick}"
                         )));
                     }
-                    let was_active = self.is_entity_in_pvs(eid, slot.kind);
-                    self.mark_in_pvs(eid, slot.kind);
-                    if !was_active {
-                        if slot.kind == ClassKind::DynamicProp {
-                            self.props_dirty = true;
-                        } else if slot.kind == ClassKind::Wearable {
-                            self.wearables_dirty = true;
-                        }
-                    }
                     let class = dt.get_class(slot.class_id).ok_or_else(|| {
                         DemoError::Protocol(format!("missing class {}", slot.class_id))
                     })?;
-                    if class.kind == ClassKind::Other {
-                        self.skip_prop_list(class, tick, r)?;
-                    } else if class.kind == ClassKind::Player {
-                        self.decode_player_prop_list(eid, class, tick, r)?;
-                    } else {
-                        self.decode_prop_list(eid, class, tick, r)?;
+                    match slot.kind {
+                        ClassKind::Other => {
+                            self.skip_prop_list(class, tick, r)?;
+                        }
+                        ClassKind::Player => {
+                            if eid < self.players.len() {
+                                self.players[eid].in_pvs = true;
+                                self.active_players |= 1u128 << eid;
+                            }
+                            self.decode_player_prop_list(eid, class, tick, r)?;
+                        }
+                        ClassKind::Weapon => {
+                            self.weapons[eid].active = true;
+                            self.decode_weapon_prop_list(eid, class, tick, r)?;
+                        }
+                        ClassKind::DynamicProp => {
+                            let dp = &mut self.dynamic_props[eid];
+                            if !dp.active {
+                                dp.active = true;
+                                self.active_dynamic_props.insert(eid);
+                                self.props_dirty = true;
+                                self.dirty_props.insert(eid);
+                                if dp.move_parent != 0 {
+                                    self.parented_props.insert(eid);
+                                }
+                            }
+                            self.decode_dynprop_prop_list(eid, class, tick, r)?;
+                        }
+                        ClassKind::Wearable => {
+                            if !self.wearables[eid].active {
+                                self.wearables[eid].active = true;
+                                self.active_wearables.insert(eid);
+                                self.wearables_dirty = true;
+                            }
+                            self.decode_prop_list(eid, class, tick, r)?;
+                        }
+                        other_kind => {
+                            self.mark_in_pvs(eid, other_kind);
+                            self.decode_prop_list(eid, class, tick, r)?;
+                        }
                     }
                     self.entities_decoded += 1;
                 }
             } else {
-                let delete = r.read_bit()?;
-                self.leave_or_delete(eid, delete);
+                self.leave_or_delete(eid, second_bit);
             }
         }
 
@@ -927,9 +1019,13 @@ impl EntityWorld {
                 self.active_projectiles.remove(eid);
             }
             ClassKind::DynamicProp => {
-                self.dynamic_props[eid].active = false;
-                self.active_dynamic_props.remove(eid);
-                self.props_dirty = true;
+                if self.dynamic_props[eid].active {
+                    self.dynamic_props[eid].active = false;
+                    self.active_dynamic_props.remove(eid);
+                    self.parented_props.remove(eid);
+                    self.dirty_props.insert(eid);
+                    self.props_dirty = true;
+                }
             }
             ClassKind::Wearable => {
                 self.wearables[eid].active = false;
@@ -970,8 +1066,15 @@ impl EntityWorld {
                 self.active_projectiles.insert(eid);
             }
             ClassKind::DynamicProp => {
-                self.dynamic_props[eid].active = true;
-                self.active_dynamic_props.insert(eid);
+                if !self.dynamic_props[eid].active {
+                    self.dynamic_props[eid].active = true;
+                    self.active_dynamic_props.insert(eid);
+                    self.dirty_props.insert(eid);
+                    self.props_dirty = true;
+                    if self.dynamic_props[eid].move_parent != 0 {
+                        self.parented_props.insert(eid);
+                    }
+                }
             }
             ClassKind::Wearable => {
                 self.wearables[eid].active = true;
@@ -1042,8 +1145,14 @@ impl EntityWorld {
             }
             (ClassKind::DynamicProp, OtherBaselinePayload::DynamicProp(mut dp)) => {
                 dp.active = true;
+                if dp.move_parent != 0 {
+                    self.parented_props.insert(eid);
+                } else {
+                    self.parented_props.remove(eid);
+                }
                 self.dynamic_props[eid] = dp;
                 self.active_dynamic_props.insert(eid);
+                self.dirty_props.insert(eid);
                 true
             }
             (ClassKind::Wearable, OtherBaselinePayload::Wearable(mut wr)) => {
@@ -1077,9 +1186,7 @@ impl EntityWorld {
                     class_id,
                     state: self.players[eid],
                 });
-                if eid + 1 > self.max_player_bl {
-                    self.max_player_bl = eid + 1;
-                }
+                self.player_bl_dirty_mask[upd_idx] |= 1u128 << eid;
             }
             return;
         }
@@ -1097,11 +1204,9 @@ impl EntityWorld {
             _ => return,
         };
         self.other_baselines[upd_idx][eid] = Some(OtherBaseline { class_id, payload });
-        let word = eid >> 6;
-        let bit = 1u64 << (eid & 63);
-        if (self.other_bl_known[word] & bit) == 0 {
-            self.other_bl_known[word] |= bit;
-            self.other_bl_eids.push(eid as u16);
+        if !self.other_bl_dirty_bits[upd_idx].contains(eid) {
+            self.other_bl_dirty_bits[upd_idx].insert(eid);
+            self.other_bl_dirty[upd_idx].push(eid as u16);
         }
     }
 
@@ -1157,6 +1262,8 @@ impl EntityWorld {
                     ..DynamicPropState::default()
                 };
                 self.active_dynamic_props.insert(eid);
+                self.parented_props.remove(eid);
+                self.dirty_props.insert(eid);
             }
             ClassKind::Wearable => {
                 self.wearables[eid] = WearableState {
@@ -1215,9 +1322,13 @@ impl EntityWorld {
                 self.active_projectiles.remove(eid);
             }
             ClassKind::DynamicProp => {
-                self.dynamic_props[eid].active = false;
-                self.active_dynamic_props.remove(eid);
-                self.props_dirty = true;
+                if self.dynamic_props[eid].active {
+                    self.dynamic_props[eid].active = false;
+                    self.active_dynamic_props.remove(eid);
+                    self.parented_props.remove(eid);
+                    self.dirty_props.insert(eid);
+                    self.props_dirty = true;
+                }
             }
             ClassKind::Wearable => {
                 self.wearables[eid].active = false;
@@ -1238,7 +1349,24 @@ impl EntityWorld {
         }
     }
 
+    #[inline(always)]
+    fn decode_entity_props(
+        &mut self,
+        eid: usize,
+        class: &CompiledClass,
+        tick: i32,
+        r: &mut BitReader<'_>,
+    ) -> Result<(), DemoError> {
+        match class.kind {
+            ClassKind::Player => self.decode_player_prop_list(eid, class, tick, r),
+            ClassKind::Weapon => self.decode_weapon_prop_list(eid, class, tick, r),
+            ClassKind::DynamicProp => self.decode_dynprop_prop_list(eid, class, tick, r),
+            _ => self.decode_prop_list(eid, class, tick, r),
+        }
+    }
+
     /// Ultra-tight skip-only prop list loop for untracked `ClassKind::Other` entities.
+    /// Copies `BitReader` into local registers so `bit_pos` / `end_bit` never spill to memory.
     #[inline]
     fn skip_prop_list(
         &mut self,
@@ -1246,23 +1374,23 @@ impl EntityWorld {
         tick: i32,
         r: &mut BitReader<'_>,
     ) -> Result<(), DemoError> {
+        let mut br = *r;
         let mut prop_idx: i32 = -1;
         let fast = &class.fast_props;
         let cold = &class.props;
         let mut count = 0u64;
 
-        while let Some(diff) = r.read_prop_index_delta()? {
+        while let Some(diff) = br.read_prop_index_delta()? {
             prop_idx += 1 + diff as i32;
-            let fp = *fast.get(prop_idx as usize).ok_or_else(|| {
-                DemoError::Protocol(format!(
-                    "prop index {prop_idx} out of bounds for {} ({} props) at tick {tick}",
-                    class.class_name,
-                    fast.len()
-                ))
-            })?;
+            let idx = prop_idx as usize;
+            if idx >= fast.len() {
+                *r = br;
+                return Err(Self::prop_oob_err(prop_idx, class, tick));
+            }
             count += 1;
-            fp.skip_or_need_decode(r, cold)?;
+            fast[idx].skip_or_need_decode(&mut br, cold)?;
         }
+        *r = br;
         self.props_decoded += count;
         Ok(())
     }
@@ -1277,8 +1405,9 @@ impl EntityWorld {
         ))
     }
 
-    /// Ultra-tight specialized property decoder for `CTFPlayer` (~70% of all tracked entity props).
-    /// Hoists `&mut self.players[eid]` out of the loop and eliminates per-prop `ClassKind` dispatch!
+    /// Ultra-tight specialized property decoder for `CTFPlayer` (~50% of all tracked entity props).
+    /// Register-hoists `BitReader`, hoists `&mut self.players[eid]`, and decodes each tracked field
+    /// directly without constructing/spilling 16-byte `DecodedValue` enums!
     #[inline(never)]
     fn decode_player_prop_list(
         &mut self,
@@ -1290,6 +1419,7 @@ impl EntityWorld {
         if eid >= self.players.len() {
             return self.skip_prop_list(class, tick, r);
         }
+        let mut br = *r;
         let mut prop_idx: i32 = -1;
         let fast = &class.fast_props;
         let tracked = &class.tracked_props;
@@ -1299,33 +1429,35 @@ impl EntityWorld {
         let mut count = 0u64;
         let mut any_tracked = false;
 
-        while let Some(diff) = r.read_prop_index_delta()? {
+        while let Some(diff) = br.read_prop_index_delta()? {
             prop_idx += 1 + diff as i32;
             let idx = prop_idx as usize;
             if idx >= fast.len() {
+                *r = br;
                 return Err(Self::prop_oob_err(prop_idx, class, tick));
             }
             let fp = fast[idx];
             count += 1;
 
-            if fp.skip_or_need_decode(r, cold)? {
+            if fp.skip_or_need_decode(&mut br, cold)? {
                 continue;
             }
 
             any_tracked = true;
             let hp = tracked[fp.payload()];
-            let val = hp.decoder.decode(r, cold)?;
-            match (hp.track, val) {
-                (TrackSlot::OriginXY, DecodedValue::Vec2([x, y])) => {
+            match hp.track {
+                TrackSlot::OriginXY => {
+                    let [x, y] = hp.decoder.decode_vec2(&mut br, cold)?;
                     p.origin[0] = x;
                     p.origin[1] = y;
                 }
-                (TrackSlot::OriginZ, DecodedValue::Float(z)) => p.origin[2] = z,
-                (TrackSlot::OriginVec3, DecodedValue::Vec3(v)) => p.origin = v,
-                (TrackSlot::VelX, DecodedValue::Float(v)) => p.velocity[0] = v,
-                (TrackSlot::VelY, DecodedValue::Float(v)) => p.velocity[1] = v,
-                (TrackSlot::VelZ, DecodedValue::Float(v)) => p.velocity[2] = v,
-                (TrackSlot::Flags, DecodedValue::Int(f)) => {
+                TrackSlot::OriginZ => p.origin[2] = hp.decoder.decode_f32(&mut br, cold)?,
+                TrackSlot::OriginVec3 => p.origin = hp.decoder.decode_vec3(&mut br, cold)?,
+                TrackSlot::VelX => p.velocity[0] = hp.decoder.decode_f32(&mut br, cold)?,
+                TrackSlot::VelY => p.velocity[1] = hp.decoder.decode_f32(&mut br, cold)?,
+                TrackSlot::VelZ => p.velocity[2] = hp.decoder.decode_f32(&mut br, cold)?,
+                TrackSlot::Flags => {
+                    let f = hp.decoder.decode_i32(&mut br, cold)?;
                     let was_on_ground = !p.has_flags || (p.flags & FL_ONGROUND) != 0;
                     let now_on_ground = (f & FL_ONGROUND) != 0;
                     p.has_flags = true;
@@ -1335,41 +1467,47 @@ impl EntityWorld {
                     }
                     p.flags = f;
                 }
-                (TrackSlot::Health, DecodedValue::Int(h)) => p.health = h,
-                (TrackSlot::LifeState, DecodedValue::Int(ls)) => p.life_state = ls,
-                (TrackSlot::TeamNum, DecodedValue::Int(t)) => p.team = t,
-                (TrackSlot::PlayerClass, DecodedValue::Int(c)) => p.class_id = c,
-                (TrackSlot::EyePitch, DecodedValue::Float(a)) => p.eye_pitch = a,
-                (TrackSlot::EyeYaw, DecodedValue::Float(a)) => p.eye_yaw = a,
-                (TrackSlot::ViewOffsetZ, DecodedValue::Float(z)) => {
+                TrackSlot::Health => p.health = hp.decoder.decode_i32(&mut br, cold)?,
+                TrackSlot::LifeState => p.life_state = hp.decoder.decode_i32(&mut br, cold)?,
+                TrackSlot::TeamNum => p.team = hp.decoder.decode_i32(&mut br, cold)?,
+                TrackSlot::PlayerClass => p.class_id = hp.decoder.decode_i32(&mut br, cold)?,
+                TrackSlot::EyePitch => p.eye_pitch = hp.decoder.decode_f32(&mut br, cold)?,
+                TrackSlot::EyeYaw => p.eye_yaw = hp.decoder.decode_f32(&mut br, cold)?,
+                TrackSlot::ViewOffsetZ => {
+                    let z = hp.decoder.decode_f32(&mut br, cold)?;
                     if z > 8.0 && z < 128.0 {
                         p.view_offset_z = z;
                     }
                 }
-                (TrackSlot::ActiveWeapon, DecodedValue::Int(h)) => {
-                    p.active_weapon_ehandle = h as u32;
+                TrackSlot::ActiveWeapon => {
+                    p.active_weapon_ehandle = hp.decoder.decode_i32(&mut br, cold)? as u32;
                 }
-                (TrackSlot::Body, DecodedValue::Int(b)) => {
+                TrackSlot::Body => {
+                    let b = hp.decoder.decode_i32(&mut br, cold)?;
                     p.body = (b.max(0) as u32 & 0xFFFF) as u16;
                 }
-                (TrackSlot::PlayerCond, DecodedValue::Int(c)) => {
-                    p.player_cond = c as u32;
+                TrackSlot::PlayerCond => {
+                    p.player_cond = hp.decoder.decode_i32(&mut br, cold)? as u32;
                 }
-                (TrackSlot::SimTime, DecodedValue::Int(addt)) => {
+                TrackSlot::SimTime => {
+                    let addt = hp.decoder.decode_i32(&mut br, cold)?;
                     if server_tick > 0 {
                         p.sim_tick = decode_simulation_tick(server_tick, eid, addt);
                         p.has_sim_tick = true;
                     }
                 }
-                (TrackSlot::Jumping, DecodedValue::Int(j)) => {
-                    p.jumping = j != 0;
+                TrackSlot::Jumping => {
+                    p.jumping = hp.decoder.decode_i32(&mut br, cold)? != 0;
                 }
-                (TrackSlot::AirDash, DecodedValue::Int(ad)) => {
-                    p.air_dash = ad.clamp(0, 255) as u8;
+                TrackSlot::AirDash => {
+                    p.air_dash = hp.decoder.decode_i32(&mut br, cold)?.clamp(0, 255) as u8;
                 }
-                _ => {}
+                _ => {
+                    let _ = hp.decoder.skip(&mut br, cold)?;
+                }
             }
         }
+        *r = br;
         if any_tracked {
             p.last_update_tick = tick;
         }
@@ -1377,8 +1515,201 @@ impl EntityWorld {
         Ok(())
     }
 
-    /// Decode a Source 1 entity property delta list (`ReadFieldIndex` loop)
-    /// using the compact L1-friendly `fast_props` + `tracked_props` tables.
+    /// Tiny uOp-cache-resident property decoder for `ClassKind::Weapon` (only 3 tracked fields!).
+    #[inline(never)]
+    fn decode_weapon_prop_list(
+        &mut self,
+        eid: usize,
+        class: &CompiledClass,
+        tick: i32,
+        r: &mut BitReader<'_>,
+    ) -> Result<(), DemoError> {
+        let mut br = *r;
+        let mut prop_idx: i32 = -1;
+        let fast = &class.fast_props;
+        let tracked = &class.tracked_props;
+        let cold = &class.props;
+        let w = &mut self.weapons[eid];
+        let mut count = 0u64;
+
+        while let Some(diff) = br.read_prop_index_delta()? {
+            prop_idx += 1 + diff as i32;
+            let idx = prop_idx as usize;
+            if idx >= fast.len() {
+                *r = br;
+                return Err(Self::prop_oob_err(prop_idx, class, tick));
+            }
+            let fp = fast[idx];
+            count += 1;
+            if fp.skip_or_need_decode(&mut br, cold)? {
+                continue;
+            }
+            let hp = tracked[fp.payload()];
+            match hp.track {
+                TrackSlot::WorldModelIndex => {
+                    let mi = hp.decoder.decode_i32(&mut br, cold)?;
+                    w.world_model_index = if mi > 0 { mi as u16 } else { 0 };
+                }
+                TrackSlot::ModelIndex => {
+                    let mi = hp.decoder.decode_i32(&mut br, cold)?;
+                    w.model_index = if mi > 0 { mi as u16 } else { 0 };
+                }
+                TrackSlot::WeaponClip1 => {
+                    w.clip1 = hp.decoder.decode_i32(&mut br, cold)?.clamp(-1, 999) as i16;
+                }
+                _ => {
+                    let _ = hp.decoder.skip(&mut br, cold)?;
+                }
+            }
+        }
+        *r = br;
+        self.props_decoded += count;
+        Ok(())
+    }
+
+    /// Specialized property decoder for `ClassKind::DynamicProp` with per-entity dirty & parent tracking.
+    #[inline(never)]
+    fn decode_dynprop_prop_list(
+        &mut self,
+        eid: usize,
+        class: &CompiledClass,
+        tick: i32,
+        r: &mut BitReader<'_>,
+    ) -> Result<(), DemoError> {
+        let mut br = *r;
+        let mut prop_idx: i32 = -1;
+        let fast = &class.fast_props;
+        let tracked = &class.tracked_props;
+        let cold = &class.props;
+        let dp = &mut self.dynamic_props[eid];
+        let mut count = 0u64;
+        let mut changed = false;
+        let mut parent_changed = false;
+
+        while let Some(diff) = br.read_prop_index_delta()? {
+            prop_idx += 1 + diff as i32;
+            let idx = prop_idx as usize;
+            if idx >= fast.len() {
+                *r = br;
+                return Err(Self::prop_oob_err(prop_idx, class, tick));
+            }
+            let fp = fast[idx];
+            count += 1;
+            if fp.skip_or_need_decode(&mut br, cold)? {
+                continue;
+            }
+            let hp = tracked[fp.payload()];
+            match hp.track {
+                TrackSlot::OriginVec3 => {
+                    let v = hp.decoder.decode_vec3(&mut br, cold)?;
+                    if dp.origin != v {
+                        dp.origin = v;
+                        changed = true;
+                    }
+                }
+                TrackSlot::OriginXY => {
+                    let [x, y] = hp.decoder.decode_vec2(&mut br, cold)?;
+                    if dp.origin[0] != x || dp.origin[1] != y {
+                        dp.origin[0] = x;
+                        dp.origin[1] = y;
+                        changed = true;
+                    }
+                }
+                TrackSlot::OriginZ => {
+                    let z = hp.decoder.decode_f32(&mut br, cold)?;
+                    if dp.origin[2] != z {
+                        dp.origin[2] = z;
+                        changed = true;
+                    }
+                }
+                TrackSlot::Angles => {
+                    let a = hp.decoder.decode_vec3(&mut br, cold)?;
+                    if dp.angles != a {
+                        dp.angles = a;
+                        changed = true;
+                    }
+                }
+                TrackSlot::ModelIndex => {
+                    let mi = hp.decoder.decode_i32(&mut br, cold)?;
+                    let v = if mi > 0 { mi as u16 } else { 0 };
+                    if dp.model_index != v {
+                        dp.model_index = v;
+                        changed = true;
+                    }
+                }
+                TrackSlot::Skin => {
+                    let v = hp.decoder.decode_i32(&mut br, cold)?.clamp(-128, 127) as i8;
+                    if dp.skin != v {
+                        dp.skin = v;
+                        changed = true;
+                    }
+                }
+                TrackSlot::Body => {
+                    let b = hp.decoder.decode_i32(&mut br, cold)?;
+                    let v = (b.max(0) as u32 & 0xFFFF) as u16;
+                    if dp.body != v {
+                        dp.body = v;
+                        changed = true;
+                    }
+                }
+                TrackSlot::ModelScale => {
+                    let sc = hp.decoder.decode_f32(&mut br, cold)?;
+                    if sc.is_finite() && sc > 0.05 && sc < 20.0 && dp.scale != sc {
+                        dp.scale = sc;
+                        changed = true;
+                    }
+                }
+                TrackSlot::Effects => {
+                    let v = (hp.decoder.decode_i32(&mut br, cold)? as u32 & 0xFFFF) as u16;
+                    if dp.effects != v {
+                        dp.effects = v;
+                        changed = true;
+                    }
+                }
+                TrackSlot::MoveParent => {
+                    let u = hp.decoder.decode_i32(&mut br, cold)? as u32;
+                    let v = if u == 0 || u == 0x1F_FFFF || (u & 0x7FF) == 0x7FF {
+                        0
+                    } else {
+                        (u & 0x7FF) as u16
+                    };
+                    if dp.move_parent != v {
+                        dp.move_parent = v;
+                        changed = true;
+                        parent_changed = true;
+                    }
+                }
+                TrackSlot::TeamNum => {
+                    let v = hp.decoder.decode_i32(&mut br, cold)?.clamp(0, 255) as u8;
+                    if dp.team != v {
+                        dp.team = v;
+                        changed = true;
+                    }
+                }
+                _ => {
+                    let _ = hp.decoder.skip(&mut br, cold)?;
+                }
+            }
+        }
+        *r = br;
+        let is_parented = dp.active && dp.move_parent != 0;
+        if changed {
+            self.props_dirty = true;
+            self.dirty_props.insert(eid);
+        }
+        if parent_changed {
+            if is_parented {
+                self.parented_props.insert(eid);
+            } else {
+                self.parented_props.remove(eid);
+            }
+        }
+        self.props_decoded += count;
+        Ok(())
+    }
+
+    /// Decode a Source 1 entity property delta list (`ReadFieldIndex` loop) for remaining tracked
+    /// classes (`Medigun`, `Projectile`, `Wearable`, `ViewModel`, `WearableVm`).
     #[inline(never)]
     fn decode_prop_list(
         &mut self,
@@ -1387,29 +1718,32 @@ impl EntityWorld {
         tick: i32,
         r: &mut BitReader<'_>,
     ) -> Result<(), DemoError> {
+        let mut br = *r;
         let mut prop_idx: i32 = -1;
         let fast = &class.fast_props;
         let tracked = &class.tracked_props;
         let cold = &class.props;
         let mut count = 0u64;
 
-        while let Some(diff) = r.read_prop_index_delta()? {
+        while let Some(diff) = br.read_prop_index_delta()? {
             prop_idx += 1 + diff as i32;
             let idx = prop_idx as usize;
             if idx >= fast.len() {
+                *r = br;
                 return Err(Self::prop_oob_err(prop_idx, class, tick));
             }
             let fp = fast[idx];
             count += 1;
 
-            if fp.skip_or_need_decode(r, cold)? {
+            if fp.skip_or_need_decode(&mut br, cold)? {
                 continue;
             }
 
             let hp = tracked[fp.payload()];
-            let val = hp.decoder.decode(r, cold)?;
+            let val = hp.decoder.decode(&mut br, cold)?;
             self.apply_tracked_value(eid, class.kind, hp.track, tick, val);
         }
+        *r = br;
         self.props_decoded += count;
         Ok(())
     }
@@ -1634,6 +1968,12 @@ impl EntityWorld {
                 }
                 if changed {
                     self.props_dirty = true;
+                    self.dirty_props.insert(eid);
+                    if dp.move_parent != 0 {
+                        self.parented_props.insert(eid);
+                    } else {
+                        self.parented_props.remove(eid);
+                    }
                 }
             }
             ClassKind::Wearable => {

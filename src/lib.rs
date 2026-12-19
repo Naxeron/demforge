@@ -153,10 +153,10 @@ pub mod fxhash {
 pub mod sched {
     #[cfg(target_os = "linux")]
     mod imp {
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::{AtomicU32, Ordering};
         use std::sync::OnceLock;
 
-        static CRITICAL_ACTIVE: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+        static CRITICAL_ACTIVE: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
 
         const SET_WORDS: usize = 16; // 1024 CPUs (standard glibc cpu_set_t)
         type CpuSet = [usize; SET_WORDS];
@@ -316,6 +316,7 @@ pub mod sched {
             })
         }
 
+        #[must_use = "AffinityGuard restores CPU affinity when dropped; bind it to `let _guard = ...`"]
         pub struct AffinityGuard {
             prev: Option<CpuSet>,
             release_slot: Option<usize>,
@@ -324,12 +325,67 @@ pub mod sched {
         impl Drop for AffinityGuard {
             fn drop(&mut self) {
                 if let Some(slot) = self.release_slot {
-                    CRITICAL_ACTIVE[slot].store(false, Ordering::Release);
+                    CRITICAL_ACTIVE[slot].fetch_sub(1, Ordering::AcqRel);
                 }
                 if let Some(prev) = self.prev {
                     unsafe {
                         let _ = sched_setaffinity(0, std::mem::size_of::<CpuSet>(), prev.as_ptr());
                     }
+                }
+            }
+        }
+
+        /// Synchronous reservation of a critical physical core slot BEFORE spawning worker pools
+        /// so no worker ever snapshots `CRITICAL_ACTIVE == 0` in a startup race.
+        #[must_use = "CriticalSlotLease releases the critical slot when dropped"]
+        pub struct CriticalSlotLease {
+            slot: usize,
+            active: bool,
+        }
+
+        impl CriticalSlotLease {
+            /// Transfer this reservation directly into a pinned `AffinityGuard` on the current thread
+            /// with zero gap where the slot appears inactive.
+            pub fn pin(mut self) -> AffinityGuard {
+                if !self.active {
+                    return AffinityGuard {
+                        prev: None,
+                        release_slot: None,
+                    };
+                }
+                self.active = false;
+                let slot = self.slot;
+                let t = topology();
+                if let Some(Some(core_idx)) = t.critical_slots.get(slot) {
+                    let mut mask = [0usize; SET_WORDS];
+                    set_bit(&mut mask, t.cores[*core_idx].0);
+                    return apply_mask(&mask, Some(slot));
+                }
+                CRITICAL_ACTIVE[slot].fetch_sub(1, Ordering::AcqRel);
+                AffinityGuard {
+                    prev: None,
+                    release_slot: None,
+                }
+            }
+        }
+
+        impl Drop for CriticalSlotLease {
+            fn drop(&mut self) {
+                if self.active {
+                    CRITICAL_ACTIVE[self.slot].fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+        }
+
+        pub fn reserve_critical_slot(slot: usize) -> CriticalSlotLease {
+            let t = topology();
+            if slot < CRITICAL_ACTIVE.len() && matches!(t.critical_slots.get(slot), Some(Some(_))) {
+                CRITICAL_ACTIVE[slot].fetch_add(1, Ordering::AcqRel);
+                CriticalSlotLease { slot, active: true }
+            } else {
+                CriticalSlotLease {
+                    slot,
+                    active: false,
                 }
             }
         }
@@ -352,7 +408,7 @@ pub mod sched {
             let t = topology();
             if let Some(Some(core_idx)) = t.critical_slots.get(slot) {
                 if slot < CRITICAL_ACTIVE.len() {
-                    CRITICAL_ACTIVE[slot].store(true, Ordering::Release);
+                    CRITICAL_ACTIVE[slot].fetch_add(1, Ordering::AcqRel);
                 }
                 let mut mask = [0usize; SET_WORDS];
                 set_bit(&mut mask, t.cores[*core_idx].0);
@@ -382,8 +438,8 @@ pub mod sched {
 
         #[inline]
         fn live_worker_mask(t: &Topology) -> CpuSet {
-            let a0 = CRITICAL_ACTIVE[0].load(Ordering::Acquire);
-            let a1 = CRITICAL_ACTIVE[1].load(Ordering::Acquire);
+            let a0 = CRITICAL_ACTIVE[0].load(Ordering::Acquire) > 0;
+            let a1 = CRITICAL_ACTIVE[1].load(Ordering::Acquire) > 0;
             match (a0, a1) {
                 (true, true) => t
                     .worker_mask_reserve2
@@ -397,8 +453,8 @@ pub mod sched {
 
         #[inline]
         pub fn critical_active_mask() -> u8 {
-            let a0 = CRITICAL_ACTIVE[0].load(Ordering::Relaxed) as u8;
-            let a1 = CRITICAL_ACTIVE[1].load(Ordering::Relaxed) as u8;
+            let a0 = (CRITICAL_ACTIVE[0].load(Ordering::Relaxed) > 0) as u8;
+            let a1 = (CRITICAL_ACTIVE[1].load(Ordering::Relaxed) > 0) as u8;
             a0 | (a1 << 1)
         }
 
@@ -454,7 +510,18 @@ pub mod sched {
 
     #[cfg(not(target_os = "linux"))]
     mod imp {
+        #[must_use]
         pub struct AffinityGuard;
+        #[must_use]
+        pub struct CriticalSlotLease;
+        impl CriticalSlotLease {
+            pub fn pin(self) -> AffinityGuard {
+                AffinityGuard
+            }
+        }
+        pub fn reserve_critical_slot(_slot: usize) -> CriticalSlotLease {
+            CriticalSlotLease
+        }
         pub fn pin_critical_slot(_slot: usize) -> AffinityGuard {
             AffinityGuard
         }
@@ -483,8 +550,366 @@ pub mod sched {
     }
 
     pub use imp::{
-        critical_active_mask, pin_critical_slot, refresh_worker_live, restrict_worker_live,
-        restrict_worker_off_critical, worker_threads_live, worker_threads_with_reserve,
-        AffinityGuard,
+        critical_active_mask, pin_critical_slot, refresh_worker_live, reserve_critical_slot,
+        restrict_worker_live, restrict_worker_off_critical, worker_threads_live,
+        worker_threads_with_reserve, AffinityGuard, CriticalSlotLease,
     };
+}
+
+/// Zero-dependency read-only `mmap` helpers & Linux `MADV_HUGEPAGE` hints for instant
+/// zero-copy `.dem` / `.bsp` / `.vpk` loading without heap-copying 100+ MiB files.
+pub mod mmap {
+    use std::ops::Deref;
+    use std::path::Path;
+    use std::sync::Arc;
+
+    #[cfg(unix)]
+    mod imp {
+        use std::ffi::c_void;
+        use std::fs::File;
+        use std::io;
+        use std::os::unix::io::AsRawFd;
+        use std::path::Path;
+
+        const PROT_READ: i32 = 1;
+        const MAP_PRIVATE: i32 = 0x02;
+        const MAP_FIXED: i32 = 0x10;
+        #[cfg(target_os = "linux")]
+        const MAP_ANONYMOUS: i32 = 0x20;
+        #[cfg(not(target_os = "linux"))]
+        const MAP_ANONYMOUS: i32 = 0x1000;
+
+        #[cfg(target_os = "linux")]
+        const MADV_SEQUENTIAL: i32 = 2;
+        #[cfg(target_os = "linux")]
+        const MADV_HUGEPAGE: i32 = 14;
+        #[cfg(target_os = "linux")]
+        const SC_PAGESIZE: i32 = 30;
+
+        const MAP_FAILED: *mut c_void = usize::MAX as *mut c_void;
+
+        unsafe extern "C" {
+            fn mmap(
+                addr: *mut c_void,
+                length: usize,
+                prot: i32,
+                flags: i32,
+                fd: i32,
+                offset: i64,
+            ) -> *mut c_void;
+            fn munmap(addr: *mut c_void, length: usize) -> i32;
+            #[cfg(target_os = "linux")]
+            fn madvise(addr: *mut c_void, length: usize, advice: i32) -> i32;
+            #[cfg(target_os = "linux")]
+            fn sysconf(name: i32) -> i64;
+        }
+
+        #[inline]
+        fn page_size() -> usize {
+            #[cfg(target_os = "linux")]
+            {
+                let p = unsafe { sysconf(SC_PAGESIZE) };
+                if p >= 4096 { p as usize } else { 4096 }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                4096
+            }
+        }
+
+        #[derive(Debug)]
+        pub struct MappedFile {
+            ptr: *const u8,
+            file_len: usize,
+            map_len: usize,
+        }
+
+        // SAFETY: Read-only private mapping; immutable bytes shared across threads.
+        unsafe impl Send for MappedFile {}
+        unsafe impl Sync for MappedFile {}
+
+        impl MappedFile {
+            /// Map a file read-only with zero heap allocation or copy.
+            pub fn open(path: &Path) -> io::Result<Self> {
+                Self::open_impl(path, 0, false)
+            }
+
+            /// Map a file read-only guaranteeing at least `min_tail_zeros` readable zero bytes
+            /// past `file_len` (for unaligned `u64` bitstream loads with zero copies!).
+            pub fn open_padded(path: &Path, min_tail_zeros: usize) -> io::Result<Self> {
+                Self::open_impl(path, min_tail_zeros, true)
+            }
+
+            fn open_impl(path: &Path, min_tail_zeros: usize, sequential: bool) -> io::Result<Self> {
+                let file = File::open(path)?;
+                let file_len = file.metadata()?.len() as usize;
+                if file_len == 0 {
+                    // Empty file: if padding requested, allocate a tiny zero page so `base` is readable.
+                    if min_tail_zeros > 0 {
+                        let page = page_size();
+                        let p = unsafe {
+                            mmap(
+                                std::ptr::null_mut(),
+                                page,
+                                PROT_READ,
+                                MAP_PRIVATE | MAP_ANONYMOUS,
+                                -1,
+                                0,
+                            )
+                        };
+                        if p == MAP_FAILED {
+                            return Err(io::Error::last_os_error());
+                        }
+                        return Ok(Self {
+                            ptr: p as *const u8,
+                            file_len: 0,
+                            map_len: page,
+                        });
+                    }
+                    return Ok(Self {
+                        ptr: std::ptr::NonNull::<u8>::dangling().as_ptr(),
+                        file_len: 0,
+                        map_len: 0,
+                    });
+                }
+
+                let page = page_size();
+                let aligned_file = (file_len + page - 1) & !(page - 1);
+                let tail_slack = aligned_file - file_len;
+                let fd = file.as_raw_fd();
+
+                let (ptr, map_len) = if tail_slack >= min_tail_zeros {
+                    // POSIX guarantees bytes `[file_len..aligned_file)` on the partial last page are zero.
+                    let p = unsafe {
+                        mmap(
+                            std::ptr::null_mut(),
+                            file_len,
+                            PROT_READ,
+                            MAP_PRIVATE,
+                            fd,
+                            0,
+                        )
+                    };
+                    if p == MAP_FAILED {
+                        return Err(io::Error::last_os_error());
+                    }
+                    (p, aligned_file)
+                } else {
+                    // File ends within `min_tail_zeros` of a page boundary: reserve `aligned_file + extra`
+                    // anonymous zero pages, then overlay the file mapping onto the prefix via `MAP_FIXED`.
+                    let extra_pages = (min_tail_zeros + page - 1) & !(page - 1);
+                    let total_len = aligned_file + extra_pages;
+                    let base = unsafe {
+                        mmap(
+                            std::ptr::null_mut(),
+                            total_len,
+                            PROT_READ,
+                            MAP_PRIVATE | MAP_ANONYMOUS,
+                            -1,
+                            0,
+                        )
+                    };
+                    if base == MAP_FAILED {
+                        return Err(io::Error::last_os_error());
+                    }
+                    let overlaid = unsafe {
+                        mmap(
+                            base,
+                            aligned_file,
+                            PROT_READ,
+                            MAP_PRIVATE | MAP_FIXED,
+                            fd,
+                            0,
+                        )
+                    };
+                    if overlaid == MAP_FAILED {
+                        let err = io::Error::last_os_error();
+                        unsafe {
+                            let _ = munmap(base, total_len);
+                        }
+                        return Err(err);
+                    }
+                    (base, total_len)
+                };
+
+                #[cfg(target_os = "linux")]
+                if sequential {
+                    unsafe {
+                        let _ = madvise(ptr, file_len, MADV_SEQUENTIAL);
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                let _ = sequential;
+
+                Ok(Self {
+                    ptr: ptr as *const u8,
+                    file_len,
+                    map_len,
+                })
+            }
+
+            #[inline(always)]
+            pub fn as_ptr(&self) -> *const u8 {
+                self.ptr
+            }
+
+            #[inline(always)]
+            pub fn len(&self) -> usize {
+                self.file_len
+            }
+
+            #[inline(always)]
+            pub fn is_empty(&self) -> bool {
+                self.file_len == 0
+            }
+
+            #[inline(always)]
+            pub fn as_slice(&self) -> &[u8] {
+                if self.file_len == 0 {
+                    &[]
+                } else {
+                    unsafe { std::slice::from_raw_parts(self.ptr, self.file_len) }
+                }
+            }
+        }
+
+        impl Drop for MappedFile {
+            fn drop(&mut self) {
+                if self.map_len > 0 {
+                    unsafe {
+                        let _ = munmap(self.ptr as *mut c_void, self.map_len);
+                    }
+                }
+            }
+        }
+
+        /// Advise Linux to back the 2 MiB-aligned interior of a large allocation with THP hugepages
+        /// (reduces minor page faults 512x & eliminates L2 dTLB misses on `transparent_hugepage=madvise`).
+        #[inline]
+        pub fn hint_hugepage(ptr: *mut u8, len: usize) {
+            #[cfg(target_os = "linux")]
+            {
+                const TWO_MIB: usize = 2 * 1024 * 1024;
+                if len < TWO_MIB * 2 || ptr.is_null() {
+                    return;
+                }
+                let addr = ptr as usize;
+                let end = addr.saturating_add(len);
+                let aligned_start = (addr + TWO_MIB - 1) & !(TWO_MIB - 1);
+                let aligned_end = end & !(TWO_MIB - 1);
+                if aligned_end > aligned_start {
+                    unsafe {
+                        let _ = madvise(
+                            aligned_start as *mut c_void,
+                            aligned_end - aligned_start,
+                            MADV_HUGEPAGE,
+                        );
+                    }
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (ptr, len);
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    mod imp {
+        use std::io;
+        use std::path::Path;
+
+        #[derive(Debug)]
+        pub struct MappedFile {
+            data: Vec<u8>,
+            file_len: usize,
+        }
+
+        impl MappedFile {
+            pub fn open(path: &Path) -> io::Result<Self> {
+                let data = std::fs::read(path)?;
+                let file_len = data.len();
+                Ok(Self { data, file_len })
+            }
+
+            pub fn open_padded(path: &Path, min_tail_zeros: usize) -> io::Result<Self> {
+                let mut data = std::fs::read(path)?;
+                let file_len = data.len();
+                data.resize(file_len + min_tail_zeros, 0);
+                Ok(Self { data, file_len })
+            }
+
+            #[inline(always)]
+            pub fn as_ptr(&self) -> *const u8 {
+                self.data.as_ptr()
+            }
+
+            #[inline(always)]
+            pub fn len(&self) -> usize {
+                self.file_len
+            }
+
+            #[inline(always)]
+            pub fn is_empty(&self) -> bool {
+                self.file_len == 0
+            }
+
+            #[inline(always)]
+            pub fn as_slice(&self) -> &[u8] {
+                &self.data[..self.file_len]
+            }
+        }
+
+        #[inline]
+        pub fn hint_hugepage(_ptr: *mut u8, _len: usize) {}
+    }
+
+    pub use imp::{hint_hugepage, MappedFile};
+
+    impl Deref for MappedFile {
+        type Target = [u8];
+        #[inline(always)]
+        fn deref(&self) -> &[u8] {
+            self.as_slice()
+        }
+    }
+
+    /// Cheaply cloneable shared immutable byte buffer backed by either heap `Vec<u8>` or `MappedFile`.
+    #[derive(Clone, Debug)]
+    pub enum SharedBytes {
+        Vec(Arc<Vec<u8>>),
+        Mmap(Arc<MappedFile>),
+    }
+
+    impl SharedBytes {
+        pub fn open_file(path: &Path) -> std::io::Result<Self> {
+            MappedFile::open(path).map(|m| Self::Mmap(Arc::new(m)))
+        }
+
+        #[inline(always)]
+        pub fn as_slice(&self) -> &[u8] {
+            match self {
+                Self::Vec(v) => v.as_slice(),
+                Self::Mmap(m) => m.as_slice(),
+            }
+        }
+
+        #[inline(always)]
+        pub fn len(&self) -> usize {
+            self.as_slice().len()
+        }
+
+        #[inline(always)]
+        pub fn is_empty(&self) -> bool {
+            self.as_slice().is_empty()
+        }
+    }
+
+    impl Deref for SharedBytes {
+        type Target = [u8];
+        #[inline(always)]
+        fn deref(&self) -> &[u8] {
+            self.as_slice()
+        }
+    }
 }

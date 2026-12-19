@@ -116,7 +116,7 @@ pub struct ProjectileSnapshot {
 }
 
 /// Compact live dynamic entity snapshot (payload cart, sentries, dispensers, moving doors, ammo/health).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DynamicPropSnapshot {
     pub entity_id: u16,
     pub model_index: u16,
@@ -226,17 +226,32 @@ pub struct TimelineTick {
     pub tick: i32,
     pub pov_origin: [f32; 3],
     pub pov_angles: [f32; 3],
-    pub player_start: u32,
-    pub player_len: u16,
     pub proj_start: u32,
     pub proj_len: u16,
-    pub prop_start: u32,
-    pub prop_len: u16,
     pub wearable_start: u32,
     pub wearable_len: u16,
     pub beam_start: u32,
     pub beam_len: u16,
     pub vm: PovViewModelSnapshot,
+}
+
+/// Per-entity contiguous player trajectory track (stored directly per entity during parsing,
+/// enabling zero-gather/zero-scatter in-place parallel smoothing and O(log N) sampling).
+pub struct PlayerTrack {
+    pub entity_id: u8,
+    pub min_tick: i32,
+    pub max_tick: i32,
+    pub ticks: Vec<i32>,
+    pub samples: Vec<PlayerSnapshot>,
+}
+
+/// Sparse per-entity dynamic prop track storing only state change-points `(tick, Option<snapshot>)`.
+pub struct DynamicPropTrack {
+    pub entity_id: u16,
+    pub min_tick: i32,
+    pub max_tick: i32,
+    pub ticks: Vec<i32>,
+    pub states: Vec<Option<DynamicPropSnapshot>>,
 }
 
 /// Interpolated scene state sampled at an arbitrary continuous demo tick `f64`.
@@ -302,9 +317,9 @@ pub struct DemoTimeline {
     pub player_names: Vec<String>,   // indexed by entity_id (0..128)
     pub model_precache: Vec<String>, // indexed by m_nModelIndex
     pub ticks: Vec<TimelineTick>,
-    pub players_flat: Vec<PlayerSnapshot>,
+    pub player_tracks: Vec<PlayerTrack>,
     pub projectiles_flat: Vec<ProjectileSnapshot>,
-    pub props_flat: Vec<DynamicPropSnapshot>,
+    pub prop_tracks: Vec<DynamicPropTrack>,
     pub wearables_flat: Vec<WearableSnapshot>,
     pub medibeams_flat: Vec<MediBeamSnapshot>,
     pub explosions: Vec<ExplosionEvent>,
@@ -314,6 +329,88 @@ pub struct DemoTimeline {
     pub highlights: Vec<Highlight>,
     pub clips: Vec<ClipWindow>,
     pub used_models: UsedDemoModels,
+}
+
+const PT_BATCH: usize = 16;
+
+/// L1D-friendly per-player track builder: batches 16 ticks (1 full 64B cache line for `ticks`
+/// and `sim_ticks`) to eliminate 48-way L1D cache-set aliasing across 24+ page-aligned `i32`
+/// vectors, while writing `PlayerSnapshot` directly once with zero double-copy!
+struct PlayerTrackBuilder {
+    buf_len: usize,
+    buf_ticks: [i32; PT_BATCH],
+    buf_sims: [i32; PT_BATCH],
+    ticks: Vec<i32>,
+    samples: Vec<PlayerSnapshot>,
+    sim_ticks: Vec<i32>,
+}
+
+impl PlayerTrackBuilder {
+    fn new() -> Self {
+        Self {
+            buf_len: 0,
+            buf_ticks: [0; PT_BATCH],
+            buf_sims: [0; PT_BATCH],
+            ticks: Vec::new(),
+            samples: Vec::new(),
+            sim_ticks: Vec::new(),
+        }
+    }
+
+    #[inline(always)]
+    fn push(&mut self, tick: i32, sim_tick: i32, snap: PlayerSnapshot, est_ticks: usize) {
+        if self.samples.capacity() == 0 {
+            self.init_vecs(est_ticks);
+        }
+        self.samples.push(snap);
+        let n = self.buf_len;
+        self.buf_ticks[n] = tick;
+        self.buf_sims[n] = sim_tick;
+        let next = n + 1;
+        self.buf_len = next;
+        if next == PT_BATCH {
+            self.flush_ticks();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_vecs(&mut self, est_ticks: usize) {
+        self.ticks.reserve(est_ticks);
+        self.samples.reserve(est_ticks);
+        self.sim_ticks.reserve(est_ticks);
+        let cap_bytes = self.samples.capacity() * std::mem::size_of::<PlayerSnapshot>();
+        if cap_bytes >= 2 * 1024 * 1024 {
+            crate::mmap::hint_hugepage(self.samples.as_mut_ptr() as *mut u8, cap_bytes);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn flush_ticks(&mut self) {
+        let n = self.buf_len;
+        if n == 0 {
+            return;
+        }
+        self.ticks.extend_from_slice(&self.buf_ticks[..n]);
+        self.sim_ticks.extend_from_slice(&self.buf_sims[..n]);
+        self.buf_len = 0;
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn pop_if_tick(&mut self, tick: i32) {
+        if self.buf_len > 0 {
+            if self.buf_ticks[self.buf_len - 1] == tick {
+                self.buf_len -= 1;
+                self.samples.pop();
+            }
+        } else if self.ticks.last() == Some(&tick) {
+            self.ticks.pop();
+            self.samples.pop();
+            self.sim_ticks.pop();
+        }
+    }
 }
 
 #[inline(always)]
@@ -335,7 +432,7 @@ fn bit4096_test_and_set(bits: &mut [u64; 64], idx: u16) -> bool {
 impl DemoTimeline {
     /// Load and index a `.dem` file into a random-access in-memory timeline in a single pass.
     pub fn load(path: &Path, pov_only_highlights: bool) -> Result<Self, DemoError> {
-        Self::load_inner(path, pov_only_highlights, |_| {}, |_, _| {})
+        Self::load_inner(path, pov_only_highlights, None, |_| {}, |_, _| {})
     }
 
     /// Same as `DemoTimeline::load`, but invokes `on_models_ready(model_precache, used_models)`
@@ -349,7 +446,7 @@ impl DemoTimeline {
     where
         F: FnOnce(Vec<String>, UsedDemoModels),
     {
-        Self::load_inner(path, pov_only_highlights, |_| {}, on_models_ready)
+        Self::load_inner(path, pov_only_highlights, None, |_| {}, on_models_ready)
     }
 
     /// Same as `DemoTimeline::load`, but streams newly discovered model references incrementally
@@ -365,12 +462,28 @@ impl DemoTimeline {
         B: FnMut(ModelStreamBatch),
         D: FnOnce(),
     {
-        Self::load_inner(path, pov_only_highlights, on_batch, |_, _| on_stream_done())
+        Self::load_inner(path, pov_only_highlights, None, on_batch, |_, _| on_stream_done())
+    }
+
+    /// Same as `load_with_model_stream`, accepting a pre-reserved critical core slot 1 lease.
+    pub fn load_with_model_stream_and_lease<B, D>(
+        path: &Path,
+        pov_only_highlights: bool,
+        tl_lease: Option<crate::sched::CriticalSlotLease>,
+        on_batch: B,
+        on_stream_done: D,
+    ) -> Result<Self, DemoError>
+    where
+        B: FnMut(ModelStreamBatch),
+        D: FnOnce(),
+    {
+        Self::load_inner(path, pov_only_highlights, tl_lease, on_batch, |_, _| on_stream_done())
     }
 
     fn load_inner<B, F>(
         path: &Path,
         pov_only_highlights: bool,
+        tl_lease: Option<crate::sched::CriticalSlotLease>,
         mut on_batch: B,
         on_models_ready: F,
     ) -> Result<Self, DemoError>
@@ -378,7 +491,10 @@ impl DemoTimeline {
         B: FnMut(ModelStreamBatch),
         F: FnOnce(Vec<String>, UsedDemoModels),
     {
-        let _tl_pin = crate::sched::pin_critical_slot(1);
+        let _tl_pin = match tl_lease {
+            Some(lease) => lease.pin(),
+            None => crate::sched::pin_critical_slot(1),
+        };
         let t_read = std::time::Instant::now();
         let buf = PaddedBuf::from_file(path)?;
         crate::prof::mark("tl.read_file", t_read);
@@ -400,12 +516,18 @@ impl DemoTimeline {
         let mut is_stv = false;
         let mut pov_entity_id: Option<u16> = None;
 
-        let est_ticks = (header.playback_ticks.max(1024) as usize).min(200_000);
+        let raw_ticks = if header.playback_ticks > 0 {
+            header.playback_ticks as usize
+        } else {
+            buf.len() / 512
+        };
+        let est_ticks = (raw_ticks + (raw_ticks >> 5) + 512).clamp(1024, 220_000);
         let mut ticks: Vec<TimelineTick> = Vec::with_capacity(est_ticks);
-        let mut players_flat: Vec<PlayerSnapshot> = Vec::with_capacity(est_ticks * 16);
-        let mut player_sim_ticks: Vec<i32> = Vec::with_capacity(est_ticks * 16);
+        let mut p_builders: Vec<PlayerTrackBuilder> =
+            (0..128).map(|_| PlayerTrackBuilder::new()).collect();
         let mut projectiles_flat: Vec<ProjectileSnapshot> = Vec::with_capacity(est_ticks * 2);
-        let mut props_flat: Vec<DynamicPropSnapshot> = Vec::with_capacity((est_ticks * 2).min(512_000));
+        let mut prop_tracks: Vec<DynamicPropTrack> = Vec::with_capacity(128);
+        let mut prop_track_idx: Vec<u16> = vec![u16::MAX; 2048];
         let mut wearables_flat: Vec<WearableSnapshot> = Vec::with_capacity((est_ticks / 4).max(4096).min(256_000));
         let mut medibeams_flat: Vec<MediBeamSnapshot> = Vec::with_capacity(est_ticks);
         let mut explosions: Vec<ExplosionEvent> = Vec::with_capacity(256);
@@ -434,7 +556,6 @@ impl DemoTimeline {
         let mut pending_has_new = false;
         let mut sent_precache_len = 0usize;
         let mut known_team = [0u8; 128];
-        let mut players_reserved_max_clients = false;
         let mut weapon_seen = [0u64; 64];
         let mut wearable_seen = [0u64; 64];
         let mut proj_seen_s0 = [0u64; 64];
@@ -443,12 +564,9 @@ impl DemoTimeline {
         let mut prop_seen_s1 = [0u64; 64];
         let mut prop_other_skins: Vec<(u16, i32)> = Vec::new();
         let mut uber_by_owner = [0u8; 128];
-        let mut last_prop_slice: (u32, u16) = (0, 0);
-        let mut last_props_had_player_parent = false;
         let mut last_wearable_slice: (u32, u16) = (0, 0);
-        let mut last_wearable_player_sig: (u128, u128, u128) = (0, 0, 0);
+        let mut last_wearable_player_sig: (u64, u64, u64, u64, u64, u64) = (0, 0, 0, 0, 0, 0);
         let mut has_wearable_slice = false;
-        let mut has_prop_slice = false;
 
         while let Some(frame) = iter.next_frame()? {
             match frame {
@@ -496,16 +614,6 @@ impl DemoTimeline {
                                 is_stv = info.is_hltv || info.is_replay;
                                 if !is_stv {
                                     pov_entity_id = Some(info.player_slot as u16 + 1);
-                                }
-                                if !players_reserved_max_clients && players_flat.is_empty() {
-                                    players_reserved_max_clients = true;
-                                    let target_cap =
-                                        est_ticks * (info.max_clients as usize).clamp(16, 26);
-                                    if target_cap > players_flat.capacity() {
-                                        players_flat.reserve(target_cap - players_flat.capacity());
-                                        player_sim_ticks
-                                            .reserve(target_cap - player_sim_ticks.capacity());
-                                    }
                                 }
                             }
                             NetMessage::GameEventList {
@@ -828,20 +936,40 @@ impl DemoTimeline {
                         }
                         let beam_len = (medibeams_flat.len() as u32 - beam_start) as u16;
 
-                        let player_start = players_flat.len() as u32;
-                        let mut cur_alive_mask = 0u128;
-                        let mut cur_team_lo = 0u128;
-                        let mut cur_team_hi = 0u128;
+                        let is_dup_tick = ticks.last().is_some_and(|t| t.tick == tick);
+                        if is_dup_tick {
+                            for tb in &mut p_builders[1..128] {
+                                tb.pop_if_tick(tick);
+                            }
+                        }
+
+                        let mut cur_alive_lo = 0u64;
+                        let mut cur_alive_hi = 0u64;
+                        let mut cur_t0_lo = 0u64;
+                        let mut cur_t0_hi = 0u64;
+                        let mut cur_t1_lo = 0u64;
+                        let mut cur_t1_hi = 0u64;
                         for eid in iter_u128_ones(world.active_players & !1u128) {
                             let p = &world.players[eid];
                             if p.in_pvs && p.life_state == 0 {
-                                let bit = 1u128 << eid;
-                                cur_alive_mask |= bit;
-                                if (p.team & 1) != 0 {
-                                    cur_team_lo |= bit;
-                                }
-                                if (p.team & 2) != 0 {
-                                    cur_team_hi |= bit;
+                                if eid < 64 {
+                                    let bit = 1u64 << eid;
+                                    cur_alive_lo |= bit;
+                                    if (p.team & 1) != 0 {
+                                        cur_t0_lo |= bit;
+                                    }
+                                    if (p.team & 2) != 0 {
+                                        cur_t1_lo |= bit;
+                                    }
+                                } else {
+                                    let bit = 1u64 << (eid - 64);
+                                    cur_alive_hi |= bit;
+                                    if (p.team & 1) != 0 {
+                                        cur_t0_hi |= bit;
+                                    }
+                                    if (p.team & 2) != 0 {
+                                        cur_t1_hi |= bit;
+                                    }
                                 }
                             }
                             if p.origin == [0.0; 3] {
@@ -873,7 +1001,8 @@ impl DemoTimeline {
                                 (p.eye_pitch, p.eye_yaw)
                             };
                             let uber = if has_mediguns { uber_by_owner[eid] } else { 0 };
-                            let weapon_model_index = world.player_weapon_model_index(eid);
+                            let (weapon_model_index, clip1) =
+                                world.player_weapon_model_and_clip(p.active_weapon_ehandle);
                             if weapon_model_index != 0
                                 && bit4096_test_and_set(&mut weapon_seen, weapon_model_index)
                             {
@@ -892,7 +1021,6 @@ impl DemoTimeline {
                             if p.team != 0 {
                                 known_team[eid] = p.team as u8;
                             }
-                            let clip1 = world.player_weapon_clip(eid);
                             if is_pov && !is_stv && p.life_state == 0 {
                                 if p.active_weapon_ehandle != pov_prev_weapon_ehandle {
                                     pov_prev_weapon_ehandle = p.active_weapon_ehandle;
@@ -913,27 +1041,27 @@ impl DemoTimeline {
                                     pov_prev_clip = clip1;
                                 }
                             }
-                            players_flat.push(PlayerSnapshot {
-                                entity_id: eid as u8,
-                                team: p.team as u8,
-                                class_id: p.class_id as u8,
-                                flags,
-                                health: p.health.clamp(-32768, 32767) as i16,
-                                uber_pct: uber,
-                                weapon_model_index,
-                                body: p.body,
-                                clip1,
-                                cond: p.player_cond,
-                                origin: p.origin,
-                                vel: p.velocity,
-                                pitch,
-                                yaw,
-                            });
-                            player_sim_ticks.push(if p.has_sim_tick {
-                                p.sim_tick
-                            } else {
-                                i32::MIN
-                            });
+                            p_builders[eid].push(
+                                tick,
+                                if p.has_sim_tick { p.sim_tick } else { i32::MIN },
+                                PlayerSnapshot {
+                                    entity_id: eid as u8,
+                                    team: p.team as u8,
+                                    class_id: p.class_id as u8,
+                                    flags,
+                                    health: p.health.clamp(-32768, 32767) as i16,
+                                    uber_pct: uber,
+                                    weapon_model_index,
+                                    body: p.body,
+                                    clip1,
+                                    cond: p.player_cond,
+                                    origin: p.origin,
+                                    vel: p.velocity,
+                                    pitch,
+                                    yaw,
+                                },
+                                est_ticks,
+                            );
                         }
                         if has_mediguns {
                             for eid in world.active_mediguns.iter_ones() {
@@ -945,7 +1073,6 @@ impl DemoTimeline {
                                 }
                             }
                         }
-                        let player_len = (players_flat.len() as u32 - player_start) as u16;
 
                         let proj_start = projectiles_flat.len() as u32;
                         for eid in world.active_projectiles.iter_ones() {
@@ -1007,33 +1134,86 @@ impl DemoTimeline {
                         }
                         let proj_len = (projectiles_flat.len() as u32 - proj_start) as u16;
 
-                        let (prop_start, prop_len) =
-                            if has_prop_slice && !world.props_dirty && !last_props_had_player_parent {
-                                last_prop_slice
-                            } else {
-                                let ps = props_flat.len() as u32;
-                                let mut had_player_parent = false;
-                                for eid in world.active_dynamic_props.iter_ones() {
-                                    let dp = &world.dynamic_props[eid];
-                                    if !dp.active
-                                        || dp.model_index == 0
-                                        || (dp.effects & (EF_NODRAW | EF_BONEMERGE)) != 0
+                        // Sparse per-entity dynamic prop tracking: visit ONLY dirty props + parented props!
+                        if !world.dirty_props.is_empty() || !world.parented_props.is_empty() {
+                            world.dirty_props.for_each_union(&world.parented_props, |eid| {
+                                let dp = &world.dynamic_props[eid];
+                                // Fast skip: if a parented prop is NOT itself dirty and its direct
+                                // move_parent is a non-player prop that is also NOT dirty (and has
+                                // no player/dirty ancestor), skip trig + world transform completely!
+                                if !world.dirty_props.contains(eid) && dp.move_parent >= 128 {
+                                    let p1 = dp.move_parent as usize;
+                                    if !world.dirty_props.contains(p1)
+                                        && world.dynamic_props[p1].move_parent == 0
                                     {
-                                        continue;
+                                        return;
                                     }
-                                    let Some((w_orig, w_ang, prop_has_player_parent)) =
-                                        world.resolve_dynamic_prop_world_ex(eid)
-                                    else {
-                                        continue;
-                                    };
-                                    if prop_has_player_parent {
-                                        had_player_parent = true;
-                                    }
+                                }
+                                let new_state = if !dp.active
+                                    || dp.model_index == 0
+                                    || (dp.effects & (EF_NODRAW | EF_BONEMERGE)) != 0
+                                {
+                                    None
+                                } else if let Some((w_orig, w_ang, _)) =
+                                    world.resolve_dynamic_prop_world_ex(eid)
+                                {
                                     if w_orig == [0.0; 3] {
-                                        continue;
+                                        None
+                                    } else {
+                                        Some(DynamicPropSnapshot {
+                                            entity_id: eid as u16,
+                                            model_index: dp.model_index,
+                                            skin: dp.skin,
+                                            body: dp.body,
+                                            team: dp.team,
+                                            scale: dp.scale,
+                                            origin: w_orig,
+                                            angles: w_ang,
+                                        })
                                     }
-                                    let mi = dp.model_index;
-                                    let sk = dp.skin as i32;
+                                } else {
+                                    None
+                                };
+
+                                let ti = prop_track_idx[eid];
+                                let record_model = if ti == u16::MAX {
+                                    if let Some(snap) = new_state {
+                                        let idx = prop_tracks.len() as u16;
+                                        prop_track_idx[eid] = idx;
+                                        prop_tracks.push(DynamicPropTrack {
+                                            entity_id: eid as u16,
+                                            min_tick: tick,
+                                            max_tick: i32::MAX,
+                                            ticks: vec![tick],
+                                            states: vec![Some(snap)],
+                                        });
+                                        Some(snap)
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    let tr = &mut prop_tracks[ti as usize];
+                                    let changed = if tr.ticks.last() == Some(&tick) {
+                                        let last = tr.states.last_mut().unwrap();
+                                        if *last != new_state {
+                                            *last = new_state;
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    } else if *tr.states.last().unwrap() != new_state {
+                                        tr.ticks.push(tick);
+                                        tr.states.push(new_state);
+                                        true
+                                    } else {
+                                        false
+                                    };
+                                    if changed { new_state } else { None }
+                                };
+
+                                if let Some(snap) = record_model {
+                                    let mi = snap.model_index;
+                                    let sk = snap.skin as i32;
                                     if sk == 0 {
                                         if bit4096_test_and_set(&mut prop_seen_s0, mi) {
                                             used_models.props.push((mi, 0));
@@ -1052,27 +1232,21 @@ impl DemoTimeline {
                                         pending_batch.props.push((mi, sk));
                                         pending_has_new = true;
                                     }
-                                    props_flat.push(DynamicPropSnapshot {
-                                        entity_id: eid as u16,
-                                        model_index: mi,
-                                        skin: dp.skin,
-                                        body: dp.body,
-                                        team: dp.team,
-                                        scale: dp.scale,
-                                        origin: w_orig,
-                                        angles: w_ang,
-                                    });
                                 }
-                                let pl = (props_flat.len() as u32 - ps) as u16;
-                                world.props_dirty = false;
-                                last_props_had_player_parent = had_player_parent;
-                                last_prop_slice = (ps, pl);
-                                has_prop_slice = true;
-                                (ps, pl)
-                            };
+                            });
+                            world.dirty_props.clear();
+                            world.props_dirty = false;
+                        }
 
                         // Snapshot active player cosmetics & hats (`CTFWearable`) — O(1) reuse when unchanged!
-                        let cur_wearable_sig = (cur_alive_mask, cur_team_lo, cur_team_hi);
+                        let cur_wearable_sig = (
+                            cur_alive_lo,
+                            cur_alive_hi,
+                            cur_t0_lo,
+                            cur_t0_hi,
+                            cur_t1_lo,
+                            cur_t1_hi,
+                        );
                         let (wearable_start, wearable_len) = if has_wearable_slice
                             && !world.wearables_dirty
                             && cur_wearable_sig == last_wearable_player_sig
@@ -1317,12 +1491,8 @@ impl DemoTimeline {
                                     tick,
                                     pov_origin,
                                     pov_angles,
-                                    player_start,
-                                    player_len,
                                     proj_start,
                                     proj_len,
-                                    prop_start,
-                                    prop_len,
                                     wearable_start,
                                     wearable_len,
                                     beam_start,
@@ -1337,12 +1507,8 @@ impl DemoTimeline {
                             tick,
                             pov_origin,
                             pov_angles,
-                            player_start,
-                            player_len,
                             proj_start,
                             proj_len,
-                            prop_start,
-                            prop_len,
                             wearable_start,
                             wearable_len,
                             beam_start,
@@ -1400,16 +1566,49 @@ impl DemoTimeline {
         }
         let _ = ClassKind::Other;
 
-        // Fused parallel pipeline: count + gather + PCHIP trajectory smooth + TF2 jump/airwalk
-        // finalization + parallel chunked scatter back into `players_flat` in a single pass!
+        for tr in &mut prop_tracks {
+            tr.min_tick = tr.ticks.first().copied().unwrap_or(i32::MAX);
+            tr.max_tick = match tr.states.last() {
+                Some(None) => tr.ticks.last().copied().unwrap_or(i32::MIN).saturating_sub(1),
+                Some(Some(_)) => i32::MAX,
+                None => i32::MIN,
+            };
+        }
+        prop_tracks.sort_unstable_by_key(|tr| tr.entity_id);
+
+        // Compact per-entity player tracks (flush remaining micro-batches; already sorted by ascending entity_id!)
+        let mut player_tracks: Vec<PlayerTrack> = Vec::with_capacity(32);
+        let mut track_sim_ticks: Vec<Vec<i32>> = Vec::with_capacity(32);
+        for (eid, tb) in p_builders.iter_mut().enumerate().skip(1) {
+            tb.flush_ticks();
+            if tb.samples.is_empty() {
+                continue;
+            }
+            let ticks_v = std::mem::take(&mut tb.ticks);
+            let samples_v = std::mem::take(&mut tb.samples);
+            let sims_v = std::mem::take(&mut tb.sim_ticks);
+            let min_tick = *ticks_v.first().unwrap();
+            let max_tick = *ticks_v.last().unwrap();
+            player_tracks.push(PlayerTrack {
+                entity_id: eid as u8,
+                min_tick,
+                max_tick,
+                ticks: ticks_v,
+                samples: samples_v,
+            });
+            track_sim_ticks.push(sims_v);
+        }
+
+        // In-place parallel per-entity PCHIP trajectory smooth + TF2 jump/airwalk finalization!
+        // Zero count pass, zero gather allocation, zero scatter pass!
         let t_smooth = std::time::Instant::now();
-        smooth_and_finalize_players(
-            &ticks,
-            &mut players_flat,
-            &player_sim_ticks,
+        smooth_and_finalize_player_tracks(
+            &mut player_tracks,
+            &track_sim_ticks,
             &mut anim_events,
             tick_interval,
         );
+        drop(track_sim_ticks);
         crate::prof::mark("tl.smooth_and_jumps", t_smooth);
 
         Ok(Self {
@@ -1420,9 +1619,9 @@ impl DemoTimeline {
             player_names,
             model_precache: st.model_precache,
             ticks,
-            players_flat,
+            player_tracks,
             projectiles_flat,
-            props_flat,
+            prop_tracks,
             wearables_flat,
             medibeams_flat,
             explosions,
@@ -1490,15 +1689,19 @@ impl DemoTimeline {
             out.pov_angles = a.pov_angles;
         }
 
-        let pa = &self.players_flat[a.player_start as usize..a.player_start as usize + a.player_len as usize];
-        let pb = &self.players_flat[b.player_start as usize..b.player_start as usize + b.player_len as usize];
-
-        for &sa in pa {
+        for track in &self.player_tracks {
+            if a.tick < track.min_tick || a.tick > track.max_tick {
+                continue;
+            }
+            let Ok(ia) = track.ticks.binary_search(&a.tick) else {
+                continue;
+            };
+            let sa = track.samples[ia];
             let mut snap = sa;
-            if let Some(&sb) = pb.iter().find(|x| x.entity_id == sa.entity_id) {
-                let dsq = dist3_sq(sa.origin, sb.origin);
-                if dsq < 192.0 * 192.0 {
-                    if alpha > 0.0 {
+            if alpha > 0.0 && b.tick > a.tick {
+                if track.ticks.get(ia + 1) == Some(&b.tick) {
+                    let sb = track.samples[ia + 1];
+                    if dist3_sq(sa.origin, sb.origin) < 192.0 * 192.0 {
                         snap.origin = lerp3(sa.origin, sb.origin, alpha);
                         snap.vel = lerp3(sa.vel, sb.vel, alpha);
                         snap.pitch = lerp_angle(sa.pitch, sb.pitch, alpha);
@@ -1537,12 +1740,30 @@ impl DemoTimeline {
             out.projectiles.push(snap);
         }
 
-        let dpa = &self.props_flat[a.prop_start as usize..a.prop_start as usize + a.prop_len as usize];
-        let dpb = &self.props_flat[b.prop_start as usize..b.prop_start as usize + b.prop_len as usize];
-        for &sa in dpa {
+        for tr in &self.prop_tracks {
+            if a.tick < tr.min_tick || a.tick > tr.max_tick {
+                continue;
+            }
+            let ia = if tr.ticks.len() == 1 {
+                0
+            } else {
+                let pos = tr.ticks.partition_point(|&t| t <= a.tick);
+                if pos == 0 {
+                    continue;
+                }
+                pos - 1
+            };
+            let Some(sa) = tr.states[ia] else {
+                continue;
+            };
             let mut snap = sa;
-            if alpha > 0.0 {
-                if let Some(&sb) = dpb.iter().find(|x| x.entity_id == sa.entity_id) {
+            if alpha > 0.0 && b.tick > a.tick && ia + 1 < tr.ticks.len() && tr.ticks[ia + 1] <= b.tick
+            {
+                let mut ib = ia + 1;
+                while ib + 1 < tr.ticks.len() && tr.ticks[ib + 1] <= b.tick {
+                    ib += 1;
+                }
+                if let Some(sb) = tr.states[ib] {
                     if dist3_sq(sa.origin, sb.origin) < 256.0 * 256.0 {
                         snap.origin = lerp3(sa.origin, sb.origin, alpha);
                         snap.angles = [
@@ -1631,10 +1852,11 @@ impl DemoTimeline {
 }
 
 /// Per-entity jump/airwalk finalization matching Valve's `CTFPlayerAnimState::HandleJumping`.
-/// Runs directly on an L1/L2-hot per-entity `EntSample` slice inside the fused parallel pass!
-fn finalize_entity_jumps(
+/// Runs directly in-place on a contiguous per-entity `PlayerTrack`!
+fn finalize_entity_track_jumps(
     eid: usize,
-    samples: &mut [EntSample],
+    ticks: &[i32],
+    samples: &mut [PlayerSnapshot],
     jump_ev_ticks: &[i32],
     djump_ev_ticks: &[i32],
     tick_interval: f32,
@@ -1656,8 +1878,7 @@ fn finalize_entity_jumps(
     let mut duck_change_tick = i32::MIN / 2;
     let mut high_vz_streak = 0u8;
 
-    for s in samples.iter_mut() {
-        let t = s.demo_tick;
+    for (&t, s) in ticks.iter().zip(samples.iter_mut()) {
         let alive = s.is_alive();
         let gap = t - last_seen_tick;
         if !alive || gap > 16 || gap < 0 {
@@ -1774,7 +1995,7 @@ fn finalize_entity_jumps(
         prev_prop_jumping = prop_jumping;
         prev_air_dash = prop_air_dash;
 
-        let heavy_aiming = s.class_id == 6 && (s.flags & 128) != 0;
+        let heavy_aiming = s.class_id == 6 && s.is_aiming();
         if heavy_aiming {
             in_jump = false;
             in_airwalk = false;
@@ -1838,19 +2059,15 @@ fn finalize_entity_jumps(
     }
 }
 
-/// Fused parallel pipeline:
-/// 1. Parallel chunked per-entity sample count
-/// 2. Parallel chunked gather into uninitialized per-entity contiguous `EntSample` slices
-/// 3. Parallel per-entity PCHIP trajectory smoothing + TF2 `HandleJumping` finalization
-/// 4. Parallel chunked scatter of `(origin, vel, pitch, yaw, flags)` back into `players_flat`!
-fn smooth_and_finalize_players(
-    ticks: &[TimelineTick],
-    players_flat: &mut [PlayerSnapshot],
-    player_sim_ticks: &[i32],
+/// In-place parallel per-entity PCHIP trajectory smoothing + TF2 `HandleJumping` finalization.
+/// Zero count pass, zero gather allocation, zero scatter pass!
+fn smooth_and_finalize_player_tracks(
+    player_tracks: &mut [PlayerTrack],
+    track_sim_ticks: &[Vec<i32>],
     anim_events: &mut Vec<PlayerAnimEvent>,
     tick_interval: f32,
 ) {
-    if ticks.is_empty() || players_flat.is_empty() {
+    if player_tracks.is_empty() {
         return;
     }
 
@@ -1868,217 +2085,10 @@ fn smooth_and_finalize_players(
         }
     }
 
-    let max_threads = crate::sched::worker_threads_with_reserve(1).min(16);
-    let use_parallel = players_flat.len() >= 16_384 && ticks.len() >= 512 && max_threads >= 2;
-    let n_chunks = if use_parallel {
-        max_threads.min(ticks.len() / 256).max(1)
-    } else {
-        1
-    };
-
-    let _smooth_guard = if use_parallel {
-        Some(crate::sched::restrict_worker_off_critical(1))
-    } else {
-        None
-    };
-
-    // Partition ticks into `n_chunks` balanced slices
-    let mut chunk_tick_ranges: Vec<(usize, usize)> = Vec::with_capacity(n_chunks);
-    for c in 0..n_chunks {
-        let a = c * ticks.len() / n_chunks;
-        let b = (c + 1) * ticks.len() / n_chunks;
-        if a < b {
-            chunk_tick_ranges.push((a, b));
-        }
-    }
-    let n_chunks = chunk_tick_ranges.len();
-
-    // Pass 1: Parallel per-chunk counts (+ min/max flat_idx bounds for safe parallel scatter!)
-    let mut chunk_counts: Vec<[usize; 128]> = vec![[0usize; 128]; n_chunks];
-    let mut chunk_flat_bounds: Vec<(usize, usize)> = vec![(usize::MAX, 0); n_chunks];
-    let flat_len = players_flat.len().min(player_sim_ticks.len());
-
-    if n_chunks == 1 {
-        let (a, b) = chunk_tick_ranges[0];
-        let mut lo = usize::MAX;
-        let mut hi = 0usize;
-        for tk in &ticks[a..b] {
-            let start = tk.player_start as usize;
-            let end = start + tk.player_len as usize;
-            if end > flat_len {
-                continue;
-            }
-            if start < end {
-                lo = lo.min(start);
-                hi = hi.max(end);
-            }
-            for ps in &players_flat[start..end] {
-                let eid = ps.entity_id as usize;
-                if eid >= 1 && eid < 128 {
-                    chunk_counts[0][eid] += 1;
-                }
-            }
-        }
-        chunk_flat_bounds[0] = (lo, hi);
-    } else {
-        let pf_ro: &[PlayerSnapshot] = players_flat;
-        std::thread::scope(|s| {
-            for ((&(a, b), cnts), fb) in chunk_tick_ranges
-                .iter()
-                .zip(chunk_counts.iter_mut())
-                .zip(chunk_flat_bounds.iter_mut())
-            {
-                s.spawn(move || {
-                    let mut lo = usize::MAX;
-                    let mut hi = 0usize;
-                    for tk in &ticks[a..b] {
-                        let start = tk.player_start as usize;
-                        let end = start + tk.player_len as usize;
-                        if end > flat_len {
-                            continue;
-                        }
-                        if start < end {
-                            lo = lo.min(start);
-                            hi = hi.max(end);
-                        }
-                        for ps in &pf_ro[start..end] {
-                            let eid = ps.entity_id as usize;
-                            if eid >= 1 && eid < 128 {
-                                cnts[eid] += 1;
-                            }
-                        }
-                    }
-                    *fb = (lo, hi);
-                });
-            }
-        });
-    }
-
-    // Prefix sums per entity across chunks (tiny 128 * n_chunks loop)
-    let mut total_per_ent = [0usize; 128];
-    let mut chunk_ent_off: Vec<[usize; 128]> = vec![[0usize; 128]; n_chunks];
-    for c in 0..n_chunks {
-        for eid in 1..128 {
-            chunk_ent_off[c][eid] = total_per_ent[eid];
-            total_per_ent[eid] += chunk_counts[c][eid];
-        }
-    }
-
-    // Allocate uninitialized per-entity buffers (avoids zero-filling ~140 MiB before overwrite!)
-    let mut per_ent: Vec<Vec<EntSample>> = (0..128)
-        .map(|eid| {
-            if total_per_ent[eid] > 0 {
-                Vec::with_capacity(total_per_ent[eid])
-            } else {
-                Vec::new()
-            }
-        })
-        .collect();
-
-    // Pass 2: Parallel chunked gather into disjoint `&mut [MaybeUninit<EntSample>]` slices!
-    {
-        let mut chunk_dsts: Vec<Vec<&mut [std::mem::MaybeUninit<EntSample>]>> =
-            (0..n_chunks).map(|_| Vec::with_capacity(128)).collect();
-        for (eid, ent_vec) in per_ent.iter_mut().enumerate() {
-            let total = total_per_ent[eid];
-            let mut rem = &mut ent_vec.spare_capacity_mut()[..total];
-            for c in 0..n_chunks {
-                let cnt = chunk_counts[c][eid];
-                let (head, tail) = rem.split_at_mut(cnt);
-                chunk_dsts[c].push(head);
-                rem = tail;
-            }
-        }
-
-        let pf_ro: &[PlayerSnapshot] = players_flat;
-        if n_chunks == 1 {
-            let (a, b) = chunk_tick_ranges[0];
-            let dsts = &mut chunk_dsts[0];
-            let mut cur = [0usize; 128];
-            for tk in &ticks[a..b] {
-                let start = tk.player_start as usize;
-                let end = start + tk.player_len as usize;
-                if end > flat_len {
-                    continue;
-                }
-                let demo_tick = tk.tick;
-                for idx in start..end {
-                    let ps = pf_ro[idx];
-                    let eid = ps.entity_id as usize;
-                    if eid >= 1 && eid < 128 {
-                        let w = cur[eid];
-                        dsts[eid][w].write(EntSample {
-                            flat_idx: idx as u32,
-                            demo_tick,
-                            sim_tick: player_sim_ticks[idx],
-                            flags: ps.flags,
-                            team: ps.team,
-                            class_id: ps.class_id,
-                            origin: ps.origin,
-                            vel: ps.vel,
-                            pitch: ps.pitch,
-                            yaw: ps.yaw,
-                        });
-                        cur[eid] = w + 1;
-                    }
-                }
-            }
-        } else {
-            std::thread::scope(|s| {
-                for (&(a, b), dsts) in chunk_tick_ranges.iter().zip(chunk_dsts.into_iter()) {
-                    s.spawn(move || {
-                        let mut dsts = dsts;
-                        let mut cur = [0usize; 128];
-                        for tk in &ticks[a..b] {
-                            let start = tk.player_start as usize;
-                            let end = start + tk.player_len as usize;
-                            if end > flat_len {
-                                continue;
-                            }
-                            let demo_tick = tk.tick;
-                            for idx in start..end {
-                                let ps = pf_ro[idx];
-                                let eid = ps.entity_id as usize;
-                                if eid >= 1 && eid < 128 {
-                                    let w = cur[eid];
-                                    dsts[eid][w].write(EntSample {
-                                        flat_idx: idx as u32,
-                                        demo_tick,
-                                        sim_tick: player_sim_ticks[idx],
-                                        flags: ps.flags,
-                                        team: ps.team,
-                                        class_id: ps.class_id,
-                                        origin: ps.origin,
-                                        vel: ps.vel,
-                                        pitch: ps.pitch,
-                                        yaw: ps.yaw,
-                                    });
-                                    cur[eid] = w + 1;
-                                }
-                            }
-                        }
-                    });
-                }
-            });
-        }
-
-        // SAFETY: Every chunk wrote `chunk_counts[c][eid]` elements sequentially into its disjoint
-        // slice, summing to `total_per_ent[eid]`, so all `0..total_per_ent[eid]` are initialized!
-        for eid in 1..128 {
-            let total = total_per_ent[eid];
-            if total > 0 {
-                unsafe {
-                    per_ent[eid].set_len(total);
-                }
-            }
-        }
-    }
-
-    // Pass 3: Parallel per-entity PCHIP trajectory smooth + TF2 jump/airwalk finalization!
-    let active_eids: Vec<usize> = (1..128).filter(|&eid| !per_ent[eid].is_empty()).collect();
-    let total_samples: usize = active_eids.iter().map(|&eid| per_ent[eid].len()).sum();
-    let p3_threads = if total_samples >= 4096 && active_eids.len() >= 2 {
-        max_threads.min(active_eids.len())
+    let total_samples: usize = player_tracks.iter().map(|t| t.samples.len()).sum();
+    let max_threads = crate::sched::worker_threads_live().min(16);
+    let p3_threads = if total_samples >= 4096 && player_tracks.len() >= 2 && max_threads >= 2 {
+        max_threads.min(player_tracks.len())
     } else {
         1
     };
@@ -2086,11 +2096,13 @@ fn smooth_and_finalize_players(
     let mut all_extra_events: Vec<PlayerAnimEvent> = Vec::new();
     if p3_threads <= 1 {
         let mut scratch = SmoothScratch::default();
-        for &eid in &active_eids {
-            smooth_entity_samples(&mut per_ent[eid], tick_interval, &mut scratch);
-            finalize_entity_jumps(
+        for (tr, sims) in player_tracks.iter_mut().zip(track_sim_ticks.iter()) {
+            let eid = tr.entity_id as usize;
+            smooth_entity_track(&tr.ticks, &mut tr.samples, sims, tick_interval, &mut scratch);
+            finalize_entity_track_jumps(
                 eid,
-                &mut per_ent[eid],
+                &tr.ticks,
+                &mut tr.samples,
                 &jump_ev_ticks[eid],
                 &djump_ev_ticks[eid],
                 tick_interval,
@@ -2098,16 +2110,23 @@ fn smooth_and_finalize_players(
             );
         }
     } else {
+        let _smooth_guard = crate::sched::restrict_worker_live();
+        // Dispatch longest tracks first to eliminate parallel tail stragglers
+        let mut order: Vec<usize> = (0..player_tracks.len()).collect();
+        order.sort_unstable_by(|&a, &b| {
+            player_tracks[b].samples.len().cmp(&player_tracks[a].samples.len())
+        });
         let next_idx = AtomicUsize::new(0);
-        let locked: Vec<(usize, std::sync::Mutex<Vec<EntSample>>)> = active_eids
-            .iter()
-            .map(|&eid| (eid, std::sync::Mutex::new(std::mem::take(&mut per_ent[eid]))))
+        let locked: Vec<std::sync::Mutex<&mut PlayerTrack>> = player_tracks
+            .iter_mut()
+            .map(std::sync::Mutex::new)
             .collect();
         let extra_out: Vec<std::sync::Mutex<Vec<PlayerAnimEvent>>> = (0..p3_threads)
             .map(|_| std::sync::Mutex::new(Vec::new()))
             .collect();
         std::thread::scope(|s| {
             let next_idx = &next_idx;
+            let order = &order;
             let locked = &locked;
             let jump_ref = &jump_ev_ticks;
             let djump_ref = &djump_ev_ticks;
@@ -2117,16 +2136,25 @@ fn smooth_and_finalize_players(
                     let mut scratch = SmoothScratch::default();
                     let mut local_ev: Vec<PlayerAnimEvent> = Vec::with_capacity(64);
                     loop {
-                        let i = next_idx.fetch_add(1, Ordering::Relaxed);
-                        if i >= locked.len() {
+                        let slot = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if slot >= order.len() {
                             break;
                         }
-                        let (eid, ref mtx) = locked[i];
-                        let mut guard = mtx.lock().unwrap();
-                        smooth_entity_samples(&mut guard, tick_interval, &mut scratch);
-                        finalize_entity_jumps(
+                        let idx = order[slot];
+                        let mut tr = locked[idx].lock().unwrap();
+                        let eid = tr.entity_id as usize;
+                        let tr_ref: &mut PlayerTrack = &mut tr;
+                        smooth_entity_track(
+                            &tr_ref.ticks,
+                            &mut tr_ref.samples,
+                            &track_sim_ticks[idx],
+                            tick_interval,
+                            &mut scratch,
+                        );
+                        finalize_entity_track_jumps(
                             eid,
-                            &mut guard,
+                            &tr_ref.ticks,
+                            &mut tr_ref.samples,
                             &jump_ref[eid],
                             &djump_ref[eid],
                             tick_interval,
@@ -2137,9 +2165,6 @@ fn smooth_and_finalize_players(
                 });
             }
         });
-        for (eid, mtx) in locked {
-            per_ent[eid] = mtx.into_inner().unwrap();
-        }
         for mtx in extra_out {
             all_extra_events.extend(mtx.into_inner().unwrap());
         }
@@ -2147,344 +2172,6 @@ fn smooth_and_finalize_players(
 
     if !all_extra_events.is_empty() {
         anim_events.extend(all_extra_events);
-        anim_events.sort_by_key(|e| (e.tick, e.entity_id));
-    }
-
-    // Pass 4: Parallel chunked scatter of `(origin, vel, pitch, yaw, flags)` back into `players_flat`!
-    let mut can_parallel_scatter = n_chunks > 1;
-    let mut prev_hi = 0usize;
-    for &(lo, hi) in &chunk_flat_bounds {
-        if lo == usize::MAX {
-            continue;
-        }
-        if lo < prev_hi || hi > players_flat.len() {
-            can_parallel_scatter = false;
-            break;
-        }
-        prev_hi = hi;
-    }
-
-    if can_parallel_scatter {
-        let mut rem: &mut [PlayerSnapshot] = players_flat;
-        let mut cursor = 0usize;
-        let mut flat_slices: Vec<(usize, &mut [PlayerSnapshot])> = Vec::with_capacity(n_chunks);
-        for &(lo, hi) in &chunk_flat_bounds {
-            if lo == usize::MAX {
-                flat_slices.push((0, &mut []));
-                continue;
-            }
-            let skip = lo - cursor;
-            let (_, after_skip) = rem.split_at_mut(skip);
-            let len = hi - lo;
-            let (chunk_slice, rest) = after_skip.split_at_mut(len);
-            flat_slices.push((lo, chunk_slice));
-            rem = rest;
-            cursor = hi;
-        }
-
-        let per_ent_ref = &per_ent;
-        let active_ref = &active_eids;
-        let off_ref = &chunk_ent_off;
-        let cnt_ref = &chunk_counts;
-        std::thread::scope(|s| {
-            for (c, (base_idx, dst_slice)) in flat_slices.into_iter().enumerate() {
-                if dst_slice.is_empty() {
-                    continue;
-                }
-                s.spawn(move || {
-                    for &eid in active_ref {
-                        let off = off_ref[c][eid];
-                        let cnt = cnt_ref[c][eid];
-                        if cnt == 0 {
-                            continue;
-                        }
-                        for s_item in &per_ent_ref[eid][off..off + cnt] {
-                            let ps = &mut dst_slice[(s_item.flat_idx as usize) - base_idx];
-                            ps.origin = s_item.origin;
-                            ps.vel = s_item.vel;
-                            ps.pitch = s_item.pitch;
-                            ps.yaw = s_item.yaw;
-                            ps.flags = s_item.flags;
-                        }
-                    }
-                });
-            }
-        });
-    } else {
-        for &eid in &active_eids {
-            for s_item in &per_ent[eid] {
-                let ps = &mut players_flat[s_item.flat_idx as usize];
-                ps.origin = s_item.origin;
-                ps.vel = s_item.vel;
-                ps.pitch = s_item.pitch;
-                ps.yaw = s_item.yaw;
-                ps.flags = s_item.flags;
-            }
-        }
-    }
-}
-
-/// Finalize per-player TF2 jump/airwalk flags (using smoothed vertical velocities) and synthesize
-/// deterministic `Jump`, `DoubleJump`, and `JumpLand` timeline events matching Valve's
-/// `CTFPlayerAnimState::HandleJumping` (`tf_playeranimstate.cpp:1427-1538`).
-#[cfg(test)]
-fn finalize_player_jump_and_anim_events(
-    ticks: &[TimelineTick],
-    players_flat: &mut [PlayerSnapshot],
-    anim_events: &mut Vec<PlayerAnimEvent>,
-    tick_interval: f32,
-) {
-    if ticks.is_empty() || players_flat.is_empty() {
-        return;
-    }
-
-    anim_events.sort_by_key(|e| (e.tick, e.entity_id));
-
-    let mut jump_ev_ticks: [Vec<i32>; 128] = std::array::from_fn(|_| Vec::new());
-    let mut djump_ev_ticks: [Vec<i32>; 128] = std::array::from_fn(|_| Vec::new());
-    for ev in anim_events.iter() {
-        let eid = ev.entity_id as usize;
-        if eid >= 1 && eid < 128 {
-            match ev.kind {
-                PlayerAnimEventKind::Jump => jump_ev_ticks[eid].push(ev.tick),
-                PlayerAnimEventKind::DoubleJump => djump_ev_ticks[eid].push(ev.tick),
-                _ => {}
-            }
-        }
-    }
-
-    let mut last_seen_tick = [i32::MIN / 2; 128];
-    let mut in_jump = [false; 128];
-    let mut jump_start_tick = [0i32; 128];
-    let mut in_airwalk = [false; 128];
-    let mut prev_prop_jumping = [false; 128];
-    let mut prev_air_dash = [false; 128];
-    let mut jump_cursor = [0usize; 128];
-    let mut djump_cursor = [0usize; 128];
-    // Per-entity ring buffer of `(tick, crouch_compensated_z)` for non-POV `true_vz` estimation.
-    // Subtracting TF2's +20 HU mid-air crouch-tuck (`FinishDuck`) prevents normal crouch-jumps
-    // from producing a fake +400 HU/s spike that would falsely trigger `airwalk`.
-    const Z_HIST: usize = 4;
-    let mut z_hist_t = [[i32::MIN / 2; Z_HIST]; 128];
-    let mut z_hist_z = [[0.0f32; Z_HIST]; 128];
-    let mut z_hist_len = [0usize; 128];
-    let mut prev_ducking = [false; 128];
-    let mut duck_change_tick = [i32::MIN / 2; 128];
-    let mut high_vz_streak = [0u8; 128];
-    let mut extra_events: Vec<PlayerAnimEvent> = Vec::with_capacity(512);
-
-    for tk in ticks {
-        let t = tk.tick;
-        let start = tk.player_start as usize;
-        let end = start + tk.player_len as usize;
-        if end > players_flat.len() {
-            continue;
-        }
-        for ps in &mut players_flat[start..end] {
-            let eid = ps.entity_id as usize;
-            if eid == 0 || eid >= 128 {
-                continue;
-            }
-            let alive = ps.is_alive();
-            let gap = t - last_seen_tick[eid];
-            if !alive || gap > 16 || gap < 0 {
-                in_jump[eid] = false;
-                in_airwalk[eid] = false;
-                prev_prop_jumping[eid] = false;
-                prev_air_dash[eid] = false;
-                prev_ducking[eid] = false;
-                duck_change_tick[eid] = i32::MIN / 2;
-                high_vz_streak[eid] = 0;
-                z_hist_len[eid] = 0;
-                while jump_cursor[eid] < jump_ev_ticks[eid].len()
-                    && jump_ev_ticks[eid][jump_cursor[eid]] < t
-                {
-                    jump_cursor[eid] += 1;
-                }
-                while djump_cursor[eid] < djump_ev_ticks[eid].len()
-                    && djump_ev_ticks[eid][djump_cursor[eid]] < t
-                {
-                    djump_cursor[eid] += 1;
-                }
-                if !alive {
-                    ps.flags &= !(16 | 32);
-                    last_seen_tick[eid] = t;
-                    continue;
-                }
-            }
-            last_seen_tick[eid] = t;
-
-            // Consume any CTEPlayerAnimEvent Jump/DoubleJump occurring up to tick `t`
-            let mut saw_jump_ev = false;
-            let mut jump_ev_t = t;
-            while jump_cursor[eid] < jump_ev_ticks[eid].len()
-                && jump_ev_ticks[eid][jump_cursor[eid]] <= t
-            {
-                saw_jump_ev = true;
-                jump_ev_t = jump_ev_ticks[eid][jump_cursor[eid]];
-                jump_cursor[eid] += 1;
-            }
-
-            let mut saw_djump_ev = false;
-            let mut djump_ev_t = t;
-            while djump_cursor[eid] < djump_ev_ticks[eid].len()
-                && djump_ev_ticks[eid][djump_cursor[eid]] <= t
-            {
-                saw_djump_ev = true;
-                djump_ev_t = djump_ev_ticks[eid][djump_cursor[eid]];
-                djump_cursor[eid] += 1;
-            }
-
-            let prop_jumping = (ps.flags & 16) != 0;
-            let prop_air_dash = (ps.flags & 64) != 0;
-            let airborne = ps.is_airborne();
-            let ducking = ps.is_ducking();
-            if ducking != prev_ducking[eid] {
-                duck_change_tick[eid] = t;
-                prev_ducking[eid] = ducking;
-            }
-
-            // Estimate crouch-tuck-free vertical velocity for non-POV players (POV has exact m_vecVelocity.z)
-            let z_eff = ps.origin[2] - if airborne && ducking { 20.0 } else { 0.0 };
-            let true_vz = if ps.is_pov() {
-                ps.vel[2]
-            } else {
-                let mut vz = 0.0f32;
-                let n = z_hist_len[eid];
-                if n > 0 {
-                    let dt_t = t - z_hist_t[eid][0];
-                    if dt_t >= 2 && dt_t <= 12 {
-                        vz = (z_eff - z_hist_z[eid][0]) / (dt_t as f32 * tick_interval);
-                    }
-                }
-                if n < Z_HIST {
-                    z_hist_t[eid][n] = t;
-                    z_hist_z[eid][n] = z_eff;
-                    z_hist_len[eid] = n + 1;
-                } else {
-                    for k in 0..Z_HIST - 1 {
-                        z_hist_t[eid][k] = z_hist_t[eid][k + 1];
-                        z_hist_z[eid][k] = z_hist_z[eid][k + 1];
-                    }
-                    z_hist_t[eid][Z_HIST - 1] = t;
-                    z_hist_z[eid][Z_HIST - 1] = z_eff;
-                }
-                vz
-            };
-
-            // 1. Trigger Jump (`PLAYERANIMEVENT_JUMP` or `m_bJumping` rising edge for POV/missed TE)
-            if saw_jump_ev {
-                in_jump[eid] = true;
-                jump_start_tick[eid] = jump_ev_t;
-            } else if prop_jumping && !prev_prop_jumping[eid] {
-                if !in_jump[eid] || t - jump_start_tick[eid] > 8 {
-                    extra_events.push(PlayerAnimEvent {
-                        tick: t,
-                        entity_id: eid as u8,
-                        kind: PlayerAnimEventKind::Jump,
-                        data: 0,
-                    });
-                }
-                in_jump[eid] = true;
-                jump_start_tick[eid] = t;
-            } else if airborne && prop_jumping && !in_jump[eid] && !in_airwalk[eid] {
-                // Entered PVS already mid-jump: enter jump_float directly without replaying jump_start
-                in_jump[eid] = true;
-                jump_start_tick[eid] = t - 40;
-            }
-
-            // 2. Trigger DoubleJump (`PLAYERANIMEVENT_DOUBLEJUMP` or `m_iAirDash` rising edge)
-            if saw_djump_ev || (prop_air_dash && !prev_air_dash[eid]) {
-                if !saw_djump_ev {
-                    extra_events.push(PlayerAnimEvent {
-                        tick: t,
-                        entity_id: eid as u8,
-                        kind: PlayerAnimEventKind::DoubleJump,
-                        data: 0,
-                    });
-                }
-                if !in_jump[eid] {
-                    in_jump[eid] = true;
-                    jump_start_tick[eid] = if saw_djump_ev { djump_ev_t } else { t };
-                }
-                in_airwalk[eid] = false;
-                high_vz_streak[eid] = 0;
-            }
-
-            prev_prop_jumping[eid] = prop_jumping;
-            prev_air_dash[eid] = prop_air_dash;
-
-            // 3. Valve `CTFPlayerAnimState::HandleJumping` (tf_playeranimstate.cpp:1439-1536)
-            let heavy_aiming = ps.class_id == 6 && ps.is_aiming();
-            if heavy_aiming {
-                in_jump[eid] = false;
-                in_airwalk[eid] = false;
-                high_vz_streak[eid] = 0;
-            } else {
-                // Normal TF2 jump impulse is ~283-289 HU/s; Valve enters airwalk strictly above 300 HU/s.
-                // For non-POV smoothed origins, require 3 ticks of sustained >320 HU/s outside duck
-                // transitions so stair steps / crouch-tuck interpolation never falsely trigger airwalk.
-                let trigger_airwalk = if ps.is_pov() {
-                    airborne && true_vz > 300.0
-                } else {
-                    if airborne && !ducking && (t - duck_change_tick[eid]) > 3 && true_vz > 325.0 {
-                        high_vz_streak[eid] = high_vz_streak[eid].saturating_add(1);
-                    } else {
-                        high_vz_streak[eid] = 0;
-                    }
-                    high_vz_streak[eid] >= 3
-                };
-                if !ducking && (trigger_airwalk || in_airwalk[eid]) {
-                    if !airborne && in_airwalk[eid] {
-                        in_airwalk[eid] = false;
-                        in_jump[eid] = false;
-                        extra_events.push(PlayerAnimEvent {
-                            tick: t,
-                            entity_id: eid as u8,
-                            kind: PlayerAnimEventKind::JumpLand,
-                            data: 0,
-                        });
-                    } else if airborne {
-                        in_airwalk[eid] = true;
-                    }
-                } else {
-                    if !airborne && in_airwalk[eid] {
-                        in_airwalk[eid] = false;
-                        extra_events.push(PlayerAnimEvent {
-                            tick: t,
-                            entity_id: eid as u8,
-                            kind: PlayerAnimEventKind::JumpLand,
-                            data: 0,
-                        });
-                    }
-                    if in_jump[eid] {
-                        let elapsed = (t - jump_start_tick[eid]) as f32 * tick_interval;
-                        if !airborne && (elapsed > 0.20 || (!prop_jumping && elapsed > 0.10)) {
-                            in_jump[eid] = false;
-                            extra_events.push(PlayerAnimEvent {
-                                tick: t,
-                                entity_id: eid as u8,
-                                kind: PlayerAnimEventKind::JumpLand,
-                                data: 0,
-                            });
-                        }
-                    }
-                }
-            }
-
-            // Store finalized TF2 jump vs airwalk flags in `ps.flags` (bit 4 = jump, bit 5 = airwalk)
-            ps.flags &= !(16 | 32);
-            if in_jump[eid] {
-                ps.flags |= 16;
-            }
-            if in_airwalk[eid] && !ducking {
-                ps.flags |= 32;
-            }
-        }
-    }
-
-    if !extra_events.is_empty() {
-        anim_events.extend(extra_events);
         anim_events.sort_by_key(|e| (e.tick, e.entity_id));
     }
 }
@@ -2528,161 +2215,6 @@ fn shortest_angle_delta(from: f32, to: f32) -> f32 {
     d
 }
 
-#[derive(Clone, Copy)]
-struct EntSample {
-    flat_idx: u32,
-    demo_tick: i32,
-    sim_tick: i32, // i32::MIN when unknown
-    flags: u8,
-    team: u8,
-    class_id: u8,
-    origin: [f32; 3],
-    vel: [f32; 3],
-    pitch: f32,
-    yaw: f32,
-}
-
-impl EntSample {
-    #[inline(always)]
-    fn is_alive(self) -> bool {
-        (self.flags & 1) != 0
-    }
-    #[inline(always)]
-    fn is_pov(self) -> bool {
-        (self.flags & 4) != 0
-    }
-}
-
-/// Resample non-POV player trajectories across genuine simulation-tick keyframes using
-/// shape-preserving monotonic cubic Hermite (Fritsch-Butland PCHIP) interpolation, then
-/// recompute smooth central-difference velocities. Gathers per-entity contiguous slices
-/// and smooths all entities in parallel across CPU cores!
-#[cfg(test)]
-fn smooth_player_trajectories(
-    ticks: &[TimelineTick],
-    players_flat: &mut [PlayerSnapshot],
-    player_sim_ticks: &[i32],
-    tick_interval: f32,
-) {
-    if ticks.is_empty() || players_flat.is_empty() {
-        return;
-    }
-
-    // Pass 1: count samples per player entity so every Vec allocates once with exact capacity
-    let mut counts = [0usize; 128];
-    for tk in ticks {
-        let start = tk.player_start as usize;
-        let end = start + tk.player_len as usize;
-        if end > players_flat.len() || end > player_sim_ticks.len() {
-            continue;
-        }
-        for ps in &players_flat[start..end] {
-            let eid = ps.entity_id as usize;
-            if eid >= 1 && eid < 128 {
-                counts[eid] += 1;
-            }
-        }
-    }
-
-    let mut per_ent: Vec<Vec<EntSample>> = (0..128)
-        .map(|eid| {
-            if counts[eid] > 0 {
-                Vec::with_capacity(counts[eid])
-            } else {
-                Vec::new()
-            }
-        })
-        .collect();
-
-    // Pass 2: gather into L1/L2-contiguous per-entity buffers
-    for tk in ticks {
-        let start = tk.player_start as usize;
-        let end = start + tk.player_len as usize;
-        if end > players_flat.len() || end > player_sim_ticks.len() {
-            continue;
-        }
-        let demo_tick = tk.tick;
-        for idx in start..end {
-            let ps = players_flat[idx];
-            let eid = ps.entity_id as usize;
-            if eid >= 1 && eid < 128 {
-                per_ent[eid].push(EntSample {
-                    flat_idx: idx as u32,
-                    demo_tick,
-                    sim_tick: player_sim_ticks[idx],
-                    flags: ps.flags,
-                    team: ps.team,
-                    class_id: ps.class_id,
-                    origin: ps.origin,
-                    vel: ps.vel,
-                    pitch: ps.pitch,
-                    yaw: ps.yaw,
-                });
-            }
-        }
-    }
-
-    // Collect non-empty entity buffers for parallel smoothing
-    let mut active_ents: Vec<Vec<EntSample>> = per_ent
-        .into_iter()
-        .skip(1)
-        .filter(|v| !v.is_empty())
-        .collect();
-
-    let total_samples: usize = active_ents.iter().map(|v| v.len()).sum();
-    let threads = if total_samples >= 4096 && active_ents.len() >= 2 {
-        crate::sched::worker_threads_with_reserve(1)
-            .min(active_ents.len())
-            .min(16)
-    } else {
-        1
-    };
-
-    if threads <= 1 {
-        let mut scratch = SmoothScratch::default();
-        for samples in &mut active_ents {
-            smooth_entity_samples(samples, tick_interval, &mut scratch);
-        }
-    } else {
-        let _smooth_guard = crate::sched::restrict_worker_off_critical(1);
-        let next_idx = AtomicUsize::new(0);
-        let ptrs: Vec<std::sync::Mutex<Vec<EntSample>>> =
-            active_ents.into_iter().map(std::sync::Mutex::new).collect();
-        std::thread::scope(|s| {
-            for _ in 0..threads {
-                let next_idx = &next_idx;
-                let ptrs = &ptrs;
-                s.spawn(move || {
-                    let mut scratch = SmoothScratch::default();
-                    loop {
-                        let i = next_idx.fetch_add(1, Ordering::Relaxed);
-                        if i >= ptrs.len() {
-                            break;
-                        }
-                        let mut guard = ptrs[i].lock().unwrap();
-                        smooth_entity_samples(&mut guard, tick_interval, &mut scratch);
-                    }
-                });
-            }
-        });
-        active_ents = ptrs
-            .into_iter()
-            .map(|m| m.into_inner().unwrap())
-            .collect();
-    }
-
-    // Pass 4: scatter smoothed (origin, vel, pitch, yaw) back into `players_flat`
-    for samples in &active_ents {
-        for s in samples {
-            let ps = &mut players_flat[s.flat_idx as usize];
-            ps.origin = s.origin;
-            ps.vel = s.vel;
-            ps.pitch = s.pitch;
-            ps.yaw = s.yaw;
-        }
-    }
-}
-
 #[derive(Default)]
 struct SmoothScratch {
     shifts: Vec<i32>,
@@ -2699,13 +2231,16 @@ struct SmoothScratch {
     m_pitch: Vec<f64>,
 }
 
-fn smooth_entity_samples(
-    samples: &mut [EntSample],
+fn smooth_entity_track(
+    ticks: &[i32],
+    samples: &mut [PlayerSnapshot],
+    sim_ticks: &[i32],
     tick_interval: f32,
     sc: &mut SmoothScratch,
 ) {
+    let n = samples.len().min(ticks.len()).min(sim_ticks.len());
     let mut i = 0usize;
-    while i < samples.len() {
+    while i < n {
         let p_start = samples[i];
         if !p_start.is_alive() {
             i += 1;
@@ -2713,7 +2248,7 @@ fn smooth_entity_samples(
         }
         let seg_is_pov = p_start.is_pov();
         let mut j = i + 1;
-        while j < samples.len() {
+        while j < n {
             let prev_s = samples[j - 1];
             let cur_s = samples[j];
             if !cur_s.is_alive()
@@ -2723,7 +2258,7 @@ fn smooth_entity_samples(
             {
                 break;
             }
-            let dt = cur_s.demo_tick - prev_s.demo_tick;
+            let dt = ticks[j] - ticks[j - 1];
             if dt <= 0 || dt > 16 {
                 break;
             }
@@ -2733,38 +2268,45 @@ fn smooth_entity_samples(
             j += 1;
         }
 
-        let seg = &mut samples[i..j];
+        let seg_t = &ticks[i..j];
+        let seg_s = &mut samples[i..j];
+        let seg_sim = &sim_ticks[i..j];
         if seg_is_pov {
-            if seg.len() >= 2 && seg.iter().all(|s| s.vel == [0.0; 3]) {
-                recompute_segment_velocities(seg, tick_interval);
+            if seg_s.len() >= 2 && seg_s.iter().all(|s| s.vel == [0.0; 3]) {
+                recompute_segment_velocities(seg_t, seg_s, tick_interval);
             }
-        } else if seg.len() == 1 {
-            seg[0].vel = [0.0; 3];
+        } else if seg_s.len() == 1 {
+            seg_s[0].vel = [0.0; 3];
         } else {
-            smooth_non_pov_segment(seg, tick_interval, sc);
+            smooth_non_pov_segment(seg_t, seg_s, seg_sim, tick_interval, sc);
         }
         i = j;
     }
 }
 
 fn smooth_non_pov_segment(
-    seg: &mut [EntSample],
+    seg_t: &[i32],
+    seg: &mut [PlayerSnapshot],
+    seg_sim: &[i32],
     tick_interval: f32,
     sc: &mut SmoothScratch,
 ) {
+    let n = seg.len();
     // 1. Estimate the steady-state offset `sim_tick - demo_tick` from fresh simulation advances
     sc.shifts.clear();
-    for w in seg.windows(2) {
-        if w[0].sim_tick != i32::MIN && w[1].sim_tick != i32::MIN && w[1].sim_tick > w[0].sim_tick {
-            sc.shifts.push(w[1].sim_tick - w[1].demo_tick);
+    for k in 1..n {
+        let s0 = seg_sim[k - 1];
+        let s1 = seg_sim[k];
+        if s0 != i32::MIN && s1 != i32::MIN && s1 > s0 {
+            sc.shifts.push(s1 - seg_t[k]);
         }
     }
     let seg_shift = if !sc.shifts.is_empty() {
         let mid = sc.shifts.len() / 2;
         sc.shifts.select_nth_unstable(mid);
         Some(sc.shifts[mid])
-    } else if seg[0].sim_tick != i32::MIN {
-        Some(seg[0].sim_tick - seg[0].demo_tick)
+    } else if seg_sim[0] != i32::MIN {
+        Some(seg_sim[0] - seg_t[0])
     } else {
         None
     };
@@ -2778,11 +2320,13 @@ fn smooth_non_pov_segment(
     sc.kf_pitch.clear();
 
     let s0 = seg[0];
+    let sim0 = seg_sim[0];
+    let dt0 = seg_t[0];
     let mut cur_shift = seg_shift.unwrap_or(0);
-    let t0 = if seg_shift.is_some() && s0.sim_tick != i32::MIN {
-        ((s0.sim_tick - cur_shift) as f64).clamp(s0.demo_tick as f64 - 8.0, s0.demo_tick as f64 + 8.0)
+    let t0 = if seg_shift.is_some() && sim0 != i32::MIN {
+        ((sim0 - cur_shift) as f64).clamp(dt0 as f64 - 8.0, dt0 as f64 + 8.0)
     } else {
-        s0.demo_tick as f64
+        dt0 as f64
     };
     sc.kf_t.push(t0);
     sc.kf_x.push(s0.origin[0] as f64);
@@ -2791,31 +2335,38 @@ fn smooth_non_pov_segment(
     sc.kf_yaw.push(s0.yaw as f64);
     sc.kf_pitch.push(s0.pitch as f64);
 
-    let mut last_sim = s0.sim_tick;
+    let mut last_sim = sim0;
     let mut last_orig = s0.origin;
     let mut last_yaw = s0.yaw;
     let mut last_pitch = s0.pitch;
     let mut unwrapped_yaw = s0.yaw as f64;
 
-    for s in &seg[1..] {
-        let sim_valid = s.sim_tick != i32::MIN;
+    for k in 1..n {
+        let s = seg[k];
+        let demo_tick = seg_t[k];
+        let sim_tick = seg_sim[k];
+        let sim_valid = sim_tick != i32::MIN;
         let sim_advanced = sim_valid
-            && (last_sim == i32::MIN || (s.sim_tick > last_sim && (s.sim_tick - last_sim) <= 16));
+            && (last_sim == i32::MIN || (sim_tick > last_sim && (sim_tick - last_sim) <= 16));
         let state_changed = s.origin != last_orig || s.yaw != last_yaw || s.pitch != last_pitch;
         if !sim_advanced && !state_changed {
             continue;
         }
 
         let prev_t = *sc.kf_t.last().unwrap();
-        let t_new = if sim_valid && last_sim != i32::MIN && s.sim_tick > last_sim && (s.sim_tick - last_sim) <= 16 {
-            let dsim = (s.sim_tick - last_sim) as f64;
-            let mut cand = (s.sim_tick - cur_shift) as f64;
-            if (cand - s.demo_tick as f64).abs() > 6.0 {
-                cur_shift = s.sim_tick - s.demo_tick;
-                cand = s.demo_tick as f64;
+        let t_new = if sim_valid
+            && last_sim != i32::MIN
+            && sim_tick > last_sim
+            && (sim_tick - last_sim) <= 16
+        {
+            let dsim = (sim_tick - last_sim) as f64;
+            let mut cand = (sim_tick - cur_shift) as f64;
+            if (cand - demo_tick as f64).abs() > 6.0 {
+                cur_shift = sim_tick - demo_tick;
+                cand = demo_tick as f64;
             }
             if cand <= prev_t + 0.01 {
-                cand = (s.demo_tick as f64).max(prev_t + 0.25);
+                cand = (demo_tick as f64).max(prev_t + 0.25);
             }
             if cand - prev_t > dsim + 4.0 {
                 let hold_t = (cand - dsim).max(prev_t + 0.5);
@@ -2830,7 +2381,7 @@ fn smooth_non_pov_segment(
             }
             cand
         } else if state_changed {
-            let cand = s.demo_tick as f64;
+            let cand = demo_tick as f64;
             if cand <= prev_t + 0.01 {
                 let last_idx = sc.kf_t.len() - 1;
                 unwrapped_yaw += shortest_angle_delta(last_yaw, s.yaw) as f64;
@@ -2840,7 +2391,7 @@ fn smooth_non_pov_segment(
                 sc.kf_yaw[last_idx] = unwrapped_yaw;
                 sc.kf_pitch[last_idx] = s.pitch as f64;
                 if sim_valid {
-                    last_sim = s.sim_tick;
+                    last_sim = sim_tick;
                 }
                 last_orig = s.origin;
                 last_yaw = s.yaw;
@@ -2850,8 +2401,8 @@ fn smooth_non_pov_segment(
             cand
         } else {
             if sim_valid {
-                last_sim = s.sim_tick;
-                cur_shift = s.sim_tick - s.demo_tick;
+                last_sim = sim_tick;
+                cur_shift = sim_tick - demo_tick;
             }
             continue;
         };
@@ -2865,7 +2416,7 @@ fn smooth_non_pov_segment(
         sc.kf_pitch.push(s.pitch as f64);
 
         if sim_valid {
-            last_sim = s.sim_tick;
+            last_sim = sim_tick;
         }
         last_orig = s.origin;
         last_yaw = s.yaw;
@@ -2890,8 +2441,8 @@ fn smooth_non_pov_segment(
 
         let last_kf = sc.kf_t.len() - 1;
         let mut cur_span = 0usize;
-        for s in seg.iter_mut() {
-            let t = s.demo_tick as f64;
+        for (&demo_tick, s) in seg_t.iter().zip(seg.iter_mut()) {
+            let t = demo_tick as f64;
             let (ox, oy, oz, yaw_u, pitch) = if t <= sc.kf_t[0] {
                 (sc.kf_x[0], sc.kf_y[0], sc.kf_z[0], sc.kf_yaw[0], sc.kf_pitch[0])
             } else if t >= sc.kf_t[last_kf] {
@@ -2935,10 +2486,10 @@ fn smooth_non_pov_segment(
     }
 
     // 4. Derive smooth central-difference velocity (~90ms window, matching C_BaseEntity::EstimateAbsVelocity)
-    recompute_segment_velocities(seg, tick_interval);
+    recompute_segment_velocities(seg_t, seg, tick_interval);
 }
 
-fn recompute_segment_velocities(seg: &mut [EntSample], tick_interval: f32) {
+fn recompute_segment_velocities(seg_t: &[i32], seg: &mut [PlayerSnapshot], tick_interval: f32) {
     let n = seg.len();
     if n < 2 || tick_interval <= 0.0 {
         for s in seg {
@@ -2950,7 +2501,7 @@ fn recompute_segment_velocities(seg: &mut [EntSample], tick_interval: f32) {
     for k in 0..n {
         let lo = k.saturating_sub(HALF_WIN);
         let hi = (k + HALF_WIN).min(n - 1);
-        let dt_ticks = seg[hi].demo_tick - seg[lo].demo_tick;
+        let dt_ticks = seg_t[hi] - seg_t[lo];
         if dt_ticks <= 0 {
             seg[k].vel = [0.0; 3];
             continue;
@@ -3156,17 +2707,13 @@ mod tests {
         }
     }
 
-    fn mk_tick(tick: i32, player_start: u32, player_len: u16) -> TimelineTick {
+    fn mk_tick(tick: i32) -> TimelineTick {
         TimelineTick {
             tick,
             pov_origin: [0.0; 3],
             pov_angles: [0.0; 3],
-            player_start,
-            player_len,
             proj_start: 0,
             proj_len: 0,
-            prop_start: 0,
-            prop_len: 0,
             wearable_start: 0,
             wearable_len: 0,
             beam_start: 0,
@@ -3175,11 +2722,23 @@ mod tests {
         }
     }
 
+    fn mk_track(eid: u8, ticks: Vec<i32>, samples: Vec<PlayerSnapshot>) -> PlayerTrack {
+        let min_tick = ticks.first().copied().unwrap_or(i32::MAX);
+        let max_tick = ticks.last().copied().unwrap_or(i32::MIN);
+        PlayerTrack {
+            entity_id: eid,
+            min_tick,
+            max_tick,
+            ticks,
+            samples,
+        }
+    }
+
     #[test]
     fn smooth_eliminates_five_tick_choke_stalls_and_stale_vel() {
         // Reproduces eid=15 in swift.dem: updates once every 5 ticks at 300 HU/s (4.5 HU/tick),
         // with a frozen bogus velocity (-500, 0, 0) from DT_LocalPlayerExclusive.
-        let mut ticks = Vec::new();
+        let mut tick_nums = Vec::new();
         let mut players = Vec::new();
         let mut sims = Vec::new();
         let speed_per_tick = 4.5f32;
@@ -3194,12 +2753,13 @@ mod tests {
                 cur_yaw = (350.0 + t as f32 * 1.2) % 360.0; // crosses 360->0 wrap
                 cur_sim = 1000 + t;
             }
-            ticks.push(mk_tick(100 + t, players.len() as u32, 1));
+            tick_nums.push(100 + t);
             players.push(mk_snap(15, [cur_x, 0.0, 0.0], stale_vel, 0.0, cur_yaw));
             sims.push(cur_sim);
         }
 
-        smooth_player_trajectories(&ticks, &mut players, &sims, 0.015);
+        let mut sc = SmoothScratch::default();
+        smooth_entity_track(&tick_nums, &mut players, &sims, 0.015, &mut sc);
 
         // Every single tick should move smoothly at ~4.5 HU/tick with zero stalls and +300 HU/s vel!
         for t in 1..=25 {
@@ -3224,16 +2784,17 @@ mod tests {
     #[test]
     fn pchip_has_zero_overshoot_at_hard_stop() {
         // Player moves smoothly for 10 ticks then stops dead at x = 45.0 for 10 ticks
-        let mut ticks = Vec::new();
+        let mut tick_nums = Vec::new();
         let mut players = Vec::new();
         let mut sims = Vec::new();
         for t in 0..=20 {
             let x = if t <= 10 { t as f32 * 4.5 } else { 45.0 };
-            ticks.push(mk_tick(t, players.len() as u32, 1));
+            tick_nums.push(t);
             players.push(mk_snap(3, [x, 0.0, 0.0], [0.0; 3], 0.0, 0.0));
             sims.push(500 + t);
         }
-        smooth_player_trajectories(&ticks, &mut players, &sims, 0.015);
+        let mut sc = SmoothScratch::default();
+        smooth_entity_track(&tick_nums, &mut players, &sims, 0.015, &mut sc);
         for t in 0..=20 {
             assert!(
                 players[t].origin[0] <= 45.001,
@@ -3250,14 +2811,9 @@ mod tests {
 
         // 1. Non-POV normal crouch-jump with +20 HU mid-air FinishDuck tuck:
         //    must remain `is_jumping() && !is_airwalk()` and emit `JumpLand` on landing.
-        let mut ticks = Vec::new();
+        let mut tick_nums = Vec::new();
         let mut players = Vec::new();
-        let mut events = vec![PlayerAnimEvent {
-            tick: 105,
-            entity_id: 4,
-            kind: PlayerAnimEventKind::Jump,
-            data: 0,
-        }];
+        let mut extra = Vec::new();
         let mut z = 0.0f32;
         let mut vz = 0.0f32;
         for t in 100..=165 {
@@ -3282,10 +2838,10 @@ mod tests {
             if ducking {
                 ps.flags |= 8; // FL_DUCKING
             }
-            ticks.push(mk_tick(t, players.len() as u32, 1));
+            tick_nums.push(t);
             players.push(ps);
         }
-        finalize_player_jump_and_anim_events(&ticks, &mut players, &mut events, dt);
+        finalize_entity_track_jumps(4, &tick_nums, &mut players, &[105], &[], dt, &mut extra);
 
         // Zero false airwalks across the entire crouch-jump, and jumping stays active until landing
         assert!(players.iter().all(|p| !p.is_airwalk()));
@@ -3293,7 +2849,7 @@ mod tests {
         assert!(players[40].is_jumping()); // tick 140 (descending)
         assert!(!players[55].is_jumping()); // tick 155 (landed)
         assert!(
-            events.iter().any(|e| e.entity_id == 4 && e.kind == PlayerAnimEventKind::JumpLand),
+            extra.iter().any(|e| e.entity_id == 4 && e.kind == PlayerAnimEventKind::JumpLand),
             "expected JumpLand event after crouch-jump landing"
         );
 
@@ -3320,10 +2876,10 @@ mod tests {
             if airborne {
                 ps.flags |= 2; // airborne, uncrouched
             }
-            r_ticks.push(mk_tick(t, r_players.len() as u32, 1));
+            r_ticks.push(t);
             r_players.push(ps);
         }
-        finalize_player_jump_and_anim_events(&r_ticks, &mut r_players, &mut r_events, dt);
+        finalize_entity_track_jumps(7, &r_ticks, &mut r_players, &[], &[], dt, &mut r_events);
         assert!(
             r_players.iter().any(|p| p.is_airwalk()),
             "expected blast-jump to activate airwalk"
@@ -3349,10 +2905,10 @@ mod tests {
             if air_dash {
                 ps.flags |= 64; // m_iAirDash > 0
             }
-            p_ticks.push(mk_tick(t, p_players.len() as u32, 1));
+            p_ticks.push(t);
             p_players.push(ps);
         }
-        finalize_player_jump_and_anim_events(&p_ticks, &mut p_players, &mut p_events, dt);
+        finalize_entity_track_jumps(1, &p_ticks, &mut p_players, &[], &[], dt, &mut p_events);
         assert!(p_events.iter().any(|e| e.kind == PlayerAnimEventKind::Jump));
         assert!(p_events.iter().any(|e| e.kind == PlayerAnimEventKind::DoubleJump));
         assert!(p_events.iter().any(|e| e.kind == PlayerAnimEventKind::JumpLand));
@@ -3363,12 +2919,13 @@ mod tests {
         let dt = 0.015f32;
         let n_ticks = 2400i32;
         let n_ents = 8u8;
-        let mut ticks = Vec::with_capacity(n_ticks as usize);
-        let mut players_a = Vec::with_capacity((n_ticks as usize) * (n_ents as usize));
-        let mut sim_ticks = Vec::with_capacity((n_ticks as usize) * (n_ents as usize));
-        for t in 0..n_ticks {
-            let start = players_a.len() as u32;
-            for e in 1..=n_ents {
+        let mut tracks_a = Vec::with_capacity(n_ents as usize);
+        let mut sims_all = Vec::with_capacity(n_ents as usize);
+        for e in 1..=n_ents {
+            let mut tks = Vec::with_capacity(n_ticks as usize);
+            let mut snaps = Vec::with_capacity(n_ticks as usize);
+            let mut sims = Vec::with_capacity(n_ticks as usize);
+            for t in 0..n_ticks {
                 let phase = (t as f32 * 0.05) + e as f32;
                 let air = ((t + e as i32 * 17) % 120) < 35;
                 let z = if air { 40.0 * ((t % 35) as f32 / 35.0) } else { 0.0 };
@@ -3388,13 +2945,18 @@ mod tests {
                         ps.flags |= 16;
                     }
                 }
-                players_a.push(ps);
-                sim_ticks.push(if t % 3 == 0 { t - 1 } else { (t / 3) * 3 - 1 });
+                tks.push(t);
+                snaps.push(ps);
+                sims.push(if t % 3 == 0 { t - 1 } else { (t / 3) * 3 - 1 });
             }
-            ticks.push(mk_tick(t, start, n_ents as u16));
+            tracks_a.push(mk_track(e, tks, snaps));
+            sims_all.push(sims);
         }
 
-        let mut players_b = players_a.clone();
+        let mut tracks_b: Vec<PlayerTrack> = tracks_a
+            .iter()
+            .map(|tr| mk_track(tr.entity_id, tr.ticks.clone(), tr.samples.clone()))
+            .collect();
         let mut ev_a = vec![PlayerAnimEvent {
             tick: 120,
             entity_id: 3,
@@ -3403,23 +2965,140 @@ mod tests {
         }];
         let mut ev_b = ev_a.clone();
 
-        smooth_player_trajectories(&ticks, &mut players_a, &sim_ticks, dt);
-        finalize_player_jump_and_anim_events(&ticks, &mut players_a, &mut ev_a, dt);
-        smooth_and_finalize_players(&ticks, &mut players_b, &sim_ticks, &mut ev_b, dt);
+        // Sequential single-threaded reference
+        let mut sc = SmoothScratch::default();
+        let mut extra_a = Vec::new();
+        for (tr, sims) in tracks_a.iter_mut().zip(sims_all.iter()) {
+            let eid = tr.entity_id as usize;
+            let jump_ticks: Vec<i32> = ev_a
+                .iter()
+                .filter(|ev| ev.entity_id as usize == eid && ev.kind == PlayerAnimEventKind::Jump)
+                .map(|ev| ev.tick)
+                .collect();
+            smooth_entity_track(&tr.ticks, &mut tr.samples, sims, dt, &mut sc);
+            finalize_entity_track_jumps(eid, &tr.ticks, &mut tr.samples, &jump_ticks, &[], dt, &mut extra_a);
+        }
+        ev_a.extend(extra_a);
+        ev_a.sort_by_key(|e| (e.tick, e.entity_id));
 
-        assert_eq!(players_a.len(), players_b.len());
-        for (i, (a, b)) in players_a.iter().zip(players_b.iter()).enumerate() {
-            assert_eq!(a.flags, b.flags, "flags mismatch at {i}");
-            for k in 0..3 {
-                assert!((a.origin[k] - b.origin[k]).abs() < 1e-4, "origin mismatch at {i}");
-                assert!((a.vel[k] - b.vel[k]).abs() < 1e-3, "vel mismatch at {i}");
+        // Parallel production path
+        smooth_and_finalize_player_tracks(&mut tracks_b, &sims_all, &mut ev_b, dt);
+
+        assert_eq!(tracks_a.len(), tracks_b.len());
+        for (ta, tb) in tracks_a.iter().zip(tracks_b.iter()) {
+            assert_eq!(ta.samples.len(), tb.samples.len());
+            for (i, (a, b)) in ta.samples.iter().zip(tb.samples.iter()).enumerate() {
+                assert_eq!(a.flags, b.flags, "eid {} flags mismatch at {i}", ta.entity_id);
+                for k in 0..3 {
+                    assert!((a.origin[k] - b.origin[k]).abs() < 1e-4, "origin mismatch at {i}");
+                    assert!((a.vel[k] - b.vel[k]).abs() < 1e-3, "vel mismatch at {i}");
+                }
+                assert!((a.pitch - b.pitch).abs() < 1e-4, "pitch mismatch at {i}");
+                assert!((a.yaw - b.yaw).abs() < 1e-4, "yaw mismatch at {i}");
             }
-            assert!((a.pitch - b.pitch).abs() < 1e-4, "pitch mismatch at {i}");
-            assert!((a.yaw - b.yaw).abs() < 1e-4, "yaw mismatch at {i}");
         }
         assert_eq!(ev_a.len(), ev_b.len());
         for (a, b) in ev_a.iter().zip(ev_b.iter()) {
             assert_eq!((a.tick, a.entity_id, a.kind, a.data), (b.tick, b.entity_id, b.kind, b.data));
         }
+    }
+
+    #[test]
+    fn sparse_prop_and_player_track_sampling_interpolates_exact() {
+        let mk_prop = |eid: u16, x: f32, yaw: f32| DynamicPropSnapshot {
+            entity_id: eid,
+            model_index: 42,
+            skin: 0,
+            body: 0,
+            team: 2,
+            scale: 1.0,
+            origin: [x, 0.0, 0.0],
+            angles: [0.0, yaw, 0.0],
+        };
+        let tl = DemoTimeline {
+            header: DemoHeader {
+                demo_protocol: 3,
+                network_protocol: 24,
+                server_name: String::new(),
+                client_name: String::new(),
+                map_name: String::new(),
+                game_directory: String::new(),
+                playback_time: 1.0,
+                playback_ticks: 10,
+                playback_frames: 10,
+                signon_length: 0,
+            },
+            tick_interval: 0.015,
+            is_stv: false,
+            pov_entity_id: Some(1),
+            player_names: Vec::new(),
+            model_precache: Vec::new(),
+            ticks: vec![mk_tick(10), mk_tick(11), mk_tick(12), mk_tick(13)],
+            player_tracks: vec![mk_track(
+                2,
+                vec![10, 11, 13],
+                vec![
+                    mk_snap(2, [0.0, 0.0, 0.0], [10.0, 0.0, 0.0], 0.0, 350.0),
+                    mk_snap(2, [10.0, 0.0, 0.0], [10.0, 0.0, 0.0], 0.0, 10.0),
+                    mk_snap(2, [30.0, 0.0, 0.0], [10.0, 0.0, 0.0], 0.0, 30.0),
+                ],
+            )],
+            projectiles_flat: Vec::new(),
+            prop_tracks: vec![
+                // Static prop present for entire demo
+                DynamicPropTrack {
+                    entity_id: 100,
+                    min_tick: 10,
+                    max_tick: i32::MAX,
+                    ticks: vec![10],
+                    states: vec![Some(mk_prop(100, 50.0, 90.0))],
+                },
+                // Moving prop that disappears at tick 12
+                DynamicPropTrack {
+                    entity_id: 101,
+                    min_tick: 10,
+                    max_tick: 11,
+                    ticks: vec![10, 11, 12],
+                    states: vec![
+                        Some(mk_prop(101, 0.0, 350.0)),
+                        Some(mk_prop(101, 20.0, 10.0)),
+                        None,
+                    ],
+                },
+            ],
+            wearables_flat: Vec::new(),
+            medibeams_flat: Vec::new(),
+            explosions: Vec::new(),
+            tracers: Vec::new(),
+            kills: Vec::new(),
+            anim_events: Vec::new(),
+            highlights: Vec::new(),
+            clips: Vec::new(),
+            used_models: UsedDemoModels::default(),
+        };
+
+        let mut out = SampledFrame::default();
+        // Midpoint between tick 10 and 11
+        tl.sample_into(10.5, &mut out);
+        assert_eq!(out.players.len(), 1);
+        assert!((out.players[0].origin[0] - 5.0).abs() < 1e-4);
+        assert!((shortest_angle_delta(out.players[0].yaw, 0.0)).abs() < 1e-3);
+        assert_eq!(out.dynamic_props.len(), 2);
+        assert_eq!(out.dynamic_props[0].origin[0], 50.0);
+        assert!((out.dynamic_props[1].origin[0] - 10.0).abs() < 1e-4);
+        assert!((shortest_angle_delta(out.dynamic_props[1].angles[1], 0.0)).abs() < 1e-3);
+
+        // At tick 11.5: player 2 is absent at tick 12 so no interp; prop 101 vanishes at tick 12 so holds tick 11 pos
+        tl.sample_into(11.5, &mut out);
+        assert_eq!(out.players.len(), 1);
+        assert_eq!(out.players[0].origin[0], 10.0);
+        assert_eq!(out.dynamic_props.len(), 2);
+        assert_eq!(out.dynamic_props[1].origin[0], 20.0);
+
+        // At tick 12.5: player 2 absent at tick 12; prop 101 vanished; static prop 100 remains
+        tl.sample_into(12.5, &mut out);
+        assert!(out.players.is_empty());
+        assert_eq!(out.dynamic_props.len(), 1);
+        assert_eq!(out.dynamic_props[0].entity_id, 100);
     }
 }

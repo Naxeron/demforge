@@ -45,11 +45,17 @@ impl fmt::Display for BitError {
 
 impl std::error::Error for BitError {}
 
+#[derive(Debug, Clone)]
+enum PaddedBacking {
+    Vec(Vec<u8>),
+    Mmap(std::sync::Arc<crate::mmap::MappedFile>),
+}
+
 /// Owned byte buffer guaranteed to carry [`TAIL_PADDING`] zero bytes past its
 /// logical length (`len()`).
 #[derive(Debug, Clone)]
 pub struct PaddedBuf {
-    raw: Vec<u8>,
+    backing: PaddedBacking,
     len: usize,
 }
 
@@ -58,7 +64,10 @@ impl PaddedBuf {
     pub fn from_vec(mut raw: Vec<u8>) -> Self {
         let len = raw.len();
         raw.resize(len + TAIL_PADDING, 0);
-        Self { raw, len }
+        Self {
+            backing: PaddedBacking::Vec(raw),
+            len,
+        }
     }
 
     /// Copy from a byte slice and append tail padding.
@@ -67,17 +76,36 @@ impl PaddedBuf {
         let mut raw = Vec::with_capacity(len + TAIL_PADDING);
         raw.extend_from_slice(src);
         raw.resize(len + TAIL_PADDING, 0);
-        Self { raw, len }
+        Self {
+            backing: PaddedBacking::Vec(raw),
+            len,
+        }
     }
 
-    /// Read a file directly into a padded buffer with a single allocation.
+    /// Zero-copy read-only `mmap` of a file with guaranteed trailing zero padding
+    /// (falls back to heap read on non-Unix or special files like pipes).
     pub fn from_file(path: &std::path::Path) -> std::io::Result<Self> {
+        if let Ok(mapped) = crate::mmap::MappedFile::open_padded(path, TAIL_PADDING) {
+            let len = mapped.len();
+            return Ok(Self {
+                backing: PaddedBacking::Mmap(std::sync::Arc::new(mapped)),
+                len,
+            });
+        }
         use std::io::Read;
         let mut file = std::fs::File::open(path)?;
         let meta_len = file.metadata().map(|m| m.len() as usize).unwrap_or(0);
         let mut raw = Vec::with_capacity(meta_len + TAIL_PADDING);
         file.read_to_end(&mut raw)?;
         Ok(Self::from_vec(raw))
+    }
+
+    #[inline(always)]
+    fn as_ptr(&self) -> *const u8 {
+        match &self.backing {
+            PaddedBacking::Vec(v) => v.as_ptr(),
+            PaddedBacking::Mmap(m) => m.as_ptr(),
+        }
     }
 
     #[inline]
@@ -92,14 +120,17 @@ impl PaddedBuf {
 
     #[inline]
     pub fn as_bytes(&self) -> &[u8] {
-        &self.raw[..self.len]
+        match &self.backing {
+            PaddedBacking::Vec(v) => &v[..self.len],
+            PaddedBacking::Mmap(m) => m.as_slice(),
+        }
     }
 
     /// Create a zero-copy `BitReader` over the entire logical buffer.
     #[inline]
     pub fn bit_reader(&self) -> BitReader<'_> {
         BitReader {
-            base: self.raw.as_ptr(),
+            base: self.as_ptr(),
             bit_pos: 0,
             end_bit: self.len * 8,
             _marker: PhantomData,
@@ -122,7 +153,7 @@ impl PaddedBuf {
             });
         }
         Ok(BitReader {
-            base: self.raw.as_ptr(),
+            base: self.as_ptr(),
             bit_pos: start_byte * 8,
             end_bit: end_byte * 8,
             _marker: PhantomData,
@@ -301,6 +332,32 @@ impl<'a> BitReader<'a> {
             _ => 32,
         };
         self.read_u32(bits)
+    }
+
+    /// Combined Source Engine `svc_PacketEntities` per-entity header:
+    /// Reads `UBitVar` entity delta + 2-bit `(leave_pvs, enter_or_delete)` from a single
+    /// unaligned `u64` load on the hot path (max 36 bits).
+    #[inline(always)]
+    pub fn read_entity_header(&mut self) -> Result<(u32, bool, bool), BitError> {
+        if self.bit_pos + 36 <= self.end_bit {
+            let byte_idx = self.bit_pos >> 3;
+            let bit_off = self.bit_pos & 7;
+            // SAFETY: `bit_pos + 36 <= end_bit <= logical_len * 8`, 16-byte tail padding holds >= 8 bytes.
+            let word = unsafe { (self.base.add(byte_idx) as *const u64).read_unaligned().to_le() }
+                >> bit_off;
+            let enc = (word & 3) as usize;
+            const WIDTHS: [usize; 4] = [4, 8, 12, 32];
+            const MASKS: [u64; 4] = [0xF, 0xFF, 0xFFF, 0xFFFF_FFFF];
+            let w = WIDTHS[enc];
+            let delta = ((word >> 2) & MASKS[enc]) as u32;
+            let flags = (word >> (2 + w)) & 3;
+            self.bit_pos += 4 + w;
+            return Ok((delta, (flags & 1) != 0, (flags & 2) != 0));
+        }
+        let delta = self.read_ubitvar()?;
+        let leave_pvs = self.read_bit()?;
+        let second = self.read_bit()?;
+        Ok((delta, leave_pvs, second))
     }
 
     /// Combined Source Engine `CDeltaBitsReader::ReadNextPropIndex`:

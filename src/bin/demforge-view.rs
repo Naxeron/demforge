@@ -8,7 +8,7 @@ use demforge::browser::{
     auto_detect_tf_dir, default_demo_dir, locate_map_bsp, scan_demo_dir, sort_demos, DemoSort,
     FolderScan, SequenceClip,
 };
-use demforge::bsp::{angle_matrix, load_bsp_streaming, BspWorld, ReadyLightmap};
+use demforge::bsp::{angle_matrix, load_bsp_streaming_full, BspWorld, ReadyLightmap};
 use demforge::demo::peek_header_file;
 use demforge::export::{render_json, render_sequence_json, render_sequence_vdm, render_vdm};
 use demforge::gui::{
@@ -165,7 +165,7 @@ impl WorldPrintStats {
             stages_len: w.stages.len(),
             has_sky_camera: w.sky_camera.is_some(),
             triangles: w.indices.len() / 3,
-            textures: w.textures.len(),
+            textures: w.textures.len().max(w.streamed_texture_count),
             cubemaps: w.cubemaps.len(),
             has_lut: w.color_lut_rgba.is_some(),
             has_skybox: w.env.has_skybox,
@@ -196,8 +196,11 @@ impl WorldPrintStats {
 }
 
 enum StreamLoadMsg {
-    /// Emitted as soon as BSP geometry + textures + cubemaps are ready (with real lightmap if
-    /// LZMA already finished, or 1x1 placeholder while LZMA finishes in background).
+    /// Emitted incrementally as BSP world/prop/skybox textures decode during Stage 3
+    /// so Vulkan uploads them in parallel with BSP Stage 3 / prop baking!
+    WorldTextures(Vec<DecodedVtf>),
+    /// Emitted as soon as BSP geometry + cubemaps (and any unstreamed textures) are ready
+    /// (with real lightmap if LZMA already finished, or 1x1 placeholder while LZMA finishes).
     WorldBase {
         map_name: String,
         world: Result<BspWorld, String>,
@@ -246,6 +249,12 @@ fn spawn_streaming_demo_load(
     cur_loaded_pak: Option<Arc<ZipPak>>,
     stream_model_textures: bool,
 ) -> Receiver<StreamLoadMsg> {
+    // Reserve BOTH critical physical cores SYNCHRONOUSLY before returning to `main()` so
+    // `hud_preload`, `browser_scan`, `VkRenderer::new`, `BaseModelCache`, and BSP Stage 1
+    // workers can NEVER schedule on top of LZMA (slot 0) or DemoTimeline (slot 1)!
+    let lit_lease = demforge::sched::reserve_critical_slot(0);
+    let tl_lease = demforge::sched::reserve_critical_slot(1);
+
     let (out_tx, out_rx) = mpsc::channel();
     std::thread::spawn(move || {
         let t0 = Instant::now();
@@ -285,19 +294,27 @@ fn spawn_streaming_demo_load(
                     let map_c = map_name.clone();
                     Some(s.spawn(move || {
                         let t_bsp = Instant::now();
-                        let mut pak_tx_opt = Some(pak_tx);
-                        let pak_for_world: std::cell::RefCell<Option<Arc<ZipPak>>> =
-                            std::cell::RefCell::new(None);
+                        let pak_tx_opt = std::sync::Mutex::new(Some(pak_tx));
+                        let pak_for_world: std::sync::Mutex<Option<Arc<ZipPak>>> =
+                            std::sync::Mutex::new(None);
                         let mut emitted_world = false;
-                        let res = load_bsp_streaming(
+                        let res = load_bsp_streaming_full(
                             bp,
                             tf,
+                            Some(lit_lease),
                             |pak| {
                                 demforge::prof::mark("bundle.pak_ready", t_bsp);
-                                *pak_for_world.borrow_mut() = pak.clone();
-                                if let Some(tx) = pak_tx_opt.take() {
+                                *pak_for_world.lock().unwrap() = pak.clone();
+                                if let Some(tx) = pak_tx_opt.lock().unwrap().take() {
                                     let _ = tx.send(pak);
                                 }
+                            },
+                            if stream_model_textures {
+                                Some(move |chunk: Vec<DecodedVtf>| {
+                                    let _ = out_ref.send(StreamLoadMsg::WorldTextures(chunk));
+                                })
+                            } else {
+                                None
                             },
                             |world| {
                                 demforge::prof::mark("bundle.world_base_ready", t_bsp);
@@ -305,37 +322,36 @@ fn spawn_streaming_demo_load(
                                 let _ = out_ref.send(StreamLoadMsg::WorldBase {
                                     map_name: map_c.clone(),
                                     world: Ok(world),
-                                    pak: pak_for_world.borrow_mut().take(),
+                                    pak: pak_for_world.lock().unwrap().take(),
                                 });
                             },
-                        );
-                        if let Some(tx) = pak_tx_opt.take() {
-                            let _ = tx.send(None);
-                        }
-                        match res {
-                            Ok((Some(lm), _)) => {
+                            |lm| {
                                 demforge::prof::mark("bundle.lightmap_ready", t_bsp);
                                 let _ = out_ref.send(StreamLoadMsg::Lightmap(lm));
-                            }
-                            Ok((None, _)) => {}
-                            Err(e) => {
-                                if !emitted_world {
-                                    let _ = out_ref.send(StreamLoadMsg::WorldBase {
-                                        map_name: map_c,
-                                        world: Err(e),
-                                        pak: None,
-                                    });
-                                }
+                            },
+                        );
+                        if let Some(tx) = pak_tx_opt.lock().unwrap().take() {
+                            let _ = tx.send(None);
+                        }
+                        if let Err(e) = res {
+                            if !emitted_world {
+                                let _ = out_ref.send(StreamLoadMsg::WorldBase {
+                                    map_name: map_c,
+                                    world: Err(e),
+                                    pak: None,
+                                });
                             }
                         }
                         demforge::prof::mark("bundle.bsp_total", t_bsp);
                     }))
                 } else {
+                    drop(lit_lease);
                     drop(pak_tx);
                     None
                 };
 
                 let h_mods = tf_ref.map(|tf| {
+                    let mod_tx = out_tx.clone();
                     s.spawn(move || {
                         let t_m = Instant::now();
                         let (pack, streamed_tex_count) = if stream_model_textures {
@@ -343,8 +359,8 @@ fn spawn_streaming_demo_load(
                                 tf,
                                 pak_rx,
                                 batch_rx,
-                                |chunk| {
-                                    let _ = out_ref.send(StreamLoadMsg::ModelTextures(chunk));
+                                move |chunk| {
+                                    let _ = mod_tx.send(StreamLoadMsg::ModelTextures(chunk));
                                 },
                             )
                         } else {
@@ -359,9 +375,10 @@ fn spawn_streaming_demo_load(
                 });
 
                 let t_tl = Instant::now();
-                let tl_res = DemoTimeline::load_with_model_stream(
+                let tl_res = DemoTimeline::load_with_model_stream_and_lease(
                     dp_ref,
                     pov_only,
+                    Some(tl_lease),
                     move |batch| {
                         let _ = batch_tx.send(batch);
                     },
@@ -381,7 +398,9 @@ fn spawn_streaming_demo_load(
                 }
             });
         } else {
-            // Header peek failed (corrupt or missing demo file) — avoid wasting time on models/BSP
+            // Header peek failed (corrupt or missing demo file) — release leases cleanly
+            drop(lit_lease);
+            drop(tl_lease);
             let tl_res = DemoTimeline::load(&demo_path, pov_only).map_err(|e| e.to_string());
             let _ = out_tx.send(StreamLoadMsg::Timeline(tl_res));
         }
@@ -405,6 +424,7 @@ fn collect_streaming_demo_load(rx: Receiver<StreamLoadMsg>) -> LoadedDemoBundle 
 
     while let Ok(msg) = rx.recv() {
         match msg {
+            StreamLoadMsg::WorldTextures(_) => {}
             StreamLoadMsg::WorldBase {
                 map_name,
                 world,
@@ -2683,6 +2703,9 @@ impl ApplicationHandler for ViewerApp {
                     demforge::prof::mark("app.hud_assets_finalize", t_h);
                 }
             }
+            // Pre-allocate & single-thread pre-fault the persistent 2x64 MiB StagingRing while the
+            // main thread is otherwise idle (~t=22..40 ms) waiting for the first texture chunk!
+            let _ = renderer.warm_staging_ring();
 
             let mut world_stats = WorldPrintStats::empty();
             let mut has_bsp = false;
@@ -2696,6 +2719,7 @@ impl ApplicationHandler for ViewerApp {
                     Ok(m) => m,
                     Err(_) => break,
                 };
+                let mut pending_world_tex: Vec<DecodedVtf> = Vec::new();
                 let mut pending_world: Option<(String, Result<BspWorld, String>, Option<Arc<ZipPak>>)> =
                     None;
                 let mut pending_lm: Option<ReadyLightmap> = None;
@@ -2703,6 +2727,9 @@ impl ApplicationHandler for ViewerApp {
                 let mut pending_models: Option<(ClassModelPack, usize)> = None;
 
                 let mut ingest = |m: StreamLoadMsg| match m {
+                    StreamLoadMsg::WorldTextures(chunk) => {
+                        pending_world_tex.extend(chunk);
+                    }
                     StreamLoadMsg::WorldBase {
                         map_name,
                         world,
@@ -2737,7 +2764,14 @@ impl ApplicationHandler for ViewerApp {
                 // Refresh live worker affinity before each upload batch so freed critical cores help
                 demforge::sched::refresh_worker_live();
 
-                // 1. Append any newly decoded model texture chunks immediately (strict prefix order!)
+                // 1a. Append any newly decoded world texture chunks immediately (strict prefix order!)
+                if !pending_world_tex.is_empty() {
+                    renderer
+                        .append_world_textures(&pending_world_tex)
+                        .expect("append startup world textures");
+                }
+
+                // 1b. Append any newly decoded model texture chunks immediately (strict prefix order!)
                 if !pending_model_tex.is_empty() {
                     renderer
                         .append_char_textures(&pending_model_tex)

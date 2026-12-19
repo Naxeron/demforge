@@ -12,7 +12,7 @@ use crate::vtf::{decode_vtf, decode_vtf_linear, DecodedVtf};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 pub const MAX_CHAR_TEXTURES: usize = 2048;
@@ -349,7 +349,7 @@ impl BaseModelCache {
     }
 
     fn build(tf_dir: &Path) -> Self {
-        let _mod_worker_guard = crate::sched::restrict_worker_off_critical(2);
+        let _mod_worker_guard = crate::sched::restrict_worker_live();
         let t_base = std::time::Instant::now();
         let assets = AssetStore::open_tf2(tf_dir, None);
         if assets.is_empty() {
@@ -548,6 +548,7 @@ impl BaseModelCache {
             &mut mat_cache,
             &mut colortint_cache,
             n_threads,
+            None,
         );
 
         crate::prof::mark("models.base_stageB_mats_vtfs", t_base_b);
@@ -955,6 +956,7 @@ impl ClassModelPack {
             &mut colortint_cache,
             n_threads,
             true,
+            None,
         );
         pack
     }
@@ -980,7 +982,7 @@ impl ClassModelPack {
         on_tex_chunk: F,
     ) -> (Self, usize)
     where
-        F: FnMut(Vec<Arc<DecodedVtf>>),
+        F: FnMut(Vec<Arc<DecodedVtf>>) + Send,
     {
         Self::load_streaming_inner(tf_dir, pak_rx, batch_rx, Some(on_tex_chunk))
     }
@@ -992,7 +994,7 @@ impl ClassModelPack {
         mut on_tex_chunk: Option<F>,
     ) -> (Self, usize)
     where
-        F: FnMut(Vec<Arc<DecodedVtf>>),
+        F: FnMut(Vec<Arc<DecodedVtf>>) + Send,
     {
         let _mod_worker_guard = crate::sched::restrict_worker_live();
         let t_stream = std::time::Instant::now();
@@ -1029,7 +1031,10 @@ impl ClassModelPack {
         let mut ingest_batch = |b: ModelStreamBatch,
                                 model_precache: &mut Vec<String>,
                                 batch_jobs: &mut Vec<DemoModelJob>,
-                                pp_batch_idx: &mut FxHashMap<u16, usize>| {
+                                pp_batch_idx: &mut FxHashMap<u16, usize>,
+                                vm_seqs_by_arm_mi: &mut FxHashMap<u16, Vec<u16>>,
+                                vm_arm_order: &mut Vec<u16>,
+                                pov_classes: &mut [bool; 10]| {
             if let Some(mp) = b.model_precache {
                 *model_precache = mp;
             }
@@ -1155,27 +1160,173 @@ impl ClassModelPack {
             }
         };
 
+        let push_vm_jobs = |model_precache: &[String],
+                            vm_arm_order: &mut Vec<u16>,
+                            vm_seqs_by_arm_mi: &mut FxHashMap<u16, Vec<u16>>,
+                            pov_classes: &[bool; 10],
+                            dst: &mut Vec<DemoModelJob>| {
+            let mut covered_vm_classes = [false; 10];
+            for arm_mi in vm_arm_order.drain(..) {
+                let Some(path) = model_precache.get(arm_mi as usize) else {
+                    continue;
+                };
+                let lower = path.to_ascii_lowercase();
+                if !lower.ends_with(".mdl") || lower.starts_with('*') {
+                    continue;
+                }
+                for &(cls_id, slug, _) in &CLASS_INFO {
+                    if lower.contains(&format!("c_{slug}_arms")) {
+                        covered_vm_classes[cls_id] = true;
+                    }
+                }
+                let seqs = vm_seqs_by_arm_mi.remove(&arm_mi).unwrap_or_default();
+                dst.push(DemoModelJob::VmArm {
+                    arm_mi: Some(arm_mi),
+                    fallback_cls: None,
+                    path: lower,
+                    seqs,
+                });
+            }
+            for cls_id in 1..=9 {
+                if pov_classes[cls_id] && !covered_vm_classes[cls_id] {
+                    if let Some(&(_, slug, _)) = CLASS_INFO.iter().find(|c| c.0 == cls_id) {
+                        dst.push(DemoModelJob::VmArm {
+                            arm_mi: None,
+                            fallback_cls: Some(cls_id),
+                            path: format!("models/weapons/c_models/c_{slug}_arms.mdl"),
+                            seqs: Vec::new(),
+                        });
+                    }
+                }
+            }
+        };
+
+        let mut vm_jobs_enqueued = false;
+        let mut channel_closed = false;
         let mut pp_batch_idx: FxHashMap<u16, usize> = FxHashMap::default();
-        while let Ok(first) = batch_rx.recv() {
+        while !channel_closed {
+            let first = match batch_rx.recv() {
+                Ok(b) => b,
+                Err(_) => break,
+            };
             batch_jobs.clear();
             pp_batch_idx.clear();
-            ingest_batch(first, &mut model_precache, &mut batch_jobs, &mut pp_batch_idx);
-            while let Ok(more) = batch_rx.try_recv() {
-                ingest_batch(more, &mut model_precache, &mut batch_jobs, &mut pp_batch_idx);
+            ingest_batch(
+                first,
+                &mut model_precache,
+                &mut batch_jobs,
+                &mut pp_batch_idx,
+                &mut vm_seqs_by_arm_mi,
+                &mut vm_arm_order,
+                &mut pov_classes,
+            );
+            loop {
+                match batch_rx.try_recv() {
+                    Ok(more) => {
+                        ingest_batch(
+                            more,
+                            &mut model_precache,
+                            &mut batch_jobs,
+                            &mut pp_batch_idx,
+                            &mut vm_seqs_by_arm_mi,
+                            &mut vm_arm_order,
+                            &mut pov_classes,
+                        );
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        channel_closed = true;
+                        break;
+                    }
+                }
+            }
+            // If `DemoTimeline` already finished (`batch_rx` disconnected), fold POV viewmodel arms
+            // straight into this batch so they load IN PARALLEL with dynamic models and stream out
+            // their textures instead of adding a serial ~7-8 ms tail!
+            if channel_closed && !vm_jobs_enqueued {
+                vm_jobs_enqueued = true;
+                push_vm_jobs(
+                    &model_precache,
+                    &mut vm_arm_order,
+                    &mut vm_seqs_by_arm_mi,
+                    &pov_classes,
+                    &mut batch_jobs,
+                );
             }
             if !batch_jobs.is_empty() {
                 crate::sched::refresh_worker_live();
                 let n_threads = model_worker_threads();
-                process_demo_model_jobs(
+                let mut loaded_models =
+                    stage_a_load_demo_models(&assets, &stock_cache, &batch_jobs, n_threads);
+
+                // Drain any additional batches that arrived DURING Stage A (e.g. when
+                // `DemoTimeline` finished right after Batch 1 started!) and load their MDLs too,
+                // so Stage B LPT-sorts ALL pending custom LZMA pak VTFs together instead of
+                // deferring a huge 2 MiB LZMA VTF to a serial second batch at the end!
+                if !channel_closed {
+                    batch_jobs.clear();
+                    pp_batch_idx.clear();
+                    loop {
+                        match batch_rx.try_recv() {
+                            Ok(more) => {
+                                ingest_batch(
+                                    more,
+                                    &mut model_precache,
+                                    &mut batch_jobs,
+                                    &mut pp_batch_idx,
+                                    &mut vm_seqs_by_arm_mi,
+                                    &mut vm_arm_order,
+                                    &mut pov_classes,
+                                );
+                            }
+                            Err(TryRecvError::Empty) => break,
+                            Err(TryRecvError::Disconnected) => {
+                                channel_closed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if channel_closed && !vm_jobs_enqueued {
+                        vm_jobs_enqueued = true;
+                        push_vm_jobs(
+                            &model_precache,
+                            &mut vm_arm_order,
+                            &mut vm_seqs_by_arm_mi,
+                            &pov_classes,
+                            &mut batch_jobs,
+                        );
+                    }
+                    if !batch_jobs.is_empty() {
+                        crate::sched::refresh_worker_live();
+                        let n_t2 = model_worker_threads();
+                        loaded_models.extend(stage_a_load_demo_models(
+                            &assets,
+                            &stock_cache,
+                            &batch_jobs,
+                            n_t2,
+                        ));
+                    }
+                }
+
+                crate::sched::refresh_worker_live();
+                let n_threads_bc = model_worker_threads();
+                let mut stream_ctx = on_tex_chunk
+                    .as_mut()
+                    .map(|cb| TexStreamCtx {
+                        cb: cb as &mut (dyn FnMut(Vec<Arc<DecodedVtf>>) + Send),
+                        sent_tex: &mut sent_tex,
+                    });
+                finish_demo_models_stage_bc(
                     &assets,
                     &stock_cache,
-                    &batch_jobs,
+                    loaded_models,
                     &mut pack,
                     &mut vtf_cache,
                     &mut mat_cache,
                     &mut colortint_cache,
-                    n_threads,
+                    n_threads_bc,
                     false,
+                    stream_ctx.as_mut(),
                 );
                 if let Some(ref mut cb) = on_tex_chunk {
                     let new_cnt = pack.textures.len() - sent_tex;
@@ -1199,58 +1350,45 @@ impl ClassModelPack {
             }
         }
 
-        // Load POV viewmodel arms once all observed sequences have been collected (~3-6 ms,
-        // overlapping completely with `tl.smooth_and_jumps`!)
+        // Load POV viewmodel arms if they weren't already folded into the final batch
         let t_vm = std::time::Instant::now();
-        let mut vm_jobs: Vec<DemoModelJob> = Vec::with_capacity(vm_arm_order.len() + 2);
-        let mut covered_vm_classes = [false; 10];
-        for arm_mi in vm_arm_order {
-            let Some(path) = model_precache.get(arm_mi as usize) else {
-                continue;
-            };
-            let lower = path.to_ascii_lowercase();
-            if !lower.ends_with(".mdl") || lower.starts_with('*') {
-                continue;
-            }
-            for &(cls_id, slug, _) in &CLASS_INFO {
-                if lower.contains(&format!("c_{slug}_arms")) {
-                    covered_vm_classes[cls_id] = true;
-                }
-            }
-            let seqs = vm_seqs_by_arm_mi.remove(&arm_mi).unwrap_or_default();
-            vm_jobs.push(DemoModelJob::VmArm {
-                arm_mi: Some(arm_mi),
-                fallback_cls: None,
-                path: lower,
-                seqs,
-            });
-        }
-        for cls_id in 1..=9 {
-            if pov_classes[cls_id] && !covered_vm_classes[cls_id] {
-                if let Some(&(_, slug, _)) = CLASS_INFO.iter().find(|c| c.0 == cls_id) {
-                    vm_jobs.push(DemoModelJob::VmArm {
-                        arm_mi: None,
-                        fallback_cls: Some(cls_id),
-                        path: format!("models/weapons/c_models/c_{slug}_arms.mdl"),
-                        seqs: Vec::new(),
-                    });
-                }
-            }
-        }
-        if !vm_jobs.is_empty() {
-            crate::sched::refresh_worker_live();
-            let n_threads = model_worker_threads();
-            process_demo_model_jobs(
-                &assets,
-                &stock_cache,
-                &vm_jobs,
-                &mut pack,
-                &mut vtf_cache,
-                &mut mat_cache,
-                &mut colortint_cache,
-                n_threads,
-                false,
+        if !vm_jobs_enqueued {
+            let mut vm_jobs: Vec<DemoModelJob> = Vec::with_capacity(vm_arm_order.len() + 2);
+            push_vm_jobs(
+                &model_precache,
+                &mut vm_arm_order,
+                &mut vm_seqs_by_arm_mi,
+                &pov_classes,
+                &mut vm_jobs,
             );
+            if !vm_jobs.is_empty() {
+                crate::sched::refresh_worker_live();
+                let n_threads = model_worker_threads();
+                let mut stream_ctx = on_tex_chunk
+                    .as_mut()
+                    .map(|cb| TexStreamCtx {
+                        cb: cb as &mut (dyn FnMut(Vec<Arc<DecodedVtf>>) + Send),
+                        sent_tex: &mut sent_tex,
+                    });
+                process_demo_model_jobs(
+                    &assets,
+                    &stock_cache,
+                    &vm_jobs,
+                    &mut pack,
+                    &mut vtf_cache,
+                    &mut mat_cache,
+                    &mut colortint_cache,
+                    n_threads,
+                    false,
+                    stream_ctx.as_mut(),
+                );
+            }
+        }
+        if let Some(ref mut cb) = on_tex_chunk {
+            if pack.textures.len() > sent_tex {
+                cb(pack.textures[sent_tex..].to_vec());
+                sent_tex = pack.textures.len();
+            }
         }
         crate::prof::mark("models.stream_final_vm_arms", t_vm);
         (pack, sent_tex)
@@ -1282,55 +1420,52 @@ enum DemoModelJob {
     },
 }
 
-#[allow(clippy::too_many_arguments)]
-fn process_demo_model_jobs(
+struct TexStreamCtx<'a> {
+    cb: &'a mut (dyn FnMut(Vec<Arc<DecodedVtf>>) + Send),
+    sent_tex: &'a mut usize,
+}
+
+enum LoadedDemoModel {
+    VmArm {
+        arm_mi: Option<u16>,
+        fallback_cls: Option<usize>,
+        path: String,
+        parsed: Arc<ParsedMdl>,
+        anim: ViewModelAnimSet,
+        skin_mats: [Vec<Option<String>>; 2],
+        has_skin1: bool,
+    },
+    Weapon {
+        mi: u16,
+        path: String,
+        parsed: Arc<ParsedMdl>,
+        skin_mats: [Vec<Option<String>>; 2],
+        has_skin1: bool,
+    },
+    Wearable {
+        mi: u16,
+        parsed: Arc<ParsedMdl>,
+        skin_mats: [Vec<Option<String>>; 2],
+        has_skin1: bool,
+    },
+    ProjOrProp {
+        mi: u16,
+        parsed: Arc<ParsedMdl>,
+        y_aligned: bool,
+        /// `(skin, is_proj_entry, resolved_submesh_mats)`
+        skin_entries: Vec<(i32, bool, Vec<Option<String>>)>,
+    },
+}
+
+fn stage_a_load_demo_models(
     assets: &AssetStore,
     stock_cache: &StockAssetCache,
     jobs: &[DemoModelJob],
-    pack: &mut ClassModelPack,
-    vtf_cache: &mut FxHashMap<String, u32>,
-    mat_cache: &mut FxHashMap<String, (u32, u32)>,
-    colortint_cache: &mut FxHashMap<String, [f32; 3]>,
     n_threads: usize,
-    log_prof: bool,
-) {
+) -> Vec<LoadedDemoModel> {
     if jobs.is_empty() {
-        return;
+        return Vec::new();
     }
-    let t_dm_a = std::time::Instant::now();
-
-    enum LoadedDemoModel {
-        VmArm {
-            arm_mi: Option<u16>,
-            fallback_cls: Option<usize>,
-            path: String,
-            parsed: Arc<ParsedMdl>,
-            anim: ViewModelAnimSet,
-            skin_mats: [Vec<Option<String>>; 2],
-            has_skin1: bool,
-        },
-        Weapon {
-            mi: u16,
-            path: String,
-            parsed: Arc<ParsedMdl>,
-            skin_mats: [Vec<Option<String>>; 2],
-            has_skin1: bool,
-        },
-        Wearable {
-            mi: u16,
-            parsed: Arc<ParsedMdl>,
-            skin_mats: [Vec<Option<String>>; 2],
-            has_skin1: bool,
-        },
-        ProjOrProp {
-            mi: u16,
-            parsed: Arc<ParsedMdl>,
-            y_aligned: bool,
-            /// `(skin, is_proj_entry, resolved_submesh_mats)`
-            skin_entries: Vec<(i32, bool, Vec<Option<String>>)>,
-        },
-    }
-
     let results: Vec<Mutex<Option<LoadedDemoModel>>> =
         (0..jobs.len()).map(|_| Mutex::new(None)).collect();
     let next_job = AtomicUsize::new(0);
@@ -1460,13 +1595,62 @@ fn process_demo_model_jobs(
             });
         }
     });
-    let loaded_models: Vec<LoadedDemoModel> = results
+    results
         .into_iter()
         .filter_map(|m| m.into_inner().unwrap())
-        .collect();
+        .collect()
+}
 
+#[allow(clippy::too_many_arguments)]
+fn process_demo_model_jobs(
+    assets: &AssetStore,
+    stock_cache: &StockAssetCache,
+    jobs: &[DemoModelJob],
+    pack: &mut ClassModelPack,
+    vtf_cache: &mut FxHashMap<String, u32>,
+    mat_cache: &mut FxHashMap<String, (u32, u32)>,
+    colortint_cache: &mut FxHashMap<String, [f32; 3]>,
+    n_threads: usize,
+    log_prof: bool,
+    tex_stream: Option<&mut TexStreamCtx<'_>>,
+) {
+    if jobs.is_empty() {
+        return;
+    }
+    let t_dm_a = std::time::Instant::now();
+    let loaded_models = stage_a_load_demo_models(assets, stock_cache, jobs, n_threads);
     if log_prof {
         crate::prof::mark("models.demo_stageA_mdls", t_dm_a);
+    }
+    finish_demo_models_stage_bc(
+        assets,
+        stock_cache,
+        loaded_models,
+        pack,
+        vtf_cache,
+        mat_cache,
+        colortint_cache,
+        n_threads,
+        log_prof,
+        tex_stream,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_demo_models_stage_bc(
+    assets: &AssetStore,
+    stock_cache: &StockAssetCache,
+    loaded_models: Vec<LoadedDemoModel>,
+    pack: &mut ClassModelPack,
+    vtf_cache: &mut FxHashMap<String, u32>,
+    mat_cache: &mut FxHashMap<String, (u32, u32)>,
+    colortint_cache: &mut FxHashMap<String, [f32; 3]>,
+    n_threads: usize,
+    log_prof: bool,
+    tex_stream: Option<&mut TexStreamCtx<'_>>,
+) {
+    if loaded_models.is_empty() {
+        return;
     }
     let t_dm_b = std::time::Instant::now();
 
@@ -1506,6 +1690,7 @@ fn process_demo_model_jobs(
         mat_cache,
         colortint_cache,
         n_threads,
+        tex_stream,
     );
 
     if log_prof {
@@ -1840,6 +2025,7 @@ fn resolve_and_load_materials_parallel(
     mat_cache: &mut FxHashMap<String, (u32, u32)>,
     colortint_cache: &mut FxHashMap<String, [f32; 3]>,
     n_threads: usize,
+    tex_stream: Option<&mut TexStreamCtx<'_>>,
 ) {
     if new_mats.is_empty() {
         return;
@@ -1894,6 +2080,9 @@ fn resolve_and_load_materials_parallel(
     }
 
     // 3. Read + decode ALL unique VTFs in parallel (LPT-sorted + session `StockAssetCache`!)
+    // When `tex_stream` is active, commit decoded textures directly in completion order and
+    // flush `>= 32 MiB` / `>= 48 tex` chunks to Vulkan DURING decoding so giant dynamic-model
+    // texture batches upload while Stage B & Stage C are still running!
     if !vtf_jobs.is_empty() {
         let mut order: Vec<(usize, usize)> = vtf_jobs
             .iter()
@@ -1902,37 +2091,89 @@ fn resolve_and_load_materials_parallel(
             .collect();
         order.sort_unstable_by(|a, b| b.0.cmp(&a.0));
 
-        let dec_slots: Vec<Mutex<Option<Arc<DecodedVtf>>>> =
-            (0..vtf_jobs.len()).map(|_| Mutex::new(None)).collect();
-        let next_vtf = AtomicUsize::new(0);
-        std::thread::scope(|s| {
-            let jobs_ref = &vtf_jobs;
-            let order_ref = &order;
-            let slots_ref = &dec_slots;
-            let next_ref = &next_vtf;
-            let workers = n_threads.min(jobs_ref.len()).max(1);
-            for _ in 0..workers {
-                s.spawn(move || loop {
-                    let wi = next_ref.fetch_add(1, Ordering::Relaxed);
-                    if wi >= order_ref.len() {
-                        break;
-                    }
-                    let i = order_ref[wi].1;
-                    let (ref key, ref path, linear) = jobs_ref[i];
-                    if let Some(d) = stock_cache.decode_vtf_cached(assets, key, path, linear) {
-                        *slots_ref[i].lock().unwrap() = Some(d);
-                    }
-                });
+        if let Some(stream) = tex_stream {
+            const STREAM_BYTES: usize = 32 * 1024 * 1024;
+            const STREAM_COUNT: usize = 48;
+            let init_pending: usize = textures[*stream.sent_tex..]
+                .iter()
+                .map(|t| t.data.len())
+                .sum();
+            let sink = Mutex::new((&mut *textures, &mut *vtf_cache, stream, init_pending));
+            let next_vtf = AtomicUsize::new(0);
+            std::thread::scope(|s| {
+                let jobs_ref = &vtf_jobs;
+                let order_ref = &order;
+                let sink_ref = &sink;
+                let next_ref = &next_vtf;
+                let workers = n_threads.min(jobs_ref.len()).max(1);
+                for _ in 0..workers {
+                    s.spawn(move || loop {
+                        let wi = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if wi >= order_ref.len() {
+                            break;
+                        }
+                        let i = order_ref[wi].1;
+                        let (ref key, ref path, linear) = jobs_ref[i];
+                        if let Some(d) = stock_cache.decode_vtf_cached(assets, key, path, linear) {
+                            let mut guard = sink_ref.lock().unwrap();
+                            let (texs, cache, st, pending_bytes) = &mut *guard;
+                            if texs.len() < MAX_CHAR_TEXTURES - 1 {
+                                let id = texs.len() as u32;
+                                *pending_bytes += d.data.len();
+                                texs.push(d);
+                                cache.insert(key.clone(), id);
+                                let unsent = texs.len() - *st.sent_tex;
+                                if *pending_bytes >= STREAM_BYTES || unsent >= STREAM_COUNT {
+                                    let chunk = texs[*st.sent_tex..].to_vec();
+                                    *st.sent_tex = texs.len();
+                                    *pending_bytes = 0;
+                                    (st.cb)(chunk);
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            let (texs, _, st, pending_bytes) = sink.into_inner().unwrap();
+            let unsent = texs.len() - *st.sent_tex;
+            if unsent > 0 && (pending_bytes >= 16 * 1024 * 1024 || unsent >= 20) {
+                let chunk = texs[*st.sent_tex..].to_vec();
+                *st.sent_tex = texs.len();
+                (st.cb)(chunk);
             }
-        });
-        for ((key, _, _), slot) in vtf_jobs.into_iter().zip(dec_slots.into_iter()) {
-            if textures.len() >= MAX_CHAR_TEXTURES - 1 {
-                break;
-            }
-            if let Some(dec) = slot.into_inner().unwrap() {
-                let id = textures.len() as u32;
-                textures.push(dec);
-                vtf_cache.insert(key, id);
+        } else {
+            let dec_slots: Vec<Mutex<Option<Arc<DecodedVtf>>>> =
+                (0..vtf_jobs.len()).map(|_| Mutex::new(None)).collect();
+            let next_vtf = AtomicUsize::new(0);
+            std::thread::scope(|s| {
+                let jobs_ref = &vtf_jobs;
+                let order_ref = &order;
+                let slots_ref = &dec_slots;
+                let next_ref = &next_vtf;
+                let workers = n_threads.min(jobs_ref.len()).max(1);
+                for _ in 0..workers {
+                    s.spawn(move || loop {
+                        let wi = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if wi >= order_ref.len() {
+                            break;
+                        }
+                        let i = order_ref[wi].1;
+                        let (ref key, ref path, linear) = jobs_ref[i];
+                        if let Some(d) = stock_cache.decode_vtf_cached(assets, key, path, linear) {
+                            *slots_ref[i].lock().unwrap() = Some(d);
+                        }
+                    });
+                }
+            });
+            for ((key, _, _), slot) in vtf_jobs.into_iter().zip(dec_slots.into_iter()) {
+                if textures.len() >= MAX_CHAR_TEXTURES - 1 {
+                    break;
+                }
+                if let Some(dec) = slot.into_inner().unwrap() {
+                    let id = textures.len() as u32;
+                    textures.push(dec);
+                    vtf_cache.insert(key, id);
+                }
             }
         }
     }

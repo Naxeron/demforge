@@ -419,6 +419,151 @@ pub enum HotDecoder {
 }
 
 impl HotDecoder {
+    /// Zero-enum typed `i32` decode: inlines ONLY fixed-width `Int` (the ~99.9% case)
+    /// and passes `BitReader` BY VALUE into the cold path so `br` never spills to stack!
+    #[inline(always)]
+    pub fn decode_i32(self, r: &mut BitReader<'_>, cold: &[CompiledProp]) -> Result<i32, DemoError> {
+        if let HotDecoder::Int {
+            bits,
+            unsigned,
+            varint: false,
+        } = self
+        {
+            return Ok(if unsigned {
+                r.read_u32(bits as usize)? as i32
+            } else {
+                r.read_i32(bits as usize)?
+            });
+        }
+        let (v, next) = self.decode_i32_cold(*r, cold)?;
+        *r = next;
+        Ok(v)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn decode_i32_cold<'a>(
+        self,
+        mut br: BitReader<'a>,
+        cold: &[CompiledProp],
+    ) -> Result<(i32, BitReader<'a>), DemoError> {
+        let v = match self {
+            HotDecoder::Int {
+                unsigned,
+                varint: true,
+                ..
+            } => {
+                if unsigned {
+                    br.read_varint32()? as i32
+                } else {
+                    br.read_svarint32()?
+                }
+            }
+            other => match other.decode(&mut br, cold)? {
+                DecodedValue::Int(v) => v,
+                _ => 0,
+            },
+        };
+        Ok((v, br))
+    }
+
+    /// Zero-enum typed `f32` decode: keeps `FloatDecoder::decode` inline while passing
+    /// `BitReader` by value to the cold fallback so `br` stays in registers!
+    #[inline(always)]
+    pub fn decode_f32(self, r: &mut BitReader<'_>, cold: &[CompiledProp]) -> Result<f32, DemoError> {
+        if let HotDecoder::Float(fd) = self {
+            return fd.decode(r);
+        }
+        let (v, next) = self.decode_f32_cold(*r, cold)?;
+        *r = next;
+        Ok(v)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn decode_f32_cold<'a>(
+        self,
+        mut br: BitReader<'a>,
+        cold: &[CompiledProp],
+    ) -> Result<(f32, BitReader<'a>), DemoError> {
+        let v = match self.decode(&mut br, cold)? {
+            DecodedValue::Float(v) => v,
+            _ => 0.0,
+        };
+        Ok((v, br))
+    }
+
+    /// Zero-enum typed `[f32; 2]` decode (inlines `VectorXy`, passes `br` by value to cold fallback).
+    #[inline(always)]
+    pub fn decode_vec2(self, r: &mut BitReader<'_>, cold: &[CompiledProp]) -> Result<[f32; 2], DemoError> {
+        if let HotDecoder::VectorXy { elem } = self {
+            return Ok([elem.decode(r)?, elem.decode(r)?]);
+        }
+        let (v, next) = self.decode_vec2_cold(*r, cold)?;
+        *r = next;
+        Ok(v)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn decode_vec2_cold<'a>(
+        self,
+        mut br: BitReader<'a>,
+        cold: &[CompiledProp],
+    ) -> Result<([f32; 2], BitReader<'a>), DemoError> {
+        let v = match self.decode(&mut br, cold)? {
+            DecodedValue::Vec2(v) => v,
+            _ => [0.0; 2],
+        };
+        Ok((v, br))
+    }
+
+    /// Zero-enum typed `[f32; 3]` decode (inlines `Vector`, passes `br` by value to cold fallback).
+    #[inline(always)]
+    pub fn decode_vec3(self, r: &mut BitReader<'_>, cold: &[CompiledProp]) -> Result<[f32; 3], DemoError> {
+        if let HotDecoder::Vector { elem, is_normal } = self {
+            let x = elem.decode(r)?;
+            let y = elem.decode(r)?;
+            let z = if is_normal {
+                let sign = r.read_bit()?;
+                let sq = x * x + y * y;
+                let z = if sq < 1.0 { (1.0 - sq).sqrt() } else { 0.0 };
+                if sign { -z } else { z }
+            } else {
+                elem.decode(r)?
+            };
+            return Ok([x, y, z]);
+        }
+        let (v, next) = self.decode_vec3_cold(*r, cold)?;
+        *r = next;
+        Ok(v)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn decode_vec3_cold<'a>(
+        self,
+        mut br: BitReader<'a>,
+        cold: &[CompiledProp],
+    ) -> Result<([f32; 3], BitReader<'a>), DemoError> {
+        let v = match self.decode(&mut br, cold)? {
+            DecodedValue::Vec3(v) => v,
+            _ => [0.0; 3],
+        };
+        Ok((v, br))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn decode_fallback_cold<'a>(
+        idx: u32,
+        mut br: BitReader<'a>,
+        cold: &[CompiledProp],
+    ) -> Result<(DecodedValue, BitReader<'a>), DemoError> {
+        let v = cold[idx as usize].decoder.decode(&mut br)?;
+        Ok((v, br))
+    }
+
     #[inline(always)]
     pub fn decode(self, r: &mut BitReader<'_>, cold: &[CompiledProp]) -> Result<DecodedValue, DemoError> {
         Ok(match self {
@@ -459,7 +604,11 @@ impl HotDecoder {
                 let y = elem.decode(r)?;
                 DecodedValue::Vec2([x, y])
             }
-            HotDecoder::FallbackCold(idx) => cold[idx as usize].decoder.decode(r)?,
+            HotDecoder::FallbackCold(idx) => {
+                let (v, next) = Self::decode_fallback_cold(idx, *r, cold)?;
+                *r = next;
+                v
+            }
         })
     }
 
@@ -487,9 +636,22 @@ impl HotDecoder {
                 elem.skip(r)?;
                 elem.skip(r)?;
             }
-            HotDecoder::FallbackCold(idx) => cold[idx as usize].decoder.skip(r)?,
+            HotDecoder::FallbackCold(idx) => {
+                *r = Self::skip_fallback_cold(idx, *r, cold)?;
+            }
         }
         Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn skip_fallback_cold<'a>(
+        idx: u32,
+        mut br: BitReader<'a>,
+        cold: &[CompiledProp],
+    ) -> Result<BitReader<'a>, DemoError> {
+        cold[idx as usize].decoder.skip(&mut br)?;
+        Ok(br)
     }
 }
 
@@ -606,53 +768,62 @@ impl FastProp {
 
     /// Execute the fast skip inline; returns `Ok(true)` if skipped, `Ok(false)` if this
     /// prop is tracked and needs decoding from `CompiledClass::tracked_props[self.payload()]`.
-    /// Checks `K_FIXED_BITS` and `K_TRACKED` directly before any jump table (~85% of all props!).
     #[inline(always)]
     pub fn skip_or_need_decode(
         self,
         r: &mut BitReader<'_>,
         cold_props: &[CompiledProp],
     ) -> Result<bool, DemoError> {
-        let kind = self.0 >> Self::KIND_SHIFT;
-        if kind == Self::K_FIXED_BITS {
-            r.skip_bits_small((self.0 & Self::PAYLOAD_MASK) as usize)?;
+        let raw = self.0;
+        if raw < (1 << Self::KIND_SHIFT) {
+            r.skip_bits_small(raw as usize)?;
             return Ok(true);
         }
-        if kind == Self::K_TRACKED {
+        if raw < (2 << Self::KIND_SHIFT) {
             return Ok(false);
         }
-        self.skip_variable(kind, r, cold_props)?;
-        Ok(true)
-    }
-
-    #[inline(never)]
-    fn skip_variable(
-        self,
-        kind: u32,
-        r: &mut BitReader<'_>,
-        cold_props: &[CompiledProp],
-    ) -> Result<(), DemoError> {
+        let kind = raw >> Self::KIND_SHIFT;
         match kind {
-            Self::K_VARINT => {
-                let _ = r.read_varint32()?;
-            }
-            Self::K_STRING => {
-                let len = r.read_u32(9)? as usize;
-                r.skip_bits(len * 8)?;
-            }
-            Self::K_COORD => r.skip_bit_coord()?,
             Self::K_COORD_MP => r.skip_bit_coord_mp(false, false)?,
             Self::K_COORD_MP_LOW => r.skip_bit_coord_mp(false, true)?,
             Self::K_COORD_MP_INT => r.skip_bit_coord_mp(true, false)?,
-            Self::K_VEC_COORD => {
-                r.skip_bit_coord()?;
-                r.skip_bit_coord()?;
-                r.skip_bit_coord()?;
+            Self::K_COORD => r.skip_bit_coord()?,
+            Self::K_VARINT => {
+                let _ = r.read_varint32()?;
             }
             Self::K_VEC_COORD_MP => {
                 r.skip_bit_coord_mp(false, false)?;
                 r.skip_bit_coord_mp(false, false)?;
                 r.skip_bit_coord_mp(false, false)?;
+            }
+            Self::K_VECXY_COORD_MP => {
+                r.skip_bit_coord_mp(false, false)?;
+                r.skip_bit_coord_mp(false, false)?;
+            }
+            _ => {
+                *r = self.skip_variable_cold(kind, *r, cold_props)?;
+            }
+        }
+        Ok(true)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn skip_variable_cold<'a>(
+        self,
+        kind: u32,
+        mut r: BitReader<'a>,
+        cold_props: &[CompiledProp],
+    ) -> Result<BitReader<'a>, DemoError> {
+        match kind {
+            Self::K_STRING => {
+                let len = r.read_u32(9)? as usize;
+                r.skip_bits(len * 8)?;
+            }
+            Self::K_VEC_COORD => {
+                r.skip_bit_coord()?;
+                r.skip_bit_coord()?;
+                r.skip_bit_coord()?;
             }
             Self::K_VEC_COORD_MP_LOW => {
                 r.skip_bit_coord_mp(false, true)?;
@@ -668,10 +839,6 @@ impl FastProp {
                 r.skip_bit_coord()?;
                 r.skip_bit_coord()?;
             }
-            Self::K_VECXY_COORD_MP => {
-                r.skip_bit_coord_mp(false, false)?;
-                r.skip_bit_coord_mp(false, false)?;
-            }
             Self::K_VECXY_COORD_MP_LOW => {
                 r.skip_bit_coord_mp(false, true)?;
                 r.skip_bit_coord_mp(false, true)?;
@@ -683,10 +850,10 @@ impl FastProp {
             _ => {
                 cold_props[(self.0 & Self::PAYLOAD_MASK) as usize]
                     .decoder
-                    .skip(r)?;
+                    .skip(&mut r)?;
             }
         }
-        Ok(())
+        Ok(r)
     }
 }
 
