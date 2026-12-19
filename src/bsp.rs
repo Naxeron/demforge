@@ -3,7 +3,7 @@
 //! - `LUMP_ENTITIES` parsing (`skyname`, `sky_camera`, `light_environment`, `env_fog_controller`, static brush entities)
 //! - `LUMP_NODES` / `LUMP_LEAFS` / `LUMP_LEAFFACES` / `LUMP_VISIBILITY` PVS connected-component stage partitioning
 //!   (cleanly isolates multi-stage maps like `pl_patagonia` and extracts the 16x 3D Skybox!)
-//! - Authentic 6-face TF2 skybox loading (`rt, bk, lf, ft, up, dn`) + per-stage `SURF_SKY` occlusion mesh
+//! - Authentic 6-face TF2 skybox loading (`rt, bk, lf, ft, up, dn`) + 16x 3D Skybox
 //! - Worldspawn brushes + static `func_brush`/`func_illusionary`/`func_wall` + dynamic `*N` brush submodels
 //! - Terrain displacements (`LUMP_DISPINFO` + `LUMP_DISP_VERTS`) with 2-texture `WorldVertexTransition` alpha blending
 //! - Map overlays (`LUMP_OVERLAYS`) clipped against target BSP faces with VRAD leaf-cube illumination
@@ -126,6 +126,7 @@ fn pack_detail_hi16(detail_slot: u32, scale: f32) -> u32 {
 
 const STAGE_INVALID: i16 = -1;
 const STAGE_SKY3D: i16 = -2;
+const STAGE_OFFMAP: i16 = -3;
 
 /// 64-byte cache-line-aligned vertex uploaded directly to Vulkan for single-buffer
 /// bindless world + displacement + static prop + overlay + translucent rendering.
@@ -162,7 +163,6 @@ pub struct StageRanges {
     pub nocull: IndexRange,
     pub overlays: IndexRange,
     pub translucent: IndexRange,
-    pub sky_geom: IndexRange,
 }
 
 /// Spatial chunk of contiguous indices inside `BspWorld::indices` with exact tight AABB
@@ -438,12 +438,14 @@ struct ParsedWorldLights {
 #[derive(Debug, Clone, Default)]
 pub struct BspTree {
     nodes: Vec<BspNode>,
-    leaf_stage: Vec<i16>, // >=0 = playable stage idx, -2 = 3D skybox, -1 = solid/void
+    leaf_stage: Vec<i16>, // >=0 = playable stage idx, -2 = 3D skybox, -3 = off-map utility room, -1 = solid/void
     leaf_cluster: Vec<i16>,
     num_clusters: usize,
     vis_raw: Vec<u8>,
     leaf_flags: Vec<u8>,  // dleaf_t::flags (`LEAF_FLAGS_SKY`, `LEAF_FLAGS_SKY2D`, ...)
     leaf_bounds: Vec<([f32; 3], [f32; 3])>, // (mins, maxs) per leaf for exact Mod_LeafAmbientColorAtPos
+    stage_bounds: Vec<([f32; 3], [f32; 3])>, // (mins, maxs) per playable stage for nearest-stage fallback & chunk grid
+    sky3d_bounds: Option<([f32; 3], [f32; 3])>, // (mins, maxs) of 3D skybox leaves
     leaf_ambient_idx: Vec<(u16, u16)>,
     leaf_ambient_samples: Vec<LeafAmbientSample>,
     // Compact MASK_OPAQUE brush collision for exact Source Engine `TraceRay(..., MASK_OPAQUE)` sky checks
@@ -621,8 +623,13 @@ impl BspTree {
         }
     }
 
-    /// Compute XY bounds of all leaves belonging to stage `stage_idx`.
+    /// Compute XY bounds of all playable leaves belonging to stage `stage_idx`.
     fn stage_xy_bounds(&self, stage_idx: usize) -> Option<([f32; 2], [f32; 2])> {
+        if let Some(&(mn, mx)) = self.stage_bounds.get(stage_idx) {
+            if mn[0] <= mx[0] && mn[1] <= mx[1] {
+                return Some(([mn[0], mn[1]], [mx[0], mx[1]]));
+            }
+        }
         let target = stage_idx as i16;
         let mut mn = [f32::MAX; 2];
         let mut mx = [f32::MIN; 2];
@@ -640,6 +647,117 @@ impl BspTree {
             }
         }
         if any { Some((mn, mx)) } else { None }
+    }
+
+    /// Determine the PVS stage of a world-space AABB by voting across all intersecting BSP leaves
+    /// (matching Source Engine's `BoxOnPlaneSide` leaf linkage for displacements & brush entities).
+    /// Prefers playable stages (`>= 0`) over `STAGE_SKY3D`, then `STAGE_OFFMAP`, else `STAGE_INVALID`.
+    fn stage_for_aabb(&self, mins: [f32; 3], maxs: [f32; 3], num_stages: usize) -> i16 {
+        if self.nodes.is_empty() || num_stages == 0 {
+            return STAGE_INVALID;
+        }
+        const MAX_INLINE_STAGES: usize = 32;
+        let n = num_stages.min(MAX_INLINE_STAGES);
+        let mut votes = [0u32; MAX_INLINE_STAGES];
+        let mut sky3d_votes = 0u32;
+        let mut offmap_votes = 0u32;
+        self.stage_for_aabb_node(
+            0,
+            mins,
+            maxs,
+            &mut votes[..n],
+            &mut sky3d_votes,
+            &mut offmap_votes,
+        );
+        let mut best_st = STAGE_INVALID;
+        let mut best_cnt = 0u32;
+        for (si, &cnt) in votes[..n].iter().enumerate() {
+            if cnt > best_cnt {
+                best_cnt = cnt;
+                best_st = si as i16;
+            }
+        }
+        if best_st != STAGE_INVALID {
+            best_st
+        } else if sky3d_votes > 0 {
+            STAGE_SKY3D
+        } else if offmap_votes > 0 {
+            STAGE_OFFMAP
+        } else {
+            STAGE_INVALID
+        }
+    }
+
+    fn stage_for_aabb_node(
+        &self,
+        node_idx: i32,
+        mins: [f32; 3],
+        maxs: [f32; 3],
+        votes: &mut [u32],
+        sky3d_votes: &mut u32,
+        offmap_votes: &mut u32,
+    ) {
+        if node_idx < 0 {
+            let leaf = (-1 - node_idx) as usize;
+            if let Some(&st) = self.leaf_stage.get(leaf) {
+                if st >= 0 && (st as usize) < votes.len() {
+                    votes[st as usize] += 1;
+                } else if st == STAGE_SKY3D {
+                    *sky3d_votes += 1;
+                } else if st == STAGE_OFFMAP {
+                    *offmap_votes += 1;
+                }
+            }
+            return;
+        }
+        let Some(n) = self.nodes.get(node_idx as usize) else {
+            return;
+        };
+        let mut d_min = -n.plane_dist;
+        let mut d_max = -n.plane_dist;
+        for k in 0..3 {
+            let a = n.plane_normal[k] * mins[k];
+            let b = n.plane_normal[k] * maxs[k];
+            if a < b {
+                d_min += a;
+                d_max += b;
+            } else {
+                d_min += b;
+                d_max += a;
+            }
+        }
+        if d_max >= 0.0 {
+            self.stage_for_aabb_node(n.children[0], mins, maxs, votes, sky3d_votes, offmap_votes);
+        }
+        if d_min <= 0.0 {
+            self.stage_for_aabb_node(n.children[1], mins, maxs, votes, sky3d_votes, offmap_votes);
+        }
+    }
+
+    /// Fallback stage assignment for geometry embedded strictly inside solid BSP leaves:
+    /// picks the stage (or 3D skybox) whose 3D leaf AABB is closest to `pos`.
+    fn nearest_stage_for_pos(&self, pos: [f32; 3]) -> i16 {
+        let mut best_st: i16 = 0;
+        let mut best_d2 = f32::MAX;
+        for (si, &(mn, mx)) in self.stage_bounds.iter().enumerate() {
+            if mn[0] > mx[0] {
+                continue;
+            }
+            let d2 = point_aabb_dist_sq(pos, mn, mx);
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_st = si as i16;
+            }
+        }
+        if let Some((smn, smx)) = self.sky3d_bounds {
+            if smn[0] <= smx[0] {
+                let d2 = point_aabb_dist_sq(pos, smn, smx);
+                if d2 < best_d2 {
+                    return STAGE_SKY3D;
+                }
+            }
+        }
+        best_st
     }
 
     /// Exact recursive BSP brush line-of-sight test between `a` and `b`
@@ -1619,8 +1737,6 @@ impl Default for BspEnvironment {
 pub struct BspWorld {
     pub vertices: Vec<WorldVertex>,
     pub indices: Vec<u32>,
-    pub sky_vertices: Vec<[f32; 3]>,
-    pub sky_indices: Vec<u32>,
     pub stages: Vec<StageRanges>,
     pub stage_chunks: Vec<StageChunks>,
     pub sky3d: StageRanges,
@@ -1655,8 +1771,6 @@ impl BspWorld {
         Self {
             vertices: Vec::new(),
             indices: Vec::new(),
-            sky_vertices: Vec::new(),
-            sky_indices: Vec::new(),
             stages: vec![StageRanges::default()],
             stage_chunks: vec![StageChunks::default()],
             sky3d: StageRanges::default(),
@@ -1770,7 +1884,6 @@ struct StageIndexBuckets {
     nocull: Vec<u32>,
     overlays: Vec<u32>,
     translucent: Vec<u32>,
-    sky_geom: Vec<u32>,
 }
 
 impl StageIndexBuckets {
@@ -4075,7 +4188,6 @@ where
 
     let total_prop_verts: usize = prop_chunks.iter().map(|c| c.vertices.len()).sum();
     let mut vertices: Vec<WorldVertex> = Vec::with_capacity(faces.len() * 6 + total_prop_verts);
-    let mut sky_vertices: Vec<[f32; 3]> = Vec::with_capacity(2048);
     let mut stage_buckets: Vec<StageIndexBuckets> =
         (0..num_stages.max(1)).map(|_| StageIndexBuckets::default()).collect();
     let mut sky3d_buckets = StageIndexBuckets::default();
@@ -4101,11 +4213,9 @@ where
                                     rot: Option<[[f32; 3]; 3]>,
                                     offset: [f32; 3],
                                     st: i16,
-                                    collect_sky: bool,
                                     out_opaque: &mut Vec<u32>,
                                     out_nocull: &mut Vec<u32>,
-                                    out_translucent: &mut Vec<u32>,
-                                    out_sky: Option<&mut Vec<u32>>| {
+                                    out_translucent: &mut Vec<u32>| {
         if face.dispinfo >= 0 || face.numedges < 3 {
             return;
         }
@@ -4113,40 +4223,9 @@ where
             return;
         };
 
-        // Emit SURF_SKY / SURF_SKY2D into per-stage sky occlusion mesh (skipped inside sky3d itself!)
-        if (ti.flags & SKY_SURF_MASK) != 0 {
-            if collect_sky && st != STAGE_SKY3D {
-                if let Some(sky_idx) = out_sky {
-                    let base_v = sky_vertices.len() as u32;
-                    let mut pv = 0u32;
-                    for ei in 0..face.numedges as usize {
-                        let Some(&se) = surfedges.get(face.firstedge as usize + ei) else {
-                            break;
-                        };
-                        let v_idx = if se >= 0 {
-                            edges.get(se as usize).map(|e| e[0])
-                        } else {
-                            edges.get((-se) as usize).map(|e| e[1])
-                        };
-                        let Some(&pos) = v_idx.and_then(|vi| verts.get(vi as usize)) else {
-                            break;
-                        };
-                        sky_vertices.push(pos);
-                        pv += 1;
-                    }
-                    if pv >= 3 {
-                        for k in 1..(pv - 1) {
-                            sky_idx.push(base_v);
-                            sky_idx.push(base_v + k);
-                            sky_idx.push(base_v + k + 1);
-                        }
-                    }
-                }
-            }
-            return;
-        }
-
-        if (ti.flags & SKIP_SURF_MASK) != 0 {
+        // Matching Source Engine (`gl_rsurf.cpp`), `SURF_SKY` / `SURF_SKY2D` faces are sky
+        // visibility portals and are NEVER rasterized into world or depth geometry.
+        if (ti.flags & (SKY_SURF_MASK | SKIP_SURF_MASK)) != 0 {
             return;
         }
         let Some(td) = texdatas.get(ti.texdata as usize) else {
@@ -4253,6 +4332,9 @@ where
     // 1. Worldspawn brush faces (`models[0]`) partitioned by PVS stage + 3D skybox!
     for fi in world_face_range {
         let st = face_stage.get(fi).copied().unwrap_or(0);
+        if st == STAGE_OFFMAP {
+            continue;
+        }
         let b = if st == STAGE_SKY3D {
             &mut sky3d_buckets
         } else {
@@ -4269,11 +4351,9 @@ where
             None,
             [0.0; 3],
             st,
-            true,
             &mut b.opaque,
             &mut b.nocull,
             &mut b.translucent,
-            Some(&mut b.sky_geom),
         );
     }
 
@@ -4283,23 +4363,57 @@ where
         let Some(bm) = bsp_models.get(ent.model_idx) else {
             continue;
         };
-        let center = [
-            0.5 * (bm.mins[0] + bm.maxs[0]) + ent.origin[0],
-            0.5 * (bm.mins[1] + bm.maxs[1]) + ent.origin[1],
-            0.5 * (bm.mins[2] + bm.maxs[2]) + ent.origin[2],
-        ];
-        let mut st = bsp_tree.raw_stage_for_pos(center);
-        if st == STAGE_INVALID {
-            st = bsp_tree.raw_stage_for_pos([center[0], center[1], center[2] + 32.0]);
-        }
-        if st == STAGE_INVALID {
-            st = 0;
-        }
         let rot = if ent.angles == [0.0; 3] {
             None
         } else {
             Some(angle_matrix(ent.angles))
         };
+        let (bmin, bmax) = if let Some(m) = rot {
+            let mut mn = [f32::MAX; 3];
+            let mut mx = [f32::MIN; 3];
+            for cx in [bm.mins[0], bm.maxs[0]] {
+                for cy in [bm.mins[1], bm.maxs[1]] {
+                    for cz in [bm.mins[2], bm.maxs[2]] {
+                        let rp = mul_mat3(m, [cx, cy, cz]);
+                        for k in 0..3 {
+                            let w = rp[k] + ent.origin[k];
+                            mn[k] = mn[k].min(w);
+                            mx[k] = mx[k].max(w);
+                        }
+                    }
+                }
+            }
+            (mn, mx)
+        } else {
+            (
+                [
+                    bm.mins[0] + ent.origin[0],
+                    bm.mins[1] + ent.origin[1],
+                    bm.mins[2] + ent.origin[2],
+                ],
+                [
+                    bm.maxs[0] + ent.origin[0],
+                    bm.maxs[1] + ent.origin[1],
+                    bm.maxs[2] + ent.origin[2],
+                ],
+            )
+        };
+        let center = [
+            0.5 * (bmin[0] + bmax[0]),
+            0.5 * (bmin[1] + bmax[1]),
+            0.5 * (bmin[2] + bmax[2]),
+        ];
+        let mut st = bsp_tree.stage_for_aabb(
+            [bmin[0] - 8.0, bmin[1] - 8.0, bmin[2] - 8.0],
+            [bmax[0] + 8.0, bmax[1] + 8.0, bmax[2] + 8.0],
+            sb_len,
+        );
+        if st == STAGE_INVALID {
+            st = bsp_tree.nearest_stage_for_pos(center);
+        }
+        if st == STAGE_OFFMAP {
+            continue;
+        }
         let b = if st == STAGE_SKY3D {
             &mut sky3d_buckets
         } else {
@@ -4313,11 +4427,9 @@ where
                 rot,
                 ent.origin,
                 st,
-                false,
                 &mut b.opaque,
                 &mut b.nocull,
                 &mut b.translucent,
-                None,
             );
         }
     }
@@ -4338,11 +4450,9 @@ where
                 None,
                 [0.0; 3],
                 STAGE_SKY3D, // don't affect playable bounds
-                false,
                 &mut op,
                 &mut nc,
                 &mut tr,
-                None,
             );
         }
         submodel_buckets.push((op, nc, tr));
@@ -4436,6 +4546,8 @@ where
         grid_alpha.clear();
         let inv = 1.0 / (side - 1) as f32;
 
+        let mut disp_min = [f32::MAX; 3];
+        let mut disp_max = [f32::MIN; 3];
         for row in 0..side {
             let v_frac = row as f32 * inv;
             let left = lerp3(c0, c1, v_frac);
@@ -4449,6 +4561,10 @@ where
                     base_p[1] + dv.vec[1] * dv.dist,
                     base_p[2] + dv.vec[2] * dv.dist,
                 ];
+                for k in 0..3 {
+                    disp_min[k] = disp_min[k].min(pos[k]);
+                    disp_max[k] = disp_max[k].max(pos[k]);
+                }
                 grid_pos.push(pos);
                 grid_alpha.push(dv.alpha);
                 grid_uv.push([
@@ -4479,29 +4595,30 @@ where
             }
         }
 
-        // Determine PVS stage of this displacement (face_stage -> probe center lifted along normal)
+        // Determine PVS stage of this displacement via exact BSP AABB leaf voting
+        // (matching Source Engine leaf linkage — VBSP omits displacement faces from LUMP_LEAFFACES,
+        // and single-center probing fails whenever a cliff center dips into its sealing brush!).
         let mut st = face_stage
             .get(disp.map_face as usize)
             .copied()
             .unwrap_or(STAGE_INVALID);
         if st == STAGE_INVALID {
-            let mid = (side / 2) * side + (side / 2);
-            let mp = grid_pos[mid];
-            let mn = grid_n[mid];
-            for step in [8.0f32, 32.0, -8.0, 96.0] {
-                let s = bsp_tree.raw_stage_for_pos([
-                    mp[0] + mn[0] * step,
-                    mp[1] + mn[1] * step,
-                    mp[2] + mn[2] * step,
-                ]);
-                if s != STAGE_INVALID {
-                    st = s;
-                    break;
-                }
-            }
+            st = bsp_tree.stage_for_aabb(
+                [disp_min[0] - 8.0, disp_min[1] - 8.0, disp_min[2] - 8.0],
+                [disp_max[0] + 8.0, disp_max[1] + 8.0, disp_max[2] + 8.0],
+                sb_len,
+            );
         }
         if st == STAGE_INVALID {
-            st = 0;
+            let center = [
+                0.5 * (disp_min[0] + disp_max[0]),
+                0.5 * (disp_min[1] + disp_max[1]),
+                0.5 * (disp_min[2] + disp_max[2]),
+            ];
+            st = bsp_tree.nearest_stage_for_pos(center);
+        }
+        if st == STAGE_OFFMAP {
+            continue;
         }
         for &p in &grid_pos {
             update_bounds(p, st);
@@ -4579,10 +4696,8 @@ where
     }
 
     let mut total_indices = 0usize;
-    let mut total_sky_indices = 0usize;
     for b in &stage_buckets {
         total_indices += b.opaque.len() + b.nocull.len() + b.overlays.len() + b.translucent.len();
-        total_sky_indices += b.sky_geom.len();
     }
     total_indices += sky3d_buckets.opaque.len()
         + sky3d_buckets.nocull.len()
@@ -4602,16 +4717,6 @@ where
 
     // 6. Plan exact contiguous IndexRange layout and copy ALL vertices + indices in parallel!
     let mut indices: Vec<u32> = Vec::with_capacity(total_indices);
-    let mut sky_indices: Vec<u32> = Vec::with_capacity(total_sky_indices);
-
-    let push_sky_slice = |dst: &mut Vec<u32>, src: &[u32]| -> IndexRange {
-        let first_index = dst.len() as u32;
-        dst.extend_from_slice(src);
-        IndexRange {
-            first_index,
-            index_count: src.len() as u32,
-        }
-    };
 
     // Index copy plan: `(src_slice, v_off)` in exact contiguous destination order
     let mut idx_plan: Vec<(&[u32], u32)> = Vec::with_capacity(
@@ -4679,7 +4784,6 @@ where
             nocull,
             overlays,
             translucent,
-            sky_geom: push_sky_slice(&mut sky_indices, &b.sky_geom),
         });
     }
 
@@ -4726,7 +4830,6 @@ where
             nocull,
             overlays,
             translucent,
-            sky_geom: IndexRange::default(),
         }
     };
 
@@ -4891,8 +4994,6 @@ where
         on_world_ready(BspWorld {
             vertices,
             indices,
-            sky_vertices,
-            sky_indices,
             stages,
             stage_chunks,
             sky3d,
@@ -4923,8 +5024,6 @@ where
     on_world_ready(BspWorld {
         vertices,
         indices,
-        sky_vertices,
-        sky_indices,
         stages,
         stage_chunks,
         sky3d,
@@ -5122,6 +5221,19 @@ fn build_pvs_stages(
 
     if nodes.is_empty() || num_leaves == 0 || num_clusters == 0 || vis_raw.len() < 4 + num_clusters * 8
     {
+        let mut mn = [f32::MAX; 3];
+        let mut mx = [f32::MIN; 3];
+        for &(lmin, lmax) in &leaf_bounds {
+            for k in 0..3 {
+                mn[k] = mn[k].min(lmin[k]);
+                mx[k] = mx[k].max(lmax[k]);
+            }
+        }
+        let stage_bounds = if mn[0] <= mx[0] {
+            vec![(mn, mx)]
+        } else {
+            Vec::new()
+        };
         let tree = BspTree {
             nodes,
             leaf_stage: vec![0; num_leaves],
@@ -5130,6 +5242,8 @@ fn build_pvs_stages(
             vis_raw: Vec::new(),
             leaf_flags,
             leaf_bounds,
+            stage_bounds,
+            sky3d_bounds: None,
             leaf_ambient_idx: Vec::new(),
             leaf_ambient_samples: Vec::new(),
             brush_planes,
@@ -5226,18 +5340,84 @@ fn build_pvs_stages(
     let mut sorted_comps: Vec<(usize, usize)> = comp_counts.into_iter().collect();
     sorted_comps.sort_by(|a, b| b.1.cmp(&a.1));
 
-    // Only keep meaningful disjoint stages (>= 16 clusters); tiny sealed utility boxes merge into stage 0
+    // Only keep meaningful disjoint stages (>= 16 clusters).
     let mut root_to_stage: FxHashMap<usize, i16> = FxHashMap::default();
+    let mut tiny_roots: Vec<usize> = Vec::new();
     let mut num_stages = 0usize;
     for (root, count) in sorted_comps {
         if num_stages == 0 || count >= 16 {
             root_to_stage.insert(root, num_stages as i16);
             num_stages += 1;
         } else {
-            root_to_stage.insert(root, 0);
+            tiny_roots.push(root);
         }
     }
     num_stages = num_stages.max(1);
+
+    // Compute exact 3D AABB for each major stage and for the 3D skybox from leaf bounds.
+    let mut stage_bounds = vec![([f32::MAX; 3], [f32::MIN; 3]); num_stages];
+    let mut sky3d_min = [f32::MAX; 3];
+    let mut sky3d_max = [f32::MIN; 3];
+    let mut has_sky3d_bounds = false;
+    let mut tiny_bounds: FxHashMap<usize, ([f32; 3], [f32; 3])> = FxHashMap::default();
+    for li in 0..num_leaves {
+        let cl = leaf_cluster[li];
+        if cl < 0 || (cl as usize) >= num_clusters {
+            continue;
+        }
+        let root = uf_find(&mut parent, cl as usize);
+        let (lmin, lmax) = leaf_bounds[li];
+        if sky_roots.contains_key(&root) {
+            has_sky3d_bounds = true;
+            for k in 0..3 {
+                sky3d_min[k] = sky3d_min[k].min(lmin[k]);
+                sky3d_max[k] = sky3d_max[k].max(lmax[k]);
+            }
+        } else if let Some(&st) = root_to_stage.get(&root) {
+            let (smn, smx) = &mut stage_bounds[st as usize];
+            for k in 0..3 {
+                smn[k] = smn[k].min(lmin[k]);
+                smx[k] = smx[k].max(lmax[k]);
+            }
+        } else if num_stages > 1 {
+            let entry = tiny_bounds
+                .entry(root)
+                .or_insert(([f32::MAX; 3], [f32::MIN; 3]));
+            for k in 0..3 {
+                entry.0[k] = entry.0[k].min(lmin[k]);
+                entry.1[k] = entry.1[k].max(lmax[k]);
+            }
+        }
+    }
+
+    // Assign tiny (< 16 cluster) components:
+    // - On single-stage maps: keep in Stage 0 (without bloating Stage 0's spatial chunk bounds).
+    // - On multi-stage maps: merge tiny pockets within 512u of a playable stage into THAT nearest
+    //   stage, and isolate distant off-map utility / extra-skybox rooms as STAGE_OFFMAP.
+    for root in tiny_roots {
+        if num_stages <= 1 {
+            root_to_stage.insert(root, 0);
+            continue;
+        }
+        let assigned = if let Some(&(tmn, tmx)) = tiny_bounds.get(&root) {
+            let mut best_st = STAGE_OFFMAP;
+            let mut best_d2 = 512.0f32 * 512.0f32;
+            for (si, &(smn, smx)) in stage_bounds.iter().enumerate() {
+                if smn[0] > smx[0] {
+                    continue;
+                }
+                let d2 = aabb_dist_sq(tmn, tmx, smn, smx);
+                if d2 <= best_d2 {
+                    best_d2 = d2;
+                    best_st = si as i16;
+                }
+            }
+            best_st
+        } else {
+            STAGE_OFFMAP
+        };
+        root_to_stage.insert(root, assigned);
+    }
 
     let mut leaf_stage = vec![STAGE_INVALID; num_leaves];
     for li in 0..num_leaves {
@@ -5278,6 +5458,12 @@ fn build_pvs_stages(
         vis_raw: vis_raw.to_vec(),
         leaf_flags,
         leaf_bounds,
+        stage_bounds,
+        sky3d_bounds: if has_sky3d_bounds {
+            Some((sky3d_min, sky3d_max))
+        } else {
+            None
+        },
         leaf_ambient_idx: Vec::new(),
         leaf_ambient_samples: Vec::new(),
         brush_planes,
@@ -5618,7 +5804,13 @@ where
         if st == STAGE_INVALID {
             st = probe_leaf
                 .and_then(|l| bsp_tree.leaf_stage.get(l).copied())
-                .unwrap_or(0);
+                .unwrap_or(STAGE_INVALID);
+        }
+        if st == STAGE_INVALID {
+            st = bsp_tree.nearest_stage_for_pos(origin);
+        }
+        if st == STAGE_OFFMAP {
+            continue;
         }
 
         let lit_col = probe_leaf
@@ -5975,7 +6167,7 @@ fn bake_static_props_chunks(
                         // lazily until a vertex actually misses `.vhv` (skips ~90%+ of HDR static props!).
                         let mut cube: Option<AmbientCube> = None;
                         let mut prop_stage = STAGE_INVALID;
-                        for li in 0..inst.p_leaf_cnt.min(16) {
+                        for li in 0..inst.p_leaf_cnt.min(64) {
                             if let Some(&leaf_id) = sprp.prop_leaves.get(inst.first_leaf + li) {
                                 let l_idx = leaf_id as usize;
                                 if let Some(&st) = bsp_tree.leaf_stage.get(l_idx) {
@@ -5990,7 +6182,10 @@ fn bake_static_props_chunks(
                             prop_stage = bsp_tree.raw_stage_for_pos(inst.origin);
                         }
                         if prop_stage == STAGE_INVALID {
-                            prop_stage = 0;
+                            prop_stage = bsp_tree.nearest_stage_for_pos(inst.origin);
+                        }
+                        if prop_stage == STAGE_OFFMAP {
+                            continue;
                         }
 
                         let rot = angle_matrix(inst.angles);
@@ -7035,6 +7230,34 @@ fn dist3_sq(a: [f32; 3], b: [f32; 3]) -> f32 {
     let d = sub3(a, b);
     d[0] * d[0] + d[1] * d[1] + d[2] * d[2]
 }
+#[inline]
+fn point_aabb_dist_sq(p: [f32; 3], mn: [f32; 3], mx: [f32; 3]) -> f32 {
+    let mut d2 = 0.0f32;
+    for k in 0..3 {
+        if p[k] < mn[k] {
+            let d = mn[k] - p[k];
+            d2 += d * d;
+        } else if p[k] > mx[k] {
+            let d = p[k] - mx[k];
+            d2 += d * d;
+        }
+    }
+    d2
+}
+#[inline]
+fn aabb_dist_sq(a_min: [f32; 3], a_max: [f32; 3], b_min: [f32; 3], b_max: [f32; 3]) -> f32 {
+    let mut d2 = 0.0f32;
+    for k in 0..3 {
+        if a_max[k] < b_min[k] {
+            let d = b_min[k] - a_max[k];
+            d2 += d * d;
+        } else if b_max[k] < a_min[k] {
+            let d = a_min[k] - b_max[k];
+            d2 += d * d;
+        }
+    }
+    d2
+}
 
 #[cfg(test)]
 mod tests {
@@ -7284,5 +7507,48 @@ mod tests {
         assert_eq!(cl, vec![0]);
         tree.clusters_for_aabb([-20.0, -5.0, -5.0], [-5.0, 5.0, 5.0], &mut cl);
         assert_eq!(cl, vec![2]);
+    }
+
+    #[test]
+    fn stage_for_aabb_and_nearest_stage_handle_solid_embedded_displacements() {
+        // Plane x = 0 splits leaf 0 (solid: STAGE_INVALID) and leaf 1 (Stage 2)
+        let tree = BspTree {
+            nodes: vec![BspNode {
+                plane_normal: [1.0, 0.0, 0.0],
+                plane_dist: 0.0,
+                children: [-1, -2],
+            }],
+            leaf_stage: vec![STAGE_INVALID, 2],
+            stage_bounds: vec![
+                ([-1000.0, -1000.0, -1000.0], [1000.0, 1000.0, 1000.0]),
+                ([-1000.0, -1000.0, 6000.0], [1000.0, 1000.0, 9000.0]),
+                ([-1000.0, -1000.0, -7000.0], [1000.0, 1000.0, -4000.0]),
+            ],
+            sky3d_bounds: Some(([-2000.0, -2000.0, -15000.0], [2000.0, 2000.0, -11000.0])),
+            ..BspTree::default()
+        };
+        // Center is in solid x=+10, but AABB extends to x=-20 into Stage 2 leaf
+        assert_eq!(tree.raw_stage_for_pos([10.0, 0.0, -6000.0]), STAGE_INVALID);
+        assert_eq!(
+            tree.stage_for_aabb([-20.0, -50.0, -6100.0], [40.0, 50.0, -5900.0], 3),
+            2
+        );
+        // Entirely inside solid at Z=-6000 -> nearest stage fallback picks Stage 2 (not Stage 0!)
+        assert_eq!(
+            tree.stage_for_aabb([5.0, -10.0, -6100.0], [50.0, 10.0, -5900.0], 3),
+            STAGE_INVALID
+        );
+        assert_eq!(tree.nearest_stage_for_pos([25.0, 0.0, -6000.0]), 2);
+        assert_eq!(tree.nearest_stage_for_pos([25.0, 0.0, 7500.0]), 1);
+        assert_eq!(tree.nearest_stage_for_pos([0.0, 0.0, -13000.0]), STAGE_SKY3D);
+    }
+
+    #[test]
+    fn skip_tool_tex_skips_compiler_tool_and_areaportal_black_brushes() {
+        assert!(is_skip_tool_tex("tools/toolsblack"));
+        assert!(is_skip_tool_tex("tools/toolsnodraw"));
+        assert!(is_skip_tool_tex("tools/toolsskybox"));
+        assert!(is_skip_tool_tex("tools/toolsinvisibledisplacement"));
+        assert!(!is_skip_tool_tex("custom/patagonia/rockwall014_rocky_blendtograss"));
     }
 }

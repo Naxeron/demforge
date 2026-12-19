@@ -28,7 +28,6 @@ fn main() {
     let shaders = [
         "shaders/world.vert",
         "shaders/world.frag",
-        "shaders/sky.vert",
         "shaders/sky_bg.vert",
         "shaders/sky.frag",
         "shaders/model.vert",

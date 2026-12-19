@@ -546,9 +546,6 @@ pub struct VkRenderer {
     world_vb: GpuBuffer,
     world_ib: GpuBuffer,
     world_index_count: u32,
-    sky_vb: GpuBuffer,
-    sky_ib: GpuBuffer,
-    sky_index_count: u32,
     stages: Vec<StageRanges>,
     stage_chunks: Vec<StageChunks>,
     sky3d: StageRanges,
@@ -585,8 +582,6 @@ pub struct VkRenderer {
     world_pipeline: vk::Pipeline,
     world_nocull_pipeline: vk::Pipeline,
     world_translucent_pipeline: vk::Pipeline,
-    sky_geom_pipe_layout: vk::PipelineLayout,
-    sky_geom_pipeline: vk::Pipeline,
     sky_bg_pipe_layout: vk::PipelineLayout,
     sky_bg_pipeline: vk::Pipeline,
     fx_pipe_layout: vk::PipelineLayout,
@@ -899,8 +894,6 @@ impl VkRenderer {
             let t_vk_pipe = std::time::Instant::now();
             let world_vb = uploaded.world_vb;
             let world_ib = uploaded.world_ib;
-            let sky_vb = uploaded.sky_vb;
-            let sky_ib = uploaded.sky_ib;
             let (box_vb, box_ib) = uploaded.box_bufs.unwrap();
             let lightmap_img = uploaded.lightmap_img;
             let world_textures = uploaded.world_textures;
@@ -1197,8 +1190,6 @@ impl VkRenderer {
             // 3D HDR MSAA scene pipelines (`hdr_format` + `D32_SFLOAT` + `msaa_samples`)
             let (world_pipe_layout, world_pipeline, world_nocull_pipeline, world_translucent_pipeline) =
                 create_world_pipelines(&device, desc_layout, hdr_format, msaa_samples)?;
-            let (sky_geom_pipe_layout, sky_geom_pipeline) =
-                create_sky_geom_pipeline(&device, hdr_format, msaa_samples)?;
             let (sky_bg_pipe_layout, sky_bg_pipeline) =
                 create_sky_bg_pipeline(&device, desc_layout, hdr_format, msaa_samples)?;
             let (
@@ -1360,9 +1351,6 @@ impl VkRenderer {
                 world_vb,
                 world_ib,
                 world_index_count: bsp.indices.len() as u32,
-                sky_vb,
-                sky_ib,
-                sky_index_count: bsp.sky_indices.len() as u32,
                 stages: bsp.stages.clone(),
                 stage_chunks: bsp.stage_chunks.clone(),
                 sky3d: bsp.sky3d,
@@ -1397,8 +1385,6 @@ impl VkRenderer {
                 world_pipeline,
                 world_nocull_pipeline,
                 world_translucent_pipeline,
-                sky_geom_pipe_layout,
-                sky_geom_pipeline,
                 sky_bg_pipe_layout,
                 sky_bg_pipeline,
                 fx_pipe_layout,
@@ -2143,8 +2129,6 @@ impl VkRenderer {
             }
             destroy_buffer(&self.device, &self.world_vb);
             destroy_buffer(&self.device, &self.world_ib);
-            destroy_buffer(&self.device, &self.sky_vb);
-            destroy_buffer(&self.device, &self.sky_ib);
             destroy_image(&self.device, &self.lightmap_img);
             destroy_image(&self.device, &self.color_lut_img);
             if !reuse_streamed_world_tex {
@@ -2197,9 +2181,6 @@ impl VkRenderer {
             self.world_vb = uploaded.world_vb;
             self.world_ib = uploaded.world_ib;
             self.world_index_count = bsp.indices.len() as u32;
-            self.sky_vb = uploaded.sky_vb;
-            self.sky_ib = uploaded.sky_ib;
-            self.sky_index_count = bsp.sky_indices.len() as u32;
             self.stages = bsp.stages.clone();
             self.stage_chunks = bsp.stage_chunks.clone();
             self.sky3d = bsp.sky3d;
@@ -3298,38 +3279,12 @@ impl VkRenderer {
                         size_of::<PushConstants>(),
                     );
 
-                    // 3. SURF_SKY vertex-only depth pre-occluder for active PVS stage (preserves 2D+3D skybox
-                    //    color while blocking distant intra-stage rooms behind sky walls/roofs at full Hi-Z rate!)
-                    if !stage.sky_geom.is_empty() {
-                        self.device.cmd_bind_pipeline(
-                            cmd,
-                            vk::PipelineBindPoint::GRAPHICS,
-                            self.sky_geom_pipeline,
-                        );
-                        self.device.cmd_push_constants(
-                            cmd,
-                            self.sky_geom_pipe_layout,
-                            vk::ShaderStageFlags::VERTEX,
-                            0,
-                            pc_bytes,
-                        );
-                        self.device
-                            .cmd_bind_vertex_buffers(cmd, 0, &[self.sky_vb.buffer], &[0]);
-                        self.device.cmd_bind_index_buffer(
-                            cmd,
-                            self.sky_ib.buffer,
-                            0,
-                            vk::IndexType::UINT32,
-                        );
-                        self.device.cmd_draw_indexed(
-                            cmd,
-                            stage.sky_geom.index_count,
-                            1,
-                            stage.sky_geom.first_index,
-                            0,
-                            0,
-                        );
-                    }
+                    // Note: matching Source Engine (`gl_rsurf.cpp`), `SURF_SKY` / `SURF_SKY2D`
+                    // faces are NEVER rasterized to the depth buffer. Disjoint stages are already
+                    // isolated by `self.stages[stage_idx]` and intra-stage visibility is handled
+                    // by PVS chunk culling; pre-occluding with `SURF_SKY` slices through playable
+                    // buildings and cliffs whenever stepped `tools/toolsskybox` brushes sit above
+                    // roofs or between areas.
 
                     let world_pc = WorldPush {
                         view_proj: view_proj.0,
@@ -4680,8 +4635,6 @@ impl Drop for VkRenderer {
             self.device.destroy_pipeline(self.world_nocull_pipeline, None);
             self.device.destroy_pipeline(self.world_translucent_pipeline, None);
             self.device.destroy_pipeline_layout(self.world_pipe_layout, None);
-            self.device.destroy_pipeline(self.sky_geom_pipeline, None);
-            self.device.destroy_pipeline_layout(self.sky_geom_pipe_layout, None);
             self.device.destroy_pipeline(self.sky_bg_pipeline, None);
             self.device.destroy_pipeline_layout(self.sky_bg_pipe_layout, None);
             self.device.destroy_pipeline(self.model_pipeline, None);
@@ -4750,8 +4703,6 @@ impl Drop for VkRenderer {
             }
             destroy_buffer(&self.device, &self.world_vb);
             destroy_buffer(&self.device, &self.world_ib);
-            destroy_buffer(&self.device, &self.sky_vb);
-            destroy_buffer(&self.device, &self.sky_ib);
             destroy_buffer(&self.device, &self.scene_ubo);
             destroy_buffer(&self.device, &self.box_vb);
             destroy_buffer(&self.device, &self.box_ib);
@@ -5205,8 +5156,6 @@ const IMAGE_SLAB_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB max per GPU image slab
 struct UploadedWorldBatch {
     world_vb: GpuBuffer,
     world_ib: GpuBuffer,
-    sky_vb: GpuBuffer,
-    sky_ib: GpuBuffer,
     box_bufs: Option<(GpuBuffer, GpuBuffer)>,
     lightmap_img: GpuImage,
     world_textures: Vec<GpuImage>,
@@ -5971,8 +5920,6 @@ unsafe fn upload_world_and_models_batched(
 
         let world_v_bytes = as_bytes(&bsp.vertices);
         let world_i_bytes = as_bytes(&bsp.indices);
-        let sky_v_bytes = as_bytes(&bsp.sky_vertices);
-        let sky_i_bytes = as_bytes(&bsp.sky_indices);
         let lm_bytes = as_bytes(&bsp.lightmap_b10g11r11);
         let fallback_lut;
         let lut_bytes: &[u8] = if let Some(ref lut) = bsp.color_lut_rgba {
@@ -6008,26 +5955,6 @@ unsafe fn upload_world_and_models_batched(
             device,
             mem_props,
             world_i_bytes,
-            vk::BufferUsageFlags::INDEX_BUFFER,
-            &mut direct_copies,
-            &mut total_direct_bytes,
-            &mut unmap_after,
-            &mut staged_bufs,
-        )?;
-        let sky_vb = alloc_static_buf(
-            device,
-            mem_props,
-            sky_v_bytes,
-            vk::BufferUsageFlags::VERTEX_BUFFER,
-            &mut direct_copies,
-            &mut total_direct_bytes,
-            &mut unmap_after,
-            &mut staged_bufs,
-        )?;
-        let sky_ib = alloc_static_buf(
-            device,
-            mem_props,
-            sky_i_bytes,
             vk::BufferUsageFlags::INDEX_BUFFER,
             &mut direct_copies,
             &mut total_direct_bytes,
@@ -6462,8 +6389,6 @@ unsafe fn upload_world_and_models_batched(
         Ok(UploadedWorldBatch {
             world_vb,
             world_ib,
-            sky_vb,
-            sky_ib,
             box_bufs,
             lightmap_img,
             world_textures,
@@ -7176,57 +7101,6 @@ unsafe fn create_world_pipelines(
     }
 }
 
-unsafe fn create_sky_geom_pipeline(
-    device: &ash::Device,
-    color_format: vk::Format,
-    samples: vk::SampleCountFlags,
-) -> Result<(vk::PipelineLayout, vk::Pipeline), String> {
-    unsafe {
-        let vert = load_shader_module(device, include_bytes!(concat!(env!("OUT_DIR"), "/sky.vert.spv")))?;
-        let push = [vk::PushConstantRange {
-            stage_flags: vk::ShaderStageFlags::VERTEX,
-            offset: 0,
-            size: size_of::<PushConstants>() as u32,
-        }];
-        let layout = device
-            .create_pipeline_layout(
-                &vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&push),
-                None,
-            )
-            .map_err(|e| format!("sky geom layout: {e}"))?;
-        let binding = [vk::VertexInputBindingDescription {
-            binding: 0,
-            stride: 12,
-            input_rate: vk::VertexInputRate::VERTEX,
-        }];
-        let attrs = [vk::VertexInputAttributeDescription {
-            location: 0,
-            binding: 0,
-            format: vk::Format::R32G32B32_SFLOAT,
-            offset: 0,
-        }];
-        // Vertex-only depth pre-occluder on SURF_SKY faces (no fragment shader -> full HW Hi-Z rate!)
-        let pipe = build_graphics_pipeline_ex(
-            device,
-            layout,
-            vert,
-            None,
-            &binding,
-            &attrs,
-            color_format,
-            vk::Format::D32_SFLOAT,
-            samples,
-            true,
-            true,
-            vk::CullModeFlags::BACK,
-            vk::FrontFace::CLOCKWISE,
-            BlendMode::DepthOnly,
-        )?;
-        device.destroy_shader_module(vert, None);
-        Ok((layout, pipe))
-    }
-}
-
 unsafe fn create_sky_bg_pipeline(
     device: &ash::Device,
     desc_layout: vk::DescriptorSetLayout,
@@ -7906,7 +7780,6 @@ unsafe fn upload_image_subrect(
 #[derive(Clone, Copy)]
 enum BlendMode {
     None,
-    DepthOnly,
     Alpha,
     Premultiplied,
     Additive,
@@ -8007,9 +7880,6 @@ unsafe fn build_graphics_pipeline_ex(
             BlendMode::None => vk::PipelineColorBlendAttachmentState::default()
                 .blend_enable(false)
                 .color_write_mask(vk::ColorComponentFlags::RGBA),
-            BlendMode::DepthOnly => vk::PipelineColorBlendAttachmentState::default()
-                .blend_enable(false)
-                .color_write_mask(vk::ColorComponentFlags::empty()),
             BlendMode::Alpha => vk::PipelineColorBlendAttachmentState::default()
                 .blend_enable(true)
                 .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
