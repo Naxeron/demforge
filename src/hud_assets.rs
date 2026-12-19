@@ -22,6 +22,7 @@ struct KillIconRect {
 
 #[derive(Default)]
 pub struct Tf2HudAssets {
+    pub has_tf2_font: bool,
     pub has_tf2_build_font: bool,
     pub has_tf2_secondary_font: bool,
     d_atlases: [Option<(TextureHandle, [f32; 2])>; 3],
@@ -34,6 +35,7 @@ pub struct Tf2HudAssets {
 /// killfeed/scope textures) that can be loaded on a background thread at `t = 0` before the
 /// `egui::Context` or Vulkan renderer even exist.
 pub struct PreloadedHudAssets {
+    tf2_ttf: Option<Vec<u8>>,
     tf2build_ttf: Option<Vec<u8>>,
     tf2secondary_ttf: Option<Vec<u8>>,
     parsed_icons: HashMap<String, KillIconRect>,
@@ -48,6 +50,7 @@ impl PreloadedHudAssets {
         let _hud_guard = crate::sched::restrict_worker_live();
         let t0 = std::time::Instant::now();
 
+        let tf2_ttf = std::fs::read(tf_dir.join("resource/tf2.ttf")).ok();
         let tf2build_ttf = std::fs::read(tf_dir.join("resource/tf2build.ttf")).ok();
         let tf2secondary_ttf = std::fs::read(tf_dir.join("resource/tf2secondary.ttf")).ok();
 
@@ -155,6 +158,7 @@ impl PreloadedHudAssets {
 
         crate::prof::mark("hud.preload_bg", t0);
         Self {
+            tf2_ttf,
             tf2build_ttf,
             tf2secondary_ttf,
             parsed_icons,
@@ -179,6 +183,17 @@ impl Tf2HudAssets {
             .cloned()
             .unwrap_or_default();
 
+        if let Some(bytes) = pre.tf2_ttf.take() {
+            fonts
+                .font_data
+                .insert("tf2".to_owned(), Arc::new(FontData::from_owned(bytes)));
+            let mut fam = vec!["tf2".to_owned()];
+            fam.extend(prop_fallback.iter().cloned());
+            fonts
+                .families
+                .insert(FontFamily::Name("tf2".into()), fam);
+            out.has_tf2_font = true;
+        }
         if let Some(bytes) = pre.tf2build_ttf.take() {
             fonts
                 .font_data
@@ -202,7 +217,7 @@ impl Tf2HudAssets {
                 .insert(FontFamily::Name("tf2secondary".into()), fam);
             out.has_tf2_secondary_font = true;
         }
-        if out.has_tf2_build_font || out.has_tf2_secondary_font {
+        if out.has_tf2_font || out.has_tf2_build_font || out.has_tf2_secondary_font {
             ctx.set_fonts(fonts);
         }
 

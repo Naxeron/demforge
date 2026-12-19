@@ -171,6 +171,8 @@ pub struct PlayerEntityState {
     pub sim_tick: i32,
     /// Whether `sim_tick` has been decoded from a live entity delta (not class `instancebaseline`).
     pub has_sim_tick: bool,
+    /// `m_flModelScale` (default 1.0; >1.0 for MvM giant robots / bosses, scales combat text height!).
+    pub model_scale: f32,
 }
 
 impl Default for PlayerEntityState {
@@ -200,6 +202,7 @@ impl Default for PlayerEntityState {
             last_update_tick: 0,
             sim_tick: 0,
             has_sim_tick: false,
+            model_scale: 1.0,
         }
     }
 }
@@ -236,13 +239,15 @@ pub struct MedigunState {
     pub charge_level: f32,
 }
 
-/// Tracked live weapon world-model index & clip (links from player `m_hActiveWeapon`).
+/// Tracked live weapon world-model index, clip, & flamethrower weapon state.
 #[derive(Debug, Clone, Copy)]
 pub struct WeaponState {
     pub active: bool,
     pub world_model_index: u16,
     pub model_index: u16,
     pub clip1: i16,
+    /// `CTFWeaponFlameThrower::m_iWeaponState` (0=idle, 1=start, 2=firing, 3=secondary/airblast).
+    pub weapon_state: u8,
 }
 
 impl Default for WeaponState {
@@ -252,8 +257,17 @@ impl Default for WeaponState {
             world_model_index: 0,
             model_index: 0,
             clip1: -1,
+            weapon_state: 0,
         }
     }
+}
+
+/// Tracked Jungle Inferno+ `CTFFlameManager` entity (links back to firing Pyro via `m_hAttacker`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FlameManagerState {
+    pub active: bool,
+    pub attacker_entity: u16,
+    pub is_firing: bool,
 }
 
 /// Tracked live dynamic map/gameplay entity (payload cart, sentries, dispensers, doors, ammo/health).
@@ -387,6 +401,7 @@ enum OtherBaselinePayload {
     Wearable(WearableState),
     ViewModel(ViewModelState),
     WearableVm(WearableVmState),
+    FlameManager(FlameManagerState),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -420,6 +435,8 @@ pub struct EntityWorld {
     pub viewmodels: Vec<ViewModelState>,
     /// Active first-person viewmodel weapon attachments (`CTFWearableVM`, `0..MAX_EDICTS`).
     pub wearable_vms: Vec<WearableVmState>,
+    /// Active Jungle Inferno+ `CTFFlameManager` entities (`0..MAX_EDICTS`).
+    pub flame_managers: Vec<FlameManagerState>,
     /// Compact active-entity bitsets so per-tick snapshotting runs in O(active) instead of O(2048)!
     active_slots: BitSet2048,
     pub active_players: u128,
@@ -429,6 +446,7 @@ pub struct EntityWorld {
     pub active_wearables: BitSet2048,
     pub active_viewmodels: BitSet2048,
     pub active_wearable_vms: BitSet2048,
+    pub active_flame_managers: BitSet2048,
     /// Per-entity dirty bitset for `DynamicProp` updates since last timeline snapshot (O(changed)!)
     pub dirty_props: BitSet2048,
     /// Active `DynamicProp` entities that currently have a non-zero `move_parent` (usually 0..3).
@@ -469,6 +487,7 @@ impl EntityWorld {
             wearables: vec![WearableState::default(); MAX_EDICTS],
             viewmodels: vec![ViewModelState::default(); MAX_EDICTS],
             wearable_vms: vec![WearableVmState::default(); MAX_EDICTS],
+            flame_managers: vec![FlameManagerState::default(); MAX_EDICTS],
             active_slots: BitSet2048::default(),
             active_players: 0,
             active_mediguns: BitSet2048::default(),
@@ -477,6 +496,7 @@ impl EntityWorld {
             active_wearables: BitSet2048::default(),
             active_viewmodels: BitSet2048::default(),
             active_wearable_vms: BitSet2048::default(),
+            active_flame_managers: BitSet2048::default(),
             dirty_props: BitSet2048::default(),
             parented_props: BitSet2048::default(),
             props_dirty: true,
@@ -516,6 +536,33 @@ impl EntityWorld {
             }
         }
         0
+    }
+
+    /// Resolve a player's active weapon `m_iWeaponState` (Flamethrower: 1=start, 2=firing, 3=airblast).
+    #[inline(always)]
+    pub fn player_weapon_state(&self, active_weapon_ehandle: u32) -> u8 {
+        if active_weapon_ehandle == 0 || active_weapon_ehandle == 0x1F_FFFF {
+            return 0;
+        }
+        let weid = (active_weapon_ehandle & 0x7FF) as usize;
+        self.weapons
+            .get(weid)
+            .filter(|w| w.active)
+            .map(|w| w.weapon_state)
+            .unwrap_or(0)
+    }
+
+    /// Return bitmask (`u128`) of all player entity IDs currently firing a `CTFFlameManager`.
+    #[inline]
+    pub fn active_flamethrower_mask(&self) -> u128 {
+        let mut mask = 0u128;
+        for eid in self.active_flame_managers.iter_ones() {
+            let fm = self.flame_managers[eid];
+            if fm.active && fm.is_firing && fm.attacker_entity >= 1 && fm.attacker_entity < 128 {
+                mask |= 1u128 << fm.attacker_entity;
+            }
+        }
+        mask
     }
 
     /// Resolve both a player's active weapon `modelprecache` index and `m_iClip1` in ONE lookup.
@@ -992,6 +1039,7 @@ impl EntityWorld {
             ClassKind::Wearable => self.wearables[eid].active,
             ClassKind::ViewModel => self.viewmodels[eid].active,
             ClassKind::WearableVm => self.wearable_vms[eid].active,
+            ClassKind::FlameManager => self.flame_managers[eid].active,
             _ => false,
         }
     }
@@ -1040,6 +1088,10 @@ impl EntityWorld {
                 self.wearable_vms[eid].active = false;
                 self.active_wearable_vms.remove(eid);
             }
+            ClassKind::FlameManager => {
+                self.flame_managers[eid].active = false;
+                self.active_flame_managers.remove(eid);
+            }
             _ => {}
         }
     }
@@ -1087,6 +1139,10 @@ impl EntityWorld {
             ClassKind::WearableVm => {
                 self.wearable_vms[eid].active = true;
                 self.active_wearable_vms.insert(eid);
+            }
+            ClassKind::FlameManager => {
+                self.flame_managers[eid].active = true;
+                self.active_flame_managers.insert(eid);
             }
             _ => {}
         }
@@ -1174,6 +1230,12 @@ impl EntityWorld {
                 self.active_wearable_vms.insert(eid);
                 true
             }
+            (ClassKind::FlameManager, OtherBaselinePayload::FlameManager(mut fm)) => {
+                fm.active = true;
+                self.flame_managers[eid] = fm;
+                self.active_flame_managers.insert(eid);
+                true
+            }
             _ => false,
         }
     }
@@ -1201,6 +1263,7 @@ impl EntityWorld {
             ClassKind::Wearable => OtherBaselinePayload::Wearable(self.wearables[eid]),
             ClassKind::ViewModel => OtherBaselinePayload::ViewModel(self.viewmodels[eid]),
             ClassKind::WearableVm => OtherBaselinePayload::WearableVm(self.wearable_vms[eid]),
+            ClassKind::FlameManager => OtherBaselinePayload::FlameManager(self.flame_managers[eid]),
             _ => return,
         };
         self.other_baselines[upd_idx][eid] = Some(OtherBaseline { class_id, payload });
@@ -1230,6 +1293,7 @@ impl EntityWorld {
                     world_model_index: 0,
                     model_index: 0,
                     clip1: -1,
+                    weapon_state: 0,
                 };
             }
             ClassKind::Weapon => {
@@ -1238,6 +1302,7 @@ impl EntityWorld {
                     world_model_index: 0,
                     model_index: 0,
                     clip1: -1,
+                    weapon_state: 0,
                 };
             }
             ClassKind::Projectile => {
@@ -1286,6 +1351,13 @@ impl EntityWorld {
                     ..WearableVmState::default()
                 };
                 self.active_wearable_vms.insert(eid);
+            }
+            ClassKind::FlameManager => {
+                self.flame_managers[eid] = FlameManagerState {
+                    active: true,
+                    ..FlameManagerState::default()
+                };
+                self.active_flame_managers.insert(eid);
             }
             _ => {}
         }
@@ -1344,6 +1416,10 @@ impl EntityWorld {
             ClassKind::WearableVm => {
                 self.wearable_vms[eid].active = false;
                 self.active_wearable_vms.remove(eid);
+            }
+            ClassKind::FlameManager => {
+                self.flame_managers[eid].active = false;
+                self.active_flame_managers.remove(eid);
             }
             _ => {}
         }
@@ -1502,6 +1578,12 @@ impl EntityWorld {
                 TrackSlot::AirDash => {
                     p.air_dash = hp.decoder.decode_i32(&mut br, cold)?.clamp(0, 255) as u8;
                 }
+                TrackSlot::ModelScale => {
+                    let s = hp.decoder.decode_f32(&mut br, cold)?;
+                    if s > 0.05 && s < 20.0 {
+                        p.model_scale = s;
+                    }
+                }
                 _ => {
                     let _ = hp.decoder.skip(&mut br, cold)?;
                 }
@@ -1556,6 +1638,9 @@ impl EntityWorld {
                 }
                 TrackSlot::WeaponClip1 => {
                     w.clip1 = hp.decoder.decode_i32(&mut br, cold)?.clamp(-1, 999) as i16;
+                }
+                TrackSlot::WeaponState => {
+                    w.weapon_state = hp.decoder.decode_i32(&mut br, cold)?.clamp(0, 255) as u8;
                 }
                 _ => {
                     let _ = hp.decoder.skip(&mut br, cold)?;
@@ -1813,6 +1898,11 @@ impl EntityWorld {
                     (TrackSlot::AirDash, DecodedValue::Int(ad)) => {
                         p.air_dash = ad.clamp(0, 255) as u8;
                     }
+                    (TrackSlot::ModelScale, DecodedValue::Float(s)) => {
+                        if s > 0.05 && s < 20.0 {
+                            p.model_scale = s;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1852,6 +1942,26 @@ impl EntityWorld {
                     }
                     (TrackSlot::WeaponClip1, DecodedValue::Int(c)) => {
                         w.clip1 = c.clamp(-1, 999) as i16;
+                    }
+                    (TrackSlot::WeaponState, DecodedValue::Int(ws)) => {
+                        w.weapon_state = ws.clamp(0, 255) as u8;
+                    }
+                    _ => {}
+                }
+            }
+            ClassKind::FlameManager => {
+                let fm = &mut self.flame_managers[eid];
+                match (slot, val) {
+                    (TrackSlot::FlameIsFiring, DecodedValue::Int(v)) => {
+                        fm.is_firing = v != 0;
+                    }
+                    (TrackSlot::FlameAttacker, DecodedValue::Int(h)) => {
+                        let u = h as u32;
+                        fm.attacker_entity = if u == 0 || u == 0x1F_FFFF || (u & 0x7FF) == 0x7FF {
+                            0
+                        } else {
+                            (u & 0x7FF) as u16
+                        };
                     }
                     _ => {}
                 }
@@ -2168,7 +2278,7 @@ pub fn decode_simulation_tick(server_tick: i32, eid: usize, addt: i32) -> i32 {
     st
 }
 
-/// Decoded player animation or bullet-fire event from `svc_TempEntities`.
+/// Decoded player animation, bullet-fire, explosion, or particle event from `svc_TempEntities`.
 #[derive(Debug, Clone, Copy)]
 pub enum DecodedTempEvent {
     /// `CTEPlayerAnimEvent` (`DT_TEPlayerAnimEvent`): exact `PlayerAnimEvent_t` from server.
@@ -2183,6 +2293,25 @@ pub enum DecodedTempEvent {
         entity_id: u8,
         weapon_id: u16,
         mode: u8,
+        delay_cs: i8,
+    },
+    /// `CTETFExplosion` (`DT_TETFExplosion`): authentic TF2 rocket/pipe/sticky/flare detonation with surface normal!
+    TfExplosion {
+        origin: [f32; 3],
+        normal: [f32; 3],
+        weapon_id: u16,
+        ent_index: u16,
+        custom_particle_idx: i32,
+        delay_cs: i8,
+    },
+    /// `CTETFParticleEffect` (`DT_TETFParticleEffect`): explicit server particle burst (building explosions, flares, etc.).
+    TfParticleEffect {
+        origin: [f32; 3],
+        start: [f32; 3],
+        angles: [f32; 3],
+        particle_idx: u16,
+        ent_index: u16,
+        attach_type: u8,
         delay_cs: i8,
     },
 }
@@ -2212,6 +2341,15 @@ pub fn decode_temp_entities(
     let mut fb_player: i32 = -1;
     let mut fb_weapon_id: u16 = 0;
     let mut fb_mode: u8 = 0;
+    let mut te_origin = [0.0f32; 3];
+    let mut te_start = [0.0f32; 3];
+    let mut te_normal = [0.0f32; 3];
+    let mut te_angles = [0.0f32; 3];
+    let mut te_weapon_id: u16 = 0;
+    let mut te_ent_index: u16 = 0;
+    let mut te_custom_particle: i32 = -1;
+    let mut te_particle_idx: u16 = 0;
+    let mut te_attach_type: u8 = 0;
 
     for _ in 0..count {
         let delay_cs = if r.read_bit()? {
@@ -2235,6 +2373,15 @@ pub fn decode_temp_entities(
             fb_player = -1;
             fb_weapon_id = 0;
             fb_mode = 0;
+            te_origin = [0.0; 3];
+            te_start = [0.0; 3];
+            te_normal = [0.0; 3];
+            te_angles = [0.0; 3];
+            te_weapon_id = 0;
+            te_ent_index = 0;
+            te_custom_particle = -1;
+            te_particle_idx = 0;
+            te_attach_type = 0;
         }
 
         let Some(class) = cur_cid.and_then(|c| dt.get_class(c)) else {
@@ -2314,6 +2461,90 @@ pub fn decode_temp_entities(
                         delay_cs,
                     });
                 }
+            }
+            ClassKind::TempExplosion => {
+                while let Some(diff) = r.read_prop_index_delta()? {
+                    prop_idx += 1 + diff as i32;
+                    let fp = *fast.get(prop_idx as usize).ok_or_else(|| {
+                        DemoError::Protocol(format!(
+                            "TempEntities prop {prop_idx} out of bounds for {}",
+                            class.class_name
+                        ))
+                    })?;
+                    if fp.skip_or_need_decode(r, cold)? {
+                        continue;
+                    }
+                    let hp = tracked[fp.payload()];
+                    let val = hp.decoder.decode(r, cold)?;
+                    match (hp.track, val) {
+                        (TrackSlot::TeOriginX, DecodedValue::Float(v)) => te_origin[0] = v,
+                        (TrackSlot::TeOriginY, DecodedValue::Float(v)) => te_origin[1] = v,
+                        (TrackSlot::TeOriginZ, DecodedValue::Float(v)) => te_origin[2] = v,
+                        (TrackSlot::TeNormal, DecodedValue::Vec3(v)) => te_normal = v,
+                        (TrackSlot::TeWeaponId, DecodedValue::Int(v)) => {
+                            te_weapon_id = v.clamp(0, 65535) as u16;
+                        }
+                        (TrackSlot::TeEntIndex, DecodedValue::Int(v)) => {
+                            te_ent_index = v.clamp(0, 65535) as u16;
+                        }
+                        (TrackSlot::TeCustomParticle, DecodedValue::Int(v)) => {
+                            te_custom_particle = v;
+                        }
+                        _ => {}
+                    }
+                }
+                out.push(DecodedTempEvent::TfExplosion {
+                    origin: te_origin,
+                    normal: te_normal,
+                    weapon_id: te_weapon_id,
+                    ent_index: te_ent_index,
+                    custom_particle_idx: te_custom_particle,
+                    delay_cs,
+                });
+            }
+            ClassKind::TempParticleEffect => {
+                while let Some(diff) = r.read_prop_index_delta()? {
+                    prop_idx += 1 + diff as i32;
+                    let fp = *fast.get(prop_idx as usize).ok_or_else(|| {
+                        DemoError::Protocol(format!(
+                            "TempEntities prop {prop_idx} out of bounds for {}",
+                            class.class_name
+                        ))
+                    })?;
+                    if fp.skip_or_need_decode(r, cold)? {
+                        continue;
+                    }
+                    let hp = tracked[fp.payload()];
+                    let val = hp.decoder.decode(r, cold)?;
+                    match (hp.track, val) {
+                        (TrackSlot::TeOriginX, DecodedValue::Float(v)) => te_origin[0] = v,
+                        (TrackSlot::TeOriginY, DecodedValue::Float(v)) => te_origin[1] = v,
+                        (TrackSlot::TeOriginZ, DecodedValue::Float(v)) => te_origin[2] = v,
+                        (TrackSlot::TeStartX, DecodedValue::Float(v)) => te_start[0] = v,
+                        (TrackSlot::TeStartY, DecodedValue::Float(v)) => te_start[1] = v,
+                        (TrackSlot::TeStartZ, DecodedValue::Float(v)) => te_start[2] = v,
+                        (TrackSlot::TeAngles, DecodedValue::Vec3(v)) => te_angles = v,
+                        (TrackSlot::TeParticleIndex, DecodedValue::Int(v)) => {
+                            te_particle_idx = v.clamp(0, 65535) as u16;
+                        }
+                        (TrackSlot::TeEntIndex, DecodedValue::Int(v)) => {
+                            te_ent_index = v.clamp(0, 65535) as u16;
+                        }
+                        (TrackSlot::TeAttachType, DecodedValue::Int(v)) => {
+                            te_attach_type = v.clamp(0, 255) as u8;
+                        }
+                        _ => {}
+                    }
+                }
+                out.push(DecodedTempEvent::TfParticleEffect {
+                    origin: te_origin,
+                    start: te_start,
+                    angles: te_angles,
+                    particle_idx: te_particle_idx,
+                    ent_index: te_ent_index,
+                    attach_type: te_attach_type,
+                    delay_cs,
+                });
             }
             _ => {
                 while let Some(diff) = r.read_prop_index_delta()? {

@@ -41,6 +41,8 @@ pub struct StringTableStore {
     pub instance_baselines: Vec<Option<PaddedBuf>>,
     /// `modelprecache` model paths indexed by `m_nModelIndex` (`.mdl` or `*N` BSP submodels).
     pub model_precache: Vec<String>,
+    /// `ParticleEffectNames` particle system names indexed by `m_iParticleSystemIndex`.
+    pub particle_effect_names: Vec<String>,
 }
 
 impl StringTableStore {
@@ -69,7 +71,8 @@ impl StringTableStore {
             let is_userinfo = name == "userinfo";
             let is_baseline = name == "instancebaseline";
             let is_models = name == "modelprecache";
-            let keep = is_userinfo || is_baseline || is_models;
+            let is_particles = name == "ParticleEffectNames";
+            let keep = is_userinfo || is_baseline || is_models || is_particles;
             let num_entries = r.read_u16()? as usize;
             let mut entries = if keep {
                 Vec::with_capacity(num_entries)
@@ -108,6 +111,11 @@ impl StringTableStore {
                         self.model_precache.resize(slot + 1, String::new());
                     }
                     self.model_precache[slot] = key.clone();
+                } else if is_particles {
+                    if slot >= self.particle_effect_names.len() {
+                        self.particle_effect_names.resize(slot + 1, String::new());
+                    }
+                    self.particle_effect_names[slot] = key.clone();
                 }
                 if keep {
                     entries.push((key, data));
@@ -147,7 +155,10 @@ impl StringTableStore {
         is_compressed: bool,
         mut data: BitReader<'_>,
     ) -> Result<(), DemoError> {
-        let track = name == "userinfo" || name == "instancebaseline" || name == "modelprecache";
+        let track = name == "userinfo"
+            || name == "instancebaseline"
+            || name == "modelprecache"
+            || name == "ParticleEffectNames";
         let table_id = self.tables.len();
         self.tables.push(StringTable {
             name,
@@ -182,7 +193,11 @@ impl StringTableStore {
         let Some(table) = self.tables.get(table_id as usize) else {
             return Ok(());
         };
-        if table.name != "userinfo" && table.name != "instancebaseline" && table.name != "modelprecache" {
+        if table.name != "userinfo"
+            && table.name != "instancebaseline"
+            && table.name != "modelprecache"
+            && table.name != "ParticleEffectNames"
+        {
             return Ok(());
         }
         let mut peek = data;
@@ -204,7 +219,7 @@ impl StringTableStore {
         num_entries: usize,
         r: &mut BitReader<'_>,
     ) -> Result<(), DemoError> {
-        let (max_entries, fixed, fixed_size_bits, is_userinfo, is_baseline, is_models) = {
+        let (max_entries, fixed, fixed_size_bits, is_userinfo, is_baseline, is_models, is_particles) = {
             let t = &self.tables[table_id];
             (
                 t.max_entries,
@@ -213,6 +228,7 @@ impl StringTableStore {
                 t.name == "userinfo",
                 t.name == "instancebaseline",
                 t.name == "modelprecache",
+                t.name == "ParticleEffectNames",
             )
         };
         let entry_bits = if max_entries <= 1 {
@@ -306,6 +322,11 @@ impl StringTableStore {
                     self.model_precache.resize(idx + 1, String::new());
                 }
                 self.model_precache[idx] = entry_key;
+            } else if is_particles && !entry_key.is_empty() {
+                if idx >= self.particle_effect_names.len() {
+                    self.particle_effect_names.resize(idx + 1, String::new());
+                }
+                self.particle_effect_names[idx] = entry_key;
             }
         }
         Ok(())

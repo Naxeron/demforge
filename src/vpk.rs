@@ -412,6 +412,7 @@ fn is_kept_vpk_ext(ext: &[u8]) -> bool {
         || ext.eq_ignore_ascii_case(b"res")
         || ext.eq_ignore_ascii_case(b"vdf")
         || ext.eq_ignore_ascii_case(b"vbsp")
+        || ext.eq_ignore_ascii_case(b"pcf")
 }
 
 #[inline(always)]
@@ -839,6 +840,7 @@ fn has_kept_zip_ext(name: &[u8]) -> bool {
         || ext.eq_ignore_ascii_case(b"txt")
         || ext.eq_ignore_ascii_case(b"vbsp")
         || ext.eq_ignore_ascii_case(b"vhv")
+        || ext.eq_ignore_ascii_case(b"pcf")
 }
 
 fn find_eocd(data: &[u8]) -> Option<usize> {

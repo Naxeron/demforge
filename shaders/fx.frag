@@ -25,14 +25,56 @@ layout(set = 0, binding = 3) uniform SceneUniforms {
 } u_scene;
 
 layout(location = 0) in vec2 v_uv;
-layout(location = 1) in vec4 v_color;
-layout(location = 2) in flat uint v_kind;
-layout(location = 3) in float v_time;
+layout(location = 1) in vec2 v_uv1;
+layout(location = 2) in vec4 v_color;
+layout(location = 3) in vec4 v_params; // x=frame_blend, y=overbright, z=addself, w=is_additive
+layout(location = 4) in flat uint v_kind;
+layout(location = 5) in float v_time;
 
 layout(location = 0) out vec4 out_color;
 
-// Premultiplied-alpha output (`ONE`, `ONE_MINUS_SRC_ALPHA`) powered by REAL stock TF2 FX VTFs!
+// Premultiplied-alpha output (`ONE`, `ONE_MINUS_SRC_ALPHA`) supporting:
+// - Mode 6 (high byte == 6): Authentic Source Engine `SpriteCard` / `UnlitGeneric` particle shader
+//   with exact dual-frame `.sht` sheet interpolation, `$overbrightfactor`, `$addself` (fiery
+//   self-additive core -> dark occluding soot smoke transition!), and `$additive`!
+// - Modes 0..5: Legacy TF2 combat FX (softglow, puff, medigun beam, tracer ribbon, contact shadow, muzzle star).
 void main() {
+    uint high_mode = v_kind >> 24u;
+    if (high_mode == 6u) {
+        uint tex_id = v_kind & 0x00FFFFFFu;
+        vec4 t0 = texture(sampler2D(u_textures[nonuniformEXT(tex_id)], u_clamp_sampler), v_uv);
+        vec4 t = (v_params.x > 0.001)
+            ? mix(t0, texture(sampler2D(u_textures[nonuniformEXT(tex_id)], u_clamp_sampler), v_uv1), v_params.x)
+            : t0;
+        float overbright = v_params.y;
+        float addself = v_params.z;
+        float is_additive = v_params.w;
+        float a = clamp(t.a * v_color.a, 0.0, 1.0);
+        // Compensate for map tonemap exposure just like `world.frag`/`model.frag`/`sky.frag`
+        // (Source `TONEMAP_SCALE_LINEAR` keeps unlit FX & fire vibrant on bright sunlit maps!)
+        float inv_exp = 1.0 / clamp(u_scene.shadow_col_exposure.w, 0.55, 1.25);
+
+        if (is_additive > 0.5) {
+            // Exact Source SpriteCard `$additive 1`: HW (SRC_ALPHA, ONE) => FB += (t.rgb * overbright * v_color.rgb) * a
+            if (a < 0.004) discard;
+            vec3 rgb = t.rgb * overbright * v_color.rgb * a * inv_exp;
+            out_color = vec4(rgb, 0.0);
+        } else if (addself > 0.001) {
+            // Exact Source `spritecard_ps2x.fxc` lines 144, 182-186 (`$addself` + `$overbrightfactor`):
+            // HW (ONE, ONE_MINUS_SRC_ALPHA) => FB = C_out + FB * (1 - A_out)
+            if (a < 0.002) discard;
+            vec3 base = t.rgb * overbright * a;
+            vec3 rgb = base * (1.0 + overbright * addself * v_color.a) * v_color.rgb * inv_exp;
+            out_color = vec4(rgb, a);
+        } else {
+            // Standard translucent SpriteCard: HW (SRC_ALPHA, ONE_MINUS_SRC_ALPHA)
+            if (a < 0.004) discard;
+            vec3 rgb = t.rgb * overbright * v_color.rgb * a * inv_exp;
+            out_color = vec4(rgb, a);
+        }
+        return;
+    }
+
     vec2 p = v_uv;
     vec2 uv01 = p * 0.5 + 0.5;
 

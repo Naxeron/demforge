@@ -8,7 +8,10 @@ use crate::demo::{parse_header, DemoError, DemoFrame, DemoHeader, FrameIter};
 use crate::entity::{
     decode_temp_entities, iter_u128_ones, read_usercmd_buttons, DecodedTempEvent, EntityWorld,
 };
-use crate::gameevent::{parse_player_death, parse_player_hurt, GameEventSchema, KnownEventKind};
+use crate::gameevent::{
+    parse_building_healed, parse_npc_hurt, parse_player_death, parse_player_healed,
+    parse_player_hurt, GameEventSchema, KnownEventKind,
+};
 use crate::netmsg::{read_net_message_fast, NetMessage};
 use crate::stringtable::StringTableStore;
 use std::path::Path;
@@ -70,6 +73,11 @@ impl PlayerSnapshot {
     #[inline]
     pub fn is_air_dashing(self) -> bool {
         (self.flags & 64) != 0
+    }
+
+    #[inline]
+    pub fn is_flamethrowing(self) -> bool {
+        (self.flags & 128) != 0
     }
 
     #[inline]
@@ -158,14 +166,72 @@ pub struct PovViewModelSnapshot {
     pub playback_rate: f32,
 }
 
-/// Recorded projectile detonation for deterministic explosion fireball/smoke FX.
+/// Classification of a TF2 explosion matching `tf_fx_explosions.cpp` & `tf_obj.cpp`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ExplosionKind {
+    /// `ExplosionCore_MidAir` (airshot / direct player hit / mid-air sticky).
+    MidAir = 0,
+    /// `ExplosionCore_Wall` (world / brush impact oriented along surface normal `normal`).
+    Wall = 1,
+    /// `ExplosionCore_MidAir_Flare` (Detonator / Scorch Shot flare detonation).
+    Flare = 2,
+    /// `ExplosionCore_buildings` (destroyed Sentry / Dispenser / Teleporter).
+    Building = 3,
+    /// `ExplosionCore_sapperdestroyed` (destroyed Sapper).
+    Sapper = 4,
+    /// `ExplosionCore_MidAir_Jumper` / `ExplosionCore_Wall_Jumper`.
+    Jumper = 5,
+}
+
+/// Recorded projectile / building detonation for authentic TF2 `.pcf` explosion FX.
 #[derive(Debug, Clone, Copy)]
 pub struct ExplosionEvent {
     pub tick: i32,
     pub pos: [f32; 3],
+    pub normal: [f32; 3],
     pub team: u8,
     pub is_crit: bool,
     pub radius_scale: f32,
+    pub kind: ExplosionKind,
+}
+
+/// Type of in-world TF2 floating combat text (`CDamageAccountPanel`, `tf_hud_account.cpp`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CombatTextKind {
+    Damage = 0,
+    BuildingDamage = 1,
+    Healing = 2,
+    BuildingHealing = 3,
+}
+
+/// Recorded in-world floating damage/healing number event matching Valve `CDamageAccountPanel`.
+#[derive(Debug, Clone, Copy)]
+pub struct DamageNumberEvent {
+    pub tick: i32,
+    pub attacker_entity: u8,
+    pub victim_entity: u16,
+    /// Victim `GetAbsOrigin()` at hit time (anchor X/Y/Z before `+ 82 * scale + height_offset`).
+    pub victim_origin: [f32; 3],
+    /// Victim `WorldSpaceCenter()` for `MASK_SOLID_BRUSHONLY` line-of-sight check.
+    pub victim_center: [f32; 3],
+    pub victim_scale: f32,
+    pub damage: i16,
+    pub is_large: bool,
+    pub is_crit: bool,
+    pub is_minicrit: bool,
+    pub victim_stealthed: bool,
+    pub kind: CombatTextKind,
+}
+
+/// Recorded Pyro airblast (`pyro_blast`) burst event.
+#[derive(Debug, Clone, Copy)]
+pub struct AirblastEvent {
+    pub tick: i32,
+    pub entity_id: u8,
+    pub origin: [f32; 3],
+    pub angles: [f32; 3],
 }
 
 /// Recorded damage/kill shot for deterministic bullet tracer & hit-spark FX.
@@ -323,6 +389,8 @@ pub struct DemoTimeline {
     pub wearables_flat: Vec<WearableSnapshot>,
     pub medibeams_flat: Vec<MediBeamSnapshot>,
     pub explosions: Vec<ExplosionEvent>,
+    pub damage_numbers: Vec<DamageNumberEvent>,
+    pub airblasts: Vec<AirblastEvent>,
     pub tracers: Vec<TracerEvent>,
     pub kills: Vec<KillMarker>,
     pub anim_events: Vec<PlayerAnimEvent>,
@@ -531,7 +599,10 @@ impl DemoTimeline {
         let mut wearables_flat: Vec<WearableSnapshot> = Vec::with_capacity((est_ticks / 4).max(4096).min(256_000));
         let mut medibeams_flat: Vec<MediBeamSnapshot> = Vec::with_capacity(est_ticks);
         let mut explosions: Vec<ExplosionEvent> = Vec::with_capacity(256);
+        let mut damage_numbers: Vec<DamageNumberEvent> = Vec::with_capacity(1024);
+        let mut airblasts: Vec<AirblastEvent> = Vec::with_capacity(64);
         let mut tracers: Vec<TracerEvent> = Vec::with_capacity(1024);
+        let mut prev_weapon_state = [0u8; 128];
         let mut prev_projs: Vec<(u16, [f32; 3], u8, bool, u16)> = Vec::with_capacity(16);
         let mut vanished_scratch: Vec<(u16, [f32; 3], u8, bool, u16)> = Vec::with_capacity(16);
         let mut kills: Vec<KillMarker> = Vec::with_capacity(256);
@@ -769,6 +840,134 @@ impl DemoTimeline {
                                                         data: weapon_id,
                                                     });
                                                 }
+                                                DecodedTempEvent::TfExplosion {
+                                                    origin,
+                                                    normal,
+                                                    weapon_id,
+                                                    ent_index,
+                                                    custom_particle_idx,
+                                                    delay_cs,
+                                                } => {
+                                                    let delay_t = if delay_cs != 0 && tick_interval > 0.0 {
+                                                        ((delay_cs as f32 * 0.01) / tick_interval).round() as i32
+                                                    } else {
+                                                        0
+                                                    };
+                                                    let ev_tick = (tick + delay_t).max(0);
+                                                    let in_air = normal[0].abs() < 0.05
+                                                        && normal[1].abs() < 0.05
+                                                        && normal[2].abs() < 0.05;
+                                                    let is_player = ent_index >= 1 && ent_index <= 127;
+                                                    let custom_name = if custom_particle_idx >= 0 {
+                                                        st.particle_effect_names
+                                                            .get(custom_particle_idx as usize)
+                                                            .map(|s| s.to_ascii_lowercase())
+                                                    } else {
+                                                        None
+                                                    };
+                                                    let kind = if let Some(ref cn) = custom_name {
+                                                        if cn.contains("flare") {
+                                                            ExplosionKind::Flare
+                                                        } else if cn.contains("jumper") {
+                                                            ExplosionKind::Jumper
+                                                        } else if cn.contains("building") {
+                                                            ExplosionKind::Building
+                                                        } else if cn.contains("sapper") {
+                                                            ExplosionKind::Sapper
+                                                        } else if cn.contains("midair") {
+                                                            ExplosionKind::MidAir
+                                                        } else if cn.contains("wall") {
+                                                            ExplosionKind::Wall
+                                                        } else if in_air || is_player {
+                                                            ExplosionKind::MidAir
+                                                        } else {
+                                                            ExplosionKind::Wall
+                                                        }
+                                                    } else if weapon_id == 56 {
+                                                        // TF_WEAPON_FLAREGUN
+                                                        ExplosionKind::Flare
+                                                    } else if in_air || is_player {
+                                                        ExplosionKind::MidAir
+                                                    } else {
+                                                        ExplosionKind::Wall
+                                                    };
+                                                    // Inherit team/crit from any projectile near detonation point
+                                                    let mut team = 0u8;
+                                                    let mut is_crit = false;
+                                                    let mut best_d2 = 96.0f32 * 96.0;
+                                                    for &(_, ppos, pteam, pcrit, _) in &prev_projs {
+                                                        let d2 = dist3_sq(ppos, origin);
+                                                        if d2 < best_d2 {
+                                                            best_d2 = d2;
+                                                            team = pteam;
+                                                            is_crit = pcrit;
+                                                        }
+                                                    }
+                                                    let r_scale = if kind == ExplosionKind::Flare { 0.55 } else { 1.0 };
+                                                    explosions.push(ExplosionEvent {
+                                                        tick: ev_tick,
+                                                        pos: origin,
+                                                        normal: if in_air { [0.0, 0.0, 1.0] } else { normal },
+                                                        team,
+                                                        is_crit,
+                                                        radius_scale: r_scale,
+                                                        kind,
+                                                    });
+                                                }
+                                                DecodedTempEvent::TfParticleEffect {
+                                                    origin,
+                                                    start: _,
+                                                    angles,
+                                                    particle_idx,
+                                                    ent_index: _,
+                                                    attach_type: _,
+                                                    delay_cs,
+                                                } => {
+                                                    let Some(pname) = st.particle_effect_names.get(particle_idx as usize) else {
+                                                        continue;
+                                                    };
+                                                    let delay_t = if delay_cs != 0 && tick_interval > 0.0 {
+                                                        ((delay_cs as f32 * 0.01) / tick_interval).round() as i32
+                                                    } else {
+                                                        0
+                                                    };
+                                                    let ev_tick = (tick + delay_t).max(0);
+                                                    let pl = pname.to_ascii_lowercase();
+                                                    let kind_opt = if pl == "explosioncore_buildings" {
+                                                        Some((ExplosionKind::Building, 1.15))
+                                                    } else if pl == "explosioncore_sapperdestroyed" {
+                                                        Some((ExplosionKind::Sapper, 0.75))
+                                                    } else if pl == "explosioncore_midair_flare" {
+                                                        Some((ExplosionKind::Flare, 0.55))
+                                                    } else if pl == "explosioncore_wall" {
+                                                        Some((ExplosionKind::Wall, 1.0))
+                                                    } else if pl == "explosioncore_midair" {
+                                                        Some((ExplosionKind::MidAir, 1.0))
+                                                    } else {
+                                                        None
+                                                    };
+                                                    if let Some((kind, r_scale)) = kind_opt {
+                                                        let dup = explosions.iter().rev().take(8).any(|e| {
+                                                            (e.tick - ev_tick).abs() <= 2
+                                                                && dist3_sq(e.pos, origin) < 48.0 * 48.0
+                                                        });
+                                                        if !dup {
+                                                            let p = angles[0].to_radians();
+                                                            let y = angles[1].to_radians();
+                                                            let cp = p.cos();
+                                                            let norm = [cp * y.cos(), cp * y.sin(), -p.sin()];
+                                                            explosions.push(ExplosionEvent {
+                                                                tick: ev_tick,
+                                                                pos: origin,
+                                                                normal: norm,
+                                                                team: 0,
+                                                                is_crit: false,
+                                                                radius_scale: r_scale,
+                                                                kind,
+                                                            });
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -796,6 +995,34 @@ impl DemoTimeline {
                                                         world.players.get(aeid),
                                                         world.players.get(veid),
                                                     ) {
+                                                        if vp.in_pvs && vp.origin != [0.0; 3] {
+                                                            let v_scale = if vp.model_scale > 0.05 { vp.model_scale } else { 1.0 };
+                                                            // Exact Valve `tf_hud_account.cpp:688-696` + `g_BonusEffects`:
+                                                            // Crit(0), MiniCrit(1), DoubleDonk(2), DragonsFury(5), Stomp(6) -> large font
+                                                            let is_large = match ev.bonus_effect {
+                                                                0 | 1 | 2 | 5 | 6 => true,
+                                                                3 => false, // WaterBalloonSploosh
+                                                                _ => ev.crit || ev.minicrit,
+                                                            };
+                                                            damage_numbers.push(DamageNumberEvent {
+                                                                tick,
+                                                                attacker_entity: aeid as u8,
+                                                                victim_entity: veid as u16,
+                                                                victim_origin: vp.origin,
+                                                                victim_center: [
+                                                                    vp.origin[0],
+                                                                    vp.origin[1],
+                                                                    vp.origin[2] + 41.0 * v_scale,
+                                                                ],
+                                                                victim_scale: v_scale,
+                                                                damage: ev.damage,
+                                                                is_large,
+                                                                is_crit: ev.crit || ev.bonus_effect == 0,
+                                                                is_minicrit: ev.minicrit || ev.bonus_effect == 1,
+                                                                victim_stealthed: (vp.player_cond & (1 << 4)) != 0,
+                                                                kind: CombatTextKind::Damage,
+                                                            });
+                                                        }
                                                         if ap.in_pvs
                                                             && vp.in_pvs
                                                             && ap.origin != [0.0; 3]
@@ -824,6 +1051,100 @@ impl DemoTimeline {
                                                                     damage: ev.damage,
                                                                 });
                                                             }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        KnownEventKind::NpcHurt => {
+                                            let ev = parse_npc_hurt(tick, desc, &vals);
+                                            if ev.attacker_player != 0 && ev.damage > 0 {
+                                                if let Some(ai) = st.players_by_userid.get(&ev.attacker_player) {
+                                                    let aeid = ai.entity_id as u8;
+                                                    let veid = ev.entindex as usize;
+                                                    if let Some((orig, _)) = world.resolve_dynamic_prop_world(veid) {
+                                                        if orig != [0.0; 3] {
+                                                            let scale = world
+                                                                .dynamic_props
+                                                                .get(veid)
+                                                                .map(|d| if d.scale > 0.05 { d.scale } else { 1.0 })
+                                                                .unwrap_or(1.0);
+                                                            damage_numbers.push(DamageNumberEvent {
+                                                                tick,
+                                                                attacker_entity: aeid,
+                                                                victim_entity: ev.entindex,
+                                                                victim_origin: orig,
+                                                                victim_center: [orig[0], orig[1], orig[2] + 24.0 * scale],
+                                                                victim_scale: scale,
+                                                                damage: ev.damage,
+                                                                is_large: ev.crit,
+                                                                is_crit: ev.crit,
+                                                                is_minicrit: false,
+                                                                victim_stealthed: false,
+                                                                kind: CombatTextKind::BuildingDamage,
+                                                            });
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        KnownEventKind::PlayerHealed => {
+                                            let ev = parse_player_healed(tick, desc, &vals);
+                                            if ev.healer != 0 && ev.patient != 0 && ev.amount > 0 {
+                                                if let (Some(hi), Some(pi)) = (
+                                                    st.players_by_userid.get(&ev.healer),
+                                                    st.players_by_userid.get(&ev.patient),
+                                                ) {
+                                                    let heid = hi.entity_id as u8;
+                                                    let peid = pi.entity_id as usize;
+                                                    if let Some(pp) = world.players.get(peid) {
+                                                        if pp.in_pvs && pp.origin != [0.0; 3] {
+                                                            let p_scale = if pp.model_scale > 0.05 { pp.model_scale } else { 1.0 };
+                                                            damage_numbers.push(DamageNumberEvent {
+                                                                tick,
+                                                                attacker_entity: heid,
+                                                                victim_entity: peid as u16,
+                                                                victim_origin: pp.origin,
+                                                                victim_center: [
+                                                                    pp.origin[0],
+                                                                    pp.origin[1],
+                                                                    pp.origin[2] + 41.0 * p_scale,
+                                                                ],
+                                                                victim_scale: p_scale,
+                                                                damage: ev.amount,
+                                                                is_large: false,
+                                                                is_crit: false,
+                                                                is_minicrit: false,
+                                                                victim_stealthed: false,
+                                                                kind: CombatTextKind::Healing,
+                                                            });
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        KnownEventKind::BuildingHealed => {
+                                            let ev = parse_building_healed(tick, desc, &vals);
+                                            if ev.healer != 0 && ev.building != 0 && ev.amount > 0 {
+                                                if let Some(hi) = st.players_by_userid.get(&ev.healer) {
+                                                    let heid = hi.entity_id as u8;
+                                                    let beid = ev.building as usize;
+                                                    if let Some((orig, _)) = world.resolve_dynamic_prop_world(beid) {
+                                                        if orig != [0.0; 3] {
+                                                            damage_numbers.push(DamageNumberEvent {
+                                                                tick,
+                                                                attacker_entity: heid,
+                                                                victim_entity: ev.building,
+                                                                victim_origin: orig,
+                                                                victim_center: [orig[0], orig[1], orig[2] + 24.0],
+                                                                victim_scale: 1.0,
+                                                                damage: ev.amount,
+                                                                is_large: false,
+                                                                is_crit: false,
+                                                                is_minicrit: false,
+                                                                victim_stealthed: false,
+                                                                kind: CombatTextKind::BuildingHealing,
+                                                            });
                                                         }
                                                     }
                                                 }
@@ -943,6 +1264,7 @@ impl DemoTimeline {
                             }
                         }
 
+                        let fm_firing_mask = world.active_flamethrower_mask();
                         let mut cur_alive_lo = 0u64;
                         let mut cur_alive_hi = 0u64;
                         let mut cur_t0_lo = 0u64;
@@ -1003,6 +1325,42 @@ impl DemoTimeline {
                             let uber = if has_mediguns { uber_by_owner[eid] } else { 0 };
                             let (weapon_model_index, clip1) =
                                 world.player_weapon_model_and_clip(p.active_weapon_ehandle);
+                            let w_state = world.player_weapon_state(p.active_weapon_ehandle);
+                            let w_is_flamethrower = st
+                                .model_precache
+                                .get(weapon_model_index as usize)
+                                .map(|s| {
+                                    let sl = s.to_ascii_lowercase();
+                                    sl.contains("flamethrower")
+                                        || sl.contains("degreaser")
+                                        || sl.contains("backburner")
+                                        || sl.contains("phlogistinator")
+                                        || sl.contains("rainblower")
+                                })
+                                .unwrap_or(false);
+                            let is_flaming = (fm_firing_mask & (1u128 << eid)) != 0
+                                || (w_is_flamethrower && (w_state == 1 || w_state == 2))
+                                || (is_pov
+                                    && !is_stv
+                                    && p.class_id == 7
+                                    && w_is_flamethrower
+                                    && (tick - pov_last_in_attack_tick <= 3));
+                            if is_flaming && p.life_state == 0 {
+                                flags |= 128;
+                            }
+                            if w_is_flamethrower
+                                && w_state == 3
+                                && prev_weapon_state[eid] != 3
+                                && p.life_state == 0
+                            {
+                                airblasts.push(AirblastEvent {
+                                    tick,
+                                    entity_id: eid as u8,
+                                    origin: [p.origin[0], p.origin[1], p.origin[2] + p.view_offset_z.clamp(32.0, 74.0) - 6.0],
+                                    angles: [pitch, yaw, 0.0],
+                                });
+                            }
+                            prev_weapon_state[eid] = w_state;
                             if weapon_model_index != 0
                                 && bit4096_test_and_set(&mut weapon_seen, weapon_model_index)
                             {
@@ -1327,14 +1685,28 @@ impl DemoTimeline {
                                         || mpath.contains("shell")
                                         || mpath.contains("bomblet");
                                     if is_explosive {
-                                        let r_scale = if mpath.contains("flare") { 0.45 } else { 1.0 };
-                                        explosions.push(ExplosionEvent {
-                                            tick,
-                                            pos: ppos,
-                                            team: pteam,
-                                            is_crit: pcrit,
-                                            radius_scale: r_scale,
+                                        // Only synthesize fallback explosion if CTETFExplosion did not already fire nearby!
+                                        let has_te = explosions.iter().rev().take(12).any(|e| {
+                                            (e.tick - tick).abs() <= 3
+                                                && dist3_sq(e.pos, ppos) < 110.0 * 110.0
                                         });
+                                        if !has_te {
+                                            let is_flare = mpath.contains("flare");
+                                            let r_scale = if is_flare { 0.55 } else { 1.0 };
+                                            explosions.push(ExplosionEvent {
+                                                tick,
+                                                pos: ppos,
+                                                normal: [0.0, 0.0, 1.0],
+                                                team: pteam,
+                                                is_crit: pcrit,
+                                                radius_scale: r_scale,
+                                                kind: if is_flare {
+                                                    ExplosionKind::Flare
+                                                } else {
+                                                    ExplosionKind::MidAir
+                                                },
+                                            });
+                                        }
                                     }
                                 }
                             }
@@ -1611,6 +1983,10 @@ impl DemoTimeline {
         drop(track_sim_ticks);
         crate::prof::mark("tl.smooth_and_jumps", t_smooth);
 
+        explosions.sort_by_key(|e| e.tick);
+        damage_numbers.sort_by_key(|e| e.tick);
+        airblasts.sort_by_key(|e| e.tick);
+
         Ok(Self {
             header,
             tick_interval,
@@ -1625,6 +2001,8 @@ impl DemoTimeline {
             wearables_flat,
             medibeams_flat,
             explosions,
+            damage_numbers,
+            airblasts,
             tracers,
             kills,
             anim_events,
@@ -1847,6 +2225,65 @@ impl DemoTimeline {
             &self.anim_events[start..end]
         } else {
             &[]
+        }
+    }
+
+    /// Sample a Pyro's recent motion, aim, and flamethrower state over `[cur_tick - lookback_secs, cur_tick]`
+    /// (oldest -> newest) for trajectory-accurate post-Jungle Inferno `CTFFlameManager` warm-simulation
+    /// on paused frames and timeline scrubs.
+    /// Emits `(time_offset_secs, origin_or_eye, vel, pitch, yaw, is_flamethrowing)`.
+    pub fn sample_player_flame_history(
+        &self,
+        entity_id: u8,
+        cur_tick: f64,
+        lookback_secs: f32,
+        is_local_pov_eye: bool,
+        out: &mut Vec<(f32, [f32; 3], [f32; 3], f32, f32, bool)>,
+    ) {
+        out.clear();
+        let Some(track) = self.player_tracks.get(entity_id as usize) else {
+            return;
+        };
+        if track.ticks.is_empty() {
+            return;
+        }
+        let tick_dt = self.tick_interval.max(0.001) as f64;
+        let min_tick = (cur_tick - lookback_secs as f64 / tick_dt).floor() as i32;
+        let max_tick = cur_tick.ceil() as i32;
+        let start = track.ticks.partition_point(|&t| t < min_tick);
+        let end = track.ticks.partition_point(|&t| t <= max_tick);
+        if start >= end {
+            return;
+        }
+        let mut tick_cursor = if is_local_pov_eye {
+            self.ticks.partition_point(|t| t.tick < min_tick)
+        } else {
+            0
+        };
+        for i in start..end {
+            let tk = track.ticks[i];
+            let s = track.samples[i];
+            if !s.is_alive() {
+                continue;
+            }
+            let t_off = ((tk as f64 - cur_tick) * tick_dt) as f32;
+            let (pos, pitch, yaw) = if is_local_pov_eye {
+                while tick_cursor + 1 < self.ticks.len() && self.ticks[tick_cursor].tick < tk {
+                    tick_cursor += 1;
+                }
+                if let Some(rec) = self.ticks.get(tick_cursor) {
+                    if rec.pov_origin != [0.0; 3] {
+                        (rec.pov_origin, rec.pov_angles[0], rec.pov_angles[1])
+                    } else {
+                        ([s.origin[0], s.origin[1], s.origin[2] + 64.0], s.pitch, s.yaw)
+                    }
+                } else {
+                    ([s.origin[0], s.origin[1], s.origin[2] + 64.0], s.pitch, s.yaw)
+                }
+            } else {
+                (s.origin, s.pitch, s.yaw)
+            };
+            out.push((t_off, pos, s.vel, pitch, yaw, s.is_flamethrowing()));
         }
     }
 }
@@ -3069,6 +3506,8 @@ mod tests {
             wearables_flat: Vec::new(),
             medibeams_flat: Vec::new(),
             explosions: Vec::new(),
+            damage_numbers: Vec::new(),
+            airblasts: Vec::new(),
             tracers: Vec::new(),
             kills: Vec::new(),
             anim_events: Vec::new(),

@@ -8,16 +8,23 @@ use demforge::browser::{
     auto_detect_tf_dir, default_demo_dir, locate_map_bsp, scan_demo_dir, sort_demos, DemoSort,
     FolderScan, SequenceClip,
 };
-use demforge::bsp::{angle_matrix, load_bsp_streaming_full, BspWorld, ReadyLightmap};
+use demforge::bsp::{angle_matrix, load_bsp_streaming_full, BspTree, BspWorld, ReadyLightmap};
 use demforge::demo::peek_header_file;
 use demforge::export::{render_json, render_sequence_json, render_sequence_vdm, render_vdm};
 use demforge::gui::{
-    build_ui, configure_style, CameraMode, GuiState, LeftTab, LoadedMapStats, RightTab, SPEEDS,
+    build_ui, configure_style, resolve_active_camera, CameraMode, CameraPoseInput, GuiState,
+    LeftTab, LoadedMapStats, RightTab, SPEEDS,
 };
 use demforge::hud_assets::{PreloadedHudAssets, Tf2HudAssets};
 use demforge::math::{cross3, len3, source_angles_forward, source_angles_right, Mat4};
 use demforge::models::ClassModelPack;
-use demforge::timeline::{DemoTimeline, ModelStreamBatch, PlayerAnimEventKind, SampledFrame};
+use demforge::pcf::{
+    ControlPoint0, EffectKey, FlameHistorySample, ParticleBank, ParticleWorldManager,
+};
+use demforge::timeline::{
+    CombatTextKind, DemoTimeline, ExplosionKind, ModelStreamBatch, PlayerAnimEventKind,
+    SampledFrame,
+};
 use demforge::vpk::ZipPak;
 use demforge::vtf::DecodedVtf;
 use demforge::vk_renderer::{
@@ -474,6 +481,16 @@ fn spawn_hud_preload(tf_dir: PathBuf) -> Receiver<PreloadedHudAssets> {
     rx
 }
 
+fn spawn_particle_preload(tf_dir: PathBuf) -> Receiver<ParticleBank> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _guard = demforge::sched::restrict_worker_live();
+        let bank = ParticleBank::load_from_tf_dir(&tf_dir);
+        let _ = tx.send(bank);
+    });
+    rx
+}
+
 fn spawn_browser_scan(browser_dir: PathBuf, tf_dir: Option<PathBuf>) -> Receiver<FolderScan> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
@@ -507,12 +524,15 @@ struct ViewerApp {
     loaded_map_pak: Option<Arc<ZipPak>>,
     timeline: Option<DemoTimeline>,
     model_pack: ClassModelPack,
+    particle_bank: ParticleBank,
+    particle_mgr: ParticleWorldManager,
 
     // Startup streaming / preload channels (all launched at t = 0 before EventLoop!)
     startup_t0: Instant,
     startup_demo_path: Option<PathBuf>,
     startup_stream_rx: Option<Receiver<StreamLoadMsg>>,
     hud_rx: Option<Receiver<PreloadedHudAssets>>,
+    particle_rx: Option<Receiver<ParticleBank>>,
     browser_scan_rx: Option<Receiver<FolderScan>>,
 
     // IMPORTANT: `renderer` MUST be declared before `window` so Vulkan destroys
@@ -580,6 +600,7 @@ impl ViewerApp {
         startup_t0: Instant,
         startup_stream_rx: Option<Receiver<StreamLoadMsg>>,
         hud_rx: Option<Receiver<PreloadedHudAssets>>,
+        particle_rx: Option<Receiver<ParticleBank>>,
         browser_dir: PathBuf,
         browser_scan_rx: Option<Receiver<FolderScan>>,
         opts: &CliOpts,
@@ -634,6 +655,10 @@ impl ViewerApp {
             show_combat_fx: true,
             show_bloom: true,
             show_tf2_hud: true,
+            show_damage_numbers: true,
+            batch_damage_numbers: false,
+            damage_batch_window: 0.5,
+            damage_text_rgb: [255, 0, 0], // Exact stock TF2 `hud_combattext_red/green/blue` (255, 0, 0)
             show_killfeed: true,
             show_sightlines: false,
             mark_in: None,
@@ -659,10 +684,13 @@ impl ViewerApp {
             loaded_map_pak: None,
             timeline: None,
             model_pack: ClassModelPack::empty(),
+            particle_bank: ParticleBank::empty(),
+            particle_mgr: ParticleWorldManager::new(),
             startup_t0,
             startup_demo_path: opts.demo_path.clone(),
             startup_stream_rx,
             hud_rx,
+            particle_rx,
             browser_scan_rx,
             renderer: None,
             egui_ctx,
@@ -810,6 +838,16 @@ impl ViewerApp {
             self.gui.hud_assets = Tf2HudAssets::from_preloaded(&self.egui_ctx, pre);
             demforge::prof::mark("app.hud_assets_finalize", t);
         }
+        if let Some(bank) = self.particle_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.particle_rx = None;
+            if let Some(r) = self.renderer.as_mut() {
+                if let Err(e) = r.upload_fx_textures(&bank.textures, bank.legacy_fx_tex_ids) {
+                    eprintln!("FX particle texture upload error: {e}");
+                }
+            }
+            self.particle_bank = bank;
+            self.particle_mgr.clear();
+        }
         if let Some(scan) = self.browser_scan_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.browser_scan_rx = None;
             self.gui.browser_dir = scan.dir;
@@ -909,6 +947,7 @@ impl ViewerApp {
                     let kill_cnt = tl.kills.len() as u32;
                     let is_stv = tl.is_stv;
                     self.timeline = Some(tl);
+                    self.particle_mgr.clear();
                     self.player_anim_states = [PlayerAnimState::default(); 128];
                     self.cur_tick = start_tick;
                     self.highlight_cursor = -1;
@@ -1319,6 +1358,12 @@ impl ViewerApp {
             let raw_input = egui_state.take_egui_input(win);
             let mut ui_actions = None;
             let tl_ref = self.timeline.as_ref();
+            let bsp_tree_ref = self.renderer.as_ref().map(|r| r.bsp_tree());
+            let free_pose = CameraPoseInput {
+                free_pos: self.free_pos,
+                free_pitch: self.free_pitch,
+                free_yaw: self.free_yaw,
+            };
             let full_output = self.egui_ctx.run_ui(raw_input, |ui| {
                 ui_actions = Some(build_ui(
                     ui,
@@ -1330,6 +1375,8 @@ impl ViewerApp {
                     self.speed_idx,
                     self.cam_mode,
                     self.follow_entity,
+                    free_pose,
+                    bsp_tree_ref,
                     self.vsync,
                 ));
             });
@@ -1434,6 +1481,7 @@ impl ViewerApp {
         }
         if let Some(new_tf) = actions.set_tf_dir {
             self.gui.hud_assets = Tf2HudAssets::load(&self.egui_ctx, &new_tf);
+            self.particle_rx = Some(spawn_particle_preload(new_tf.clone()));
             self.gui.tf_dir = Some(new_tf.clone());
             self.gui.tf_dir_input = new_tf.to_string_lossy().into_owned();
             let dir = self.gui.browser_dir.clone();
@@ -1564,48 +1612,28 @@ impl ViewerApp {
         };
         let aspect = vp_w / vp_h;
 
-        let (cam_pos, cam_pitch, cam_yaw) = match self.cam_mode {
-            CameraMode::Pov => {
-                let mut pos = self.sampled.pov_origin;
-                if pos == [0.0; 3] {
-                    if let Some(p) = self.sampled.players.iter().find(|p| p.is_pov()) {
-                        pos = [p.origin[0], p.origin[1], p.origin[2] + 68.0];
-                    }
-                }
-                (pos, self.sampled.pov_angles[0], self.sampled.pov_angles[1])
-            }
-            CameraMode::Free => (self.free_pos, self.free_pitch, self.free_yaw),
-            CameraMode::Follow => {
-                if let Some(p) = self
-                    .sampled
-                    .players
-                    .iter()
-                    .find(|p| p.entity_id == self.follow_entity && p.is_alive())
-                    .or_else(|| self.sampled.players.iter().find(|p| p.is_alive()))
-                {
-                    self.follow_entity = p.entity_id;
-                    let fwd = source_angles_forward(p.pitch * 0.4, p.yaw);
-                    let pos = [
-                        p.origin[0] - fwd[0] * 135.0,
-                        p.origin[1] - fwd[1] * 135.0,
-                        p.origin[2] + 82.0 - fwd[2] * 60.0,
-                    ];
-                    (pos, (p.pitch * 0.4 + 10.0).clamp(-85.0, 85.0), p.yaw)
-                } else {
-                    (self.free_pos, self.free_pitch, self.free_yaw)
-                }
-            }
-        };
-
-        let pov_zoomed = self.cam_mode == CameraMode::Pov
-            && self
+        if self.cam_mode == CameraMode::Follow {
+            if let Some(p) = self
                 .sampled
                 .players
                 .iter()
-                .find(|p| p.is_pov())
-                .map(|p| p.is_alive() && p.is_zoomed())
-                .unwrap_or(false);
-        let active_fov = if pov_zoomed { 22.0 } else { self.gui.fov_deg };
+                .find(|p| p.entity_id == self.follow_entity && p.is_alive())
+                .or_else(|| self.sampled.players.iter().find(|p| p.is_alive()))
+            {
+                self.follow_entity = p.entity_id;
+            }
+        }
+        let (cam_pos, cam_pitch, cam_yaw, active_fov, pov_zoomed) = resolve_active_camera(
+            self.cam_mode,
+            &self.sampled,
+            self.follow_entity,
+            CameraPoseInput {
+                free_pos: self.free_pos,
+                free_pitch: self.free_pitch,
+                free_yaw: self.free_yaw,
+            },
+            self.gui.fov_deg,
+        );
 
         let view = Mat4::look_from_source_angles(cam_pos, cam_pitch, cam_yaw);
         let proj = Mat4::perspective_reverse_z_vk(active_fov, aspect, 4.0);
@@ -1813,31 +1841,10 @@ impl ViewerApp {
                     });
                 }
                 if p.is_burning() && self.gui.show_combat_fx {
-                    let seed = (p.entity_id as f32) * 1.91;
-                    for k in 0..3 {
-                        let phase = (time_secs * 5.2 + seed + k as f32 * 0.33).fract();
-                        let ang = time_secs * 6.0 + k as f32 * 2.09 + seed;
-                        let fpos = [
-                            p.origin[0] + ang.cos() * (8.0 + 4.0 * phase),
-                            p.origin[1] + ang.sin() * (8.0 + 4.0 * phase),
-                            p.origin[2] + 18.0 + phase * 46.0,
-                        ];
-                        let rad = (13.0 - 6.0 * phase).max(4.0);
-                        let fade = (1.0 - phase) * 0.85;
-                        push_fx_billboard(
-                            fpos,
-                            rad,
-                            cam_right,
-                            cam_up,
-                            [1.95, 0.72 * (1.0 - phase * 0.4), 0.12, fade],
-                            1,
-                            &mut self.fx_verts,
-                        );
-                    }
                     self.dlights.push(DynamicLight {
                         pos: [p.origin[0], p.origin[1], p.origin[2] + 42.0],
-                        radius: 140.0,
-                        color: [1.15, 0.45, 0.12],
+                        radius: 145.0,
+                        color: [1.18, 0.44, 0.10],
                     });
                 }
 
@@ -2457,17 +2464,26 @@ impl ViewerApp {
                     }
                 }
 
-                // Real-time TF2 Combat FX: Medigun healing beams, rocket exhaust & smoke trails,
-                // crit sparks, sticky LEDs, multi-layer cartoon explosions, muzzle flashes, tracers, & dlights!
+                // Real-time TF2 Combat FX: Medigun healing beams, authentic `.pcf` SpriteCard fire,
+                // flamethrowers, burning players, wall/midair explosions, rocket trails, airblasts,
+                // overhead crit/minicrit text, tracers, & dynamic lights!
                 if self.gui.show_combat_fx {
                     emit_combat_fx(
                         tl,
                         &self.sampled,
                         self.cur_tick,
                         time_secs,
+                        self.cam_mode,
+                        self.follow_entity,
                         cam_pos,
+                        cam_fwd,
                         cam_right,
                         cam_up,
+                        cam_pitch,
+                        cam_yaw,
+                        bsp_tree,
+                        &self.particle_bank,
+                        &mut self.particle_mgr,
                         &mut self.trail_pts,
                         &mut self.fx_verts,
                         &mut self.dlights,
@@ -2701,6 +2717,15 @@ impl ApplicationHandler for ViewerApp {
                     let t_h = Instant::now();
                     self.gui.hud_assets = Tf2HudAssets::from_preloaded(&self.egui_ctx, pre);
                     demforge::prof::mark("app.hud_assets_finalize", t_h);
+                }
+            }
+            if let Some(prx) = self.particle_rx.take() {
+                if let Ok(bank) = prx.recv() {
+                    if let Err(e) = renderer.upload_fx_textures(&bank.textures, bank.legacy_fx_tex_ids) {
+                        eprintln!("FX particle texture upload error: {e}");
+                    }
+                    self.particle_bank = bank;
+                    self.particle_mgr.clear();
                 }
             }
             // Pre-allocate & single-thread pre-fault the persistent 2x64 MiB StagingRing while the
@@ -3235,6 +3260,7 @@ fn main() {
     };
 
     let hud_rx = opts.tf_dir.clone().map(spawn_hud_preload);
+    let particle_rx = opts.tf_dir.clone().map(spawn_particle_preload);
     let browser_dir = opts
         .browse_dir
         .clone()
@@ -3252,6 +3278,7 @@ fn main() {
         t_startup,
         startup_stream_rx,
         hud_rx,
+        particle_rx,
         browser_dir,
         browser_scan_rx,
         &opts,
@@ -3265,13 +3292,31 @@ fn emit_combat_fx(
     sampled: &SampledFrame,
     cur_tick: f64,
     time_secs: f32,
+    cam_mode: CameraMode,
+    follow_entity: u8,
     cam_pos: [f32; 3],
+    cam_fwd: [f32; 3],
     cam_right: [f32; 3],
     cam_up: [f32; 3],
+    cam_pitch: f32,
+    cam_yaw: f32,
+    bsp_tree: &BspTree,
+    pbank: &ParticleBank,
+    pmgr: &mut ParticleWorldManager,
     trail_pts: &mut Vec<[f32; 3]>,
     out: &mut Vec<FxVertex>,
     dlights: &mut Vec<DynamicLight>,
 ) {
+    let tick_dt = tl.tick_interval.max(0.001) as f64;
+    let cur_time_f64 = cur_tick * tick_dt;
+    let has_pcf = !pbank.systems.is_empty();
+    let (sim_dt, _is_seek) = if has_pcf {
+        pmgr.begin_frame(cur_time_f64)
+    } else {
+        (0.0, false)
+    };
+    let bsp_opt = Some(bsp_tree);
+
     // 1. Medigun Healing Beams (graceful cubic Bezier ribbon + muzzle/patient glow + dynamic team light!)
     for beam in &sampled.medibeams {
         let Some(healer) = sampled.players.iter().find(|p| p.entity_id == beam.healer_entity) else {
@@ -3342,13 +3387,180 @@ fn emit_combat_fx(
         });
     }
 
-    // 2. Live Projectiles: rocket thruster glow + curling smoke ribbon + moving dynamic light, crit sparks, sticky LEDs!
+    // 2. Authentic TF2 Fire: Burning Players (`burningplayer_red/blue`) & Active Flamethrowers
+    //    (`flamethrower` / `flamethrower_blue` / `flamethrower_crit_*` + `pyro_blast` airblasts!)
+    if has_pcf {
+        for p in &sampled.players {
+            if !p.is_alive() || (p.team != 2 && p.team != 3) {
+                continue;
+            }
+            let is_local_pov_eye = cam_mode == CameraMode::Pov && p.is_pov();
+
+            // 2a. Burning player flames (`burningplayer_red` / `burningplayer_blue`)
+            if p.is_burning() && !is_local_pov_eye {
+                let sys = if p.team == 3 {
+                    "burningplayer_blue"
+                } else {
+                    "burningplayer_red"
+                };
+                let cp0 = ControlPoint0::from_normal(p.origin, [1.0, 0.0, 0.0]);
+                pmgr.update_continuous(
+                    pbank,
+                    EffectKey::BurningPlayer(p.entity_id),
+                    sys,
+                    cp0,
+                    sim_dt,
+                    0xB001_u64.wrapping_add(p.entity_id as u64 * 131),
+                    1.0,
+                    0.55,
+                    None,
+                    bsp_opt,
+                );
+            }
+
+            // 2b. Post-Jungle Inferno Flamethrower (`CTFFlameManager` 30-point wall-curling stream
+            //     driving `new_flame` / `new_flame_crit_red` / `new_flame_crit_blue`!)
+            if p.is_flamethrowing() {
+                let compute_muzzle = |pos: [f32; 3], pitch: f32, yaw: f32, is_pov_eye: bool| -> [f32; 3] {
+                    let fwd = source_angles_forward(pitch, yaw);
+                    let right = source_angles_right(yaw);
+                    let up = cross3(right, fwd);
+                    if is_pov_eye {
+                        [
+                            pos[0] + fwd[0] * 34.0 + right[0] * 7.5 - up[0] * 8.5,
+                            pos[1] + fwd[1] * 34.0 + right[1] * 7.5 - up[1] * 8.5,
+                            pos[2] + fwd[2] * 34.0 + right[2] * 7.5 - up[2] * 8.5,
+                        ]
+                    } else {
+                        [
+                            pos[0] + fwd[0] * 32.0 + right[0] * 8.0,
+                            pos[1] + fwd[1] * 32.0 + right[1] * 8.0,
+                            pos[2] + 44.0 + fwd[2] * 24.0,
+                        ]
+                    }
+                };
+                let (muzzle_pos, pitch, yaw) = if is_local_pov_eye {
+                    let mp = [
+                        cam_pos[0] + cam_fwd[0] * 34.0 + cam_right[0] * 7.5 - cam_up[0] * 8.5,
+                        cam_pos[1] + cam_fwd[1] * 34.0 + cam_right[1] * 7.5 - cam_up[1] * 8.5,
+                        cam_pos[2] + cam_fwd[2] * 34.0 + cam_right[2] * 7.5 - cam_up[2] * 8.5,
+                    ];
+                    (mp, cam_pitch, cam_yaw)
+                } else {
+                    (compute_muzzle(p.origin, p.pitch, p.yaw, false), p.pitch, p.yaw)
+                };
+                let (sys, crit_variant) = if p.is_critboosted() {
+                    if p.team == 3 {
+                        ("new_flame_crit_blue", 2u8)
+                    } else {
+                        ("new_flame_crit_red", 1u8)
+                    }
+                } else {
+                    ("new_flame", 0u8)
+                };
+                let key = EffectKey::Flamethrower(p.entity_id, crit_variant);
+                // Only build historical motion buffer on the first frame / post-seek warm-sim!
+                let mut hist_samples: Vec<FlameHistorySample> = Vec::new();
+                if !pmgr.has_effect(key) {
+                    let mut raw_hist = Vec::with_capacity(48);
+                    tl.sample_player_flame_history(
+                        p.entity_id,
+                        cur_tick,
+                        0.68,
+                        is_local_pov_eye,
+                        &mut raw_hist,
+                    );
+                    hist_samples.reserve(raw_hist.len());
+                    for (t_off, hpos, hvel, hpitch, hyaw, hfiring) in raw_hist {
+                        hist_samples.push(FlameHistorySample {
+                            time_offset: t_off,
+                            muzzle_pos: compute_muzzle(hpos, hpitch, hyaw, is_local_pov_eye),
+                            pitch: hpitch,
+                            yaw: hyaw,
+                            attacker_vel: hvel,
+                            is_firing: hfiring,
+                        });
+                    }
+                }
+                let cp0 = ControlPoint0::from_angles(muzzle_pos, pitch, yaw);
+                let centroid = pmgr.update_jungle_inferno_flamethrower(
+                    pbank,
+                    key,
+                    sys,
+                    cp0,
+                    p.vel,
+                    &hist_samples,
+                    sim_dt,
+                    0xF1A3_u64.wrapping_add(p.entity_id as u64 * 977),
+                    bsp_opt,
+                );
+                let lf = source_angles_forward(pitch, yaw);
+                let light_pos = centroid.unwrap_or([
+                    muzzle_pos[0] + lf[0] * 95.0,
+                    muzzle_pos[1] + lf[1] * 95.0,
+                    muzzle_pos[2] + lf[2] * 95.0,
+                ]);
+                let light_col = if p.is_critboosted() {
+                    if p.team == 3 {
+                        [0.65, 1.15, 2.10]
+                    } else {
+                        [2.20, 0.55, 0.35]
+                    }
+                } else {
+                    [1.85, 0.82, 0.18]
+                };
+                dlights.push(DynamicLight {
+                    pos: light_pos,
+                    radius: 280.0,
+                    color: light_col,
+                });
+            }
+        }
+
+        // 2c. Pyro Airblasts (`pyro_blast`)
+        if !tl.airblasts.is_empty() {
+            let min_ab = (cur_tick - 0.5 / tick_dt).floor() as i32;
+            let max_ab = cur_tick.ceil() as i32;
+            let start = tl.airblasts.partition_point(|e| e.tick < min_ab);
+            for (idx, ab) in tl.airblasts[start..].iter().enumerate() {
+                if ab.tick > max_ab {
+                    break;
+                }
+                let age_secs = ((cur_tick - ab.tick as f64) * tick_dt) as f32;
+                if !(0.0..=0.45).contains(&age_secs) {
+                    continue;
+                }
+                let fwd = source_angles_forward(ab.angles[0], ab.angles[1]);
+                let pos = [
+                    ab.origin[0] + fwd[0] * 28.0,
+                    ab.origin[1] + fwd[1] * 28.0,
+                    ab.origin[2] + fwd[2] * 28.0,
+                ];
+                let cp0 = ControlPoint0::from_angles(pos, ab.angles[0], ab.angles[1]);
+                pmgr.update_burst(
+                    pbank,
+                    EffectKey::Airblast(start + idx),
+                    "pyro_blast",
+                    cp0,
+                    age_secs,
+                    sim_dt,
+                    0xA1B2_u64.wrapping_add(((start + idx) as u64).wrapping_mul(2654435761)),
+                    1.0,
+                    None,
+                    bsp_opt,
+                );
+            }
+        }
+    }
+
+    // 3. Live Projectiles: authentic `rockettrail` + `critical_rocket_*` + Dragon's Fury `projectile_fireball`!
     for pr in &sampled.projectiles {
         let mpath = tl
             .model_precache
             .get(pr.model_index as usize)
             .map(|s| s.as_str())
             .unwrap_or("");
+        let is_fireball = mpath.contains("balloffire") || mpath.contains("fireball");
         let is_rocket = pr.model_index == 0
             || mpath.contains("rocket")
             || mpath.contains("flare")
@@ -3357,37 +3569,93 @@ fn emit_combat_fx(
             || mpath.contains("grenade")
             || mpath.contains("pipe");
 
-        if is_rocket {
+        if is_fireball && has_pcf {
+            let cp0 = ControlPoint0::from_normal(pr.origin, pr.dir);
+            pmgr.update_continuous(
+                pbank,
+                EffectKey::Fireball(pr.entity_id),
+                "projectile_fireball",
+                cp0,
+                sim_dt,
+                0xFB01_u64.wrapping_add(pr.entity_id as u64 * 4099),
+                1.0,
+                0.22,
+                None,
+                bsp_opt,
+            );
+            dlights.push(DynamicLight {
+                pos: pr.origin,
+                radius: 210.0,
+                color: [1.85, 0.72, 0.18],
+            });
+        } else if is_rocket {
             let tail = [
                 pr.origin[0] - pr.dir[0] * 10.0,
                 pr.origin[1] - pr.dir[1] * 10.0,
                 pr.origin[2] - pr.dir[2] * 10.0,
             ];
             let flicker = 0.88 + 0.16 * (time_secs * 55.0 + pr.entity_id as f32).sin();
-            // Rocket exhaust HDR flame core (triggers soft HDR bloom!)
-            push_fx_billboard(
-                tail,
-                13.0 * flicker,
-                cam_right,
-                cam_up,
-                [2.25, 0.96, 0.22, 0.0],
-                0,
-                out,
-            );
             dlights.push(DynamicLight {
                 pos: tail,
                 radius: 170.0,
                 color: [1.15 * flicker, 0.56 * flicker, 0.16 * flicker],
             });
-            // Deterministic historical curling smoke ribbon!
-            tl.sample_projectile_trail(pr.entity_id, tail, cur_tick, 14, trail_pts);
-            if trail_pts.len() >= 2 {
-                let smoke_col = if mpath.contains("flare") {
-                    [1.05, 0.62, 0.30, 0.36]
-                } else {
-                    [0.82, 0.79, 0.75, 0.42]
-                };
-                push_fx_ribbon(trail_pts, 3.2, 12.5, cam_pos, smoke_col, 3, out);
+            if has_pcf {
+                tl.sample_projectile_trail(pr.entity_id, tail, cur_tick, 22, trail_pts);
+                trail_pts.reverse(); // oldest -> newest for trajectory warm-sim
+                let cp0 = ControlPoint0::from_normal(tail, [-pr.dir[0], -pr.dir[1], -pr.dir[2]]);
+                pmgr.update_continuous_along_trail(
+                    pbank,
+                    EffectKey::RocketTrail(pr.entity_id),
+                    "rockettrail",
+                    cp0,
+                    trail_pts,
+                    sim_dt,
+                    0x7A11_u64.wrapping_add(pr.entity_id as u64 * 7919),
+                    if mpath.contains("flare") { 0.6 } else { 1.0 },
+                    0.35,
+                    None,
+                    bsp_opt,
+                );
+                if pr.critical {
+                    let csys = if pr.team == 3 {
+                        "critical_rocket_blue"
+                    } else {
+                        "critical_rocket_red"
+                    };
+                    pmgr.update_continuous(
+                        pbank,
+                        EffectKey::CritRocket(pr.entity_id),
+                        csys,
+                        ControlPoint0::from_normal(pr.origin, pr.dir),
+                        sim_dt,
+                        0xC217_u64.wrapping_add(pr.entity_id as u64 * 104729),
+                        1.0,
+                        0.20,
+                        None,
+                        bsp_opt,
+                    );
+                }
+            } else {
+                // Fallback when TF2 PCF bank is unavailable
+                push_fx_billboard(
+                    tail,
+                    13.0 * flicker,
+                    cam_right,
+                    cam_up,
+                    [2.25, 0.96, 0.22, 0.0],
+                    0,
+                    out,
+                );
+                tl.sample_projectile_trail(pr.entity_id, tail, cur_tick, 14, trail_pts);
+                if trail_pts.len() >= 2 {
+                    let smoke_col = if mpath.contains("flare") {
+                        [1.05, 0.62, 0.30, 0.36]
+                    } else {
+                        [0.82, 0.79, 0.75, 0.42]
+                    };
+                    push_fx_ribbon(trail_pts, 3.2, 12.5, cam_pos, smoke_col, 3, out);
+                }
             }
         } else if is_sticky_or_pipe {
             let pulse = 0.70 + 0.30 * (time_secs * 7.5 + pr.entity_id as f32 * 1.7).sin();
@@ -3405,44 +3673,38 @@ fn emit_combat_fx(
             } else {
                 [2.55, 0.42, 0.22, 0.0]
             };
-            push_fx_billboard(pr.origin, 18.5, cam_right, cam_up, crit_col, 0, out);
+            if !has_pcf || !is_rocket {
+                push_fx_billboard(pr.origin, 18.5, cam_right, cam_up, crit_col, 0, out);
+            }
             dlights.push(DynamicLight {
                 pos: pr.origin,
                 radius: 200.0,
                 color: [crit_col[0] * 0.55, crit_col[1] * 0.55, crit_col[2] * 0.55],
             });
-            for k in 0..3 {
-                let ang = time_secs * 18.0 + k as f32 * 2.094 + pr.entity_id as f32;
-                let sp = [
-                    pr.origin[0] + cam_right[0] * ang.cos() * 7.5 + cam_up[0] * ang.sin() * 7.5,
-                    pr.origin[1] + cam_right[1] * ang.cos() * 7.5 + cam_up[1] * ang.sin() * 7.5,
-                    pr.origin[2] + cam_right[2] * ang.cos() * 7.5 + cam_up[2] * ang.sin() * 7.5,
-                ];
-                push_fx_billboard(sp, 5.2, cam_right, cam_up, [2.1, 1.9, 1.35, 0.0], 0, out);
-            }
         }
     }
 
-    // 3. Multi-Layer Stylized TF2 Explosions (Smoke Cloud + Fireball + HDR Core Flash + Sparks + Dynamic Light!)
+    // 4. Authentic TF2 `.pcf` Explosions (`ExplosionCore_MidAir`, `ExplosionCore_Wall` oriented
+    //    to exact surface normal, `ExplosionCore_MidAir_Flare`, `ExplosionCore_buildings`, etc.!)
     if !tl.explosions.is_empty() {
-        let min_ev_tick = (cur_tick.floor() as i32) - 34;
+        let max_age_secs = if has_pcf { 2.6 } else { 0.52 };
+        let min_ev_tick = (cur_tick - max_age_secs / tick_dt).floor() as i32;
         let max_ev_tick = cur_tick.ceil() as i32;
         let start = tl.explosions.partition_point(|e| e.tick < min_ev_tick);
-        for ev in &tl.explosions[start..] {
+        for (rel_i, ev) in tl.explosions[start..].iter().enumerate() {
             if ev.tick > max_ev_tick {
                 break;
             }
-            let age = (cur_tick - ev.tick as f64) as f32;
-            if !(0.0..=32.0).contains(&age) {
+            let age_secs = ((cur_tick - ev.tick as f64) * tick_dt) as f32;
+            if age_secs < 0.0 || age_secs > max_age_secs as f32 {
                 continue;
             }
-            let t = age / 32.0;
             let s = ev.radius_scale;
-            let seed = (ev.tick as u32).wrapping_mul(2654435761);
+            let abs_idx = start + rel_i;
 
             // Dynamic point light illuminating nearby walls, stairs, rocks, & players!
-            if t < 0.55 {
-                let lf = (1.0 - t / 0.55).powf(1.4);
+            if age_secs < 0.30 {
+                let lf = (1.0 - age_secs / 0.30).powf(1.4);
                 let lcol = if ev.is_crit {
                     if ev.team == 3 {
                         [0.85 * lf, 1.75 * lf, 3.2 * lf]
@@ -3453,123 +3715,121 @@ fn emit_combat_fx(
                     [2.85 * lf, 1.45 * lf, 0.42 * lf]
                 };
                 dlights.push(DynamicLight {
-                    pos: [ev.pos[0], ev.pos[1], ev.pos[2] + 14.0],
+                    pos: [
+                        ev.pos[0] + ev.normal[0] * 14.0,
+                        ev.pos[1] + ev.normal[1] * 14.0,
+                        ev.pos[2] + ev.normal[2] * 14.0,
+                    ],
                     radius: 340.0 * s,
                     color: lcol,
                 });
             }
 
-            // Smoke cloud layer (drawn first so hot fireball shines cleanly through it)
-            if t > 0.08 {
-                let st = ((t - 0.08) / 0.92).clamp(0.0, 1.0);
-                let fade = (1.0 - st) * (1.0 - st * 0.5);
-                for k in 0..6u32 {
-                    let h = seed.wrapping_add(k.wrapping_mul(0x9E37_79B9));
-                    let a1 = (h & 0xFFFF) as f32 * (std::f32::consts::TAU / 65535.0);
-                    let a2 = ((h >> 16) & 0xFF) as f32 / 255.0;
-                    let spread = (14.0 + 40.0 * st.powf(0.65)) * s;
-                    let rise = (10.0 + 54.0 * st) * s;
-                    let pos = [
-                        ev.pos[0] + a1.cos() * spread * (0.4 + 0.6 * a2),
-                        ev.pos[1] + a1.sin() * spread * (0.4 + 0.6 * a2),
-                        ev.pos[2] + rise + (a2 - 0.3) * 18.0 * s,
-                    ];
-                    let rad = (20.0 + 28.0 * st) * s;
-                    let c = 0.24 + 0.12 * (1.0 - st);
+            if has_pcf {
+                let sys_name = match ev.kind {
+                    ExplosionKind::Wall => "explosioncore_wall",
+                    ExplosionKind::MidAir => "explosioncore_midair",
+                    ExplosionKind::Flare => "explosioncore_midair_flare",
+                    ExplosionKind::Building => "explosioncore_buildings",
+                    ExplosionKind::Sapper => "explosioncore_sapperdestroyed",
+                    ExplosionKind::Jumper => "explosioncore_wall_jumper",
+                };
+                let cp0 = ControlPoint0::from_normal(ev.pos, ev.normal);
+                pmgr.update_burst(
+                    pbank,
+                    EffectKey::Explosion(abs_idx),
+                    sys_name,
+                    cp0,
+                    age_secs,
+                    sim_dt,
+                    0xE490_u64.wrapping_add((abs_idx as u64).wrapping_mul(2654435761)),
+                    s,
+                    None,
+                    bsp_opt,
+                );
+            } else {
+                // Fallback stylized blast when TF2 assets are absent
+                let t = (age_secs / 0.48).clamp(0.0, 1.0);
+                if t < 0.3 {
+                    let fl = 1.0 - t / 0.3;
                     push_fx_billboard(
-                        pos,
-                        rad,
+                        ev.pos,
+                        72.0 * s * (0.5 + 0.5 * (1.0 - fl)),
                         cam_right,
                         cam_up,
-                        [c, c * 0.94, c * 0.90, 0.65 * fade],
-                        1,
-                        out,
-                    );
-                }
-            }
-
-            // Fiery TF2 cartoon fireball core (HDR radiance triggers authentic warm bloom!)
-            if t < 0.62 {
-                let ft = (t / 0.62).clamp(0.0, 1.0);
-                let fade = (1.0 - ft).powf(1.3);
-                for k in 0..6u32 {
-                    let h = seed.wrapping_add((k + 11).wrapping_mul(0x85EB_CA6B));
-                    let a1 = (h & 0xFFFF) as f32 * (std::f32::consts::TAU / 65535.0);
-                    let a2 = ((h >> 16) & 0xFF) as f32 / 255.0;
-                    let spread = (8.0 + 30.0 * ft.powf(0.55)) * s;
-                    let pos = [
-                        ev.pos[0] + a1.cos() * spread,
-                        ev.pos[1] + a1.sin() * spread,
-                        ev.pos[2] + (6.0 + 24.0 * ft + (a2 - 0.3) * 16.0) * s,
-                    ];
-                    let rad = (22.0 + 18.0 * ft) * s * (0.75 + 0.35 * fade);
-                    let col = if ev.is_crit {
-                        if ev.team == 3 {
-                            [0.55, 1.25, 2.45, 0.85 * fade]
-                        } else {
-                            [2.45, 0.52, 0.24, 0.85 * fade]
-                        }
-                    } else {
-                        [2.15, 0.92 * (1.0 - ft * 0.52), 0.16, 0.88 * fade]
-                    };
-                    push_fx_billboard(pos, rad, cam_right, cam_up, col, 1, out);
-                }
-            }
-
-            // Fast radiating glowing sparks flying outward from detonation!
-            if t < 0.45 {
-                let st = (t / 0.45).clamp(0.0, 1.0);
-                let fade = (1.0 - st).powf(1.2);
-                for k in 0..8u32 {
-                    let h = seed.wrapping_add((k + 37).wrapping_mul(0xC2B2_AE35));
-                    let az = (h & 0xFFFF) as f32 * (std::f32::consts::TAU / 65535.0);
-                    let el = (((h >> 16) & 0xFF) as f32 / 255.0) * 1.15 - 0.15;
-                    let spd = (75.0 + (((h >> 24) & 0xFF) as f32 / 255.0) * 65.0) * s;
-                    let dist = spd * st;
-                    let grav = 42.0 * st * st * s;
-                    let sp = [
-                        ev.pos[0] + az.cos() * el.cos() * dist,
-                        ev.pos[1] + az.sin() * el.cos() * dist,
-                        ev.pos[2] + 8.0 + el.sin() * dist - grav,
-                    ];
-                    push_fx_billboard(
-                        sp,
-                        (4.2 * fade + 1.4) * s,
-                        cam_right,
-                        cam_up,
-                        [2.6 * fade, 1.65 * fade, 0.55 * fade, 0.0],
+                        [3.0 * fl, 2.0 * fl, 0.8 * fl, 0.0],
                         0,
                         out,
                     );
                 }
             }
-
-            // Blinding HDR initial flash burst
-            if t < 0.24 {
-                let fl = 1.0 - (t / 0.24);
-                let flash_col = if ev.is_crit {
-                    if ev.team == 3 {
-                        [0.85 * fl, 1.65 * fl, 3.2 * fl, 0.0]
-                    } else {
-                        [3.2 * fl, 0.95 * fl, 0.45 * fl, 0.0]
-                    }
-                } else {
-                    [3.1 * fl, 2.25 * fl, 0.95 * fl, 0.0]
-                };
-                push_fx_billboard(
-                    ev.pos,
-                    (78.0 * (0.45 + 0.55 * (1.0 - fl))) * s,
-                    cam_right,
-                    cam_up,
-                    flash_col,
-                    0,
-                    out,
-                );
-            }
         }
     }
 
-    // 4. Crisp Bullet Tracers, Third-Person Muzzle Flash Stars, & Hit Impact Sparks (`player_hurt` events)
+    // 5. Authentic TF2 Overhead `"CRITICAL HIT!"` / `"MINI-CRIT!"` Particles (`particles/crit.pcf`)
+    if has_pcf && !tl.damage_numbers.is_empty() {
+        let pov_eid = sampled.players.iter().find(|p| p.is_pov()).map(|p| p.entity_id);
+        let watched_eid = match cam_mode {
+            CameraMode::Pov => pov_eid,
+            CameraMode::Follow => Some(follow_entity),
+            CameraMode::Free => pov_eid,
+        };
+        let min_t = (cur_tick - 2.05 / tick_dt).floor() as i32;
+        let max_t = cur_tick.floor() as i32;
+        let start = tl.damage_numbers.partition_point(|e| e.tick < min_t);
+        for (rel_i, ev) in tl.damage_numbers[start..].iter().enumerate() {
+            if ev.tick > max_t {
+                break;
+            }
+            if ev.kind != CombatTextKind::Damage || (!ev.is_crit && !ev.is_minicrit) {
+                continue;
+            }
+            if let Some(weid) = watched_eid {
+                if ev.attacker_entity != weid {
+                    continue;
+                }
+            }
+            let age_secs = ((cur_tick - ev.tick as f64) * tick_dt) as f32;
+            if !(0.0..=2.0).contains(&age_secs) {
+                continue;
+            }
+            let sys_name = if ev.is_crit {
+                "crit_text"
+            } else {
+                "minicrit_text"
+            };
+            // Attached to victim's head position (`c_tf_player.cpp:10929`, `PATTACH_POINT_FOLLOW` "head")
+            let head_pos = if let Some(vp) = sampled
+                .players
+                .iter()
+                .find(|p| p.entity_id as u16 == ev.victim_entity && p.is_alive())
+            {
+                [vp.origin[0], vp.origin[1], vp.origin[2] + 72.0 * ev.victim_scale]
+            } else {
+                [
+                    ev.victim_origin[0],
+                    ev.victim_origin[1],
+                    ev.victim_origin[2] + 72.0 * ev.victim_scale,
+                ]
+            };
+            let cp0 = ControlPoint0::from_normal(head_pos, [1.0, 0.0, 0.0]);
+            let abs_idx = start + rel_i;
+            pmgr.update_burst(
+                pbank,
+                EffectKey::CritText(abs_idx),
+                sys_name,
+                cp0,
+                age_secs,
+                sim_dt,
+                0xC717_u64.wrapping_add((abs_idx as u64).wrapping_mul(11400714819323198485)),
+                1.0,
+                None,
+                None,
+            );
+        }
+    }
+
+    // 6. Crisp Bullet Tracers, Third-Person Muzzle Flash Stars, & Hit Impact Sparks (`player_hurt`)
     if !tl.tracers.is_empty() {
         let min_tr_tick = (cur_tick.floor() as i32) - 5;
         let max_tr_tick = cur_tick.ceil() as i32;
@@ -3599,7 +3859,6 @@ fn emit_combat_fx(
             };
 
             if dist > 96.0 {
-                // Start tracer slightly in front of shooter so it doesn't clutter the POV eye
                 let s_frac = (36.0 / dist).min(0.4);
                 let p0 = [
                     tr.start_pos[0] + dx * s_frac,
@@ -3609,7 +3868,6 @@ fn emit_combat_fx(
                 let w = if tr.is_crit { 2.6 } else { 1.45 };
                 push_fx_ribbon(&[p0, tr.end_pos], w, w * 0.8, cam_pos, col, 3, out);
 
-                // Brief third-person muzzle flash star on remote shooter (skip if right at camera!)
                 if age < 2.2 {
                     let cdx = p0[0] - cam_pos[0];
                     let cdy = p0[1] - cam_pos[1];
@@ -3628,22 +3886,35 @@ fn emit_combat_fx(
                     }
                 }
             }
-            // Hit impact spark at victim chest
             let spark_r = if tr.is_crit { 17.5 } else { 11.0 } * (0.5 + 0.5 * fade);
             push_fx_billboard(tr.end_pos, spark_r, cam_right, cam_up, col, 0, out);
         }
     }
+
+    // 7. Finalize PCF particle stepping & emit back-to-front depth-sorted `SpriteCard` quads!
+    if has_pcf {
+        pmgr.finish_step(pbank, sim_dt, bsp_opt);
+        let quads = pmgr.collect_sorted_quads(pbank, cam_pos, cam_right, cam_up);
+        out.reserve(quads.len() * 6);
+        for q in quads {
+            let v0 = FxVertex::sprite_card(q.corners[0], q.uv0[0], q.uv1[0], q.color, q.params, q.tex_id);
+            let v1 = FxVertex::sprite_card(q.corners[1], q.uv0[1], q.uv1[1], q.color, q.params, q.tex_id);
+            let v2 = FxVertex::sprite_card(q.corners[2], q.uv0[2], q.uv1[2], q.color, q.params, q.tex_id);
+            let v3 = FxVertex::sprite_card(q.corners[3], q.uv0[3], q.uv1[3], q.color, q.params, q.tex_id);
+            out.extend_from_slice(&[v0, v1, v2, v0, v2, v3]);
+        }
+    }
 }
 
-/// Emit a horizontal soft contact shadow disc just above ground level (`z + 0.8 HU`).
+/// Emit a horizontal soft contact shadow disc just above ground level (`z + 0.85 HU`).
 #[inline]
 fn push_ground_shadow(origin: [f32; 3], radius: f32, alpha: f32, out: &mut Vec<FxVertex>) {
     let z = origin[2] + 0.85;
     let col = [0.0, 0.0, 0.0, alpha];
-    let v0 = FxVertex { pos: [origin[0] - radius, origin[1] - radius, z], uv: [-1.0, -1.0], color: col, kind: 4 };
-    let v1 = FxVertex { pos: [origin[0] + radius, origin[1] - radius, z], uv: [ 1.0, -1.0], color: col, kind: 4 };
-    let v2 = FxVertex { pos: [origin[0] + radius, origin[1] + radius, z], uv: [ 1.0,  1.0], color: col, kind: 4 };
-    let v3 = FxVertex { pos: [origin[0] - radius, origin[1] + radius, z], uv: [-1.0,  1.0], color: col, kind: 4 };
+    let v0 = FxVertex::legacy([origin[0] - radius, origin[1] - radius, z], [-1.0, -1.0], col, 4);
+    let v1 = FxVertex::legacy([origin[0] + radius, origin[1] - radius, z], [ 1.0, -1.0], col, 4);
+    let v2 = FxVertex::legacy([origin[0] + radius, origin[1] + radius, z], [ 1.0,  1.0], col, 4);
+    let v3 = FxVertex::legacy([origin[0] - radius, origin[1] + radius, z], [-1.0,  1.0], col, 4);
     out.extend_from_slice(&[v0, v1, v2, v0, v2, v3]);
 }
 
@@ -3664,30 +3935,30 @@ fn push_fx_billboard(
     let uy = cam_up[1] * radius;
     let uz = cam_up[2] * radius;
 
-    let v0 = FxVertex {
-        pos: [center[0] - rx - ux, center[1] - ry - uy, center[2] - rz - uz],
-        uv: [-1.0, -1.0],
+    let v0 = FxVertex::legacy(
+        [center[0] - rx - ux, center[1] - ry - uy, center[2] - rz - uz],
+        [-1.0, -1.0],
         color,
         kind,
-    };
-    let v1 = FxVertex {
-        pos: [center[0] + rx - ux, center[1] + ry - uy, center[2] + rz - uz],
-        uv: [1.0, -1.0],
+    );
+    let v1 = FxVertex::legacy(
+        [center[0] + rx - ux, center[1] + ry - uy, center[2] + rz - uz],
+        [1.0, -1.0],
         color,
         kind,
-    };
-    let v2 = FxVertex {
-        pos: [center[0] + rx + ux, center[1] + ry + uy, center[2] + rz + uz],
-        uv: [1.0, 1.0],
+    );
+    let v2 = FxVertex::legacy(
+        [center[0] + rx + ux, center[1] + ry + uy, center[2] + rz + uz],
+        [1.0, 1.0],
         color,
         kind,
-    };
-    let v3 = FxVertex {
-        pos: [center[0] - rx + ux, center[1] - ry + uy, center[2] - rz + uz],
-        uv: [-1.0, 1.0],
+    );
+    let v3 = FxVertex::legacy(
+        [center[0] - rx + ux, center[1] - ry + uy, center[2] - rz + uz],
+        [-1.0, 1.0],
         color,
         kind,
-    };
+    );
     out.extend_from_slice(&[v0, v1, v2, v0, v2, v3]);
 }
 
@@ -3728,10 +3999,10 @@ fn push_fx_ribbon(
         let pr = [p[0] + side[0] * hw, p[1] + side[1] * hw, p[2] + side[2] * hw];
 
         if i > 0 {
-            let v0 = FxVertex { pos: prev_l, uv: [prev_u, -1.0], color, kind };
-            let v1 = FxVertex { pos: prev_r, uv: [prev_u,  1.0], color, kind };
-            let v2 = FxVertex { pos: pr,     uv: [u,       1.0], color, kind };
-            let v3 = FxVertex { pos: pl,     uv: [u,      -1.0], color, kind };
+            let v0 = FxVertex::legacy(prev_l, [prev_u, -1.0], color, kind);
+            let v1 = FxVertex::legacy(prev_r, [prev_u,  1.0], color, kind);
+            let v2 = FxVertex::legacy(pr,     [u,       1.0], color, kind);
+            let v3 = FxVertex::legacy(pl,     [u,      -1.0], color, kind);
             out.extend_from_slice(&[v0, v1, v2, v0, v2, v3]);
         }
         prev_l = pl;

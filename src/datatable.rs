@@ -89,8 +89,11 @@ pub enum ClassKind {
     Wearable,
     ViewModel,
     WearableVm,
+    FlameManager,
     TempAnimEvent,
     TempFireBullets,
+    TempExplosion,
+    TempParticleEffect,
 }
 
 /// Selective field tag assigned at SendTable compile time.
@@ -125,6 +128,9 @@ pub enum TrackSlot {
     HealingTarget,   // m_hHealingTarget
     WorldModelIndex, // m_iWorldModelIndex (weapons)
     WeaponClip1,     // m_iClip1 (live magazine clip for POV HUD, scene-tracked only)
+    WeaponState,     // m_iWeaponState (Flamethrower firing=2 / airblast=3, scene-tracked only)
+    FlameIsFiring,   // CTFFlameManager::m_bIsFiring (Jungle Inferno+ flamethrower firing state)
+    FlameAttacker,   // CTFFlameManager::m_hAttacker (EHandle)
     // Projectile & dynamic prop fields
     InitialVel,      // m_vInitialVelocity
     Critical,        // m_bCritical
@@ -142,12 +148,24 @@ pub enum TrackSlot {
     ViewModelIndex,   // m_nViewModelIndex
     ViewModelWeapon,  // m_hWeapon
     DisguiseWearable, // m_bDisguiseWearable
-    // TempEntity fields (`CTEPlayerAnimEvent` / `CTEFireBullets`)
+    // TempEntity fields (`CTEPlayerAnimEvent` / `CTEFireBullets` / `CTETFExplosion` / `CTETFParticleEffect`)
     TePlayer,         // m_hPlayer (EHandle) or m_iPlayer (0-based slot)
     TeEvent,          // m_iEvent (`PlayerAnimEvent_t`)
     TeData,           // m_nData
     TeWeaponId,       // m_iWeaponID (`ETFWeaponType`)
     TeMode,           // m_iMode (0 = primary, 1 = secondary)
+    TeOriginX,        // m_vecOrigin[0]
+    TeOriginY,        // m_vecOrigin[1]
+    TeOriginZ,        // m_vecOrigin[2]
+    TeNormal,         // m_vecNormal (Vector)
+    TeEntIndex,       // entindex
+    TeCustomParticle, // m_iCustomParticleIndex
+    TeParticleIndex,  // m_iParticleSystemIndex
+    TeAngles,         // m_vecAngles (QAngle/Vector)
+    TeAttachType,     // m_iAttachType
+    TeStartX,         // m_vecStart[0]
+    TeStartY,         // m_vecStart[1]
+    TeStartZ,         // m_vecStart[2]
 }
 
 /// Pre-decoded float encoding strategy.
@@ -1097,6 +1115,12 @@ fn classify_server_class(
                 ClassKind::TempAnimEvent
             } else if name == "CTEFireBullets" {
                 ClassKind::TempFireBullets
+            } else if name == "CTETFExplosion" {
+                ClassKind::TempExplosion
+            } else if name == "CTETFParticleEffect" {
+                ClassKind::TempParticleEffect
+            } else if name == "CTFFlameManager" {
+                ClassKind::FlameManager
             } else if name == "CTFViewModel" || name == "CBaseViewModel" {
                 ClassKind::ViewModel
             } else if name == "CTFWearableVM" {
@@ -1170,6 +1194,7 @@ fn classify_track_slot(
             (_, "m_flSimulationTime", _) if track_scene => TrackSlot::SimTime,
             (_, "m_bJumping", _) if track_scene => TrackSlot::Jumping,
             (_, "m_iAirDash", _) if track_scene => TrackSlot::AirDash,
+            (_, "m_flModelScale", _) if track_scene => TrackSlot::ModelScale,
             _ => TrackSlot::None,
         },
         ClassKind::Medigun => match prop {
@@ -1186,6 +1211,12 @@ fn classify_track_slot(
             "m_nModelIndex" => TrackSlot::ModelIndex,
             "m_hOwnerEntity" | "m_hOwner" => TrackSlot::OwnerEntity,
             "m_iClip1" if track_scene => TrackSlot::WeaponClip1,
+            "m_iWeaponState" if track_scene => TrackSlot::WeaponState,
+            _ => TrackSlot::None,
+        },
+        ClassKind::FlameManager => match prop {
+            "m_bIsFiring" => TrackSlot::FlameIsFiring,
+            "m_hAttacker" => TrackSlot::FlameAttacker,
             _ => TrackSlot::None,
         },
         ClassKind::Projectile => match (prop, ty) {
@@ -1254,6 +1285,29 @@ fn classify_track_slot(
             "m_iPlayer" => TrackSlot::TePlayer,
             "m_iWeaponID" => TrackSlot::TeWeaponId,
             "m_iMode" => TrackSlot::TeMode,
+            _ => TrackSlot::None,
+        },
+        ClassKind::TempExplosion => match prop {
+            "m_vecOrigin[0]" => TrackSlot::TeOriginX,
+            "m_vecOrigin[1]" => TrackSlot::TeOriginY,
+            "m_vecOrigin[2]" => TrackSlot::TeOriginZ,
+            "m_vecNormal" => TrackSlot::TeNormal,
+            "m_iWeaponID" => TrackSlot::TeWeaponId,
+            "entindex" => TrackSlot::TeEntIndex,
+            "m_iCustomParticleIndex" => TrackSlot::TeCustomParticle,
+            _ => TrackSlot::None,
+        },
+        ClassKind::TempParticleEffect => match prop {
+            "m_vecOrigin[0]" => TrackSlot::TeOriginX,
+            "m_vecOrigin[1]" => TrackSlot::TeOriginY,
+            "m_vecOrigin[2]" => TrackSlot::TeOriginZ,
+            "m_vecStart[0]" => TrackSlot::TeStartX,
+            "m_vecStart[1]" => TrackSlot::TeStartY,
+            "m_vecStart[2]" => TrackSlot::TeStartZ,
+            "m_vecAngles" => TrackSlot::TeAngles,
+            "m_iParticleSystemIndex" => TrackSlot::TeParticleIndex,
+            "entindex" => TrackSlot::TeEntIndex,
+            "m_iAttachType" => TrackSlot::TeAttachType,
             _ => TrackSlot::None,
         },
         _ => TrackSlot::None,

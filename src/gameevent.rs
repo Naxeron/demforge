@@ -66,6 +66,9 @@ pub enum KnownEventKind {
     RoundStart,
     RoundWin,
     ObjectDestroyed,
+    NpcHurt,
+    PlayerHealed,
+    BuildingHealed,
 }
 
 #[derive(Debug, Clone)]
@@ -130,6 +133,36 @@ pub struct PlayerHurtEvent {
     pub crit: bool,
     pub minicrit: bool,
     pub weapon_id: i16,
+    pub bonus_effect: i8,
+}
+
+/// Decoded `npc_hurt` event (buildings, MvM tanks, bosses).
+#[derive(Debug, Clone, Copy)]
+pub struct NpcHurtEvent {
+    pub tick: i32,
+    pub entindex: u16,
+    pub attacker_player: u16,
+    pub health: i32,
+    pub damage: i16,
+    pub crit: bool,
+}
+
+/// Decoded `player_healed` event.
+#[derive(Debug, Clone, Copy)]
+pub struct PlayerHealedEvent {
+    pub tick: i32,
+    pub patient: u16,
+    pub healer: u16,
+    pub amount: i16,
+}
+
+/// Decoded `building_healed` event.
+#[derive(Debug, Clone, Copy)]
+pub struct BuildingHealedEvent {
+    pub tick: i32,
+    pub building: u16,
+    pub healer: u16,
+    pub amount: i16,
 }
 
 /// Registry built from `svc_GameEventList`. Indexed directly by 9-bit `event_id`.
@@ -176,6 +209,9 @@ impl GameEventSchema {
                 "teamplay_round_start" => KnownEventKind::RoundStart,
                 "teamplay_round_win" => KnownEventKind::RoundWin,
                 "object_destroyed" => KnownEventKind::ObjectDestroyed,
+                "npc_hurt" => KnownEventKind::NpcHurt,
+                "player_healed" => KnownEventKind::PlayerHealed,
+                "building_healed" => KnownEventKind::BuildingHealed,
                 _ => KnownEventKind::Other,
             };
             if (id as usize) < self.by_id.len() {
@@ -284,6 +320,7 @@ pub fn parse_player_hurt(
         crit: false,
         minicrit: false,
         weapon_id: 0,
+        bonus_effect: 4, // kBonusEffect_None
     };
     for (f, v) in desc.fields.iter().zip(values.iter()) {
         match f.name.as_str() {
@@ -294,6 +331,80 @@ pub fn parse_player_hurt(
             "crit" => ev.crit = v.as_bool().unwrap_or(false),
             "minicrit" => ev.minicrit = v.as_bool().unwrap_or(false),
             "weaponid" => ev.weapon_id = v.as_i32().unwrap_or(0) as i16,
+            "bonuseffect" => ev.bonus_effect = v.as_i32().unwrap_or(4).clamp(-128, 127) as i8,
+            _ => {}
+        }
+    }
+    ev
+}
+
+/// Extract a strongly-typed `NpcHurtEvent` (sentries, dispensers, teleporters, tanks, bosses).
+pub fn parse_npc_hurt(
+    tick: i32,
+    desc: &EventDescriptor,
+    values: &[EventValue],
+) -> NpcHurtEvent {
+    let mut ev = NpcHurtEvent {
+        tick,
+        entindex: 0,
+        attacker_player: 0,
+        health: 0,
+        damage: 0,
+        crit: false,
+    };
+    for (f, v) in desc.fields.iter().zip(values.iter()) {
+        match f.name.as_str() {
+            "entindex" => ev.entindex = v.as_i32().unwrap_or(0).max(0) as u16,
+            "attacker_player" => ev.attacker_player = v.as_i32().unwrap_or(0).max(0) as u16,
+            "health" => ev.health = v.as_i32().unwrap_or(0),
+            "damageamount" => ev.damage = v.as_i32().unwrap_or(0) as i16,
+            "crit" => ev.crit = v.as_bool().unwrap_or(false),
+            _ => {}
+        }
+    }
+    ev
+}
+
+/// Extract a strongly-typed `PlayerHealedEvent`.
+pub fn parse_player_healed(
+    tick: i32,
+    desc: &EventDescriptor,
+    values: &[EventValue],
+) -> PlayerHealedEvent {
+    let mut ev = PlayerHealedEvent {
+        tick,
+        patient: 0,
+        healer: 0,
+        amount: 0,
+    };
+    for (f, v) in desc.fields.iter().zip(values.iter()) {
+        match f.name.as_str() {
+            "patient" => ev.patient = v.as_i32().unwrap_or(0).max(0) as u16,
+            "healer" => ev.healer = v.as_i32().unwrap_or(0).max(0) as u16,
+            "amount" => ev.amount = v.as_i32().unwrap_or(0) as i16,
+            _ => {}
+        }
+    }
+    ev
+}
+
+/// Extract a strongly-typed `BuildingHealedEvent`.
+pub fn parse_building_healed(
+    tick: i32,
+    desc: &EventDescriptor,
+    values: &[EventValue],
+) -> BuildingHealedEvent {
+    let mut ev = BuildingHealedEvent {
+        tick,
+        building: 0,
+        healer: 0,
+        amount: 0,
+    };
+    for (f, v) in desc.fields.iter().zip(values.iter()) {
+        match f.name.as_str() {
+            "building" => ev.building = v.as_i32().unwrap_or(0).max(0) as u16,
+            "healer" => ev.healer = v.as_i32().unwrap_or(0).max(0) as u16,
+            "amount" => ev.amount = v.as_i32().unwrap_or(0) as i16,
             _ => {}
         }
     }

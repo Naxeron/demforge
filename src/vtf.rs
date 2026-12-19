@@ -58,6 +58,201 @@ impl DecodedVtf {
     }
 }
 
+/// Single frame inside a Source Engine embedded VTF sprite sheet (`VTF_RSRC_SHEET` = `0x10 0x00 0x00`).
+#[derive(Debug, Clone, Copy)]
+pub struct VtfSheetFrame {
+    pub duration: f32,
+    /// Primary UV rect `(u_min, v_min, u_max, v_max)` for image slot 0.
+    pub uv0: [f32; 4],
+}
+
+/// One animation sequence inside a Source Engine `.sht` sprite sheet (up to 64 sequences).
+#[derive(Debug, Clone)]
+pub struct VtfSheetSequence {
+    pub seq_num: u32,
+    pub clamp: bool,
+    pub total_time: f32,
+    pub frames: Vec<VtfSheetFrame>,
+}
+
+/// Parsed `VTF_RSRC_SHEET` (`0x10`) embedded sprite sheet from a TF2 particle VTF
+/// (e.g. `flamethrowerfire102.vtf`, `smoke2lit.vtf`, `smokelit.vtf`, `debris_chunk.vtf`).
+#[derive(Debug, Clone)]
+pub struct VtfSheet {
+    /// Sequences indexed directly by `seq_num` (empty slots fall back to the first valid sequence,
+    /// matching Valve `CSheet::CSheet` in `particles/psheet.cpp:112-134`).
+    pub sequences: Vec<Option<VtfSheetSequence>>,
+    pub first_seq: usize,
+}
+
+impl VtfSheet {
+    /// Return a trivial 1-frame `[0..1, 0..1]` sheet for single-card VTFs (`softglow`, `circle1..4`, etc.).
+    pub fn single_card() -> Self {
+        Self {
+            sequences: vec![Some(VtfSheetSequence {
+                seq_num: 0,
+                clamp: true,
+                total_time: 1.0,
+                frames: vec![VtfSheetFrame {
+                    duration: 1.0,
+                    uv0: [0.0, 0.0, 1.0, 1.0],
+                }],
+            })],
+            first_seq: 0,
+        }
+    }
+
+    #[inline]
+    pub fn get_seq(&self, seq_num: usize) -> Option<&VtfSheetSequence> {
+        self.sequences
+            .get(seq_num)
+            .and_then(|s| s.as_ref())
+            .or_else(|| self.sequences.get(self.first_seq).and_then(|s| s.as_ref()))
+    }
+
+    /// Total frame duration sum (in sheet time units; 1.0 per frame for standard TF2 sheets).
+    #[inline]
+    pub fn seq_frame_span(&self, seq_num: usize) -> f32 {
+        self.get_seq(seq_num)
+            .map(|s| s.total_time.max(1.0))
+            .unwrap_or(1.0)
+    }
+
+    /// Sample `(uv_frame_a, uv_frame_b, blend)` for normalized sequence phase `phase` (1.0 = one full cycle).
+    /// Matches Source Engine `psheet.cpp` + `GetSampleForSequence` (`builtin_particle_render_ops.cpp:316`).
+    #[inline]
+    pub fn sample(&self, seq_num: usize, phase: f32) -> ([f32; 4], [f32; 4], f32) {
+        let Some(seq) = self.get_seq(seq_num) else {
+            return ([0.0, 0.0, 1.0, 1.0], [0.0, 0.0, 1.0, 1.0], 0.0);
+        };
+        let n = seq.frames.len();
+        if n == 0 {
+            return ([0.0, 0.0, 1.0, 1.0], [0.0, 0.0, 1.0, 1.0], 0.0);
+        }
+        if n == 1 {
+            let u = seq.frames[0].uv0;
+            return (u, u, 0.0);
+        }
+        let p = if seq.clamp {
+            phase.clamp(0.0, 0.9999)
+        } else {
+            phase.rem_euclid(1.0)
+        };
+        let target_t = p * seq.total_time.max(1e-4);
+        let mut acc = 0.0f32;
+        for i in 0..n {
+            let dur = seq.frames[i].duration.max(1e-4);
+            if target_t <= acc + dur || i + 1 == n {
+                let frac = ((target_t - acc) / dur).clamp(0.0, 1.0);
+                let next_i = if i + 1 < n {
+                    i + 1
+                } else if seq.clamp {
+                    i
+                } else {
+                    0
+                };
+                return (seq.frames[i].uv0, seq.frames[next_i].uv0, frac);
+            }
+            acc += dur;
+        }
+        let last = seq.frames[n - 1].uv0;
+        (last, last, 0.0)
+    }
+}
+
+/// Extract embedded `VTF_RSRC_SHEET` (`[0x10, 0x00, 0x00]`) sprite sheet metadata from a VTF v7.3+ file.
+pub fn parse_vtf_sheet(bytes: &[u8]) -> Option<VtfSheet> {
+    if bytes.len() < 80 || &bytes[0..4] != b"VTF\0" {
+        return None;
+    }
+    let ver_major = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+    let ver_minor = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
+    if ver_major != 7 || ver_minor < 3 {
+        return None;
+    }
+    let num_resources = u32::from_le_bytes(bytes[68..72].try_into().ok()?) as usize;
+    let mut sheet_off = None;
+    for i in 0..num_resources.min(32) {
+        let off = 80 + i * 8;
+        if off + 8 > bytes.len() {
+            break;
+        }
+        // VTF_RSRC_SHEET = MK_VTF_RSRC_ID(0x10, 0, 0)
+        if bytes[off] == 0x10 && bytes[off + 1] == 0x00 && bytes[off + 2] == 0x00 {
+            let res_off = u32::from_le_bytes(bytes[off + 4..off + 8].try_into().ok()?) as usize;
+            sheet_off = Some(res_off);
+            break;
+        }
+    }
+    let roff = sheet_off?;
+    if roff + 12 > bytes.len() {
+        return None;
+    }
+    let data_sz = u32::from_le_bytes(bytes[roff..roff + 4].try_into().ok()?) as usize;
+    let sb = bytes.get(roff + 4..roff + 4 + data_sz)?;
+    if sb.len() < 8 {
+        return None;
+    }
+    let sheet_ver = u32::from_le_bytes(sb[0..4].try_into().ok()?);
+    let n_seqs = u32::from_le_bytes(sb[4..8].try_into().ok()?) as usize;
+    let n_uv_slots = if sheet_ver >= 1 { 4usize } else { 1usize };
+    let mut pos = 8usize;
+    let mut sequences: Vec<Option<VtfSheetSequence>> = Vec::new();
+    let mut first_seq: Option<usize> = None;
+
+    for _ in 0..n_seqs.min(64) {
+        if pos + 16 > sb.len() {
+            break;
+        }
+        let seq_num = u32::from_le_bytes(sb[pos..pos + 4].try_into().ok()?);
+        let clamp = u32::from_le_bytes(sb[pos + 4..pos + 8].try_into().ok()?) != 0;
+        let n_frames = u32::from_le_bytes(sb[pos + 8..pos + 12].try_into().ok()?) as usize;
+        let total_time = f32::from_le_bytes(sb[pos + 12..pos + 16].try_into().ok()?);
+        pos += 16;
+
+        let frame_stride = 4 + n_uv_slots * 16;
+        if pos + n_frames.saturating_mul(frame_stride) > sb.len() {
+            break;
+        }
+        let mut frames = Vec::with_capacity(n_frames);
+        let mut sum_dur = 0.0f32;
+        for _ in 0..n_frames {
+            let dur = f32::from_le_bytes(sb[pos..pos + 4].try_into().ok()?);
+            let u0 = f32::from_le_bytes(sb[pos + 4..pos + 8].try_into().ok()?);
+            let v0 = f32::from_le_bytes(sb[pos + 8..pos + 12].try_into().ok()?);
+            let u1 = f32::from_le_bytes(sb[pos + 12..pos + 16].try_into().ok()?);
+            let v1 = f32::from_le_bytes(sb[pos + 16..pos + 20].try_into().ok()?);
+            pos += frame_stride;
+            sum_dur += dur.max(0.0);
+            frames.push(VtfSheetFrame {
+                duration: dur,
+                uv0: [u0, v0, u1, v1],
+            });
+        }
+        let idx = seq_num as usize;
+        if idx < 64 {
+            if idx >= sequences.len() {
+                sequences.resize(idx + 1, None);
+            }
+            if first_seq.is_none() {
+                first_seq = Some(idx);
+            }
+            sequences[idx] = Some(VtfSheetSequence {
+                seq_num,
+                clamp,
+                total_time: if total_time > 0.0 { total_time } else { sum_dur.max(1.0) },
+                frames,
+            });
+        }
+    }
+
+    let first_seq = first_seq?;
+    Some(VtfSheet {
+        sequences,
+        first_seq,
+    })
+}
+
 /// Decoded 6-face cubemap (baked BSP `env_cubemap` VTF) with full mipmap chain.
 /// Each mip level stores 6 contiguous faces (`+X, -X, +Y, -Y, +Z, -Z`) of `size / 6` bytes each.
 #[derive(Debug, Clone)]

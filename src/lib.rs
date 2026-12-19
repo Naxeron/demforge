@@ -25,6 +25,8 @@ pub mod mdl;
 #[cfg(feature = "viewer")]
 pub mod models;
 #[cfg(feature = "viewer")]
+pub mod pcf;
+#[cfg(feature = "viewer")]
 pub mod vk_renderer;
 #[cfg(feature = "viewer")]
 pub mod vpk;

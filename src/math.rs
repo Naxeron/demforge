@@ -97,3 +97,29 @@ pub fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
 pub fn len3(v: [f32; 3]) -> f32 {
     dot3(v, v).sqrt()
 }
+
+/// Project a 3D Source world-space point into 2D viewport screen coordinates using the active
+/// Vulkan reverse-Z `view_proj` matrix. Returns `None` if the point is behind the camera
+/// (matching Source Engine `GetVectorInHudSpace` / `FrustumTransform` `w < 0.001` rejection).
+#[inline]
+pub fn project_world_to_screen(
+    view_proj: Mat4,
+    world: [f32; 3],
+    vp_min: [f32; 2],
+    vp_size: [f32; 2],
+) -> Option<[f32; 2]> {
+    let m = view_proj.0;
+    let cx = m[0][0] * world[0] + m[1][0] * world[1] + m[2][0] * world[2] + m[3][0];
+    let cy = m[0][1] * world[0] + m[1][1] * world[1] + m[2][1] * world[2] + m[3][1];
+    let cw = m[0][3] * world[0] + m[1][3] * world[1] + m[2][3] * world[2] + m[3][3];
+    if cw < 0.001 {
+        return None;
+    }
+    let inv_w = 1.0 / cw;
+    let ndc_x = cx * inv_w;
+    let ndc_y = cy * inv_w;
+    Some([
+        vp_min[0] + (ndc_x * 0.5 + 0.5) * vp_size[0],
+        vp_min[1] + (ndc_y * 0.5 + 0.5) * vp_size[1],
+    ])
+}

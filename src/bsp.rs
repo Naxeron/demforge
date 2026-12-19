@@ -265,6 +265,145 @@ impl BspTree {
         }
     }
 
+    /// Exact recursive BSP brush line-of-sight test between `a` and `b`
+    /// (matching Source Engine `MASK_SOLID_BRUSHONLY` used by `CDamageAccountPanel`).
+    /// Returns `true` if no solid BSP leaf blocks the segment from `a` to `b`.
+    #[inline]
+    pub fn trace_brush_los(&self, a: [f32; 3], b: [f32; 3]) -> bool {
+        if self.nodes.is_empty() {
+            return true;
+        }
+        // Inset 1% from both endpoints so entities grazing a wall surface don't false-occlude.
+        let p0 = [
+            a[0] + (b[0] - a[0]) * 0.01,
+            a[1] + (b[1] - a[1]) * 0.01,
+            a[2] + (b[2] - a[2]) * 0.01,
+        ];
+        let p1 = [
+            b[0] + (a[0] - b[0]) * 0.01,
+            b[1] + (a[1] - b[1]) * 0.01,
+            b[2] + (a[2] - b[2]) * 0.01,
+        ];
+        self.trace_los_node(0, p0, p1, 0)
+    }
+
+    fn trace_los_node(&self, idx: i32, p0: [f32; 3], p1: [f32; 3], depth: u32) -> bool {
+        if depth > 128 {
+            return true;
+        }
+        if idx < 0 {
+            let leaf = (-1 - idx) as usize;
+            return self.leaf_stage.get(leaf).copied().unwrap_or(0) != STAGE_INVALID;
+        }
+        let Some(n) = self.nodes.get(idx as usize) else {
+            return true;
+        };
+        let d0 = p0[0] * n.plane_normal[0] + p0[1] * n.plane_normal[1] + p0[2] * n.plane_normal[2]
+            - n.plane_dist;
+        let d1 = p1[0] * n.plane_normal[0] + p1[1] * n.plane_normal[1] + p1[2] * n.plane_normal[2]
+            - n.plane_dist;
+        if d0 >= 0.0 && d1 >= 0.0 {
+            return self.trace_los_node(n.children[0], p0, p1, depth + 1);
+        }
+        if d0 < 0.0 && d1 < 0.0 {
+            return self.trace_los_node(n.children[1], p0, p1, depth + 1);
+        }
+        let denom = d0 - d1;
+        let frac = if denom.abs() > 1e-6 {
+            (d0 / denom).clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let mid = [
+            p0[0] + (p1[0] - p0[0]) * frac,
+            p0[1] + (p1[1] - p0[1]) * frac,
+            p0[2] + (p1[2] - p0[2]) * frac,
+        ];
+        let side = if d0 < 0.0 { 1usize } else { 0usize };
+        self.trace_los_node(n.children[side], p0, mid, depth + 1)
+            && self.trace_los_node(n.children[1 - side], mid, p1, depth + 1)
+    }
+
+    /// Exact recursive BSP brush segment raycast returning `Some((fraction, hit_normal))`
+    /// for the first solid BSP leaf struck along `a -> b`.
+    /// If `a` starts inside solid space, returns `Some((0.0, [0.0, 0.0, 0.0]))`.
+    /// Used by Jungle Inferno `CTFFlameManager::OnPointHitWall` so flames slide and curl
+    /// smoothly along walls, floors, and doorways, and by particle collision constraints.
+    #[inline]
+    pub fn trace_brush_ray(&self, a: [f32; 3], b: [f32; 3]) -> Option<(f32, [f32; 3])> {
+        if self.nodes.is_empty() {
+            return None;
+        }
+        self.trace_ray_node(0, 0.0, 1.0, a, b, [0.0; 3], 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn trace_ray_node(
+        &self,
+        idx: i32,
+        t0: f32,
+        t1: f32,
+        p0: [f32; 3],
+        p1: [f32; 3],
+        enter_normal: [f32; 3],
+        depth: u32,
+    ) -> Option<(f32, [f32; 3])> {
+        if depth > 128 {
+            return None;
+        }
+        if idx < 0 {
+            let leaf = (-1 - idx) as usize;
+            if self.leaf_stage.get(leaf).copied().unwrap_or(0) == STAGE_INVALID {
+                return Some((t0, enter_normal));
+            }
+            return None;
+        }
+        let n = self.nodes.get(idx as usize)?;
+        let d0 = p0[0] * n.plane_normal[0] + p0[1] * n.plane_normal[1] + p0[2] * n.plane_normal[2]
+            - n.plane_dist;
+        let d1 = p1[0] * n.plane_normal[0] + p1[1] * n.plane_normal[1] + p1[2] * n.plane_normal[2]
+            - n.plane_dist;
+        if d0 >= 0.0 && d1 >= 0.0 {
+            return self.trace_ray_node(n.children[0], t0, t1, p0, p1, enter_normal, depth + 1);
+        }
+        if d0 < 0.0 && d1 < 0.0 {
+            return self.trace_ray_node(n.children[1], t0, t1, p0, p1, enter_normal, depth + 1);
+        }
+        let denom = d0 - d1;
+        let frac = if denom.abs() > 1e-6 {
+            (d0 / denom).clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let t_mid = t0 + (t1 - t0) * frac;
+        let mid = [
+            p0[0] + (p1[0] - p0[0]) * frac,
+            p0[1] + (p1[1] - p0[1]) * frac,
+            p0[2] + (p1[2] - p0[2]) * frac,
+        ];
+        let side = if d0 < 0.0 { 1usize } else { 0usize };
+        if let Some(hit) =
+            self.trace_ray_node(n.children[side], t0, t_mid, p0, mid, enter_normal, depth + 1)
+        {
+            return Some(hit);
+        }
+        // Outward normal facing back into the empty near side we just crossed from
+        let cross_normal = if side == 0 {
+            n.plane_normal
+        } else {
+            [-n.plane_normal[0], -n.plane_normal[1], -n.plane_normal[2]]
+        };
+        self.trace_ray_node(
+            n.children[1 - side],
+            t_mid,
+            t1,
+            mid,
+            p1,
+            cross_normal,
+            depth + 1,
+        )
+    }
+
     /// Fast 5-step BSP leaf solid-space visibility check between `a` and `b` so indoor/wall-occluded
     /// point/spot lamps do not bleed through solid architecture onto players or static props.
     #[inline]
@@ -5604,4 +5743,42 @@ fn norm3(v: [f32; 3]) -> [f32; 3] {
 fn dist3_sq(a: [f32; 3], b: [f32; 3]) -> f32 {
     let d = sub3(a, b);
     d[0] * d[0] + d[1] * d[1] + d[2] * d[2]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trace_brush_ray_returns_fraction_and_outward_normal() {
+        // Single plane at x = 100: front (x >= 100) is solid leaf 0, back (x < 100) is empty leaf 1.
+        let tree = BspTree {
+            nodes: vec![BspNode {
+                plane_normal: [1.0, 0.0, 0.0],
+                plane_dist: 100.0,
+                children: [-1, -2], // child 0 -> leaf 0 (solid), child 1 -> leaf 1 (empty)
+            }],
+            leaf_stage: vec![STAGE_INVALID, 0],
+            leaf_ambient: vec![None, None],
+            cubemap_probes: Vec::new(),
+            world_lights: Vec::new(),
+        };
+        // Ray from x=0 to x=200 should hit at fraction 0.5 with outward normal [-1, 0, 0]
+        let (frac, n) = tree
+            .trace_brush_ray([0.0, 0.0, 0.0], [200.0, 0.0, 0.0])
+            .expect("must hit wall");
+        assert!((frac - 0.5).abs() < 1e-4, "frac={frac}");
+        assert!((n[0] + 1.0).abs() < 1e-4 && n[1].abs() < 1e-4 && n[2].abs() < 1e-4);
+
+        // Ray entirely in empty side misses
+        assert!(tree
+            .trace_brush_ray([0.0, 0.0, 0.0], [90.0, 0.0, 0.0])
+            .is_none());
+
+        // Start inside solid returns fraction 0
+        let (sf, _) = tree
+            .trace_brush_ray([150.0, 0.0, 0.0], [200.0, 0.0, 0.0])
+            .expect("startsolid");
+        assert!(sf == 0.0);
+    }
 }

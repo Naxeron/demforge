@@ -26,7 +26,7 @@ const FRAMES_IN_FLIGHT: usize = 2;
 const MAX_BINDLESS_TEXTURES: u32 = 4096;
 const MAX_BINDLESS_CUBEMAPS: u32 = MAX_CUBEMAPS as u32;
 pub const MAX_BONE_MATRICES: usize = 16384;
-const MAX_FX_VERTS: usize = 32768;
+const MAX_FX_VERTS: usize = 98304;
 const MAX_ENTITY_INSTANCES: usize = 2048;
 const MAX_HUD_VERTS: usize = 16384;
 const MAX_EGUI_VERTS: usize = 65536;
@@ -72,14 +72,49 @@ pub struct ModelDraw {
     pub bone_offset: u32,  // u32::MAX = rigid unskinned model
 }
 
-/// Dynamic 3D combat FX billboard / beam / ribbon vertex (40B, premultiplied/additive single-pass).
+/// Dynamic 3D combat FX & Source Engine `SpriteCard` particle vertex (64B, 1 cache line).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct FxVertex {
     pub pos: [f32; 3],
     pub uv: [f32; 2],
-    pub color: [f32; 4], // rgb = linear HDR color, a = opacity (0.0 = pure additive glow!)
-    pub kind: u32,       // 0 = glow/spark, 1 = billowing puff, 2 = medigun beam, 3 = tracer/smoke ribbon
+    pub uv1: [f32; 2],
+    pub color: [f32; 4],  // rgb = linear HDR color, a = opacity
+    pub params: [f32; 4], // x=frame_blend, y=overbright, z=addself, w=is_additive
+    pub kind: u32,        // 0..5 = legacy FX kinds, (6<<24)|tex_id = authentic Source SpriteCard!
+}
+
+impl FxVertex {
+    #[inline(always)]
+    pub fn legacy(pos: [f32; 3], uv: [f32; 2], color: [f32; 4], kind: u32) -> Self {
+        Self {
+            pos,
+            uv,
+            uv1: uv,
+            color,
+            params: [0.0, 1.0, 0.0, 0.0],
+            kind,
+        }
+    }
+
+    #[inline(always)]
+    pub fn sprite_card(
+        pos: [f32; 3],
+        uv0: [f32; 2],
+        uv1: [f32; 2],
+        color: [f32; 4],
+        params: [f32; 4],
+        tex_id: u32,
+    ) -> Self {
+        Self {
+            pos,
+            uv: uv0,
+            uv1,
+            color,
+            params,
+            kind: (6u32 << 24) | (tex_id & 0x00FF_FFFF),
+        }
+    }
 }
 
 /// Dynamic BSP brush submodel draw call (`*1`, `*2`, ... for live moving doors/trains).
@@ -197,6 +232,7 @@ struct SceneUniforms {
 impl SceneUniforms {
     fn from_env(
         env: &BspEnvironment,
+        fx_ids_override: Option<[u32; 6]>,
         cam_pos: [f32; 3],
         view_proj: Mat4,
         time_secs: f32,
@@ -204,6 +240,7 @@ impl SceneUniforms {
         probes: &[[f32; 4]],
         cam_cubemap: u32,
     ) -> Self {
+        let fx_ids = fx_ids_override.unwrap_or(env.fx_tex_ids);
         let count = dlights.len().min(MAX_DYNAMIC_LIGHTS);
         let mut dlight_pos_rad = [[0.0f32; 4]; MAX_DYNAMIC_LIGHTS];
         let mut dlight_col = [[0.0f32; 4]; MAX_DYNAMIC_LIGHTS];
@@ -250,8 +287,8 @@ impl SceneUniforms {
             sky_ids_1: [
                 env.sky_tex_ids[4],
                 env.sky_tex_ids[5],
-                env.fx_tex_ids[0],
-                env.fx_tex_ids[1],
+                fx_ids[0],
+                fx_ids[1],
             ],
             sky_vscale_0: [
                 env.sky_v_scale[0],
@@ -271,10 +308,10 @@ impl SceneUniforms {
             dlight_pos_rad,
             dlight_col,
             fx_tex_ids: [
-                env.fx_tex_ids[2],
-                env.fx_tex_ids[3],
-                env.fx_tex_ids[4],
-                env.fx_tex_ids[5],
+                fx_ids[2],
+                fx_ids[3],
+                fx_ids[4],
+                fx_ids[5],
             ],
             shadow_col_exposure: [
                 env.shadow_color[0],
@@ -293,7 +330,7 @@ impl SceneUniforms {
         sky3d_vp: Mat4,
         time_secs: f32,
     ) -> Self {
-        let mut u = Self::from_env(env, sky3d_cam_pos, sky3d_vp, time_secs, &[], &[], 0);
+        let mut u = Self::from_env(env, None, sky3d_cam_pos, sky3d_vp, time_secs, &[], &[], 0);
         let inv_scale = 1.0 / sc.scale.max(1.0);
         if sc.fog_enable {
             u.sun_color_fog_start[3] = sc.fog_start * inv_scale;
@@ -419,6 +456,11 @@ pub struct VkRenderer {
     desc_set: vk::DescriptorSet,
     sky3d_desc_set: vk::DescriptorSet,
     vm_desc_set: vk::DescriptorSet,
+    fx_desc_set: vk::DescriptorSet,
+    fx_textures: Vec<GpuImage>,
+    fx_tex_slabs: Vec<vk::DeviceMemory>,
+    has_fx_bank_textures: bool,
+    fx_legacy_ids: [u32; 6],
 
     world_pipe_layout: vk::PipelineLayout,
     world_pipeline: vk::Pipeline,
@@ -819,42 +861,43 @@ impl VkRenderer {
                 )
                 .map_err(|e| format!("descriptor set layout: {e}"))?;
 
-            // Allocate THREE Set 0 descriptor sets:
-            // [0] = main camera UBO, [1] = sky3d UBO, [2] = viewmodel UBO
+            // Allocate FOUR Set 0 descriptor sets:
+            // [0] = main camera UBO, [1] = sky3d UBO, [2] = viewmodel UBO, [3] = persistent FX/PCF particle textures
             let pool_sizes = [
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::SAMPLER)
-                    .descriptor_count(6),
+                    .descriptor_count(8),
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .descriptor_count(3),
+                    .descriptor_count(4),
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::SAMPLED_IMAGE)
-                    .descriptor_count((MAX_BINDLESS_TEXTURES + MAX_BINDLESS_CUBEMAPS) * 3),
+                    .descriptor_count((MAX_BINDLESS_TEXTURES + MAX_BINDLESS_CUBEMAPS) * 4),
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::UNIFORM_BUFFER)
-                    .descriptor_count(3),
+                    .descriptor_count(4),
             ];
             let desc_pool = device
                 .create_descriptor_pool(
                     &vk::DescriptorPoolCreateInfo::default()
-                        .max_sets(3)
+                        .max_sets(4)
                         .pool_sizes(&pool_sizes),
                     None,
                 )
                 .map_err(|e| format!("descriptor pool: {e}"))?;
 
-            let set_layouts_3 = [desc_layout, desc_layout, desc_layout];
+            let set_layouts_4 = [desc_layout, desc_layout, desc_layout, desc_layout];
             let desc_sets = device
                 .allocate_descriptor_sets(
                     &vk::DescriptorSetAllocateInfo::default()
                         .descriptor_pool(desc_pool)
-                        .set_layouts(&set_layouts_3),
+                        .set_layouts(&set_layouts_4),
                 )
                 .map_err(|e| format!("alloc descriptor sets: {e}"))?;
             let desc_set = desc_sets[0];
             let sky3d_desc_set = desc_sets[1];
             let vm_desc_set = desc_sets[2];
+            let fx_desc_set = desc_sets[3];
 
             // Write descriptors for main world, 16x 3D skybox, and POV viewmodel sets
             let sampler_info = [vk::DescriptorImageInfo::default().sampler(world_sampler)];
@@ -896,6 +939,7 @@ impl VkRenderer {
                 (desc_set, &ubo_main_info),
                 (sky3d_desc_set, &ubo_sky3d_info),
                 (vm_desc_set, &ubo_vm_info),
+                (fx_desc_set, &ubo_main_info),
             ] {
                 let writes = [
                     vk::WriteDescriptorSet::default()
@@ -1206,6 +1250,11 @@ impl VkRenderer {
                 desc_set,
                 sky3d_desc_set,
                 vm_desc_set,
+                fx_desc_set,
+                fx_textures: Vec::new(),
+                fx_tex_slabs: Vec::new(),
+                has_fx_bank_textures: false,
+                fx_legacy_ids: [0; 6],
                 world_pipe_layout,
                 world_pipeline,
                 world_translucent_pipeline,
@@ -1560,7 +1609,86 @@ impl VkRenderer {
                     &[],
                 );
             }
+            if !self.has_fx_bank_textures {
+                self.device.update_descriptor_sets(
+                    &[vk::WriteDescriptorSet::default()
+                        .dst_set(self.fx_desc_set)
+                        .dst_binding(2)
+                        .dst_array_element(start_idx as u32)
+                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                        .image_info(&infos)],
+                    &[],
+                );
+            }
             crate::prof::mark("vk.append_world_textures", t_ap);
+            Ok(())
+        }
+    }
+
+    /// Upload persistent TF2 `.pcf` particle & FX VTF textures into `fx_desc_set` binding 2!
+    /// Persists across map switches and works even when a map `.bsp` is missing.
+    pub fn upload_fx_textures(
+        &mut self,
+        textures: &[crate::vtf::DecodedVtf],
+        legacy_ids: [u32; 6],
+    ) -> Result<(), String> {
+        if textures.is_empty() {
+            return Ok(());
+        }
+        unsafe {
+            let t0 = std::time::Instant::now();
+            if self.has_rendered_frame {
+                let _ = self.device.device_wait_idle();
+            }
+            if let Some(ref mut ring) = self.staging_ring {
+                ring.wait_all(&self.device)?;
+            }
+            for t in self.fx_textures.drain(..) {
+                destroy_image(&self.device, &t);
+            }
+            for mem in self.fx_tex_slabs.drain(..) {
+                self.device.free_memory(mem, None);
+            }
+
+            let ring = ensure_staging_ring(
+                &mut self.staging_ring,
+                &self.device,
+                &self.mem_props,
+                self.cmd_pool,
+            )?;
+            let refs: Vec<&crate::vtf::DecodedVtf> = textures.iter().collect();
+            let (imgs, slabs) = upload_textures_chunk_ring(
+                &self.device,
+                &self.mem_props,
+                self.cmd_pool,
+                self.queue,
+                ring,
+                &refs,
+                "fx_tex_bank",
+            )?;
+            ring.wait_all(&self.device)?;
+            let infos: Vec<vk::DescriptorImageInfo> = imgs
+                .iter()
+                .map(|t| {
+                    vk::DescriptorImageInfo::default()
+                        .image_view(t.view)
+                        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                })
+                .collect();
+            self.fx_textures = imgs;
+            self.fx_tex_slabs = slabs;
+            self.has_fx_bank_textures = true;
+            self.fx_legacy_ids = legacy_ids;
+            self.device.update_descriptor_sets(
+                &[vk::WriteDescriptorSet::default()
+                    .dst_set(self.fx_desc_set)
+                    .dst_binding(2)
+                    .dst_array_element(0)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .image_info(&infos)],
+                &[],
+            );
+            crate::prof::mark("vk.upload_fx_textures", t0);
             Ok(())
         }
     }
@@ -1816,7 +1944,7 @@ impl VkRenderer {
                 .sampler(self.lm_sampler)
                 .image_view(self.lightmap_img.view)
                 .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-            for ds in [self.desc_set, self.sky3d_desc_set, self.vm_desc_set] {
+            for ds in [self.desc_set, self.sky3d_desc_set, self.vm_desc_set, self.fx_desc_set] {
                 let writes = [vk::WriteDescriptorSet::default()
                     .dst_set(ds)
                     .dst_binding(1)
@@ -1940,7 +2068,7 @@ impl VkRenderer {
                 })
                 .collect();
             if reuse_streamed_world_tex {
-                for ds in [self.desc_set, self.sky3d_desc_set, self.vm_desc_set] {
+                for ds in [self.desc_set, self.sky3d_desc_set, self.vm_desc_set, self.fx_desc_set] {
                     let writes = [
                         vk::WriteDescriptorSet::default()
                             .dst_set(ds)
@@ -1979,6 +2107,40 @@ impl VkRenderer {
                             .image_info(&tex_infos),
                         vk::WriteDescriptorSet::default()
                             .dst_set(ds)
+                            .dst_binding(5)
+                            .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                            .image_info(&cube_infos),
+                    ];
+                    self.device.update_descriptor_sets(&writes, &[]);
+                }
+                if self.has_fx_bank_textures {
+                    let writes = [
+                        vk::WriteDescriptorSet::default()
+                            .dst_set(self.fx_desc_set)
+                            .dst_binding(1)
+                            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                            .image_info(&lm_info),
+                        vk::WriteDescriptorSet::default()
+                            .dst_set(self.fx_desc_set)
+                            .dst_binding(5)
+                            .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                            .image_info(&cube_infos),
+                    ];
+                    self.device.update_descriptor_sets(&writes, &[]);
+                } else {
+                    let writes = [
+                        vk::WriteDescriptorSet::default()
+                            .dst_set(self.fx_desc_set)
+                            .dst_binding(1)
+                            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                            .image_info(&lm_info),
+                        vk::WriteDescriptorSet::default()
+                            .dst_set(self.fx_desc_set)
+                            .dst_binding(2)
+                            .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                            .image_info(&tex_infos),
+                        vk::WriteDescriptorSet::default()
+                            .dst_set(self.fx_desc_set)
                             .dst_binding(5)
                             .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
                             .image_info(&cube_infos),
@@ -2426,8 +2588,14 @@ impl VkRenderer {
             // [2048..3072) = POV viewmodel + 16 dlights
             let near_probes = self.bsp_tree.nearest_cubemap_probes(cam_pos, 16);
             let cam_cubemap = self.bsp_tree.nearest_cubemap(cam_pos);
+            let fx_override = if self.has_fx_bank_textures {
+                Some(self.fx_legacy_ids)
+            } else {
+                None
+            };
             let main_ubo = SceneUniforms::from_env(
                 &self.bsp_env,
+                fx_override,
                 cam_pos,
                 view_proj,
                 time_secs,
@@ -2456,6 +2624,7 @@ impl VkRenderer {
             if let Some(vm_vp) = vm_view_proj {
                 let vm_ubo = SceneUniforms::from_env(
                     &self.bsp_env,
+                    fx_override,
                     cam_pos,
                     vm_vp,
                     time_secs,
@@ -3127,7 +3296,7 @@ impl VkRenderer {
                             vk::PipelineBindPoint::GRAPHICS,
                             self.fx_pipe_layout,
                             0,
-                            std::slice::from_ref(&self.desc_set),
+                            std::slice::from_ref(&self.fx_desc_set),
                             &[],
                         );
                         self.device
@@ -3964,6 +4133,12 @@ impl Drop for VkRenderer {
             destroy_image(&self.device, &self.color_lut_img);
             if let Some(mut ring) = self.staging_ring.take() {
                 ring.destroy(&self.device, self.cmd_pool);
+            }
+            for t in &self.fx_textures {
+                destroy_image(&self.device, t);
+            }
+            for &mem in &self.fx_tex_slabs {
+                self.device.free_memory(mem, None);
             }
             for t in &self.world_textures {
                 destroy_image(&self.device, t);
@@ -6583,14 +6758,26 @@ unsafe fn create_fx_pipeline(
             vk::VertexInputAttributeDescription {
                 location: 2,
                 binding: 0,
-                format: vk::Format::R32G32B32A32_SFLOAT,
+                format: vk::Format::R32G32_SFLOAT,
                 offset: 20,
             },
             vk::VertexInputAttributeDescription {
                 location: 3,
                 binding: 0,
+                format: vk::Format::R32G32B32A32_SFLOAT,
+                offset: 28,
+            },
+            vk::VertexInputAttributeDescription {
+                location: 4,
+                binding: 0,
+                format: vk::Format::R32G32B32A32_SFLOAT,
+                offset: 44,
+            },
+            vk::VertexInputAttributeDescription {
+                location: 5,
+                binding: 0,
                 format: vk::Format::R32_UINT,
-                offset: 36,
+                offset: 60,
             },
         ];
         // Depth-tested against world/characters, NO depth write, Premultiplied blend (handles BOTH additive glow + smoke!)
