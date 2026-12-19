@@ -298,7 +298,7 @@ impl SceneUniforms {
                 env.sky_v_scale[2],
                 env.sky_v_scale[3],
             ],
-            sky_vscale_1: [env.sky_v_scale[4], env.sky_v_scale[5], 1.0, 1.0],
+            sky_vscale_1: [env.sky_v_scale[4], env.sky_v_scale[5], env.lm_scale.max(1.0), 1.0],
             cam_pos_pad: [cam_pos[0], cam_pos[1], cam_pos[2], time_secs],
             view_proj: view_proj.0,
             dlight_info: [

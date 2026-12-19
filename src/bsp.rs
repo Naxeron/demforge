@@ -41,6 +41,9 @@ const LUMP_SURFEDGES: usize = 13;
 const LUMP_MODELS: usize = 14;
 const LUMP_WORLDLIGHTS: usize = 15;
 const LUMP_LEAFFACES: usize = 16;
+const LUMP_LEAFBRUSHES: usize = 17;
+const LUMP_BRUSHES: usize = 18;
+const LUMP_BRUSHSIDES: usize = 19;
 const LUMP_DISPINFO: usize = 26;
 const LUMP_DISP_VERTS: usize = 33;
 const LUMP_GAME_LUMP: usize = 35;
@@ -67,6 +70,17 @@ const SURF_SKIP: i32 = 0x0200;
 
 const SKY_SURF_MASK: i32 = SURF_SKY | SURF_SKY2D;
 const SKIP_SURF_MASK: i32 = SURF_NODRAW | SURF_HINT | SURF_SKIP | SURF_TRIGGER;
+
+// `CONTENTS_*` / `MASK_OPAQUE` / `LEAF_FLAGS_*` / `DWL_FLAGS_*` from `bspflags.h` & `bspfile.h`
+const CONTENTS_SOLID: i32 = 0x0001;
+const CONTENTS_OPAQUE: i32 = 0x0080;
+const CONTENTS_MOVEABLE: i32 = 0x4000;
+const MASK_OPAQUE: i32 = CONTENTS_SOLID | CONTENTS_MOVEABLE | CONTENTS_OPAQUE;
+const LEAF_FLAGS_SKY: u8 = 0x01;
+const LEAF_FLAGS_SKY2D: u8 = 0x04;
+const DWL_FLAGS_INAMBIENTCUBE: i32 = 0x01;
+const BRUSHSIDE_SKY_BIT: u32 = 1 << 31;
+const BRUSHSIDE_PLANE_MASK: u32 = !BRUSHSIDE_SKY_BIT;
 
 pub const MAX_WORLD_TEXTURES: usize = 4090;
 pub const MAX_CUBEMAPS: usize = 128;
@@ -215,12 +229,41 @@ pub struct WorldLight {
     pub quad_attn: f32,
 }
 
-/// Compact BSP tree for O(depth ~15) point-to-leaf, PVS-stage, VRAD ambient cube, worldlights, & cubemap lookups.
+/// One VRAD leaf ambient sample (`mleafambientlighting_t`: 6-sided HDR cube + packed 0..255 position inside leaf AABB).
+#[derive(Debug, Clone, Copy)]
+struct LeafAmbientSample {
+    cube: AmbientCube,
+    pos_u8: [u8; 3],
+}
+
+struct ParsedLeafAmbient {
+    leaf_idx: Vec<(u16, u16)>, // (sample_count, first_sample_or_neighbor_leaf)
+    samples: Vec<LeafAmbientSample>,
+}
+
+struct ParsedWorldLights {
+    local: Vec<WorldLight>,
+    skylight: Option<([f32; 3], [f32; 3])>, // (intensity, shine_normal)
+    skyambient: Option<[f32; 3]>,
+}
+
+/// Compact BSP tree for O(depth ~15) point-to-leaf, PVS-stage, VRAD ambient cube, worldlights,
+/// sky-visibility brush raytracing, & cubemap lookups.
 #[derive(Debug, Clone, Default)]
 pub struct BspTree {
     nodes: Vec<BspNode>,
     leaf_stage: Vec<i16>, // >=0 = playable stage idx, -2 = 3D skybox, -1 = solid/void
-    leaf_ambient: Vec<Option<AmbientCube>>,
+    leaf_flags: Vec<u8>,  // dleaf_t::flags (`LEAF_FLAGS_SKY`, `LEAF_FLAGS_SKY2D`, ...)
+    leaf_bounds: Vec<([f32; 3], [f32; 3])>, // (mins, maxs) per leaf for exact Mod_LeafAmbientColorAtPos
+    leaf_ambient_idx: Vec<(u16, u16)>,
+    leaf_ambient_samples: Vec<LeafAmbientSample>,
+    // Compact MASK_OPAQUE brush collision for exact Source Engine `TraceRay(..., MASK_OPAQUE)` sky checks
+    brush_planes: Vec<[f32; 4]>,
+    brush_sides: Vec<u32>, // low 31 bits = plane_idx, bit 31 = SURF_SKY | SURF_SKY2D
+    brushes: Vec<(u32, u16)>, // (first_side, num_sides); num_sides == 0 => non-opaque (skip)
+    leaf_brushes: Vec<u16>,
+    leaf_brush_ranges: Vec<(u32, u16)>,
+    pub lm_scale: f32,
     pub cubemap_probes: Vec<CubemapProbe>,
     pub world_lights: Vec<WorldLight>,
 }
@@ -663,62 +706,338 @@ impl BspTree {
         [acc[0].min(4.5), acc[1].min(4.5), acc[2].min(4.5)]
     }
 
-    /// Sample baked VRAD 6-sided ambient lighting + nearby `LUMP_WORLDLIGHTS_HDR` lamps at `pos`,
-    /// returning `(amb_top, amb_bot, sun_vis)` so dynamic players, cosmetics, weapons, and POV
-    /// viewmodels blend naturally between outdoor sunlight, indoor rooms, and night streetlamps!
+    #[inline]
+    fn effective_lm_scale(&self) -> f32 {
+        if self.lm_scale > 0.0 {
+            self.lm_scale
+        } else {
+            2.0
+        }
+    }
+
+    /// Exact Valve `Mod_LeafAmbientColorAtPos` (`engine/modelloader.cpp:6083-6129`):
+    /// handles solid-leaf neighbor forwarding (`count == 0 && first > 0`) and inverse-distance-squared
+    /// weighting across ALL ambient samples stored in the leaf using their packed `(x, y, z)` positions.
+    fn eval_leaf_ambient_at_leaf(&self, mut leaf_idx: usize, pos: [f32; 3]) -> Option<AmbientCube> {
+        let &(mut count, mut first) = self.leaf_ambient_idx.get(leaf_idx)?;
+        if count == 0 && first > 0 {
+            // Solid leaf borrows ambient samples from a neighboring empty leaf
+            leaf_idx = first as usize;
+            let &(c2, f2) = self.leaf_ambient_idx.get(leaf_idx)?;
+            count = c2;
+            first = f2;
+        }
+        let n = count as usize;
+        let start = first as usize;
+        if n == 0 || start >= self.leaf_ambient_samples.len() {
+            return None;
+        }
+        let end = (start + n).min(self.leaf_ambient_samples.len());
+        let slice = &self.leaf_ambient_samples[start..end];
+        if slice.len() == 1 {
+            return Some(slice[0].cube);
+        }
+
+        let bounds = self.leaf_bounds.get(leaf_idx).copied();
+        let mut accum = [[0.0f32; 3]; 6];
+        let mut total_w = 0.0f32;
+        for s in slice {
+            let w = if let Some((mn, mx)) = bounds {
+                let sx = mn[0] + (s.pos_u8[0] as f32) * (mx[0] - mn[0]) * (1.0 / 255.0);
+                let sy = mn[1] + (s.pos_u8[1] as f32) * (mx[1] - mn[1]) * (1.0 / 255.0);
+                let sz = mn[2] + (s.pos_u8[2] as f32) * (mx[2] - mn[2]) * (1.0 / 255.0);
+                let dx = sx - pos[0];
+                let dy = sy - pos[1];
+                let dz = sz - pos[2];
+                1.0 / (dx * dx + dy * dy + dz * dz + 1.0)
+            } else {
+                1.0
+            };
+            total_w += w;
+            for face in 0..6 {
+                for k in 0..3 {
+                    accum[face][k] += s.cube.faces[face][k] * w;
+                }
+            }
+        }
+        if total_w <= 0.0 {
+            return None;
+        }
+        let inv = 1.0 / total_w;
+        for face in 0..6 {
+            for k in 0..3 {
+                accum[face][k] *= inv;
+            }
+        }
+        Some(AmbientCube { faces: accum })
+    }
+
+    /// Exact Valve `CM_TraceToLeaf` / `LightIntensityAndDirectionAtPoint` (`emit_skylight`) raycast
+    /// against `MASK_OPAQUE` BSP brushes (including `func_detail` roofs/overhangs).
+    /// Returns `true` iff the first opaque brush face hit along `sun_dir` has `SURF_SKY | SURF_SKY2D`.
+    pub fn trace_hits_sky(&self, start: [f32; 3], sun_dir: [f32; 3]) -> bool {
+        if self.nodes.is_empty() || self.brushes.is_empty() || self.brush_planes.is_empty() {
+            return false;
+        }
+        let end = [
+            start[0] + sun_dir[0] * 16384.0,
+            start[1] + sun_dir[1] * 16384.0,
+            start[2] + sun_dir[2] * 16384.0,
+        ];
+        let mut best_t = 1.0f32;
+        let mut best_sky = false;
+        self.trace_sky_node(0, 0.0, 1.0, start, end, start, end, &mut best_t, &mut best_sky, 0);
+        best_sky
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn trace_sky_node(
+        &self,
+        idx: i32,
+        t0: f32,
+        t1: f32,
+        p0: [f32; 3],
+        p1: [f32; 3],
+        ray_a: [f32; 3],
+        ray_b: [f32; 3],
+        best_t: &mut f32,
+        best_sky: &mut bool,
+        depth: u32,
+    ) {
+        if t0 >= *best_t || depth > 128 {
+            return;
+        }
+        if idx < 0 {
+            let leaf = (-1 - idx) as usize;
+            let Some(&(first_lb, num_lb)) = self.leaf_brush_ranges.get(leaf) else {
+                return;
+            };
+            let lb_start = first_lb as usize;
+            let lb_end = (lb_start + num_lb as usize).min(self.leaf_brushes.len());
+            for &bi in &self.leaf_brushes[lb_start..lb_end] {
+                let Some(&(first_side, num_sides)) = self.brushes.get(bi as usize) else {
+                    continue;
+                };
+                if num_sides == 0 {
+                    continue;
+                }
+                let s_start = first_side as usize;
+                let s_end = (s_start + num_sides as usize).min(self.brush_sides.len());
+                let mut enter_f = -1.0f32;
+                let mut leave_f = 1.0f32;
+                let mut starts_out = false;
+                let mut hit_sky = false;
+                let mut missed = false;
+                for &packed_side in &self.brush_sides[s_start..s_end] {
+                    let plane_idx = (packed_side & BRUSHSIDE_PLANE_MASK) as usize;
+                    let Some(&pl) = self.brush_planes.get(plane_idx) else {
+                        continue;
+                    };
+                    let d1 = ray_a[0] * pl[0] + ray_a[1] * pl[1] + ray_a[2] * pl[2] - pl[3];
+                    let d2 = ray_b[0] * pl[0] + ray_b[1] * pl[1] + ray_b[2] * pl[2] - pl[3];
+                    if d1 > 0.0 {
+                        starts_out = true;
+                        if d2 >= 0.0 {
+                            missed = true;
+                            break;
+                        }
+                    } else if d2 <= 0.0 {
+                        continue;
+                    }
+                    let denom = d1 - d2;
+                    if d1 > d2 {
+                        let f = ((d1 - 0.03125) / denom).max(0.0);
+                        if f > enter_f {
+                            enter_f = f;
+                            hit_sky = (packed_side & BRUSHSIDE_SKY_BIT) != 0;
+                        }
+                    } else {
+                        let f = ((d1 + 0.03125) / denom).min(1.0);
+                        if f < leave_f {
+                            leave_f = f;
+                        }
+                    }
+                }
+                if !missed && starts_out && enter_f < leave_f && enter_f >= 0.0 && enter_f < *best_t {
+                    *best_t = enter_f;
+                    *best_sky = hit_sky;
+                }
+            }
+            return;
+        }
+        let Some(n) = self.nodes.get(idx as usize) else {
+            return;
+        };
+        let d0 = p0[0] * n.plane_normal[0] + p0[1] * n.plane_normal[1] + p0[2] * n.plane_normal[2]
+            - n.plane_dist;
+        let d1 = p1[0] * n.plane_normal[0] + p1[1] * n.plane_normal[1] + p1[2] * n.plane_normal[2]
+            - n.plane_dist;
+        if d0 >= 0.0 && d1 >= 0.0 {
+            self.trace_sky_node(n.children[0], t0, t1, p0, p1, ray_a, ray_b, best_t, best_sky, depth + 1);
+            return;
+        }
+        if d0 < 0.0 && d1 < 0.0 {
+            self.trace_sky_node(n.children[1], t0, t1, p0, p1, ray_a, ray_b, best_t, best_sky, depth + 1);
+            return;
+        }
+        let denom = d0 - d1;
+        let frac = if denom.abs() > 1e-6 {
+            (d0 / denom).clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let t_mid = t0 + (t1 - t0) * frac;
+        let mid = [
+            p0[0] + (p1[0] - p0[0]) * frac,
+            p0[1] + (p1[1] - p0[1]) * frac,
+            p0[2] + (p1[2] - p0[2]) * frac,
+        ];
+        let side = if d0 < 0.0 { 1usize } else { 0usize };
+        self.trace_sky_node(
+            n.children[side],
+            t0,
+            t_mid,
+            p0,
+            mid,
+            ray_a,
+            ray_b,
+            best_t,
+            best_sky,
+            depth + 1,
+        );
+        if t_mid < *best_t {
+            self.trace_sky_node(
+                n.children[1 - side],
+                t_mid,
+                t1,
+                mid,
+                p1,
+                ray_a,
+                ray_b,
+                best_t,
+                best_sky,
+                depth + 1,
+            );
+        }
+    }
+
+    /// Compute direct sunlight visibility `[0.0..1.0]` at `pos` matching Source Engine
+    /// `LightIntensityAndDirectionInBox(emit_skylight)`:
+    /// 1. Fast PVS sky-flag reject (`LEAF_FLAGS_SKY | LEAF_FLAGS_SKY2D`) for deep indoor leaves.
+    /// 2. 5-point box raycast against `MASK_OPAQUE` BSP brushes for smooth doorway/overhang penumbra.
+    pub fn sample_sun_visibility(&self, pos: [f32; 3], env: &BspEnvironment) -> f32 {
+        if !self.brushes.is_empty() && !self.brush_planes.is_empty() {
+            if !self.leaf_flags.is_empty() {
+                let sky_mask = LEAF_FLAGS_SKY | LEAF_FLAGS_SKY2D;
+                let has_sky_pvs = |p: [f32; 3]| -> bool {
+                    self.point_leaf(p)
+                        .and_then(|l| self.leaf_flags.get(l).copied())
+                        .map_or(true, |fl| (fl & sky_mask) != 0)
+                };
+                if !has_sky_pvs(pos) && !has_sky_pvs([pos[0], pos[1], pos[2] + 24.0]) {
+                    return 0.0;
+                }
+            }
+            const OFFSETS: [[f32; 3]; 5] = [
+                [0.0, 0.0, 0.0],
+                [10.0, 0.0, 6.0],
+                [-10.0, 0.0, 6.0],
+                [0.0, 10.0, 6.0],
+                [0.0, -10.0, 6.0],
+            ];
+            let mut hits = 0u32;
+            let mut valid = 0u32;
+            for (i, off) in OFFSETS.iter().enumerate() {
+                let p = [pos[0] + off[0], pos[1] + off[1], pos[2] + off[2]];
+                if i > 0 && self.raw_stage_for_pos(p) == STAGE_INVALID {
+                    continue;
+                }
+                valid += 1;
+                if self.trace_hits_sky(p, env.sun_dir) {
+                    hits += 1;
+                }
+            }
+            return if valid > 0 {
+                hits as f32 / valid as f32
+            } else {
+                0.0
+            };
+        }
+
+        // Fallback when BSP brush collision data is unavailable
+        let cube = self
+            .point_leaf(pos)
+            .and_then(|l| self.eval_leaf_ambient_at_leaf(l, pos));
+        if let Some(c) = cube {
+            let sun_sample = c.eval(env.sun_dir);
+            let sun_luma =
+                sun_sample[0] * 0.299 + sun_sample[1] * 0.587 + sun_sample[2] * 0.114;
+            ((sun_luma - 0.10) / 0.55).clamp(0.0, 1.0)
+        } else {
+            0.85
+        }
+    }
+
+    /// Sample baked VRAD 6-sided ambient lighting + nearby `LUMP_WORLDLIGHTS_HDR` lamps + exact
+    /// BSP sky visibility at `pos`, returning `(amb_top, amb_bot, sun_vis)` calibrated to the same
+    /// linear HDR `lm_scale` unit system as world lightmaps and `.vhv` static props!
     pub fn sample_entity_lighting(
         &self,
         pos: [f32; 3],
         env: &BspEnvironment,
     ) -> ([f32; 3], [f32; 3], f32) {
+        let lm_scale = self.effective_lm_scale();
         let cube = self
             .point_leaf(pos)
-            .and_then(|l| self.leaf_ambient.get(l).copied().flatten())
+            .and_then(|l| self.eval_leaf_ambient_at_leaf(l, pos))
             .or_else(|| {
-                self.point_leaf([pos[0], pos[1], pos[2] + 32.0])
-                    .and_then(|l| self.leaf_ambient.get(l).copied().flatten())
+                let p_up = [pos[0], pos[1], pos[2] + 32.0];
+                self.point_leaf(p_up)
+                    .and_then(|l| self.eval_leaf_ambient_at_leaf(l, p_up))
             });
         let (wl_top, wl_bot) =
-            self.eval_world_lights_hemi([pos[0], pos[1], pos[2] + 18.0], 2.0);
+            self.eval_world_lights_hemi([pos[0], pos[1], pos[2] + 18.0], lm_scale);
+        let sun_vis = self.sample_sun_visibility(pos, env);
         if let Some(c) = cube {
-            let up = c.eval_mapped([0.0, 0.0, 1.0]);
-            let dn = c.eval_mapped([0.0, 0.0, -1.0]);
-            let sx = c.eval_mapped([1.0, 0.0, 0.0]);
-            let nx = c.eval_mapped([-1.0, 0.0, 0.0]);
-            let sy = c.eval_mapped([0.0, 1.0, 0.0]);
-            let ny = c.eval_mapped([0.0, -1.0, 0.0]);
+            // VRAD linear HDR ambient cube calibrated for `model.frag` (`1.36x` on HDR maps,
+            // `2.38x` on SDR maps) so shaded characters match world shadows without clipping skin/wraps
+            // under fixed map exposure + HDR bloom.
+            let amb_scale = lm_scale * 0.68;
+            let up = c.eval([0.0, 0.0, 1.0]);
+            let dn = c.eval([0.0, 0.0, -1.0]);
+            let sx = c.eval([1.0, 0.0, 0.0]);
+            let nx = c.eval([-1.0, 0.0, 0.0]);
+            let sy = c.eval([0.0, 1.0, 0.0]);
+            let ny = c.eval([0.0, -1.0, 0.0]);
             let side_avg = [
                 (sx[0] + nx[0] + sy[0] + ny[0]) * 0.25,
                 (sx[1] + nx[1] + sy[1] + ny[1]) * 0.25,
                 (sx[2] + nx[2] + sy[2] + ny[2]) * 0.25,
             ];
             let amb_top = [
-                (up[0] * 0.65 + side_avg[0] * 0.35 + wl_top[0]).clamp(0.025, 4.5),
-                (up[1] * 0.65 + side_avg[1] * 0.35 + wl_top[1]).clamp(0.025, 4.5),
-                (up[2] * 0.65 + side_avg[2] * 0.35 + wl_top[2]).clamp(0.025, 4.5),
+                ((up[0] * 0.65 + side_avg[0] * 0.35) * amb_scale + wl_top[0]).clamp(0.025, 5.0),
+                ((up[1] * 0.65 + side_avg[1] * 0.35) * amb_scale + wl_top[1]).clamp(0.025, 5.0),
+                ((up[2] * 0.65 + side_avg[2] * 0.35) * amb_scale + wl_top[2]).clamp(0.025, 5.0),
             ];
             let amb_bot = [
-                (dn[0] * 0.70 + side_avg[0] * 0.30 + wl_bot[0]).clamp(0.02, 3.8),
-                (dn[1] * 0.70 + side_avg[1] * 0.30 + wl_bot[1]).clamp(0.02, 3.8),
-                (dn[2] * 0.70 + side_avg[2] * 0.30 + wl_bot[2]).clamp(0.02, 3.8),
+                ((dn[0] * 0.70 + side_avg[0] * 0.30) * amb_scale + wl_bot[0]).clamp(0.02, 4.2),
+                ((dn[1] * 0.70 + side_avg[1] * 0.30) * amb_scale + wl_bot[1]).clamp(0.02, 4.2),
+                ((dn[2] * 0.70 + side_avg[2] * 0.30) * amb_scale + wl_bot[2]).clamp(0.02, 4.2),
             ];
-            let sun_sample = c.eval_mapped(env.sun_dir);
-            let sun_luma =
-                sun_sample[0] * 0.299 + sun_sample[1] * 0.587 + sun_sample[2] * 0.114;
-            let sun_vis = ((sun_luma - 0.14) / 0.75).clamp(0.10, 1.0);
             (amb_top, amb_bot, sun_vis)
         } else {
+            let amb_scale = lm_scale * 0.68;
             let amb_top = [
-                (env.ambient_color[0].max(0.28) + wl_top[0]).min(4.5),
-                (env.ambient_color[1].max(0.32) + wl_top[1]).min(4.5),
-                (env.ambient_color[2].max(0.40) + wl_top[2]).min(4.5),
+                ((env.ambient_color[0] * amb_scale).max(0.30) + wl_top[0]).min(5.0),
+                ((env.ambient_color[1] * amb_scale).max(0.34) + wl_top[1]).min(5.0),
+                ((env.ambient_color[2] * amb_scale).max(0.42) + wl_top[2]).min(5.0),
             ];
             let amb_bot = [
-                (amb_top[0] * 0.6 + wl_bot[0]).min(3.8),
-                (amb_top[1] * 0.6 + wl_bot[1]).min(3.8),
-                (amb_top[2] * 0.6 + wl_bot[2]).min(3.8),
+                (amb_top[0] * 0.6 + wl_bot[0]).min(4.2),
+                (amb_top[1] * 0.6 + wl_bot[1]).min(4.2),
+                (amb_top[2] * 0.6 + wl_bot[2]).min(4.2),
             ];
-            (amb_top, amb_bot, 0.85)
+            (amb_top, amb_bot, sun_vis)
         }
     }
 
@@ -782,6 +1101,7 @@ pub struct BspEnvironment {
     pub has_cubemaps: bool,
     pub tonemap_exposure: f32,
     pub tonemap_bloom_scale: f32,
+    pub lm_scale: f32,
     pub color_lut_weight: f32,
     pub shadow_color: [f32; 3],
     /// Stock TF2 FX sprite bindless slots in `BspWorld::textures`:
@@ -806,6 +1126,7 @@ impl Default for BspEnvironment {
             has_cubemaps: false,
             tonemap_exposure: 0.88,
             tonemap_bloom_scale: 0.50,
+            lm_scale: 2.0,
             color_lut_weight: 0.0,
             shadow_color: [0.14, 0.16, 0.22],
             fx_tex_ids: [0; 6],
@@ -1698,7 +2019,7 @@ where
         && la_lit_dir.ofs + la_lit_dir.len <= file_len
     {
         let file_la = Arc::clone(&file);
-        Some(std::thread::spawn(move || -> Vec<Option<AmbientCube>> {
+        Some(std::thread::spawn(move || -> ParsedLeafAmbient {
             let _g = crate::sched::restrict_worker_live();
             let idx_slice = &file_la[la_idx_dir.ofs..la_idx_dir.ofs + la_idx_dir.len];
             let idx_cow: Cow<'_, [u8]> = if idx_slice.len() >= 17 && &idx_slice[0..4] == b"LZMA" {
@@ -1793,9 +2114,12 @@ where
     const SL_DISPVERTS: usize = 17;
     const SL_CUBEMAPS: usize = 18;
     const SL_OVERLAYS: usize = 19;
-    const NUM_LUMP_SLOTS: usize = 20;
+    const SL_LEAFBRUSHES: usize = 20;
+    const SL_BRUSHES: usize = 21;
+    const SL_BRUSHSIDES: usize = 22;
+    const NUM_LUMP_SLOTS: usize = 23;
 
-    let lump_specs: [(usize, usize, bool); 19] = [
+    let lump_specs: [(usize, usize, bool); 22] = [
         (SL_ENTITIES, LUMP_ENTITIES, false),
         (SL_PLANES, LUMP_PLANES, true),
         (SL_VERTEXES, LUMP_VERTEXES, true),
@@ -1815,6 +2139,9 @@ where
         (SL_DISPVERTS, LUMP_DISP_VERTS, true),
         (SL_CUBEMAPS, LUMP_CUBEMAPS, false),
         (SL_OVERLAYS, LUMP_OVERLAYS, false),
+        (SL_LEAFBRUSHES, LUMP_LEAFBRUSHES, false),
+        (SL_BRUSHES, LUMP_BRUSHES, false),
+        (SL_BRUSHSIDES, LUMP_BRUSHSIDES, false),
     ];
 
     // Sort jobs by estimated cost descending (LPT) so largest lumps start first!
@@ -1982,6 +2309,9 @@ where
     let disp_verts_raw = take_lump(SL_DISPVERTS)?;
     let cubemaps_raw = take_lump(SL_CUBEMAPS)?;
     let overlays_raw = take_lump(SL_OVERLAYS)?;
+    let leafbrushes_raw = take_lump(SL_LEAFBRUSHES)?;
+    let brushes_raw = take_lump(SL_BRUSHES)?;
+    let brushsides_raw = take_lump(SL_BRUSHSIDES)?;
 
     // Parse compact binary lump arrays
     let mut parsed_ents = parse_entities(&ents_raw);
@@ -2211,7 +2541,11 @@ where
     let cube_decoded_out: Vec<Mutex<Option<DecodedCubemap>>> =
         (0..cube_targets.len()).map(|_| Mutex::new(None)).collect();
     let pvs_out: Mutex<Option<(BspTree, usize, Vec<i16>, Option<SkyCameraInfo>)>> = Mutex::new(None);
-    let wl_out: Mutex<Vec<WorldLight>> = Mutex::new(Vec::new());
+    let wl_out: Mutex<ParsedWorldLights> = Mutex::new(ParsedWorldLights {
+        local: Vec::new(),
+        skylight: None,
+        skyambient: None,
+    });
     let lut_out: Mutex<Option<(Vec<u8>, f32)>> = Mutex::new(None);
 
     enum Stage2Job {
@@ -2246,9 +2580,13 @@ where
         let next = &next_s2;
         let assets_ref = &assets;
         let planes_ref = &planes;
+        let texinfos_ref = &texinfos;
         let nodes_ref: &[u8] = &nodes_raw;
         let leaves_ref: &[u8] = &leaves_raw;
         let leaffaces_ref: &[u8] = &leaffaces_raw;
+        let leafbrushes_ref: &[u8] = &leafbrushes_raw;
+        let brushes_ref: &[u8] = &brushes_raw;
+        let brushsides_ref: &[u8] = &brushsides_raw;
         let vis_ref: &[u8] = &vis_raw;
         let sky_cams_ref = &parsed_ents.sky_cameras;
         let wl_raw_ref: &[u8] = &worldlights_raw;
@@ -2278,9 +2616,13 @@ where
                     Stage2Job::Pvs => {
                         let res = build_pvs_stages(
                             planes_ref,
+                            texinfos_ref,
                             nodes_ref,
                             leaves_ref,
                             leaffaces_ref,
+                            leafbrushes_ref,
+                            brushes_ref,
+                            brushsides_ref,
                             vis_ref,
                             faces_len,
                             sky_cams_ref,
@@ -2328,7 +2670,16 @@ where
 
     let (mut bsp_tree, num_stages, face_stage, primary_sky_camera) =
         pvs_out.into_inner().unwrap().unwrap();
-    bsp_tree.world_lights = wl_out.into_inner().unwrap();
+    let parsed_wl = wl_out.into_inner().unwrap();
+    bsp_tree.world_lights = parsed_wl.local;
+    if let Some((sun_int, shine_n)) = parsed_wl.skylight {
+        // Exact VRAD-baked `emit_skylight` direction & linear HDR radiance from `LUMP_WORLDLIGHTS(_HDR)`!
+        parsed_ents.env.sun_dir = norm3([-shine_n[0], -shine_n[1], (-shine_n[2]).max(0.08)]);
+        parsed_ents.env.sun_color = sun_int;
+    }
+    if let Some(amb_int) = parsed_wl.skyambient {
+        parsed_ents.env.ambient_color = amb_int;
+    }
     let color_lut_rgba = lut_out.into_inner().unwrap().map(|(rgba, weight)| {
         parsed_ents.env.color_lut_weight = weight;
         rgba
@@ -3118,11 +3469,15 @@ where
 
     // Source Engine applies `cOverbright = 2.0` to linear VRAD HDR lightmaps (and 4.0 to SDR-only lightmaps).
     let lm_scale = if is_hdr_lighting { 2.0 } else { 3.5 };
+    parsed_ents.env.lm_scale = lm_scale;
+    bsp_tree.lm_scale = lm_scale;
 
     // Join async `LUMP_LEAF_AMBIENT_LIGHTING_HDR` (launched at t=0, already done by now!)
-    let leaf_ambient: Vec<Option<AmbientCube>> = leaf_ambient_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
+    // and attach directly onto `bsp_tree` for both static props/overlays and runtime entity lighting.
+    if let Some(la) = leaf_ambient_handle.and_then(|h| h.join().ok()) {
+        bsp_tree.leaf_ambient_idx = la.leaf_idx;
+        bsp_tree.leaf_ambient_samples = la.samples;
+    }
 
     // Bake static props IN PARALLEL right now — BEFORE joining `lighting_handle`!
     // Static props only use `.vhv` + `leaf_ambient` + `world_lights` (never `LUMP_LIGHTING_HDR`),
@@ -3138,7 +3493,6 @@ where
             &prop_mat_map,
             &assets,
             &bsp_tree,
-            &leaf_ambient,
             &parsed_ents.env,
             is_hdr_lighting,
             lm_scale,
@@ -3716,7 +4070,6 @@ where
         &surfedges,
         &face_stage,
         &bsp_tree,
-        &leaf_ambient,
         &parsed_ents.env,
         &mut resolve_texdata,
         &mut vertices,
@@ -3997,8 +4350,7 @@ where
         indices.set_len(total_indices);
     }
 
-    // Attach baked VRAD leaf ambient cubes & cubemap probes to `bsp_tree` for runtime entity/viewmodel lighting!
-    bsp_tree.leaf_ambient = leaf_ambient;
+    // Attach baked cubemap probes to `bsp_tree` for runtime entity/viewmodel reflections!
     bsp_tree.cubemap_probes = cubemap_probes;
     crate::prof::mark("bsp.brushes_disps_overlays_pack", t_geom);
 
@@ -4123,11 +4475,16 @@ where
 // PVS CONNECTED-COMPONENT STAGE PARTITIONING + 3D SKYBOX DISCOVERY
 // =============================================================================
 
+#[allow(clippy::too_many_arguments)]
 fn build_pvs_stages(
     planes: &[Plane],
+    texinfos: &[TexInfo],
     nodes_raw: &[u8],
     leaves_raw: &[u8],
     leaffaces_raw: &[u8],
+    leafbrushes_raw: &[u8],
+    brushes_raw: &[u8],
+    brushsides_raw: &[u8],
     vis_raw: &[u8],
     num_faces: usize,
     sky_cameras: &[(String, SkyCameraInfo)],
@@ -4150,13 +4507,88 @@ fn build_pvs_stages(
 
     let num_leaves = leaves_raw.len() / 32;
     let mut leaf_cluster = vec![-1i16; num_leaves];
+    let mut leaf_flags = vec![0u8; num_leaves];
+    let mut leaf_bounds = vec![([0.0f32; 3], [0.0f32; 3]); num_leaves];
     let mut leaf_first_lf = vec![0u16; num_leaves];
     let mut leaf_num_lf = vec![0u16; num_leaves];
+    let mut leaf_brush_ranges = vec![(0u32, 0u16); num_leaves];
     for i in 0..num_leaves {
         let base = i * 32;
         leaf_cluster[i] = i16_le(leaves_raw, base + 4);
+        let area_flags = u16_le(leaves_raw, base + 6);
+        leaf_flags[i] = ((area_flags >> 9) & 0x7F) as u8;
+        leaf_bounds[i] = (
+            [
+                i16_le(leaves_raw, base + 8) as f32,
+                i16_le(leaves_raw, base + 10) as f32,
+                i16_le(leaves_raw, base + 12) as f32,
+            ],
+            [
+                i16_le(leaves_raw, base + 14) as f32,
+                i16_le(leaves_raw, base + 16) as f32,
+                i16_le(leaves_raw, base + 18) as f32,
+            ],
+        );
         leaf_first_lf[i] = u16_le(leaves_raw, base + 20);
         leaf_num_lf[i] = u16_le(leaves_raw, base + 22);
+        leaf_brush_ranges[i] = (
+            u16_le(leaves_raw, base + 24) as u32,
+            u16_le(leaves_raw, base + 26),
+        );
+    }
+
+    // Build compact MASK_OPAQUE brush collision tables for exact `TraceRay(..., MASK_OPAQUE)` sky checks.
+    let leaf_brushes: Vec<u16> = leafbrushes_raw
+        .chunks_exact(2)
+        .map(|c| u16_le(c, 0))
+        .collect();
+    let brush_planes: Vec<[f32; 4]> = if !brushes_raw.is_empty() && !brushsides_raw.is_empty() {
+        planes
+            .iter()
+            .map(|p| [p.normal[0], p.normal[1], p.normal[2], p.dist])
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut brushes: Vec<(u32, u16)> = Vec::with_capacity(brushes_raw.len() / 12);
+    let mut brush_sides: Vec<u32> = Vec::with_capacity(brushsides_raw.len() / 8);
+    let total_raw_sides = brushsides_raw.len() / 8;
+    for bc in brushes_raw.chunks_exact(12) {
+        let first_side = i32_le(bc, 0);
+        let num_sides = i32_le(bc, 4);
+        let contents = i32_le(bc, 8);
+        if (contents & MASK_OPAQUE) == 0 || first_side < 0 || num_sides <= 0 {
+            brushes.push((0, 0));
+            continue;
+        }
+        let fs = first_side as usize;
+        let ns = num_sides as usize;
+        if fs + ns > total_raw_sides {
+            brushes.push((0, 0));
+            continue;
+        }
+        let out_first = brush_sides.len() as u32;
+        let mut out_cnt = 0u16;
+        for s in fs..fs + ns {
+            let so = s * 8;
+            let pnum = u16_le(brushsides_raw, so) as u32;
+            let ti = i16_le(brushsides_raw, so + 2);
+            let bevel = i16_le(brushsides_raw, so + 6);
+            if bevel != 0 || (pnum as usize) >= brush_planes.len() {
+                continue;
+            }
+            let is_sky = if ti >= 0 {
+                texinfos
+                    .get(ti as usize)
+                    .is_some_and(|t| (t.flags & SKY_SURF_MASK) != 0)
+            } else {
+                false
+            };
+            let packed = (pnum & BRUSHSIDE_PLANE_MASK) | if is_sky { BRUSHSIDE_SKY_BIT } else { 0 };
+            brush_sides.push(packed);
+            out_cnt = out_cnt.saturating_add(1);
+        }
+        brushes.push((out_first, out_cnt));
     }
 
     let leaffaces: Vec<u16> = leaffaces_raw
@@ -4175,7 +4607,16 @@ fn build_pvs_stages(
         let tree = BspTree {
             nodes,
             leaf_stage: vec![0; num_leaves],
-            leaf_ambient: Vec::new(),
+            leaf_flags,
+            leaf_bounds,
+            leaf_ambient_idx: Vec::new(),
+            leaf_ambient_samples: Vec::new(),
+            brush_planes,
+            brush_sides,
+            brushes,
+            leaf_brushes,
+            leaf_brush_ranges,
+            lm_scale: 2.0,
             cubemap_probes: Vec::new(),
             world_lights: Vec::new(),
         };
@@ -4231,9 +4672,7 @@ fn build_pvs_stages(
     let tmp_tree = BspTree {
         nodes,
         leaf_stage: vec![0; num_leaves],
-        leaf_ambient: Vec::new(),
-        cubemap_probes: Vec::new(),
-        world_lights: Vec::new(),
+        ..BspTree::default()
     };
 
     // Identify all PVS components containing a `sky_camera` entity -> STAGE_SKY3D
@@ -4312,7 +4751,16 @@ fn build_pvs_stages(
     let bsp_tree = BspTree {
         nodes: tmp_tree.nodes,
         leaf_stage,
-        leaf_ambient: Vec::new(),
+        leaf_flags,
+        leaf_bounds,
+        leaf_ambient_idx: Vec::new(),
+        leaf_ambient_samples: Vec::new(),
+        brush_planes,
+        brush_sides,
+        brushes,
+        leaf_brushes,
+        leaf_brush_ranges,
+        lm_scale: 2.0,
         cubemap_probes: Vec::new(),
         world_lights: Vec::new(),
     };
@@ -4335,7 +4783,6 @@ fn bake_overlays<F>(
     surfedges: &[i32],
     face_stage: &[i16],
     bsp_tree: &BspTree,
-    leaf_ambient: &[Option<AmbientCube>],
     env: &BspEnvironment,
     resolve_texdata: &mut F,
     vertices: &mut Vec<WorldVertex>,
@@ -4410,7 +4857,7 @@ where
         }
 
         let lit_col = probe_leaf
-            .and_then(|l| leaf_ambient.get(l).copied().flatten())
+            .and_then(|l| bsp_tree.eval_leaf_ambient_at_leaf(l, probe))
             .map(|c| c.eval_mapped(basis_n))
             .unwrap_or_else(|| {
                 let hl = (dot3(basis_n, env.sun_dir) * 0.5 + 0.5).powi(2);
@@ -4647,7 +5094,6 @@ fn bake_static_props_chunks(
     prop_mat_map: &FxHashMap<(usize, i32, usize), PropMatResolved>,
     assets: &AssetStore,
     bsp_tree: &BspTree,
-    leaf_ambient: &[Option<AmbientCube>],
     env: &BspEnvironment,
     is_hdr_lighting: bool,
     lm_scale: f32,
@@ -4763,7 +5209,7 @@ fn bake_static_props_chunks(
                         // Pick PVS stage AND baked VRAD leaf ambient cube from the prop's BSP leaves
                         let mut cube: Option<AmbientCube> = inst.lighting_origin.and_then(|lo| {
                             let l_idx = bsp_tree.point_leaf(lo)?;
-                            leaf_ambient.get(l_idx).copied().flatten()
+                            bsp_tree.eval_leaf_ambient_at_leaf(l_idx, lo)
                         });
                         let mut prop_stage = STAGE_INVALID;
                         for li in 0..inst.p_leaf_cnt.min(16) {
@@ -4777,8 +5223,8 @@ fn bake_static_props_chunks(
                                     }
                                 }
                                 if cube.is_none() {
-                                    if let Some(Some(c)) = leaf_ambient.get(l_idx) {
-                                        cube = Some(*c);
+                                    if let Some(c) = bsp_tree.eval_leaf_ambient_at_leaf(l_idx, inst.origin) {
+                                        cube = Some(c);
                                     }
                                 }
                                 if prop_stage != STAGE_INVALID && cube.is_some() {
@@ -5165,26 +5611,60 @@ fn load_static_prop_vhv_into(
     true
 }
 
-/// Parse static point, spotlight, and surface lamps from `LUMP_WORLDLIGHTS_HDR` (fallback `LUMP_WORLDLIGHTS`).
-fn parse_world_lights_raw(raw: &[u8]) -> Vec<WorldLight> {
+/// Parse static point, spotlight, surface lamps, and VRAD-baked `emit_skylight` / `emit_skyambient`
+/// from `LUMP_WORLDLIGHTS_HDR` (fallback `LUMP_WORLDLIGHTS`).
+fn parse_world_lights_raw(raw: &[u8]) -> ParsedWorldLights {
     if raw.len() < 88 {
-        return Vec::new();
+        return ParsedWorldLights {
+            local: Vec::new(),
+            skylight: None,
+            skyambient: None,
+        };
     }
     let mut lights = Vec::with_capacity(raw.len() / 88);
+    let mut skylight: Option<([f32; 3], [f32; 3])> = None;
+    let mut skyambient: Option<[f32; 3]> = None;
     for c in raw.chunks_exact(88) {
         let ltype = i32_le(c, 40);
-        // Keep emit_surface (0), emit_point (1), emit_spotlight (2) — skip global sun/sky (3, 5)
-        if ltype != 0 && ltype != 1 && ltype != 2 {
-            continue;
-        }
         let intensity = [f32_le(c, 12), f32_le(c, 16), f32_le(c, 20)];
+        let normal = norm3([f32_le(c, 24), f32_le(c, 28), f32_le(c, 32)]);
+        let flags = i32_le(c, 84);
+        match ltype {
+            3 => {
+                // `emit_skylight` (sun) — keep first valid VRAD sun (matches `lightcache.cpp:1361`)
+                if skylight.is_none()
+                    && (intensity[0] > 0.0 || intensity[1] > 0.0 || intensity[2] > 0.0)
+                {
+                    skylight = Some((intensity, normal));
+                }
+                continue;
+            }
+            5 => {
+                // `emit_skyambient`
+                if skyambient.is_none()
+                    && (intensity[0] > 0.0 || intensity[1] > 0.0 || intensity[2] > 0.0)
+                {
+                    skyambient = Some(intensity);
+                }
+                continue;
+            }
+            0 => {
+                // `emit_surface` lights flagged `DWL_FLAGS_INAMBIENTCUBE` are already baked into
+                // `LUMP_LEAF_AMBIENT_LIGHTING*` (`vrad/leaf_ambient_lighting.cpp:104`).
+                if (flags & DWL_FLAGS_INAMBIENTCUBE) != 0 {
+                    continue;
+                }
+            }
+            1 | 2 => {}
+            _ => continue,
+        }
         if intensity[0] <= 0.01 && intensity[1] <= 0.01 && intensity[2] <= 0.01 {
             continue;
         }
         lights.push(WorldLight {
             origin: [f32_le(c, 0), f32_le(c, 4), f32_le(c, 8)],
             intensity,
-            normal: norm3([f32_le(c, 24), f32_le(c, 28), f32_le(c, 32)]),
+            normal,
             ltype,
             stopdot: f32_le(c, 48),
             stopdot2: f32_le(c, 52),
@@ -5195,43 +5675,41 @@ fn parse_world_lights_raw(raw: &[u8]) -> Vec<WorldLight> {
             quad_attn: f32_le(c, 72).max(0.0),
         });
     }
-    lights
+    ParsedWorldLights {
+        local: lights,
+        skylight,
+        skyambient,
+    }
 }
 
-fn parse_leaf_ambient_raw(idx_raw: &[u8], lit_raw: &[u8]) -> Vec<Option<AmbientCube>> {
+/// Parse ALL `LUMP_LEAF_AMBIENT_INDEX*` + `LUMP_LEAF_AMBIENT_LIGHTING*` samples (preserving exact
+/// packed `(x, y, z)` sample positions and solid-leaf neighbor forwarding for `Mod_LeafAmbientColorAtPos`).
+fn parse_leaf_ambient_raw(idx_raw: &[u8], lit_raw: &[u8]) -> ParsedLeafAmbient {
     if idx_raw.is_empty() || lit_raw.is_empty() {
-        return Vec::new();
+        return ParsedLeafAmbient {
+            leaf_idx: Vec::new(),
+            samples: Vec::new(),
+        };
     }
 
-    let sample_count_total = lit_raw.len() / 28;
-    let mut out = Vec::with_capacity(idx_raw.len() / 4);
-    for c in idx_raw.chunks_exact(4) {
-        let count = u16_le(c, 0) as usize;
-        let first = u16_le(c, 2) as usize;
-        if count == 0 || first >= sample_count_total {
-            out.push(None);
-            continue;
-        }
-        let n = count.min(4).min(sample_count_total - first);
-        let mut accum = [[0.0f32; 3]; 6];
-        for s in 0..n {
-            let base = (first + s) * 28;
-            for face in 0..6 {
-                let rgb = decode_rgbexp32_cube(&lit_raw[base + face * 4..base + face * 4 + 4]);
-                for k in 0..3 {
-                    accum[face][k] += rgb[k];
-                }
-            }
-        }
-        let inv = 1.0 / n as f32;
+    let leaf_idx: Vec<(u16, u16)> = idx_raw
+        .chunks_exact(4)
+        .map(|c| (u16_le(c, 0), u16_le(c, 2)))
+        .collect();
+
+    let mut samples = Vec::with_capacity(lit_raw.len() / 28);
+    for c in lit_raw.chunks_exact(28) {
+        let mut faces = [[0.0f32; 3]; 6];
         for face in 0..6 {
-            for k in 0..3 {
-                accum[face][k] *= inv;
-            }
+            faces[face] = decode_rgbexp32_cube(&c[face * 4..face * 4 + 4]);
         }
-        out.push(Some(AmbientCube { faces: accum }));
+        samples.push(LeafAmbientSample {
+            cube: AmbientCube { faces },
+            pos_u8: [c[24], c[25], c[26]],
+        });
     }
-    out
+
+    ParsedLeafAmbient { leaf_idx, samples }
 }
 
 // =============================================================================
@@ -5312,19 +5790,40 @@ fn parse_entities(raw: &[u8]) -> ParsedEntities {
                 }
                 "light_environment" if !got_light_env => {
                     got_light_env = true;
+                    // Exact Valve `SetupLightNormalFromProps` (`public/map_utils.cpp:13-47`):
+                    // Hammer `pitch` is negative for downward sun rays (e.g. `-55` -> `sin(-55°) = -0.82`),
+                    // so shine direction has `+sin(pitch)` and sun-toward direction is `-shine`.
                     let angles = cur
                         .get("angles")
                         .and_then(|v| parse_vec3(v))
                         .unwrap_or([-45.0, 200.0, 0.0]);
-                    let pitch = cur
+                    let angle_key = cur
+                        .get("angle")
+                        .and_then(|v| v.trim().parse::<f32>().ok())
+                        .unwrap_or(0.0);
+                    let yaw_deg = if angle_key != 0.0 && angle_key != -1.0 && angle_key != -2.0 {
+                        angle_key
+                    } else {
+                        angles[1]
+                    };
+                    let pitch_key = cur
                         .get("pitch")
                         .and_then(|v| v.trim().parse::<f32>().ok())
-                        .unwrap_or(angles[0]);
-                    let p = pitch.to_radians();
-                    let y = angles[1].to_radians();
-                    let shine = [p.cos() * y.cos(), p.cos() * y.sin(), -p.sin()];
-                    env.sun_dir = norm3([-shine[0], -shine[1], (-shine[2]).max(0.18)]);
+                        .unwrap_or(0.0);
+                    let pitch_deg = if pitch_key != 0.0 { pitch_key } else { angles[0] };
+                    let p = pitch_deg.to_radians();
+                    let y = yaw_deg.to_radians();
+                    let shine = if angle_key == -1.0 {
+                        [0.0, 0.0, 1.0]
+                    } else if angle_key == -2.0 {
+                        [0.0, 0.0, -1.0]
+                    } else {
+                        [p.cos() * y.cos(), p.cos() * y.sin(), p.sin()]
+                    };
+                    env.sun_dir = norm3([-shine[0], -shine[1], (-shine[2]).max(0.08)]);
 
+                    // Exact Valve VRAD `LightForString` linear HDR irradiance fallback (`vrad/lightmap.cpp:1088-1116`),
+                    // overridden by `LUMP_WORLDLIGHTS_HDR` `emit_skylight`/`emit_skyambient` when present.
                     let light_str = cur
                         .get("_lighthdr")
                         .filter(|v| !v.starts_with("-1"))
@@ -5334,8 +5833,8 @@ fn parse_entities(raw: &[u8]) -> ParsedEntities {
                             .get("_lightscalehdr")
                             .and_then(|v| v.trim().parse::<f32>().ok())
                             .unwrap_or(1.0)
-                            .clamp(0.25, 2.0);
-                        let gain = ((bright * scale_hdr) / 450.0).clamp(0.15, 2.0);
+                            .clamp(0.1, 4.0);
+                        let gain = ((bright * scale_hdr) / 255.0).clamp(0.05, 8.0);
                         env.sun_color = [rgb[0] * gain, rgb[1] * gain, rgb[2] * gain];
                     }
                     let amb_str = cur
@@ -5347,8 +5846,8 @@ fn parse_entities(raw: &[u8]) -> ParsedEntities {
                             .get("_ambientscalehdr")
                             .and_then(|v| v.trim().parse::<f32>().ok())
                             .unwrap_or(1.0)
-                            .clamp(0.25, 2.0);
-                        let gain = ((bright * scale_hdr) / 400.0).clamp(0.08, 1.4);
+                            .clamp(0.1, 4.0);
+                        let gain = ((bright * scale_hdr) / 255.0).clamp(0.02, 5.0);
                         env.ambient_color = [rgb[0] * gain, rgb[1] * gain, rgb[2] * gain];
                     }
                 }
@@ -5759,9 +6258,7 @@ mod tests {
                 children: [-1, -2], // child 0 -> leaf 0 (solid), child 1 -> leaf 1 (empty)
             }],
             leaf_stage: vec![STAGE_INVALID, 0],
-            leaf_ambient: vec![None, None],
-            cubemap_probes: Vec::new(),
-            world_lights: Vec::new(),
+            ..BspTree::default()
         };
         // Ray from x=0 to x=200 should hit at fraction 0.5 with outward normal [-1, 0, 0]
         let (frac, n) = tree
@@ -5780,5 +6277,119 @@ mod tests {
             .trace_brush_ray([150.0, 0.0, 0.0], [200.0, 0.0, 0.0])
             .expect("startsolid");
         assert!(sf == 0.0);
+    }
+
+    #[test]
+    fn light_environment_negative_pitch_points_sun_upward_like_vrad() {
+        let ents = br#"
+{
+"classname" "light_environment"
+"pitch" "-55"
+"angles" "45 0 0"
+"_lightscaleHDR" "1"
+"_lightHDR" "252 235 177 600"
+"_AmbientScaleHDR" "1"
+"_ambientHDR" "124 138 203 650"
+}
+"#;
+        let parsed = parse_entities(ents);
+        // Exact VRAD `SetupLightNormalFromProps`: shine = (+0.5736, 0, -0.8192) => sun_dir = (-0.5736, 0, +0.8192)
+        assert!((parsed.env.sun_dir[0] + 0.5736).abs() < 0.005, "sun_dir={:?}", parsed.env.sun_dir);
+        assert!(parsed.env.sun_dir[1].abs() < 0.005);
+        assert!((parsed.env.sun_dir[2] - 0.8192).abs() < 0.005, "sun_dir={:?}", parsed.env.sun_dir);
+        // Exact VRAD `LightForString`: (rgb/255)^2.2 * 600 / 255 = (2.292, 1.966, 1.054)
+        assert!((parsed.env.sun_color[0] - 2.292).abs() < 0.02, "sun_color={:?}", parsed.env.sun_color);
+        assert!((parsed.env.sun_color[1] - 1.966).abs() < 0.02, "sun_color={:?}", parsed.env.sun_color);
+        assert!((parsed.env.sun_color[2] - 1.054).abs() < 0.02, "sun_color={:?}", parsed.env.sun_color);
+    }
+
+    #[test]
+    fn leaf_ambient_interpolates_spatial_samples_and_follows_solid_leaf_redirect() {
+        let dark_cube = AmbientCube {
+            faces: [[0.1; 3]; 6],
+        };
+        let bright_cube = AmbientCube {
+            faces: [[1.0; 3]; 6],
+        };
+        // Leaf 0 has 6 samples (>4): 5 dark samples near x=0 and 1 bright sample near x=100.
+        // Leaf 1 is a solid leaf that borrows samples from leaf 0 (`count=0, first=0` -> note: Valve uses first>0; test leaf 0 solid -> leaf 1!).
+        let mut samples = vec![
+            LeafAmbientSample {
+                cube: dark_cube,
+                pos_u8: [0, 128, 128],
+            };
+            5
+        ];
+        samples.push(LeafAmbientSample {
+            cube: bright_cube,
+            pos_u8: [255, 128, 128],
+        });
+        let tree = BspTree {
+            leaf_bounds: vec![
+                ([0.0, 0.0, 0.0], [100.0, 100.0, 100.0]),
+                ([0.0, 0.0, 0.0], [100.0, 100.0, 100.0]),
+            ],
+            leaf_ambient_idx: vec![(0, 1), (6, 0)],
+            leaf_ambient_samples: samples,
+            ..BspTree::default()
+        };
+        // Query right next to the 6th (bright) sample at x=100 — must be dominated by bright_cube, not truncated at 4!
+        let c_bright = tree
+            .eval_leaf_ambient_at_leaf(1, [100.0, 50.0, 50.0])
+            .expect("leaf 1 ambient");
+        assert!(c_bright.faces[4][0] > 0.95, "expected bright sample near x=100, got {}", c_bright.faces[4][0]);
+
+        // Solid leaf 0 redirects (`count=0, first=1`) to leaf 1
+        let c_redirect = tree
+            .eval_leaf_ambient_at_leaf(0, [0.0, 50.0, 50.0])
+            .expect("solid leaf redirect");
+        assert!(c_redirect.faces[4][0] < 0.15, "expected dark samples near x=0, got {}", c_redirect.faces[4][0]);
+    }
+
+    #[test]
+    fn trace_hits_sky_distinguishes_sky_brush_from_opaque_roof() {
+        // Two leaves split by x = 0:
+        //   leaf 0 (x >= 0, outdoor): contains sky ceiling brush at z in [200, 220]
+        //   leaf 1 (x <  0, covered): contains both sky ceiling brush AND opaque roof brush at z in [100, 110]
+        let planes = vec![
+            [0.0, 0.0, -1.0, -200.0], // 0: z >= 200 (bottom face of sky brush, facing down into room)
+            [0.0, 0.0, 1.0, 220.0],   // 1: z <= 220 (top face of sky brush)
+            [0.0, 0.0, -1.0, -100.0], // 2: z >= 100 (bottom face of opaque roof)
+            [0.0, 0.0, 1.0, 110.0],   // 3: z <= 110 (top face of opaque roof)
+            [1.0, 0.0, 0.0, 0.0],     // 4: x <= 0   (right edge of opaque roof)
+        ];
+        let brush_sides = vec![
+            // Brush 0 (sky ceiling): plane 0 (SURF_SKY) + plane 1
+            0 | BRUSHSIDE_SKY_BIT,
+            1,
+            // Brush 1 (opaque roof): planes 2, 3, 4 (non-sky)
+            2,
+            3,
+            4,
+        ];
+        let tree = BspTree {
+            nodes: vec![BspNode {
+                plane_normal: [1.0, 0.0, 0.0],
+                plane_dist: 0.0,
+                children: [-1, -2], // x >= 0 -> leaf 0, x < 0 -> leaf 1
+            }],
+            leaf_stage: vec![0, 0],
+            leaf_flags: vec![LEAF_FLAGS_SKY, LEAF_FLAGS_SKY],
+            brush_planes: planes,
+            brush_sides,
+            brushes: vec![(0, 2), (2, 3)],
+            leaf_brushes: vec![0, 0, 1],
+            leaf_brush_ranges: vec![(0, 1), (1, 2)],
+            lm_scale: 2.0,
+            ..BspTree::default()
+        };
+        let env = BspEnvironment {
+            sun_dir: [0.0, 0.0, 1.0],
+            ..BspEnvironment::default()
+        };
+        assert!(tree.trace_hits_sky([50.0, 0.0, 20.0], env.sun_dir));
+        assert!((tree.sample_sun_visibility([50.0, 0.0, 20.0], &env) - 1.0).abs() < 1e-4);
+        assert!(!tree.trace_hits_sky([-50.0, 0.0, 20.0], env.sun_dir));
+        assert!(tree.sample_sun_visibility([-50.0, 0.0, 20.0], &env) < 1e-4);
     }
 }

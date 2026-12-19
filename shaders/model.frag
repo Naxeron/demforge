@@ -207,16 +207,18 @@ void main() {
     float ndotl_raw = dot(n, sun_dir);
     float ndotl_pos = max(ndotl_raw, 0.0);
 
-    // 1. Per-entity linear HDR VRAD Leaf Ambient Hemisphere
+    // 1. Per-entity linear HDR VRAD Leaf Ambient Hemisphere (calibrated to world `lm_scale`)
+    float lm_scale = max(u_scene.sky_vscale_1.z, 1.0);
     float sun_vis = v_amb_top_sun.a;
     vec3 vrad_amb = mix(v_amb_bot_burn.rgb, v_amb_top_sun.rgb, n.z * 0.5 + 0.5);
 
-    // 2. Exact Valve TF2 Illustrative Rendering (`$lightwarptexture` VTF sampled linearly * 2.0!)
+    // 2. Exact Valve TF2 Illustrative Rendering (`$lightwarptexture` VTF sampled linearly at LOD 0 * 2.0!)
     float warp_u = use_halflambert ? clamp(ndotl_raw * 0.5 + 0.5, 0.0, 1.0) : ndotl_pos;
     vec3 diffuse_warp;
     if (lightwarp_id != 0u) {
-        // Real TF2 lightwarp VTF (e.g., `pyro_lightwarp.vtf`, `weapon_lightwarp.vtf`)!
-        diffuse_warp = 2.0 * texture(sampler2D(u_char_textures[nonuniformEXT(lightwarp_id)], u_clamp_sampler), vec2(clamp(warp_u, 0.004, 0.996), 0.5)).rgb;
+        // Real TF2 lightwarp VTF (e.g., `pyro_lightwarp.vtf`, `weapon_lightwarp.vtf`):
+        // Force LOD 0 so rapid normal derivatives on curved/distant characters never mip-blur the ramp!
+        diffuse_warp = 2.0 * textureLod(sampler2D(u_char_textures[nonuniformEXT(lightwarp_id)], u_clamp_sampler), vec2(clamp(warp_u, 0.004, 0.996), 0.5), 0.0).rgb;
     } else if (use_halflambert) {
         float hl2 = warp_u * warp_u;
         diffuse_warp = vec3(hl2);
@@ -224,13 +226,18 @@ void main() {
         diffuse_warp = vec3(ndotl_pos);
     }
 
-    vec3 sun_col = u_scene.sun_color_fog_start.rgb;
+    // Exact VRAD `emit_skylight` linear HDR radiance (`1.0x` on HDR maps, `1.75x` on SDR-only maps):
+    // combined with TF2's `2.0 * lightwarp` (up to 1.7x on lit side), this matches `lm_scale * world`
+    // without blowing out sunlit skin tones or white wraps/sleeves into HDR bloom!
+    float sun_scale = lm_scale * 0.50;
+    vec3 sun_col = u_scene.sun_color_fog_start.rgb * sun_scale;
     vec3 dlight = eval_dlights(v_world_pos, n);
-    // Authentic Source Engine model lighting: full linear VRAD ambient + local worldlights + lightwarped key light!
-    vec3 diffuse_light = vrad_amb + sun_col * (diffuse_warp * (0.85 * sun_vis)) + dlight;
+    // Authentic Source Engine model lighting (`skin_ps20b.fxc`): linear VRAD ambient + local worldlights + lightwarped key sun!
+    vec3 diffuse_light = vrad_amb + sun_col * (diffuse_warp * sun_vis) + dlight;
 
     // 3. Exact Valve Phong Specular (`$phong` + `$phongexponenttexture` + `$phongfresnelranges` + `$phongalbedotint`)
     vec3 specular = vec3(0.0);
+    vec3 spec_tint = vec3(1.0);
     float rim_mask = 1.0;
     vec3 refl_v = reflect(-view_dir, n);
     float ldotr = max(dot(refl_v, sun_dir), 0.0);
@@ -248,30 +255,32 @@ void main() {
         }
         float f_term = valve_fresnel(ndotv, mat.fresnel_rim.xyz);
         float spec_pow = pow(ldotr, phong_exp) * ndotl_pos;
-        vec3 spec_tint = mix(vec3(1.0), base_rgb, clamp(albedo_tint_mask, 0.0, 1.0));
-        vec3 key_spec_col = (sun_col * (1.35 * sun_vis) + vrad_amb * 0.65 + dlight * 0.75);
+        spec_tint = mix(vec3(1.0), base_rgb, clamp(albedo_tint_mask, 0.0, 1.0));
+        vec3 key_spec_col = (sun_col * sun_vis + vrad_amb * 0.45 + dlight * 0.75);
         // Scale by authentic VMT `$phongboost` (e.g. 0.3 on merc cloth/skin, 1.0-4.0 on steel weapons)
         float amb_spec = pow(max(dot(refl_v, vec3(0.0, 0.0, 1.0)), 0.0), max(phong_exp * 0.45, 2.0)) * max(n.z * 0.5 + 0.5, 0.0);
-        specular = (key_spec_col * spec_pow + vrad_amb * (amb_spec * 0.45)) * spec_tint * (phong_mask * f_term * mat.phong_params.y * 0.55);
+        specular = (key_spec_col * spec_pow + vrad_amb * (amb_spec * 0.30)) * spec_tint * (phong_mask * f_term * mat.phong_params.y * 0.55);
     }
 
-    // 4. Exact Valve TF2 Dedicated Rim Lighting + Live Ubercharge / Crit Glow!
+    // 4. Exact Valve TF2 Dedicated Rim Lighting (`skin_ps20b.fxc:341-355`) + Live Ubercharge / Crit Glow!
     float is_invuln = step(1.4, v_tint_uber.a);
     float glow_amt = clamp(v_tint_uber.a, 0.0, 1.0);
     float f1 = 1.0 - ndotv;
     float fresnel4 = f1 * f1 * f1 * f1;
     vec3 rim = vec3(0.0);
-    if (has_rimlight || glow_amt > 0.01) {
+    float rim_up = max(n.z, 0.0);
+    if (has_rimlight) {
         float rim_exp = max(mat.fresnel_rim.w, 1.0);
         float rim_boost = mat.env_rim_tint.w;
-        float rim_up = max(n.z, 0.0);
-        // Dedicated ambient top-down rim + directional key rim (Valve `vertexlit_and_unlit_generic_ps2x`)
-        vec3 amb_rim = v_amb_top_sun.rgb * (fresnel4 * rim_up * rim_boost * rim_mask * 0.36);
-        vec3 dir_rim = sun_col * (pow(ldotr, rim_exp) * ndotl_pos * fresnel4 * sun_vis * phong_mask * rim_mask * 0.45);
-        rim = amb_rim + dir_rim;
-        if (glow_amt > 0.01) {
-            rim += vec3(1.65, 1.30, 0.35) * (fresnel4 * (0.35 + 0.65 * rim_up) * glow_amt * 1.35);
-        }
+        // Valve folds directional rim into specular via `max()` (no `$phongmask` attenuation!),
+        // then adds upward-masked view-ray ambient cube rim (`vRimAmbientCubeColor * $rimlightboost`).
+        vec3 dir_rim = sun_col * (pow(ldotr, rim_exp) * ndotl_pos * fresnel4 * sun_vis * rim_mask) * spec_tint;
+        specular = max(specular, dir_rim);
+        vec3 rim_amb_col = mix(v_amb_bot_burn.rgb, v_amb_top_sun.rgb, view_dir.z * 0.5 + 0.5);
+        rim = rim_amb_col * (fresnel4 * rim_up * rim_boost * rim_mask * 0.55) * spec_tint;
+    }
+    if (glow_amt > 0.01) {
+        rim += vec3(1.65, 1.30, 0.35) * (fresnel4 * (0.35 + 0.65 * rim_up) * glow_amt * 1.35);
     }
 
     // 5. Real baked BSP `env_cubemap` reflections (`$envmap` + `$envmaptint`)
