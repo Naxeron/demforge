@@ -33,14 +33,16 @@ struct GpuModelMaterial {
     vec4 env_rim_tint;   // xyz = envmap_tint, w = rimlight_boost
     uvec4 tex_slots;     // x = lightwarp_slot, y = phong_exp_tex_slot, z = extra_flags, w = selfillum_tint_rgb8 | (detail_scale_q4 << 24)
     vec4 scroll_vel;     // xy = $basetexturetransform scroll vel, zw = $texture2transform scroll vel
-    vec4 fx_params;      // x = sine_period (0 = none), y = sine_min, z = sine_max, w = base $alpha
-    vec4 fx_color;       // xyz = VMT $color/$color2 tint, w = 1.0
-    uvec4 fx_slots;      // x = $texture2 slot (0 = none), yzw = reserved
+    vec4 fx_params;      // x = sine_period (or sif_min), y = sine_min (or sif_max), z = sine_max (or sif_exp), w = base $alpha
+    vec4 fx_color;       // xyz = VMT $color/$color2 tint, w = $detailblendfactor
+    uvec4 fx_slots;      // x = $texture2 / $detail / anim_bump meta, y = char_cubemap_slot, z = packed_tex, w = packed_flags
 };
 
 layout(set = 1, binding = 2, std430) readonly buffer ModelMaterials {
     GpuModelMaterial u_materials[];
 };
+
+layout(set = 1, binding = 3) uniform textureCube u_char_cubemaps[];
 
 layout(location = 0) in vec3 v_world_pos;
 layout(location = 1) in vec3 v_normal;
@@ -51,7 +53,7 @@ layout(location = 5) in flat vec4 v_tint_uber;
 layout(location = 6) in flat vec4 v_amb_top_sun;
 layout(location = 7) in flat vec4 v_amb_bot_burn;
 layout(location = 8) in flat uint v_cubemap_id;
-layout(location = 9) in flat uvec2 v_burn_info;
+layout(location = 9) in flat uvec2 v_burn_override;
 
 layout(location = 0) out vec4 out_color;
 
@@ -157,10 +159,25 @@ vec3 eval_dlights(vec3 world_pos, vec3 n) {
 }
 
 void main() {
-    uint albedo_id = v_tex_id & 0xFFFFu;
-    uint bump_id   = v_tex_id >> 16u;
-    uint flags     = v_flags & 0xFFFFu;
-    uint mat_id    = v_flags >> 16u;
+    uint burn_packed     = v_burn_override.x;
+    uint override_invuln = v_burn_override.y;
+    uint override_mat_id = override_invuln & 0xFFFFu;
+    uint invuln_state    = (override_invuln >> 16u) & 0xFFu;
+
+    uint tex_packed   = v_tex_id;
+    uint flags_packed = v_flags;
+    if (override_mat_id != 0u) {
+        // Exact Valve `modelrender->ForcedMaterialOverride(*pOwner->GetInvulnMaterialRef())`
+        // for Ubered third-person weapons, wearables/cosmetics, and POV viewmodels!
+        GpuModelMaterial omat = u_materials[override_mat_id];
+        tex_packed   = omat.fx_slots.z;
+        flags_packed = omat.fx_slots.w;
+    }
+
+    uint albedo_id = tex_packed & 0xFFFFu;
+    uint bump_id   = tex_packed >> 16u;
+    uint flags     = flags_packed & 0xFFFFu;
+    uint mat_id    = flags_packed >> 16u;
 
     GpuModelMaterial mat = u_materials[mat_id];
     uint lightwarp_id = mat.tex_slots.x;
@@ -189,15 +206,19 @@ void main() {
     bool has_envmap          = (flags &  64u) != 0u;
     bool blend_tint_a        = (flags & 128u) != 0u;
 
-    bool use_halflambert     = (extra_flags &    1u) != 0u;
-    bool use_rimmask         = (extra_flags &    2u) != 0u;
-    bool norm_alpha_envmask  = (extra_flags &    4u) != 0u;
-    bool base_alpha_envmask  = (extra_flags &    8u) != 0u;
-    bool has_burn_detail     = (extra_flags &   16u) != 0u;
-    bool is_unlit            = (extra_flags &   32u) != 0u;
-    bool is_two_texture      = (extra_flags &   64u) != 0u;
-    bool sine_color          = (extra_flags & 2048u) != 0u;
-    bool sine_alpha          = (extra_flags & 4096u) != 0u;
+    bool use_halflambert     = (extra_flags &     1u) != 0u;
+    bool use_rimmask         = (extra_flags &     2u) != 0u;
+    bool norm_alpha_envmask  = (extra_flags &     4u) != 0u;
+    bool base_alpha_envmask  = (extra_flags &     8u) != 0u;
+    bool has_burn_detail     = (extra_flags &    16u) != 0u;
+    bool is_unlit            = (extra_flags &    32u) != 0u;
+    bool is_two_texture      = (extra_flags &    64u) != 0u;
+    bool sine_color          = (extra_flags &  2048u) != 0u;
+    bool sine_alpha          = (extra_flags &  4096u) != 0u;
+    bool has_selfillum_fresnel = (extra_flags &  8192u) != 0u;
+    bool has_invuln_proxy      = (extra_flags & 16384u) != 0u;
+    bool has_anim_bump         = (extra_flags & 32768u) != 0u;
+    bool has_detail_add_si     = (extra_flags & 65536u) != 0u;
 
 #ifndef OPAQUE_ONLY
     // Exact Source Engine backface culling on blended passes (`$nocull 0` culls inward faces
@@ -213,7 +234,7 @@ void main() {
 
     // Exact Valve `CSineProxy` (`mathproxy.cpp:412-414`)
     float sine_val = 1.0;
-    float sine_period = mat.fx_params.x;
+    float sine_period = (!has_selfillum_fresnel) ? mat.fx_params.x : 0.0;
     if (sine_period > 0.0001) {
         float s01 = sin(6.28318530718 * (cur_time / sine_period)) * 0.5 + 0.5;
         sine_val = mix(mat.fx_params.y, mat.fx_params.z, s01);
@@ -312,16 +333,62 @@ void main() {
 #endif
 
     // Real VMT $bumpmap tangent-space normal perturbation + Phong/Envmap mask!
+    // Supports both static normal maps and animated multi-frame normal atlases
+    // (e.g. Ubercharge 60-frame 70 FPS `water/tfwater001_normal.vtf`)!
     vec3 n = geo_n;
     float bump_alpha = 1.0;
     if (bump_id != 0u) {
-        vec4 bsample = texture(sampler2D(u_char_textures[nonuniformEXT(bump_id)], u_world_sampler), uv1);
+        vec4 bsample;
+        float bump_strength = 0.78;
+        if (has_anim_bump) {
+            uint ab_meta = mat.fx_slots.x;
+            uint n_frames = max(ab_meta & 0xFFu, 1u);
+            uint cols = max((ab_meta >> 8u) & 0xFFu, 1u);
+            float fps = float(max((ab_meta >> 16u) & 0xFFu, 1u));
+            uint rows = (n_frames + cols - 1u) / cols;
+            uint fi = uint(mod(floor(cur_time * fps), float(n_frames)));
+            uint col = fi % cols;
+            uint row = fi / cols;
+            vec2 tex_sz = vec2(textureSize(sampler2D(u_char_textures[nonuniformEXT(bump_id)], u_clamp_sampler), 0));
+            vec2 cell_px = tex_sz / vec2(float(cols), float(rows));
+            vec2 tile_px = max(cell_px - vec2(4.0), vec2(1.0));
+            vec2 tile_uv = fract(uv1);
+            vec2 atlas_uv = (vec2(float(col), float(row)) * cell_px + vec2(2.0) + tile_uv * tile_px) / tex_sz;
+            bsample = textureLod(sampler2D(u_char_textures[nonuniformEXT(bump_id)], u_clamp_sampler), atlas_uv, 0.0);
+            bump_strength = 1.0;
+        } else {
+            bsample = texture(sampler2D(u_char_textures[nonuniformEXT(bump_id)], u_world_sampler), uv1);
+        }
         vec3 ts_n = vec3(bsample.x * 2.0 - 1.0, -(bsample.y * 2.0 - 1.0), max(bsample.z * 2.0 - 1.0, 0.12));
-        n = perturb_normal_from_uv(geo_n, v_world_pos, uv1, normalize(ts_n), 0.78);
+        n = perturb_normal_from_uv(geo_n, v_world_pos, uv1, normalize(ts_n), bump_strength);
         bump_alpha = bsample.a;
     }
 
     float phong_mask = basemap_phong ? albedo.a : (bump_id != 0u ? bump_alpha : 1.0);
+
+    // Exact Valve `InvulnLevel` + `LessOrEqual` + `Sine(period=0.3)` + `Equals` proxy chain
+    // (`c_tf_player.cpp:1771-1819`, `*_invun.vmt`, `models/effects/invulnfx_{red,blue}.vmt`):
+    // - Steady full Uber (`invuln_state != 2`): `$selfIllumFresnelMinMaxExp = [0, 18, 13]`, `$phongboost = 1.0`
+    // - Wearing off (`TF_COND_INVULNERABLE_WEARINGOFF`, `invuln_state == 2`):
+    //   0.3s sine pulses `fmax` in `[-31..18]` (driving diffuse black on troughs!), `exp` in `[1..13]`, `phongboost` in `[0..1]`.
+    float eff_phong_boost = mat.phong_params.y;
+    float sif_min = mat.fx_params.x;
+    float sif_max = mat.fx_params.y;
+    float sif_exp = mat.fx_params.z;
+    if (has_invuln_proxy) {
+        if (invuln_state == 2u) {
+            float s01 = sin(6.28318530718 * (cur_time / 0.3)) * 0.5 + 0.5;
+            sif_min = 0.0;
+            sif_max = mix(-31.0, 18.0, s01);
+            sif_exp = mix(1.0, 13.0, s01);
+            eff_phong_boost = mix(0.0, 1.0, s01);
+        } else {
+            sif_min = 0.0;
+            sif_max = 18.0;
+            sif_exp = 13.0;
+            eff_phong_boost = 1.0;
+        }
+    }
 
     // Paintable TF2 hats (`$blendtintbybasealpha`) tint only where albedo.a > 0!
     vec3 base_rgb = blend_tint_a
@@ -362,6 +429,7 @@ void main() {
     vec3 diffuse_light = vrad_amb + sun_col * (diffuse_warp * sun_vis) + dlight;
 
     // 3. Exact Valve Phong Specular (`$phong` + `$phongexponenttexture` + `$phongfresnelranges` + `$phongalbedotint`)
+    uint char_cm_slot = mat.fx_slots.y;
     vec3 specular = vec3(0.0);
     vec3 spec_tint = vec3(1.0);
     float rim_mask = 1.0;
@@ -382,15 +450,20 @@ void main() {
         float f_term = valve_fresnel(ndotv, mat.fresnel_rim.xyz);
         float spec_pow = pow(ldotr, phong_exp) * ndotl_pos;
         spec_tint = mix(vec3(1.0), base_rgb, clamp(albedo_tint_mask, 0.0, 1.0));
-        vec3 key_spec_col = (sun_col * sun_vis + vrad_amb * 0.45 + dlight * 0.75);
-        // Scale by authentic VMT `$phongboost` (e.g. 0.3 on merc cloth/skin, 1.0-4.0 on steel weapons)
-        float amb_spec = pow(max(dot(refl_v, vec3(0.0, 0.0, 1.0)), 0.0), max(phong_exp * 0.45, 2.0)) * max(n.z * 0.5 + 0.5, 0.0);
-        specular = (key_spec_col * spec_pow + vrad_amb * (amb_spec * 0.30)) * spec_tint * (phong_mask * f_term * mat.phong_params.y * 0.55);
+        // On Ubercharge chrome materials (`char_cm_slot != 0u`, `$phongfresnelranges [11 1 8]`),
+        // match Valve `skin_ps20b.fxc:279-305`: directional specular comes strictly from unscaled
+        // real light sources (never `vrad_amb` or misdirected `dlight`), and skip synthetic zenith wash.
+        vec3 key_spec_col = (char_cm_slot != 0u)
+            ? (u_scene.sun_color_fog_start.rgb * (sun_vis * 0.50))
+            : (sun_col * sun_vis + vrad_amb * 0.45 + dlight * 0.75);
+        float amb_spec = (char_cm_slot != 0u)
+            ? 0.0
+            : (pow(max(dot(refl_v, vec3(0.0, 0.0, 1.0)), 0.0), max(phong_exp * 0.45, 2.0)) * max(n.z * 0.5 + 0.5, 0.0));
+        specular = (key_spec_col * spec_pow + vrad_amb * (amb_spec * 0.30)) * spec_tint * (phong_mask * f_term * eff_phong_boost * 0.55);
     }
 
-    // 4. Exact Valve TF2 Dedicated Rim Lighting (`skin_ps20b.fxc:341-355`) + Live Ubercharge / Crit Glow!
-    float is_invuln = step(1.4, v_tint_uber.a);
-    float glow_amt = clamp(v_tint_uber.a, 0.0, 1.0);
+    // 4. Exact Valve TF2 Dedicated Rim Lighting (`skin_ps20b.fxc:341-355`) + Crit/Ready Glow (non-invuln only)
+    float glow_amt = (invuln_state == 0u) ? clamp(v_tint_uber.a, 0.0, 1.0) : 0.0;
     float f1 = 1.0 - ndotv;
     float fresnel4 = f1 * f1 * f1 * f1;
     vec3 rim = vec3(0.0);
@@ -400,43 +473,101 @@ void main() {
         float rim_boost = mat.env_rim_tint.w;
         // Valve folds directional rim into specular via `max()` (no `$phongmask` attenuation!),
         // then adds upward-masked view-ray ambient cube rim (`vRimAmbientCubeColor * $rimlightboost`).
-        vec3 dir_rim = sun_col * (pow(ldotr, rim_exp) * ndotl_pos * fresnel4 * sun_vis * rim_mask) * spec_tint;
+        vec3 rim_sun = (char_cm_slot != 0u)
+            ? (u_scene.sun_color_fog_start.rgb * 0.50)
+            : sun_col;
+        vec3 dir_rim = rim_sun * (pow(ldotr, rim_exp) * ndotl_pos * fresnel4 * sun_vis * rim_mask) * spec_tint;
         specular = max(specular, dir_rim);
         vec3 rim_amb_col = mix(v_amb_bot_burn.rgb, v_amb_top_sun.rgb, view_dir.z * 0.5 + 0.5);
-        rim = rim_amb_col * (fresnel4 * rim_up * rim_boost * rim_mask * 0.55) * spec_tint;
+        if (char_cm_slot != 0u) {
+            // Undo `bsp.rs` `lm_scale * 0.68` and soft-compress local `wl_top` ceiling-lamp spikes
+            // so `vRimAmbientCubeColor * $rimlightboost (5.0)` matches Valve's unscaled leaf `cAmbientCube`
+            // instead of bleaching upward-facing Uber surfaces white!
+            rim_amb_col /= max(lm_scale * 0.68, 1.0);
+            rim_amb_col = rim_amb_col / (vec3(1.0) + rim_amb_col * 2.0);
+            rim = rim_amb_col * (fresnel4 * rim_up * rim_boost * rim_mask * 0.45) * spec_tint;
+        } else {
+            rim = rim_amb_col * (fresnel4 * rim_up * rim_boost * rim_mask * 0.55) * spec_tint;
+        }
     }
     if (glow_amt > 0.01) {
         rim += vec3(1.65, 1.30, 0.35) * (fresnel4 * (0.35 + 0.65 * rim_up) * glow_amt * 1.35);
     }
 
-    // 5. Real baked BSP `env_cubemap` reflections (`$envmap` + `$envmaptint`)
+    // 5. Real baked BSP `env_cubemap` OR dedicated Uber studio cubemap (`effects/invun_red`, `effects/cubemapper`)
     vec3 env_spec = vec3(0.0);
-    if (has_envmap || is_invuln > 0.5) {
-        vec3 env_refl = sample_entity_env(refl_v, is_invuln > 0.5 ? 0.5 : 1.0);
-        float env_mask = 1.0;
-        if (norm_alpha_envmask && bump_id != 0u) {
-            env_mask = bump_alpha;
-        } else if (base_alpha_envmask) {
-            env_mask = albedo.a;
-        } else if (has_phong) {
-            env_mask = phong_mask;
+    if (has_envmap) {
+        if (char_cm_slot != 0u) {
+            // Exact Valve `skin_ps20b.fxc:231-242`: crisp LOD 0 reflection, full view-angle chrome
+            // (`$envmapfresnel 0`), masked by `baseColor.a` when `SELFILLUMFRESNEL == 1`!
+            vec3 env_refl = textureLod(
+                samplerCube(u_char_cubemaps[nonuniformEXT(char_cm_slot)], u_clamp_sampler),
+                refl_v,
+                0.0
+            ).rgb;
+            float env_mask = has_selfillum_fresnel
+                ? (norm_alpha_envmask ? 0.0 : albedo.a)
+                : (norm_alpha_envmask && bump_id != 0u ? bump_alpha : (base_alpha_envmask ? albedo.a : 1.0));
+            env_spec = env_refl * mat.env_rim_tint.rgb * env_mask;
+        } else {
+            vec3 env_refl = sample_entity_env(refl_v, 1.0);
+            float env_mask = 1.0;
+            if (norm_alpha_envmask && bump_id != 0u) {
+                env_mask = bump_alpha;
+            } else if (base_alpha_envmask) {
+                env_mask = albedo.a;
+            } else if (has_phong) {
+                env_mask = phong_mask;
+            }
+            env_spec = env_refl * mat.env_rim_tint.rgb * (env_mask * (0.12 + 0.38 * fresnel4));
         }
-        vec3 env_tint = (is_invuln > 0.5) ? vec3(0.75) : mat.env_rim_tint.rgb;
-        env_spec = env_refl * env_tint * (env_mask * (0.12 + 0.38 * fresnel4));
     }
 
     vec3 diffuse_component = base_rgb * diffuse_light;
 
-    // Exact Valve TF2 burning skin & cosmetic `$detail` overlay (`fireLayeredSlowTiled512.vtf` @ 30 FPS,
-    // `$detailblendmode 6` = `TCOMBINE_RGB_ADDITIVE_SELFILLUM_THRESHOLD_FADE` in `common_ps_fxc.h:732-745`,
-    // driven by `CProxyBurnLevel`!)
+    // 6. Exact Valve `$selfillum` & `$selfIllumFresnel` (`skin_ps20b.fxc:315-329`, `skin_dx9_helper.cpp:760-771`):
+    //    Applied to `diffuse_component` BEFORE adding `specular + rim + env_spec` so metallic chrome
+    //    cubemaps & rim highlights stay intact even during negative-fmax wearoff flash troughs!
+    if (is_selfillum) {
+        uint sip = mat.tex_slots.w;
+        vec3 si_tint = vec3(float(sip & 0xFFu), float((sip >> 8u) & 0xFFu), float((sip >> 16u) & 0xFFu)) / 127.0;
+        if (has_selfillum_fresnel) {
+            // Uses UNBUMPED smooth vertex normal `geo_n` (`skin_ps20b.fxc:318`)!
+            float fl_bias = (abs(sif_max) > 1e-5) ? (sif_min / sif_max) : 0.0;
+            float fl_scale = 1.0 - fl_bias;
+            float v_ndotv = clamp(dot(geo_n, view_dir), 0.0, 1.0);
+            float fl_sif = clamp(pow(v_ndotv, max(sif_exp, 0.01)) * fl_scale + fl_bias, 0.0, 1.0);
+            diffuse_component = mix(diffuse_component, base_rgb * si_tint * sif_max, albedo.a * fl_sif);
+            diffuse_component = max(vec3(0.0), diffuse_component);
+        } else {
+            float glow = clamp(albedo.a, 0.25, 1.0);
+            diffuse_component = mix(diffuse_component, base_rgb * si_tint * 2.05, glow);
+        }
+    }
+
+    // 7a. Exact Valve `$detailblendmode 5` (`TCOMBINE_RGB_ADDITIVE_SELFILLUM`, `common_ps_fxc.h:730-731`):
+    //     Makes Ubered mercenary eyes (`eyeball_invun.vmt`) glow iconic bright golden-yellow!
+    if (has_detail_add_si && mat.fx_slots.x != 0u) {
+        float detail_scale = max(float(mat.tex_slots.w >> 24u) / 16.0, 0.25);
+        vec3 detail_col = texture(
+            sampler2D(u_char_textures[nonuniformEXT(mat.fx_slots.x)], u_world_sampler),
+            v_uv * detail_scale
+        ).rgb;
+        diffuse_component += detail_col * mat.fx_color.w;
+    }
+
+    // 7b. Exact Valve TF2 burning skin & cosmetic `$detail` overlay (`fireLayeredSlowTiled512.vtf` @ 30 FPS,
+    //     `$detailblendmode 6` = `TCOMBINE_RGB_ADDITIVE_SELFILLUM_THRESHOLD_FADE` in `common_ps_fxc.h:732-745`,
+    //     driven by `CProxyBurnLevel`!)
     float burn_level = clamp(v_amb_bot_burn.a, 0.0, 1.0);
-    if (has_burn_detail && burn_level > 0.001 && is_invuln < 0.5 && v_burn_info.x != 0u && v_burn_info.y != 0u) {
-        uint burn_tex = v_burn_info.x;
-        uint n_frames = max(v_burn_info.y & 0xFFFFu, 1u);
-        uint cols = max(v_burn_info.y >> 16u, 1u);
+    uint burn_tex = burn_packed & 0xFFFu;
+    uint burn_cols = (burn_packed >> 12u) & 0x3Fu;
+    uint burn_frames = (burn_packed >> 18u) & 0xFFu;
+    if (has_burn_detail && burn_level > 0.001 && invuln_state == 0u && burn_tex != 0u && burn_frames != 0u) {
+        uint cols = max(burn_cols, 1u);
+        uint n_frames = max(burn_frames, 1u);
         uint rows = (n_frames + cols - 1u) / cols;
-        uint fi = uint(mod(floor(max(u_scene.cam_pos_pad.w, 0.0) * 30.0), float(n_frames)));
+        uint fi = uint(mod(floor(cur_time * 30.0), float(n_frames)));
         uint col = fi % cols;
         uint row = fi / cols;
         vec2 tex_sz = vec2(textureSize(sampler2D(u_char_textures[burn_tex], u_clamp_sampler), 0));
@@ -453,21 +584,6 @@ void main() {
     }
 
     vec3 lit = diffuse_component + specular + rim + env_spec;
-
-    if (is_invuln > 0.5) {
-        // Iconic TF2 glossy metallic Ubercharge invulnerability sheen!
-        float pulse = 0.88 + 0.12 * sin(u_scene.cam_pos_pad.w * 11.0 + v_world_pos.z * 0.12);
-        vec3 uber_col = (v_tint_uber.a > 2.2) ? vec3(0.28, 0.68, 1.65) : vec3(1.65, 0.32, 0.22);
-        float chrome = pow(ldotr, 10.0) * 1.1 + fresnel4 * 1.85;
-        lit = mix(lit * 0.42, uber_col * (0.65 + chrome) * pulse, 0.78);
-    }
-
-    if (is_selfillum) {
-        float glow = clamp(albedo.a, 0.25, 1.0);
-        uint sip = mat.tex_slots.w;
-        vec3 si_tint = vec3(float(sip & 0xFFu), float((sip >> 8u) & 0xFFu), float((sip >> 16u) & 0xFFu)) / 127.0;
-        lit = mix(lit, base_rgb * si_tint * 2.05, glow);
-    }
 
     vec3 fog_hdr = u_scene.fog_color_density.rgb * mix(1.0, inv_exp, 0.45);
 

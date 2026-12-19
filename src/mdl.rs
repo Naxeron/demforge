@@ -110,6 +110,20 @@ pub struct ParsedMdl {
     pub num_skinfamilies: usize,
 }
 
+fn join_and_normalize_mat_path(dir: &str, rel: &str) -> String {
+    let mut parts: Vec<&str> = Vec::with_capacity(8);
+    for seg in dir.split('/').chain(rel.split('/')) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            s => parts.push(s),
+        }
+    }
+    parts.join("/")
+}
+
 impl ParsedMdl {
     /// Resolve the best material path for `(skin, material_slot)` against `AssetStore`.
     pub fn resolve_material(&self, assets: &AssetStore, skin: i32, material_slot: usize) -> Option<String> {
@@ -120,25 +134,22 @@ impl ParsedMdl {
             .trim_start_matches('/')
             .to_ascii_lowercase();
 
-        // Try exact path first if it already looks qualified
-        if tex_clean.contains('/') {
+        // Try exact path first if it already looks qualified (and does not use `..` traversal)
+        if tex_clean.contains('/') && !tex_clean.contains("..") {
             let vmt = format!("materials/{tex_clean}.vmt");
             if assets.has_file(&vmt) {
                 return Some(tex_clean);
             }
         }
 
-        // Try each cdtexture search directory
+        // Try each cdtexture search directory (collapsing `..` segments for materials like
+        // Medic's `..\..\effects\invulnfx_red` or Spy's `/../../effects/invulnfx_red`!)
         for cd in &self.cd_textures {
             let mut dir = cd.replace('\\', "/").trim_matches('/').to_ascii_lowercase();
             if let Some(stripped) = dir.strip_prefix("materials/") {
                 dir = stripped.to_string();
             }
-            let cand = if dir.is_empty() {
-                tex_clean.clone()
-            } else {
-                format!("{dir}/{tex_clean}")
-            };
+            let cand = join_and_normalize_mat_path(&dir, &tex_clean);
             if assets.has_file(&format!("materials/{cand}.vmt"))
                 || assets.has_file(&format!("materials/{cand}.vtf"))
             {
@@ -937,5 +948,21 @@ mod tests {
         assert!((v.normal[0] - 1.0).abs() < 1e-4);
         assert!(v.normal[1].abs() < 1e-4);
         assert!(v.normal[2].abs() < 1e-4);
+    }
+
+    #[test]
+    fn join_and_normalize_collapses_invulnfx_relative_paths() {
+        assert_eq!(
+            super::join_and_normalize_mat_path("models/player/medic", "../../effects/invulnfx_red"),
+            "models/effects/invulnfx_red"
+        );
+        assert_eq!(
+            super::join_and_normalize_mat_path("models/player/spy", "../../effects/invulnfx_blue"),
+            "models/effects/invulnfx_blue"
+        );
+        assert_eq!(
+            super::join_and_normalize_mat_path("models/player/scout", "scout_red_invun"),
+            "models/player/scout/scout_red_invun"
+        );
     }
 }

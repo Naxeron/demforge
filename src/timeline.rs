@@ -107,6 +107,16 @@ impl PlayerSnapshot {
     }
 
     #[inline]
+    pub fn is_invuln_wearing_off(self) -> bool {
+        (self.cond & (1 << 8)) != 0
+    }
+
+    #[inline]
+    pub fn is_megahealed(self) -> bool {
+        (self.cond & (1 << 28)) != 0
+    }
+
+    #[inline]
     pub fn is_critboosted(self) -> bool {
         (self.cond & (1 << 11)) != 0
     }

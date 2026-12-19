@@ -14,7 +14,8 @@ use crate::bsp::{
 };
 use crate::math::Mat4;
 use crate::models::{
-    ClassModelPack, GpuModelMaterial, MeshSlice, ModelBlendPass, ModelVertex, MAX_CHAR_TEXTURES,
+    ClassModelPack, GpuModelMaterial, MeshSlice, ModelBlendPass, ModelVertex, MAX_CHAR_CUBEMAPS,
+    MAX_CHAR_TEXTURES,
 };
 use crate::vtf::GpuTexFormat;
 use ash::vk;
@@ -149,6 +150,8 @@ pub struct ModelDraw {
     pub amb_bot: [f32; 3], // baked VRAD leaf lower ambient
     pub bone_offset: u32,  // u32::MAX = rigid unskinned model
     pub cubemap_id: u32,   // nearest baked BSP env_cubemap slot
+    pub override_mat_id: u16, // 0 = per-vertex material, >0 = Valve ForcedMaterialOverride (`invulnfx_*`)
+    pub invuln_state: u8,  // 0 = normal, 1 = steady invuln (`InvulnLevel=1`), 2 = wearing off (`InvulnLevel=0`)
 }
 
 /// Dynamic 3D combat FX & Source Engine `SpriteCard` particle vertex (64B, 1 cache line).
@@ -280,8 +283,15 @@ struct ModelPush {
     amb_bot_burn: [f32; 4],
     bone_offset: u32,
     cubemap_id: u32,
-    burn_tex_id: u32,
-    burn_meta: u32,
+    burn_packed: u32,     // (burn_tex_id & 0xFFF) | ((cols & 0x3F) << 12) | ((frames & 0xFF) << 18)
+    override_invuln: u32, // (override_mat_id & 0xFFFF) | ((invuln_state & 0xFF) << 16)
+}
+
+#[inline]
+fn pack_burn_info(burn_tex_id: u32, burn_meta: u32) -> u32 {
+    let cols = (burn_meta >> 16) & 0x3F;
+    let frames = burn_meta & 0xFF;
+    (burn_tex_id & 0xFFF) | (cols << 12) | (frames << 18)
 }
 
 #[repr(C)]
@@ -289,6 +299,7 @@ struct ModelPush {
 struct PostPush {
     uv_bounds: [f32; 4],
     params: [f32; 4],
+    overlay: [f32; 4], // x = pov_invuln_overlay (0=none, 1=RED, 2=BLU), y = time_secs, zw = 0
 }
 
 #[repr(C)]
@@ -597,6 +608,12 @@ pub struct VkRenderer {
     char_mat_buf: GpuBuffer,
     char_textures: Vec<GpuImage>,
     char_image_slabs: Vec<vk::DeviceMemory>,
+    char_cubemaps: Vec<GpuImage>,
+    char_cubemap_slabs: Vec<vk::DeviceMemory>,
+    invuln_overlay_normal_img: GpuImage,
+    invuln_overlay_tint_img: GpuImage,
+    invuln_overlay_slabs: Vec<vk::DeviceMemory>,
+    invuln_extras_loaded: bool,
     char_desc_layout: vk::DescriptorSetLayout,
     char_desc_pool: vk::DescriptorPool,
     char_desc_sets: Vec<vk::DescriptorSet>,
@@ -606,7 +623,7 @@ pub struct VkRenderer {
     model_translucent_pipeline: vk::Pipeline,
     model_additive_pipeline: vk::Pipeline,
     model_mod2x_pipeline: vk::Pipeline,
-    class_meshes: [[MeshSlice; 2]; 10],
+    class_meshes: [[MeshSlice; 4]; 10],
     rocket_mesh: MeshSlice,
     burn_detail_tex_id: u32,
     burn_detail_meta: u32,
@@ -903,6 +920,15 @@ impl VkRenderer {
             let world_misc_slabs = uploaded.world_misc_slabs;
             let (char_vb, char_ib, char_mat_buf, char_textures, char_image_slabs) =
                 uploaded.models.unwrap();
+            let (
+                char_cubemaps,
+                char_cubemap_slabs,
+                invuln_overlay_normal_img,
+                invuln_overlay_tint_img,
+                invuln_overlay_slabs,
+            ) = upload_char_extras(&device, &mem_props, cmd_pool, queue, init_pack)?;
+            let invuln_extras_loaded =
+                init_pack.cubemaps.len() > 1 || init_pack.invuln_overlay_normal.is_some();
 
             // Samplers (full mipmap chain LOD_CLAMP_NONE + 16x anisotropic filtering for high-settings TF2!)
             let aniso = phys_features.sampler_anisotropy == vk::TRUE;
@@ -1108,11 +1134,17 @@ impl VkRenderer {
                     .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                     .descriptor_count(1)
                     .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(3)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .descriptor_count(MAX_CHAR_CUBEMAPS as u32)
+                    .stage_flags(vk::ShaderStageFlags::FRAGMENT),
             ];
             let char_bflags = [
                 vk::DescriptorBindingFlags::PARTIALLY_BOUND,
                 vk::DescriptorBindingFlags::empty(),
                 vk::DescriptorBindingFlags::empty(),
+                vk::DescriptorBindingFlags::PARTIALLY_BOUND,
             ];
             let mut char_ext = vk::DescriptorSetLayoutBindingFlagsCreateInfo::default()
                 .binding_flags(&char_bflags);
@@ -1127,7 +1159,7 @@ impl VkRenderer {
             let char_pool_sizes = [
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::SAMPLED_IMAGE)
-                    .descriptor_count((MAX_CHAR_TEXTURES * FRAMES_IN_FLIGHT) as u32),
+                    .descriptor_count(((MAX_CHAR_TEXTURES + MAX_CHAR_CUBEMAPS) * FRAMES_IN_FLIGHT) as u32),
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::STORAGE_BUFFER)
                     .descriptor_count((FRAMES_IN_FLIGHT * 2) as u32),
@@ -1149,6 +1181,14 @@ impl VkRenderer {
                 )
                 .map_err(|e| format!("alloc char desc sets: {e}"))?;
             let char_tex_infos: Vec<vk::DescriptorImageInfo> = char_textures
+                .iter()
+                .map(|t| {
+                    vk::DescriptorImageInfo::default()
+                        .image_view(t.view)
+                        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                })
+                .collect();
+            let char_cm_infos: Vec<vk::DescriptorImageInfo> = char_cubemaps
                 .iter()
                 .map(|t| {
                     vk::DescriptorImageInfo::default()
@@ -1182,6 +1222,11 @@ impl VkRenderer {
                             .dst_binding(2)
                             .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                             .buffer_info(&char_mat_info),
+                        vk::WriteDescriptorSet::default()
+                            .dst_set(cds)
+                            .dst_binding(3)
+                            .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                            .image_info(&char_cm_infos),
                     ],
                     &[],
                 );
@@ -1211,7 +1256,7 @@ impl VkRenderer {
             let (entity_pipe_layout, entity_pipeline) =
                 create_entity_pipeline(&device, hdr_format, msaa_samples)?;
 
-            // Post-processing HDR Bloom + Source HDR Tonemap + 3D Color Correction LUT (1x native swapchain)
+            // Post-processing HDR Bloom + Source HDR Tonemap + 3D Color Correction LUT + POV Invuln Refract (1x native swapchain)
             let post_bindings = [
                 vk::DescriptorSetLayoutBinding::default()
                     .binding(0)
@@ -1228,6 +1273,16 @@ impl VkRenderer {
                     .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                     .descriptor_count(1)
                     .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(3)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(4)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::FRAGMENT),
             ];
             let post_desc_layout = device
                 .create_descriptor_set_layout(
@@ -1237,7 +1292,7 @@ impl VkRenderer {
                 .map_err(|e| format!("post desc layout: {e}"))?;
             let post_pool_sizes = [vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .descriptor_count(12)];
+                .descriptor_count(20)];
             let post_desc_pool = device
                 .create_descriptor_pool(
                     &vk::DescriptorPoolCreateInfo::default()
@@ -1270,6 +1325,8 @@ impl VkRenderer {
                 &bloom_a_image,
                 &bloom_b_image,
                 &color_lut_img,
+                &invuln_overlay_normal_img,
+                &invuln_overlay_tint_img,
                 [post_ds_extract, post_ds_blur_h, post_ds_blur_v, post_ds_composite],
             );
             let (post_pipe_layout, bloom_pipeline, composite_pipeline) =
@@ -1398,6 +1455,12 @@ impl VkRenderer {
                 char_mat_buf,
                 char_textures,
                 char_image_slabs,
+                char_cubemaps,
+                char_cubemap_slabs,
+                invuln_overlay_normal_img,
+                invuln_overlay_tint_img,
+                invuln_overlay_slabs,
+                invuln_extras_loaded,
                 char_desc_layout,
                 char_desc_pool,
                 char_desc_sets,
@@ -1509,6 +1572,79 @@ impl VkRenderer {
                 &self.bloom_a_image,
                 &self.bloom_b_image,
                 &self.color_lut_img,
+                &self.invuln_overlay_normal_img,
+                &self.invuln_overlay_tint_img,
+                [
+                    self.post_ds_extract,
+                    self.post_ds_blur_h,
+                    self.post_ds_blur_v,
+                    self.post_ds_composite,
+                ],
+            );
+            Ok(())
+        }
+    }
+
+    /// Ensure Uber cubemaps (`effects/invun_red`, `effects/cubemapper`) and POV invuln overlay
+    /// textures are uploaded and bound to Set 1 binding 3 & post-processing bindings 3-4.
+    unsafe fn sync_char_extras(&mut self, pack: &ClassModelPack) -> Result<(), String> {
+        let pack_has_extras = pack.cubemaps.len() > 1 || pack.invuln_overlay_normal.is_some();
+        if self.invuln_extras_loaded || !pack_has_extras {
+            return Ok(());
+        }
+        unsafe {
+            if self.has_rendered_frame {
+                let _ = self.device.device_wait_idle();
+            }
+            for cm in &self.char_cubemaps {
+                destroy_image(&self.device, cm);
+            }
+            self.char_cubemaps.clear();
+            for mem in self.char_cubemap_slabs.drain(..) {
+                self.device.free_memory(mem, None);
+            }
+            destroy_image(&self.device, &self.invuln_overlay_normal_img);
+            destroy_image(&self.device, &self.invuln_overlay_tint_img);
+            for mem in self.invuln_overlay_slabs.drain(..) {
+                self.device.free_memory(mem, None);
+            }
+            let (cubemaps, cm_slabs, ov_nrm, ov_tint, ov_slabs) =
+                upload_char_extras(&self.device, &self.mem_props, self.cmd_pool, self.queue, pack)?;
+            self.char_cubemaps = cubemaps;
+            self.char_cubemap_slabs = cm_slabs;
+            self.invuln_overlay_normal_img = ov_nrm;
+            self.invuln_overlay_tint_img = ov_tint;
+            self.invuln_overlay_slabs = ov_slabs;
+            self.invuln_extras_loaded = true;
+
+            let cm_infos: Vec<vk::DescriptorImageInfo> = self
+                .char_cubemaps
+                .iter()
+                .map(|t| {
+                    vk::DescriptorImageInfo::default()
+                        .image_view(t.view)
+                        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                })
+                .collect();
+            for &cds in &self.char_desc_sets {
+                self.device.update_descriptor_sets(
+                    &[vk::WriteDescriptorSet::default()
+                        .dst_set(cds)
+                        .dst_binding(3)
+                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                        .image_info(&cm_infos)],
+                    &[],
+                );
+            }
+            update_post_descriptors(
+                &self.device,
+                self.lm_sampler,
+                &self.hdr_resolve_image,
+                &self.bloom_a_image,
+                &self.bloom_b_image,
+                &self.color_lut_img,
+                &self.invuln_overlay_normal_img,
+                &self.invuln_overlay_tint_img,
                 [
                     self.post_ds_extract,
                     self.post_ds_blur_h,
@@ -1600,6 +1736,7 @@ impl VkRenderer {
             self.rocket_mesh = pack.rocket_mesh;
             self.burn_detail_tex_id = pack.burn_detail_tex_id;
             self.burn_detail_meta = pack.burn_detail_meta;
+            self.sync_char_extras(pack)?;
             crate::prof::mark("vk.upload_class_models", t_up);
             Ok(())
         }
@@ -1933,6 +2070,7 @@ impl VkRenderer {
             self.rocket_mesh = pack.rocket_mesh;
             self.burn_detail_tex_id = pack.burn_detail_tex_id;
             self.burn_detail_meta = pack.burn_detail_meta;
+            self.sync_char_extras(pack)?;
             crate::prof::mark("vk.finalize_class_models", t_fin);
             Ok(())
         }
@@ -1950,9 +2088,9 @@ impl VkRenderer {
         &self.bsp_env
     }
 
-    pub fn class_mesh(&self, class_id: u8, team: u8) -> MeshSlice {
+    pub fn class_mesh(&self, class_id: u8, team: u8, is_invuln: bool) -> MeshSlice {
         let cid = (class_id as usize).clamp(1, 9);
-        let tslot = if team == 3 { 1 } else { 0 };
+        let tslot = if team == 3 { 1 } else { 0 } + if is_invuln { 2 } else { 0 };
         self.class_meshes[cid][tslot]
     }
 
@@ -2335,6 +2473,7 @@ impl VkRenderer {
                 self.rocket_mesh = pack.rocket_mesh;
                 self.burn_detail_tex_id = pack.burn_detail_tex_id;
                 self.burn_detail_meta = pack.burn_detail_meta;
+                self.sync_char_extras(pack)?;
             }
             update_post_descriptors(
                 &self.device,
@@ -2343,6 +2482,8 @@ impl VkRenderer {
                 &self.bloom_a_image,
                 &self.bloom_b_image,
                 &self.color_lut_img,
+                &self.invuln_overlay_normal_img,
+                &self.invuln_overlay_tint_img,
                 [
                     self.post_ds_extract,
                     self.post_ds_blur_h,
@@ -2768,6 +2909,7 @@ impl VkRenderer {
         vm_fx_verts: &[FxVertex],
         dlights: &[DynamicLight],
         bloom_strength: f32,
+        pov_invuln_overlay: u8,
         instances: &[EntityInstance],
         hud_verts: &[HudVertex],
         egui_data: Option<&EguiDrawData<'_>>,
@@ -2868,7 +3010,9 @@ impl VkRenderer {
                 model_draws,
                 viewmodel_draws,
                 &prep,
+                time_secs,
                 bloom_strength,
+                pov_invuln_overlay,
                 viewport_rect,
                 render_scene,
                 Some(readback.buffer),
@@ -2930,7 +3074,9 @@ impl VkRenderer {
         model_draws: &[ModelDraw],
         viewmodel_draws: &[ModelDraw],
         prep: &PreparedFrame,
+        time_secs: f32,
         bloom_strength: f32,
+        pov_invuln_overlay: u8,
         viewport_rect: Option<[f32; 4]>,
         render_scene: bool,
         readback_dst: Option<vk::Buffer>,
@@ -3580,8 +3726,12 @@ impl VkRenderer {
                                     ],
                                     bone_offset: md.bone_offset,
                                     cubemap_id: md.cubemap_id,
-                                    burn_tex_id: self.burn_detail_tex_id,
-                                    burn_meta: self.burn_detail_meta,
+                                    burn_packed: pack_burn_info(
+                                        self.burn_detail_tex_id,
+                                        self.burn_detail_meta,
+                                    ),
+                                    override_invuln: (md.override_mat_id as u32)
+                                        | ((md.invuln_state as u32) << 16),
                                 };
                                 let mp_bytes = std::slice::from_raw_parts(
                                     &mp as *const ModelPush as *const u8,
@@ -3753,8 +3903,12 @@ impl VkRenderer {
                                     ],
                                     bone_offset: md.bone_offset,
                                     cubemap_id: md.cubemap_id,
-                                    burn_tex_id: self.burn_detail_tex_id,
-                                    burn_meta: self.burn_detail_meta,
+                                    burn_packed: pack_burn_info(
+                                        self.burn_detail_tex_id,
+                                        self.burn_detail_meta,
+                                    ),
+                                    override_invuln: (md.override_mat_id as u32)
+                                        | ((md.invuln_state as u32) << 16),
                                 };
                                 let mp_bytes = std::slice::from_raw_parts(
                                     &mp as *const ModelPush as *const u8,
@@ -3907,8 +4061,12 @@ impl VkRenderer {
                                     ],
                                     bone_offset: md.bone_offset,
                                     cubemap_id: prep.cam_cubemap,
-                                    burn_tex_id: self.burn_detail_tex_id,
-                                    burn_meta: self.burn_detail_meta,
+                                    burn_packed: pack_burn_info(
+                                        self.burn_detail_tex_id,
+                                        self.burn_detail_meta,
+                                    ),
+                                    override_invuln: (md.override_mat_id as u32)
+                                        | ((md.invuln_state as u32) << 16),
                                 };
                                 let mp_bytes = std::slice::from_raw_parts(
                                     &mp as *const ModelPush as *const u8,
@@ -4050,6 +4208,7 @@ impl VkRenderer {
                     let pc_ext = PostPush {
                         uv_bounds,
                         params: [0.0, 1.42, inv_sw, inv_sh],
+                        overlay: [0.0; 4],
                     };
                     self.device.cmd_push_constants(
                         cmd,
@@ -4117,6 +4276,7 @@ impl VkRenderer {
                     let pc_bh = PostPush {
                         uv_bounds,
                         params: [1.0, 0.0, 1.0 / (bw.max(1) as f32), 1.0 / (bh.max(1) as f32)],
+                        overlay: [0.0; 4],
                     };
                     self.device.cmd_push_constants(
                         cmd,
@@ -4175,6 +4335,7 @@ impl VkRenderer {
                     let pc_bv = PostPush {
                         uv_bounds,
                         params: [2.0, 0.0, 1.0 / (bw.max(1) as f32), 1.0 / (bh.max(1) as f32)],
+                        overlay: [0.0; 4],
                     };
                     self.device.cmd_push_constants(
                         cmd,
@@ -4299,6 +4460,7 @@ impl VkRenderer {
                         self.bsp_env.color_lut_weight,
                         0.0,
                     ],
+                    overlay: [pov_invuln_overlay as f32, time_secs, 0.0, 0.0],
                 };
                 self.device.cmd_push_constants(
                     cmd,
@@ -4470,6 +4632,7 @@ impl VkRenderer {
         vm_fx_verts: &[FxVertex],
         dlights: &[DynamicLight],
         bloom_strength: f32,
+        pov_invuln_overlay: u8,
         instances: &[EntityInstance],
         hud_verts: &[HudVertex],
         egui_data: Option<&EguiDrawData<'_>>,
@@ -4562,7 +4725,9 @@ impl VkRenderer {
                 model_draws,
                 viewmodel_draws,
                 &prep,
+                time_secs,
                 bloom_strength,
+                pov_invuln_overlay,
                 viewport_rect,
                 render_scene,
                 None,
@@ -4669,6 +4834,17 @@ impl Drop for VkRenderer {
                 destroy_image(&self.device, t);
             }
             for &mem in &self.char_image_slabs {
+                self.device.free_memory(mem, None);
+            }
+            for cm in &self.char_cubemaps {
+                destroy_image(&self.device, cm);
+            }
+            for &mem in &self.char_cubemap_slabs {
+                self.device.free_memory(mem, None);
+            }
+            destroy_image(&self.device, &self.invuln_overlay_normal_img);
+            destroy_image(&self.device, &self.invuln_overlay_tint_img);
+            for &mem in &self.invuln_overlay_slabs {
                 self.device.free_memory(mem, None);
             }
             destroy_buffer(&self.device, &self.char_vb);
@@ -5007,6 +5183,8 @@ unsafe fn update_post_descriptors(
     bloom_a: &GpuImage,
     bloom_b: &GpuImage,
     color_lut: &GpuImage,
+    invuln_normal: &GpuImage,
+    invuln_tint: &GpuImage,
     sets: [vk::DescriptorSet; 4],
 ) {
     unsafe {
@@ -5026,11 +5204,19 @@ unsafe fn update_post_descriptors(
             .sampler(sampler)
             .image_view(color_lut.view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        let img_inv_nrm = [vk::DescriptorImageInfo::default()
+            .sampler(sampler)
+            .image_view(invuln_normal.view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        let img_inv_tint = [vk::DescriptorImageInfo::default()
+            .sampler(sampler)
+            .image_view(invuln_tint.view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
         let pairs: [(vk::DescriptorSet, &[vk::DescriptorImageInfo], &[vk::DescriptorImageInfo]); 4] = [
             (sets[0], &img_hdr, &img_hdr), // extract
             (sets[1], &img_ba, &img_ba),   // blur H
             (sets[2], &img_bb, &img_bb),   // blur V
-            (sets[3], &img_hdr, &img_ba),  // composite (hdr + bloom_a + 3D color LUT)
+            (sets[3], &img_hdr, &img_ba),  // composite (hdr + bloom_a + 3D color LUT + invuln refract)
         ];
         for (ds, i0, i1) in pairs {
             let writes = [
@@ -5049,9 +5235,209 @@ unsafe fn update_post_descriptors(
                     .dst_binding(2)
                     .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                     .image_info(&img_lut),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(ds)
+                    .dst_binding(3)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&img_inv_nrm),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(ds)
+                    .dst_binding(4)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&img_inv_tint),
             ];
             device.update_descriptor_sets(&writes, &[]);
         }
+    }
+}
+
+/// Upload Ubercharge studio cubemaps (`effects/invun_red`, `effects/cubemapper`) and POV
+/// invulnerability `Refract` overlay textures (~215 KiB total) in a single tiny transfer.
+unsafe fn upload_char_extras(
+    device: &ash::Device,
+    mem_props: &vk::PhysicalDeviceMemoryProperties,
+    cmd_pool: vk::CommandPool,
+    queue: vk::Queue,
+    pack: &ClassModelPack,
+) -> Result<(Vec<GpuImage>, Vec<vk::DeviceMemory>, GpuImage, GpuImage, Vec<vk::DeviceMemory>), String> {
+    unsafe {
+        let align64 = |v: u64| (v + 63) & !63;
+        let fallback_nrm = crate::vtf::DecodedVtf::solid_rgba8(
+            1,
+            1,
+            vec![128u8, 128, 255, 0],
+            false,
+        );
+        let fallback_tint = crate::vtf::DecodedVtf::solid_rgba8(
+            1,
+            1,
+            vec![255u8, 255, 255, 255],
+            true,
+        );
+        let ov_nrm = pack.invuln_overlay_normal.as_deref().unwrap_or(&fallback_nrm);
+        let ov_tint = pack.invuln_overlay_tint.as_deref().unwrap_or(&fallback_tint);
+
+        let cm_count = pack.cubemaps.len().min(MAX_CHAR_CUBEMAPS);
+        let mut cm_pending = Vec::with_capacity(cm_count.max(1));
+        for cm in pack.cubemaps.iter().take(cm_count) {
+            let vk_fmt = gpu_tex_vk_format(cm.format);
+            let mip_cnt = (cm.mips.len() as u32).max(1);
+            cm_pending.push(create_unbound_cubemap(device, cm.size, mip_cnt, vk_fmt)?);
+        }
+        let (char_cubemaps, char_cubemap_slabs) =
+            bind_images_in_slabs(device, mem_props, cm_pending)?;
+
+        let ov_pending = vec![
+            create_unbound_image_2d(
+                device,
+                ov_nrm.width,
+                ov_nrm.height,
+                (ov_nrm.mips.len() as u32).max(1),
+                gpu_tex_vk_format(ov_nrm.format),
+            )?,
+            create_unbound_image_2d(
+                device,
+                ov_tint.width,
+                ov_tint.height,
+                (ov_tint.mips.len() as u32).max(1),
+                gpu_tex_vk_format(ov_tint.format),
+            )?,
+        ];
+        let (mut ov_imgs, ov_slabs) = bind_images_in_slabs(device, mem_props, ov_pending)?;
+        let ov_tint_img = ov_imgs.pop().unwrap();
+        let ov_nrm_img = ov_imgs.pop().unwrap();
+
+        let mut total_sz = align64(ov_nrm.data.len() as u64) + align64(ov_tint.data.len() as u64);
+        for cm in pack.cubemaps.iter().take(cm_count) {
+            total_sz += align64(cm.data.len() as u64);
+        }
+        let (staging, _) = create_staging_buffer(device, mem_props, total_sz.max(64))?;
+        let mut offset = 0u64;
+        let mut copies: Vec<(vk::Image, u32, u32, Vec<vk::BufferImageCopy>)> =
+            Vec::with_capacity(cm_count + 2);
+
+        for (cm, img) in pack.cubemaps.iter().take(cm_count).zip(char_cubemaps.iter()) {
+            let mip_cnt = (cm.mips.len() as u32).max(1);
+            std::ptr::copy_nonoverlapping(
+                cm.data.as_ptr(),
+                staging.mapped.add(offset as usize),
+                cm.data.len(),
+            );
+            let regs: Vec<vk::BufferImageCopy> = cm
+                .mips
+                .iter()
+                .enumerate()
+                .map(|(lvl, m)| {
+                    vk::BufferImageCopy::default()
+                        .buffer_offset(offset + m.offset as u64)
+                        .image_subresource(vk::ImageSubresourceLayers {
+                            aspect_mask: vk::ImageAspectFlags::COLOR,
+                            mip_level: lvl as u32,
+                            base_array_layer: 0,
+                            layer_count: 6,
+                        })
+                        .image_extent(vk::Extent3D {
+                            width: m.width,
+                            height: m.height,
+                            depth: 1,
+                        })
+                })
+                .collect();
+            copies.push((img.image, mip_cnt, 6, regs));
+            offset += align64(cm.data.len() as u64);
+        }
+
+        for (vtf, img) in [(ov_nrm, &ov_nrm_img), (ov_tint, &ov_tint_img)] {
+            let mip_cnt = (vtf.mips.len() as u32).max(1);
+            std::ptr::copy_nonoverlapping(
+                vtf.data.as_ptr(),
+                staging.mapped.add(offset as usize),
+                vtf.data.len(),
+            );
+            let regs: Vec<vk::BufferImageCopy> = vtf
+                .mips
+                .iter()
+                .enumerate()
+                .map(|(lvl, m)| {
+                    vk::BufferImageCopy::default()
+                        .buffer_offset(offset + m.offset as u64)
+                        .image_subresource(vk::ImageSubresourceLayers {
+                            aspect_mask: vk::ImageAspectFlags::COLOR,
+                            mip_level: lvl as u32,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        })
+                        .image_extent(vk::Extent3D {
+                            width: m.width,
+                            height: m.height,
+                            depth: 1,
+                        })
+                })
+                .collect();
+            copies.push((img.image, mip_cnt, 1, regs));
+            offset += align64(vtf.data.len() as u64);
+        }
+
+        one_shot(device, cmd_pool, queue, |cmd| {
+            let to_dst: Vec<_> = copies
+                .iter()
+                .map(|&(img, mips, layers, _)| {
+                    image_barrier_range(
+                        img,
+                        vk::ImageLayout::UNDEFINED,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        vk::PipelineStageFlags2::TOP_OF_PIPE,
+                        vk::AccessFlags2::NONE,
+                        vk::PipelineStageFlags2::COPY,
+                        vk::AccessFlags2::TRANSFER_WRITE,
+                        mips,
+                        layers,
+                    )
+                })
+                .collect();
+            device.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().image_memory_barriers(&to_dst),
+            );
+            for (img, _, _, regs) in &copies {
+                device.cmd_copy_buffer_to_image(
+                    cmd,
+                    staging.buffer,
+                    *img,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    regs,
+                );
+            }
+            let to_read: Vec<_> = copies
+                .iter()
+                .map(|&(img, mips, layers, _)| {
+                    image_barrier_range(
+                        img,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        vk::PipelineStageFlags2::COPY,
+                        vk::AccessFlags2::TRANSFER_WRITE,
+                        vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                        vk::AccessFlags2::SHADER_SAMPLED_READ,
+                        mips,
+                        layers,
+                    )
+                })
+                .collect();
+            device.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().image_memory_barriers(&to_read),
+            );
+        })?;
+        destroy_buffer(device, &staging);
+
+        Ok((
+            char_cubemaps,
+            char_cubemap_slabs,
+            ov_nrm_img,
+            ov_tint_img,
+            ov_slabs,
+        ))
     }
 }
 

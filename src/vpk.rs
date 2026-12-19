@@ -1038,6 +1038,13 @@ pub struct VmtInfo {
     pub nocull: bool,
     pub selfillum: bool,
     pub selfillum_tint: [f32; 3],
+    pub selfillum_fresnel: bool,
+    pub selfillum_fresnel_minmaxexp: [f32; 3],
+    /// True when the VMT's `Proxies` block uses Valve's `InvulnLevel` material proxy
+    /// (drives steady `[0 18 13]` vs wearing-off 0.3s `[-31..18]` / `[1..13]` / `[0..1]` flashing).
+    pub has_invuln_proxy: bool,
+    /// `AnimatedTexture` framerate (FPS) when targeting `$bumpmap` / `$bumpframe` (e.g. `70.0` on uber water normal).
+    pub animated_bump_fps: f32,
     pub unlit: bool,
     pub is_water: bool,
     pub is_refract: bool,
@@ -1134,6 +1141,7 @@ impl AssetStore {
             rimlight_exponent: 4.0,
             rimlight_boost: 1.0,
             selfillum_tint: [1.0, 1.0, 1.0],
+            selfillum_fresnel_minmaxexp: [0.0, 1.0, 1.0],
             color_tint: [1.0, 1.0, 1.0],
             alpha: 1.0,
             ..Default::default()
@@ -1221,6 +1229,7 @@ fn parse_vmt_text_into(text: &str, out: &mut VmtInfo) -> Option<String> {
         None,
         TextureScroll,
         Sine,
+        AnimatedTexture,
     }
 
     let mut include_target: Option<String> = None;
@@ -1245,6 +1254,8 @@ fn parse_vmt_text_into(text: &str, out: &mut VmtInfo) -> Option<String> {
     let mut sine_min: f32 = 0.0;
     let mut sine_max: f32 = 1.0;
     let mut sine_target: u8 = 0; // 1 = $color, 2 = $alpha
+    let mut anim_is_bump = false;
+    let mut anim_fps: f32 = 0.0;
 
     let flush_proxy = |kind: ProxyKind,
                        ts_is_tex2: Option<bool>,
@@ -1254,6 +1265,8 @@ fn parse_vmt_text_into(text: &str, out: &mut VmtInfo) -> Option<String> {
                        sine_min: f32,
                        sine_max: f32,
                        sine_target: u8,
+                       anim_is_bump: bool,
+                       anim_fps: f32,
                        out: &mut VmtInfo| {
         match kind {
             ProxyKind::TextureScroll => {
@@ -1282,6 +1295,11 @@ fn parse_vmt_text_into(text: &str, out: &mut VmtInfo) -> Option<String> {
                     } else if sine_target == 2 {
                         out.sine_alpha = Some(params);
                     }
+                }
+            }
+            ProxyKind::AnimatedTexture => {
+                if anim_is_bump && anim_fps.is_finite() && anim_fps > 0.1 {
+                    out.animated_bump_fps = anim_fps.clamp(1.0, 240.0);
                 }
             }
             ProxyKind::None => {}
@@ -1340,6 +1358,8 @@ fn parse_vmt_text_into(text: &str, out: &mut VmtInfo) -> Option<String> {
                 sine_min = 0.0;
                 sine_max = 1.0;
                 sine_target = 0;
+                anim_is_bump = false;
+                anim_fps = 0.0;
             }
             continue;
         }
@@ -1357,6 +1377,8 @@ fn parse_vmt_text_into(text: &str, out: &mut VmtInfo) -> Option<String> {
                     sine_min,
                     sine_max,
                     sine_target,
+                    anim_is_bump,
+                    anim_fps,
                     out,
                 );
                 active_proxy = ProxyKind::None;
@@ -1391,7 +1413,12 @@ fn parse_vmt_text_into(text: &str, out: &mut VmtInfo) -> Option<String> {
                     pending_proxy = ProxyKind::TextureScroll;
                 } else if tok == "sine" {
                     pending_proxy = ProxyKind::Sine;
+                } else if tok == "animatedtexture" {
+                    pending_proxy = ProxyKind::AnimatedTexture;
                 } else {
+                    if tok == "invulnlevel" {
+                        out.has_invuln_proxy = true;
+                    }
                     pending_proxy = ProxyKind::None;
                 }
                 continue;
@@ -1456,6 +1483,15 @@ fn parse_vmt_text_into(text: &str, out: &mut VmtInfo) -> Option<String> {
                     sine_max = 1.0;
                     sine_target = 0;
                     continue;
+                } else if tok == "animatedtexture" {
+                    depth_braces = (depth_braces + opens - closes).max(0);
+                    active_proxy = ProxyKind::AnimatedTexture;
+                    active_proxy_depth = Some(depth_braces);
+                    anim_is_bump = false;
+                    anim_fps = 0.0;
+                    continue;
+                } else if tok == "invulnlevel" {
+                    out.has_invuln_proxy = true;
                 }
             }
             depth_braces = (depth_braces + opens - closes).max(0);
@@ -1470,6 +1506,8 @@ fn parse_vmt_text_into(text: &str, out: &mut VmtInfo) -> Option<String> {
                         sine_min,
                         sine_max,
                         sine_target,
+                        anim_is_bump,
+                        anim_fps,
                         out,
                     );
                     active_proxy = ProxyKind::None;
@@ -1525,6 +1563,19 @@ fn parse_vmt_text_into(text: &str, out: &mut VmtInfo) -> Option<String> {
                             sine_target = 1;
                         } else if vl == "$alpha" {
                             sine_target = 2;
+                        }
+                    }
+                } else if active_proxy == ProxyKind::AnimatedTexture {
+                    if k.eq_ignore_ascii_case("animatedtexturevar")
+                        || k.eq_ignore_ascii_case("animatedtextureframenumvar")
+                    {
+                        let vl = v.trim().to_ascii_lowercase();
+                        if vl == "$bumpmap" || vl == "$bumpframe" {
+                            anim_is_bump = true;
+                        }
+                    } else if k.eq_ignore_ascii_case("animatedtextureframerate") {
+                        if let Ok(fps) = v.trim().parse::<f32>() {
+                            anim_fps = fps;
                         }
                     }
                 } else if k.eq_ignore_ascii_case("texturescrollrate") {
@@ -1633,9 +1684,9 @@ fn parse_vmt_text_into(text: &str, out: &mut VmtInfo) -> Option<String> {
                 "$phongfresnelranges" => {
                     if let Some(r) = parse_vmt_vec3(v) {
                         out.phong_fresnel_ranges = [
-                            r[0].clamp(0.0, 10.0),
-                            r[1].clamp(0.0, 10.0),
-                            r[2].clamp(0.0, 16.0),
+                            r[0].clamp(0.0, 32.0),
+                            r[1].clamp(0.0, 32.0),
+                            r[2].clamp(0.0, 32.0),
                         ];
                     }
                 }
@@ -1753,6 +1804,16 @@ fn parse_vmt_text_into(text: &str, out: &mut VmtInfo) -> Option<String> {
                 "$selfillumtint" => {
                     if let Some(c) = parse_vmt_color_raw(v, 0.0, 8.0) {
                         out.selfillum_tint = c;
+                    }
+                }
+                "$selfillumfresnel" => {
+                    if parse_vmt_bool(v) {
+                        out.selfillum_fresnel = true;
+                    }
+                }
+                "$selfillumfresnelminmaxexp" => {
+                    if let Some(r) = parse_vmt_vec3(v) {
+                        out.selfillum_fresnel_minmaxexp = r;
                     }
                 }
                 "%compilewater" => {
@@ -2045,5 +2106,66 @@ mod tests {
         assert_eq!(info.basetexture.as_deref(), Some("materials/models/effects/cappoint_logo_red.vtf"));
         assert_eq!(info.sine_alpha, Some([0.3, 0.4, 0.5]));
         assert_eq!(info.sine_color, None);
+    }
+
+    #[test]
+    fn parses_tf2_uber_invuln_vmt_and_proxies() {
+        let vmt = r#"
+"VertexLitGeneric"
+{
+	"$basetexture"	"models/player/scout/scout_red_invun"
+	<dx90
+	{
+		"$bumpmap" "water/dx80_tfwater001_normal"
+	}
+	"$bumpmap" "water/tfwater001_normal"
+	"$envmap" "effects/invun_red"
+	"$halflambert" "1"
+	"$selfillum" "1"
+	"$selfIllumFresnel" "1"
+	"$selfIllumFresnelMinMaxExp" "[0 18 13]"
+	"$phong" "1"
+	"$phongexponent" "35"
+	"$phongboost" "1"
+	"$lightwarptexture" "models/player/pyro/pyro_lightwarp"
+	"$phongfresnelranges" "[11 1 8]"
+	"$rimlight" "1"
+	"$rimlightexponent" "11"
+	"$rimlightboost" "5"
+	"Proxies"
+	{
+		"AnimatedTexture"
+		{
+			"animatedtexturevar" "$bumpmap"
+			"animatedtextureframenumvar" "$bumpframe"
+			"animatedtextureframerate" 70
+		}
+		"InvulnLevel"
+		{
+			"resultVar" "$invulnlevel"
+		}
+		"Sine"
+		{
+			"resultVar" "$invulnfmax"
+			"sineperiod" ".3"
+			"sinemin" "$invulnfmaxoutput"
+			"sinemax" "18"
+		}
+	}
+}
+"#;
+        let info = parse_vmt(vmt);
+        assert_eq!(info.basetexture.as_deref(), Some("materials/models/player/scout/scout_red_invun.vtf"));
+        assert_eq!(info.bumpmap.as_deref(), Some("materials/water/tfwater001_normal.vtf"));
+        assert_eq!(info.envmap_name.as_deref(), Some("effects/invun_red"));
+        assert!(info.selfillum && info.selfillum_fresnel);
+        assert_eq!(info.selfillum_fresnel_minmaxexp, [0.0, 18.0, 13.0]);
+        assert!(info.has_invuln_proxy);
+        assert!((info.animated_bump_fps - 70.0).abs() < 1e-4);
+        assert_eq!(info.phong_fresnel_ranges, [11.0, 1.0, 8.0]);
+        assert_eq!(info.rimlight_exponent, 11.0);
+        assert_eq!(info.rimlight_boost, 5.0);
+        assert_eq!(info.sine_color, None);
+        assert_eq!(info.sine_alpha, None);
     }
 }

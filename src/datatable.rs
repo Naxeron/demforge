@@ -341,6 +341,7 @@ pub enum TrackSlot {
     ActiveWeapon,    // m_hActiveWeapon
     Body,            // m_nBody (player/prop bodygroup bitmask, scene-tracked only)
     PlayerCond,      // m_nPlayerCond (TF_COND_* bitmask 0..31, scene-tracked only)
+    PlayerCondEx,    // m_nPlayerCondEx (TF_COND_* bitmask 32..63, scene-tracked only)
     ConditionBits,   // m_ConditionList._condition_bits (TF_COND_* 0..31, OR'd per CTFPlayerShared::InCond)
     SimTime,         // m_flSimulationTime (8-bit tick offset from server tickbase, scene-tracked only)
     Jumping,         // DT_TFPlayerShared::m_bJumping (true during jump arc, scene-tracked only)
@@ -1478,6 +1479,7 @@ fn classify_track_slot(
             (_, "m_hActiveWeapon", _) => TrackSlot::ActiveWeapon,
             (_, "m_nBody", _) if track_scene => TrackSlot::Body,
             (_, "m_nPlayerCond", _) if track_scene => TrackSlot::PlayerCond,
+            (_, "m_nPlayerCondEx", _) if track_scene => TrackSlot::PlayerCondEx,
             (_, "_condition_bits", _) if track_scene => TrackSlot::ConditionBits,
             (_, "m_flSimulationTime", _) if track_scene => TrackSlot::SimTime,
             (_, "m_bJumping", _) if track_scene => TrackSlot::Jumping,

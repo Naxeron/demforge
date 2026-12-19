@@ -3,10 +3,13 @@
 layout(set = 0, binding = 0) uniform sampler2D u_hdr;
 layout(set = 0, binding = 1) uniform sampler2D u_bloom;
 layout(set = 0, binding = 2) uniform sampler3D u_color_lut;
+layout(set = 0, binding = 3) uniform sampler2D u_invuln_normal;
+layout(set = 0, binding = 4) uniform sampler2D u_invuln_tint;
 
 layout(push_constant) uniform CompositePush {
     vec4 uv_bounds;     // xy = vp_uv_min, zw = vp_uv_max
     vec4 params;        // x = bloom_strength, y = exposure, z = color_lut_weight, w = 0
+    vec4 overlay;       // x = pov_invuln_overlay (0=none, 1=RED, 2=BLU), y = time_secs, zw = 0
 } pc;
 
 layout(location = 0) in vec2 v_uv;
@@ -34,6 +37,37 @@ vec3 srgb_to_linear(vec3 c) {
 void main() {
     vec2 hdr_uv = mix(pc.uv_bounds.xy, pc.uv_bounds.zw, v_uv);
     vec3 hdr = texture(u_hdr, hdr_uv).rgb;
+
+    // Exact Valve first-person Ubercharge screen overlay (`effects/invuln_overlay_{red,blue}.vmt`,
+    // `refract_ps2x.fxc` `$bluramount 1`, `Sine(period=0.81, min=-0.1, max=0.1)`):
+    if (pc.overlay.x > 0.5) {
+        vec4 n_sample = texture(u_invuln_normal, v_uv);
+        float ov_alpha = n_sample.a;
+        if (ov_alpha > 0.002) {
+            vec2 n_xy = n_sample.xy * 2.0 - 1.0;
+            float s01 = sin(6.28318530718 * (max(pc.overlay.y, 0.0) / 0.81)) * 0.5 + 0.5;
+            float refr_amt = mix(-0.1, 0.1, s01);
+            vec2 vp_size = max(pc.uv_bounds.zw - pc.uv_bounds.xy, vec2(1e-4));
+            vec2 refr_vuv = clamp(v_uv + n_xy * (ov_alpha * refr_amt), vec2(0.002), vec2(0.998));
+            vec2 refr_uv = mix(pc.uv_bounds.xy, pc.uv_bounds.zw, refr_vuv);
+            vec2 bf = vp_size / 512.0;
+            vec2 hbf = bf * 0.5;
+            vec2 uv_lo = pc.uv_bounds.xy + vec2(0.0005);
+            vec2 uv_hi = pc.uv_bounds.zw - vec2(0.0005);
+            vec3 refr = texture(u_hdr, clamp(refr_uv - hbf, uv_lo, uv_hi)).rgb * 0.4444444
+                      + texture(u_hdr, clamp(refr_uv + vec2(bf.x, -hbf.y), uv_lo, uv_hi)).rgb * 0.2222222
+                      + texture(u_hdr, clamp(refr_uv + vec2(-hbf.x, bf.y), uv_lo, uv_hi)).rgb * 0.2222222
+                      + texture(u_hdr, clamp(refr_uv + bf, uv_lo, uv_hi)).rgb * 0.1111111;
+            // `$refracttint` GammaToLinear: RED `{255 115 15}`, BLU `{55 155 255}`
+            vec3 base_tint = (pc.overlay.x > 1.5)
+                ? vec3(0.0342, 0.3344, 1.0)
+                : vec3(1.0, 0.1726, 0.0019);
+            vec3 tint_tex = texture(u_invuln_tint, v_uv).rgb;
+            vec3 refr_tint = 2.0 * base_tint * tint_tex;
+            hdr = mix(hdr, refr * refr_tint, ov_alpha);
+        }
+    }
+
     if (pc.params.x > 0.001) {
         vec3 bloom = texture(u_bloom, clamp(v_uv, vec2(0.002), vec2(0.998))).rgb;
         hdr += bloom * pc.params.x;

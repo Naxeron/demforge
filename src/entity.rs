@@ -160,6 +160,7 @@ pub struct PlayerEntityState {
     pub active_weapon_ehandle: u32,
     pub body: u16,
     pub player_cond: u32,
+    pub player_cond_ex: u32,
     pub condition_bits: u32,
     /// `DT_TFPlayerShared::m_bJumping` — true while player is in an active jump arc.
     pub jumping: bool,
@@ -200,6 +201,7 @@ impl Default for PlayerEntityState {
             active_weapon_ehandle: 0,
             body: 0,
             player_cond: 0,
+            player_cond_ex: 0,
             condition_bits: 0,
             jumping: false,
             air_dash: 0,
@@ -217,7 +219,14 @@ impl Default for PlayerEntityState {
 impl PlayerEntityState {
     #[inline]
     pub fn effective_cond(&self) -> u32 {
-        self.player_cond | self.condition_bits
+        let mut c = self.player_cond | self.condition_bits;
+        // Fold extended invulnerability conditions (`TF_COND_INVULNERABLE_USER_BUFF` = 52 -> bit 20,
+        // `TF_COND_INVULNERABLE_CARD_EFFECT` = 57 -> bit 25) into `TF_COND_INVULNERABLE` (bit 5),
+        // matching Valve `CTFPlayerShared::IsInvulnerable()` (`tf_player_shared.cpp:8099-8106`).
+        if (self.player_cond_ex & ((1 << (52 - 32)) | (1 << (57 - 32)))) != 0 {
+            c |= 1 << 5;
+        }
+        c
     }
 
     #[inline]
@@ -1834,6 +1843,9 @@ impl EntityWorld {
                 TrackSlot::PlayerCond => {
                     p.player_cond = hp.decoder.decode_i32(&mut br, cold)? as u32;
                 }
+                TrackSlot::PlayerCondEx => {
+                    p.player_cond_ex = hp.decoder.decode_i32(&mut br, cold)? as u32;
+                }
                 TrackSlot::ConditionBits => {
                     p.condition_bits = hp.decoder.decode_i32(&mut br, cold)? as u32;
                 }
@@ -2410,6 +2422,9 @@ impl EntityWorld {
                     }
                     (TrackSlot::PlayerCond, DecodedValue::Int(c)) => {
                         p.player_cond = c as u32;
+                    }
+                    (TrackSlot::PlayerCondEx, DecodedValue::Int(c)) => {
+                        p.player_cond_ex = c as u32;
                     }
                     (TrackSlot::ConditionBits, DecodedValue::Int(c)) => {
                         p.condition_bits = c as u32;

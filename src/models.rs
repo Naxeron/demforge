@@ -11,7 +11,10 @@ use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::mdl::{load_mdl, MdlAttachment, MdlBone, MdlHitbox, MdlSubmesh, ParsedMdl};
 use crate::timeline::{DemoTimeline, ModelStreamBatch, UsedDemoModels};
 use crate::vpk::{AssetStore, VmtInfo, ZipPak};
-use crate::vtf::{decode_vtf, decode_vtf_animated_atlas, decode_vtf_linear, DecodedVtf};
+use crate::vtf::{
+    decode_vtf, decode_vtf_animated_atlas, decode_vtf_cubemap, decode_vtf_linear, DecodedCubemap,
+    DecodedVtf,
+};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -19,6 +22,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 pub const MAX_CHAR_TEXTURES: usize = 2048;
+pub const MAX_CHAR_CUBEMAPS: usize = 8;
 
 pub const MODEL_FLAG_ALPHATEST: u32 = 1 << 0;
 pub const MODEL_FLAG_SELFILLUM: u32 = 1 << 1;
@@ -42,6 +46,10 @@ pub const MAT_EXTRA_MODULATE: u32 = 1 << 9;
 pub const MAT_EXTRA_MOD2X: u32 = 1 << 10;
 pub const MAT_EXTRA_SINE_COLOR: u32 = 1 << 11;
 pub const MAT_EXTRA_SINE_ALPHA: u32 = 1 << 12;
+pub const MAT_EXTRA_SELFILLUM_FRESNEL: u32 = 1 << 13;
+pub const MAT_EXTRA_INVULN_PROXY: u32 = 1 << 14;
+pub const MAT_EXTRA_ANIM_BUMP: u32 = 1 << 15;
+pub const MAT_EXTRA_DETAIL_ADDITIVE_SELFILLUM: u32 = 1 << 16;
 
 /// Hardware Vulkan blend pass for a model submesh slice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -83,10 +91,14 @@ pub struct GpuModelMaterial {
     /// `xy = $basetexturetransform scroll vel, zw = $texture2transform scroll vel`
     pub scroll_vel: [f32; 4],
     /// `x = sine_period (0 = none), y = sine_min, z = sine_max, w = base $alpha`
+    /// OR when `MAT_EXTRA_SELFILLUM_FRESNEL`: `xyz = $selfIllumFresnelMinMaxExp [min, max, exp], w = base $alpha`
     pub fx_params: [f32; 4],
-    /// `xyz = VMT $color/$color2 tint, w = 1.0`
+    /// `xyz = VMT $color/$color2 tint, w = $detailblendfactor`
     pub fx_color: [f32; 4],
-    /// `x = $texture2 slot (0=none), yzw = reserved`
+    /// `x = $texture2 / $detail slot (or packed anim_bump `(frames & 0xFF) | ((cols & 0xFF) << 8) | ((fps & 0xFF) << 16)`),
+    ///  y = dedicated `u_char_cubemaps` slot (0 = map BSP `env_cubemap`),
+    ///  z = packed_tex `(albedo & 0xFFFF) | (bump << 16)` for `ForcedMaterialOverride`,
+    ///  w = packed_flags `(MODEL_FLAG_* & 0xFFFF) | (mat_id << 16)` for `ForcedMaterialOverride`
     pub fx_slots: [u32; 4],
 }
 
@@ -197,8 +209,8 @@ impl ModelSlices {
 #[derive(Debug, Clone)]
 pub struct BodyPartSlices {
     pub base: u32,
-    /// Indexed by `variant = (body / base) % variants.len()`, then `[0 = RED, 1 = BLU]`.
-    pub variants: Vec<[MeshSlice; 2]>,
+    /// Indexed by `variant = (body / base) % variants.len()`, then `[0 = RED, 1 = BLU, 2 = RED invuln, 3 = BLU invuln]`.
+    pub variants: Vec<[MeshSlice; 4]>,
 }
 
 /// Bone-merged TF2 weapon mesh (`c_model` / `w_model`) with full bone hierarchy & root inverse bind.
@@ -263,10 +275,12 @@ pub struct ClassModelPack {
     pub vertices: Vec<ModelVertex>,
     pub indices: Vec<u32>,
     pub textures: Vec<Arc<DecodedVtf>>,
+    /// Dedicated model cubemaps (`0 = neutral fallback, 1 = effects/invun_red, 2 = effects/cubemapper`).
+    pub cubemaps: Vec<Arc<DecodedCubemap>>,
     /// Per-material TF2 `VertexLitGeneric` shading parameters (`$lightwarptexture`, `$phongexponenttexture`, etc.).
     pub materials: Vec<GpuModelMaterial>,
-    /// Indexed by `[class_id (1..=9)][team_slot (0 = RED, 1 = BLU)]` (default body=0 fallback).
-    pub class_meshes: [[MeshSlice; 2]; 10],
+    /// Indexed by `[class_id (1..=9)][skin_slot (0 = RED, 1 = BLU, 2 = RED invuln, 3 = BLU invuln)]`.
+    pub class_meshes: [[MeshSlice; 4]; 10],
     /// Live `m_nBody` bodypart slices per class (`1..=9`).
     pub class_bodyparts: [Vec<BodyPartSlices>; 10],
     /// StudioMDL hitbox sets per class (`1..=9`) for Valve `Position on Model Random` & `Lock to Bone`.
@@ -277,6 +291,14 @@ pub struct ClassModelPack {
     pub burn_detail_tex_id: u32,
     /// Packed burn fire atlas metadata: `(cols << 16) | frame_count`.
     pub burn_detail_meta: u32,
+    /// Material indices into `materials` for Valve `ForcedMaterialOverride` (`[0] = invulnfx_red, [1] = invulnfx_blue`).
+    pub invuln_mat_ids: [u16; 2],
+    /// Shared animated water normal & uber cubemap slot bindings for material resolution.
+    special_mat_assets: SpecialMatAssets,
+    /// First-person POV invulnerability screen overlay normal map (`effects/invuln_overlay_normal.vtf`, linear).
+    pub invuln_overlay_normal: Option<Arc<DecodedVtf>>,
+    /// First-person POV invulnerability screen overlay tint map (`effects/invulnoverlay/invuln_overlay.vtf`, sRGB).
+    pub invuln_overlay_tint: Option<Arc<DecodedVtf>>,
     /// First-person POV viewmodel arms per class (`1..=9`).
     pub viewmodel_arms_by_class: [Option<ViewModelArmPack>; 10],
     /// First-person POV viewmodel arms indexed directly by demo `modelprecache` index.
@@ -445,22 +467,53 @@ impl StockAssetCache {
 
 type MatCacheEntry = (u32, u32, ModelBlendPass);
 
+#[derive(Debug, Clone, Copy, Default)]
+struct SpecialMatAssets {
+    water_bump_tex_id: u32,
+    water_bump_meta: u32, // (frames & 0xFF) | ((cols & 0xFF) << 8)
+    invun_red_cm_slot: u32,
+    cubemapper_cm_slot: u32,
+}
+
+fn fallback_char_cubemap() -> DecodedCubemap {
+    let mut data = Vec::with_capacity(6 * 4);
+    for _ in 0..6 {
+        data.extend_from_slice(&[64u8, 72, 84, 255]);
+    }
+    DecodedCubemap {
+        size: 1,
+        format: crate::vtf::GpuTexFormat::Rgba8Srgb,
+        mips: vec![crate::vtf::DecodedMip {
+            width: 1,
+            height: 1,
+            offset: 0,
+            size: data.len(),
+        }],
+        data,
+    }
+}
+
 /// Session-cached base pack of all 9 animated TF2 classes + bodyparts + stock primary weapons + fallback rocket.
 /// Built ONCE per `tf_dir` across all CPU cores, then cloned in ~1.5 ms on every subsequent demo load!
 struct BaseModelCache {
     vertices: Vec<ModelVertex>,
     indices: Vec<u32>,
     textures: Vec<Arc<DecodedVtf>>,
+    cubemaps: Vec<Arc<DecodedCubemap>>,
     materials: Vec<GpuModelMaterial>,
     vtf_cache: FxHashMap<String, u32>,
     mat_cache: FxHashMap<String, MatCacheEntry>,
     colortint_cache: FxHashMap<String, [f32; 3]>,
-    class_meshes: [[MeshSlice; 2]; 10],
+    class_meshes: [[MeshSlice; 4]; 10],
     class_bodyparts: [Vec<BodyPartSlices>; 10],
     class_hitboxes: [Vec<MdlHitbox>; 10],
     class_anims: [Option<Arc<ClassAnimSet>>; 10],
     burn_detail_tex_id: u32,
     burn_detail_meta: u32,
+    invuln_mat_ids: [u16; 2],
+    special_mat_assets: SpecialMatAssets,
+    invuln_overlay_normal: Option<Arc<DecodedVtf>>,
+    invuln_overlay_tint: Option<Arc<DecodedVtf>>,
     class_default_weapons: [Option<WeaponMesh>; 10],
     rocket_mesh: MeshSlice,
 }
@@ -500,10 +553,10 @@ impl BaseModelCache {
         struct ClassLoaded {
             parsed: ParsedMdl,
             anim: Option<ClassAnimSet>,
-            /// Resolved material paths for `parsed.submeshes` for skins [0, 1].
-            main_mats: [Vec<Option<String>>; 2],
-            /// Resolved material paths for `bp.variants[v]` for skins [0, 1].
-            bp_mats: Vec<Vec<[Vec<Option<String>>; 2]>>,
+            /// Resolved material paths for `parsed.submeshes` for skins [0=RED, 1=BLU, 2=RED invuln, 3=BLU invuln].
+            main_mats: [Vec<Option<String>>; 4],
+            /// Resolved material paths for `bp.variants[v]` for skins [0=RED, 1=BLU, 2=RED invuln, 3=BLU invuln].
+            bp_mats: Vec<Vec<[Vec<Option<String>>; 4]>>,
         }
 
         struct WeaponLoaded {
@@ -560,17 +613,26 @@ impl BaseModelCache {
                             let main_mats = [
                                 resolve_submesh_mats(assets_ref, &parsed, &parsed.submeshes, 0),
                                 resolve_submesh_mats(assets_ref, &parsed, &parsed.submeshes, 1),
+                                resolve_submesh_mats(assets_ref, &parsed, &parsed.submeshes, 2),
+                                resolve_submesh_mats(assets_ref, &parsed, &parsed.submeshes, 3),
                             ];
                             let mut bp_mats = Vec::with_capacity(parsed.bodyparts.len());
                             for bp in &parsed.bodyparts {
                                 let mut var_mats = Vec::with_capacity(bp.variants.len());
                                 for var_subs in &bp.variants {
                                     if var_subs.is_empty() {
-                                        var_mats.push([Vec::new(), Vec::new()]);
+                                        var_mats.push([
+                                            Vec::new(),
+                                            Vec::new(),
+                                            Vec::new(),
+                                            Vec::new(),
+                                        ]);
                                     } else {
                                         var_mats.push([
                                             resolve_submesh_mats(assets_ref, &parsed, var_subs, 0),
                                             resolve_submesh_mats(assets_ref, &parsed, var_subs, 1),
+                                            resolve_submesh_mats(assets_ref, &parsed, var_subs, 2),
+                                            resolve_submesh_mats(assets_ref, &parsed, var_subs, 3),
                                         ]);
                                     }
                                 }
@@ -645,12 +707,14 @@ impl BaseModelCache {
         };
         for &(cls_id, _, _) in &CLASS_INFO {
             if let Some(ref c) = classes[cls_id] {
-                add_mats(&c.main_mats[0]);
-                add_mats(&c.main_mats[1]);
+                for skin_i in 0..4 {
+                    add_mats(&c.main_mats[skin_i]);
+                }
                 for bp in &c.bp_mats {
                     for vm in bp {
-                        add_mats(&vm[0]);
-                        add_mats(&vm[1]);
+                        for skin_i in 0..4 {
+                            add_mats(&vm[skin_i]);
+                        }
                     }
                 }
             }
@@ -661,6 +725,12 @@ impl BaseModelCache {
         }
         if let Some(ref r) = rocket_loaded {
             add_mats(&r.skin0_mats);
+        }
+        // Always include Valve's `ForcedMaterialOverride` Ubercharge materials for weapons, cosmetics, & viewmodels!
+        for inv_mat in ["models/effects/invulnfx_red", "models/effects/invulnfx_blue"] {
+            if seen_mats.insert(inv_mat.to_string()) {
+                unique_mats.push(inv_mat.to_string());
+            }
         }
 
         let mut textures = vec![Arc::new(DecodedVtf::solid_rgba8(4, 4, vec![255u8; 4 * 4 * 4], true))];
@@ -674,17 +744,70 @@ impl BaseModelCache {
                 (id, meta)
             })
             .unwrap_or((0, 0));
+
+        // Authentic TF2 60-frame animated water normal map (`water/tfwater001_normal.vtf`, 70 FPS)
+        // used by EVERY `*_invun.vmt` & `invulnfx_{red,blue}.vmt` material!
+        let (water_bump_tex_id, water_bump_meta) = assets
+            .read_file("materials/water/tfwater001_normal.vtf")
+            .and_then(|raw| decode_vtf_animated_atlas(&raw, false, 2))
+            .map(|atlas| {
+                let id = textures.len() as u32;
+                textures.push(Arc::new(atlas.vtf));
+                let meta = (atlas.frame_count & 0xFF) | ((atlas.cols & 0xFF) << 8);
+                (id, meta)
+            })
+            .unwrap_or((0, 0));
+
+        // Authentic TF2 Ubercharge studio cubemaps (`effects/invun_red.vtf` for RED, `effects/cubemapper.vtf` for BLU)!
+        let mut cubemaps: Vec<Arc<DecodedCubemap>> = vec![Arc::new(fallback_char_cubemap())];
+        let invun_red_cm_slot = assets
+            .read_file("materials/effects/invun_red.vtf")
+            .and_then(|raw| decode_vtf_cubemap(&raw))
+            .map(|cm| {
+                let slot = cubemaps.len() as u32;
+                cubemaps.push(Arc::new(cm));
+                slot
+            })
+            .unwrap_or(0);
+        let cubemapper_cm_slot = assets
+            .read_file("materials/effects/cubemapper.vtf")
+            .and_then(|raw| decode_vtf_cubemap(&raw))
+            .map(|cm| {
+                let slot = cubemaps.len() as u32;
+                cubemaps.push(Arc::new(cm));
+                slot
+            })
+            .unwrap_or(0);
+
+        // Authentic TF2 POV invulnerability `Refract` screen overlay textures (`effects/invuln_overlay_{red,blue}.vmt`)!
+        let invuln_overlay_normal = assets
+            .read_file("materials/effects/invuln_overlay_normal.vtf")
+            .and_then(|raw| decode_vtf_linear(&raw))
+            .map(Arc::new);
+        let invuln_overlay_tint = assets
+            .read_file("materials/effects/invulnoverlay/invuln_overlay.vtf")
+            .and_then(|raw| decode_vtf(&raw))
+            .map(Arc::new);
+
+        let special_mat_assets = SpecialMatAssets {
+            water_bump_tex_id,
+            water_bump_meta,
+            invun_red_cm_slot,
+            cubemapper_cm_slot,
+        };
+
         let mut materials = vec![GpuModelMaterial::default()];
         let mut vtf_cache: FxHashMap<String, u32> = FxHashMap::default();
-        vtf_cache.reserve(128);
+        vtf_cache.reserve(192);
         let mut mat_cache: FxHashMap<String, MatCacheEntry> = FxHashMap::default();
-        mat_cache.reserve(128);
+        mat_cache.reserve(192);
         let mut colortint_cache: FxHashMap<String, [f32; 3]> = FxHashMap::default();
 
         resolve_and_load_materials_parallel(
             &assets,
             &stock_cache,
             &unique_mats,
+            special_mat_assets,
             &mut textures,
             &mut materials,
             &mut vtf_cache,
@@ -694,13 +817,24 @@ impl BaseModelCache {
             None,
         );
 
+        let invuln_mat_ids = [
+            mat_cache
+                .get("models/effects/invulnfx_red")
+                .map(|&(_, flags, _)| (flags >> 16) as u16)
+                .unwrap_or(0),
+            mat_cache
+                .get("models/effects/invulnfx_blue")
+                .map(|&(_, flags, _)| (flags >> 16) as u16)
+                .unwrap_or(0),
+        ];
+
         crate::prof::mark("models.base_stageB_mats_vtfs", t_base_b);
         let t_base_c = std::time::Instant::now();
         // Stage C: Pack vertices/indices cleanly using reusable O(1) remap scratch!
-        let mut vertices: Vec<ModelVertex> = Vec::with_capacity(80_000);
-        let mut indices: Vec<u32> = Vec::with_capacity(240_000);
+        let mut vertices: Vec<ModelVertex> = Vec::with_capacity(140_000);
+        let mut indices: Vec<u32> = Vec::with_capacity(420_000);
         let mut remap = ModelRemapScratch::new();
-        let mut class_meshes = [[MeshSlice::default(); 2]; 10];
+        let mut class_meshes = [[MeshSlice::default(); 4]; 10];
         let mut class_bodyparts: [Vec<BodyPartSlices>; 10] = std::array::from_fn(|_| Vec::new());
         let mut class_hitboxes: [Vec<MdlHitbox>; 10] = std::array::from_fn(|_| Vec::new());
         let mut class_anims: [Option<Arc<ClassAnimSet>>; 10] = std::array::from_fn(|_| None);
@@ -711,11 +845,11 @@ impl BaseModelCache {
             if let Some(c) = classes[cls_id].take() {
                 class_anims[cls_id] = c.anim.map(Arc::new);
                 class_hitboxes[cls_id] = c.parsed.hitboxes.clone();
-                for team_slot in 0..2 {
-                    class_meshes[cls_id][team_slot] = append_submeshes_preresolved(
+                for skin_slot in 0..4 {
+                    class_meshes[cls_id][skin_slot] = append_submeshes_preresolved(
                         &c.parsed,
                         &c.parsed.submeshes,
-                        &c.main_mats[team_slot],
+                        &c.main_mats[skin_slot],
                         &mat_cache,
                         &mut vertices,
                         &mut indices,
@@ -727,7 +861,7 @@ impl BaseModelCache {
                     let mut variants = Vec::with_capacity(bp.variants.len());
                     for (vi, var_subs) in bp.variants.iter().enumerate() {
                         if var_subs.is_empty() {
-                            variants.push([MeshSlice::default(); 2]);
+                            variants.push([MeshSlice::default(); 4]);
                         } else {
                             let s0 = append_submeshes_preresolved(
                                 &c.parsed,
@@ -747,7 +881,25 @@ impl BaseModelCache {
                                 &mut indices,
                                 &mut remap,
                             );
-                            variants.push([s0, s1]);
+                            let s2 = append_submeshes_preresolved(
+                                &c.parsed,
+                                var_subs,
+                                &c.bp_mats[bpi][vi][2],
+                                &mat_cache,
+                                &mut vertices,
+                                &mut indices,
+                                &mut remap,
+                            );
+                            let s3 = append_submeshes_preresolved(
+                                &c.parsed,
+                                var_subs,
+                                &c.bp_mats[bpi][vi][3],
+                                &mat_cache,
+                                &mut vertices,
+                                &mut indices,
+                                &mut remap,
+                            );
+                            variants.push([s0, s1, s2, s3]);
                         }
                     }
                     bp_slices.push(BodyPartSlices {
@@ -789,6 +941,7 @@ impl BaseModelCache {
             vertices,
             indices,
             textures,
+            cubemaps,
             materials,
             vtf_cache,
             mat_cache,
@@ -799,6 +952,10 @@ impl BaseModelCache {
             class_anims,
             burn_detail_tex_id,
             burn_detail_meta,
+            invuln_mat_ids,
+            special_mat_assets,
+            invuln_overlay_normal,
+            invuln_overlay_tint,
             class_default_weapons,
             rocket_mesh,
         }
@@ -809,16 +966,21 @@ impl BaseModelCache {
             vertices: Vec::new(),
             indices: Vec::new(),
             textures: vec![Arc::new(DecodedVtf::solid_rgba8(4, 4, vec![255u8; 4 * 4 * 4], true))],
+            cubemaps: vec![Arc::new(fallback_char_cubemap())],
             materials: vec![GpuModelMaterial::default()],
             vtf_cache: FxHashMap::default(),
             mat_cache: FxHashMap::default(),
             colortint_cache: FxHashMap::default(),
-            class_meshes: [[MeshSlice::default(); 2]; 10],
+            class_meshes: [[MeshSlice::default(); 4]; 10],
             class_bodyparts: std::array::from_fn(|_| Vec::new()),
             class_hitboxes: std::array::from_fn(|_| Vec::new()),
             class_anims: std::array::from_fn(|_| None),
             burn_detail_tex_id: 0,
             burn_detail_meta: 0,
+            invuln_mat_ids: [0, 0],
+            special_mat_assets: SpecialMatAssets::default(),
+            invuln_overlay_normal: None,
+            invuln_overlay_tint: None,
             class_default_weapons: std::array::from_fn(|_| None),
             rocket_mesh: MeshSlice::default(),
         }
@@ -836,6 +998,7 @@ impl BaseModelCache {
             vertices: self.vertices.clone(),
             indices: self.indices.clone(),
             textures: self.textures.clone(),
+            cubemaps: self.cubemaps.clone(),
             materials: self.materials.clone(),
             class_meshes: self.class_meshes,
             class_bodyparts: self.class_bodyparts.clone(),
@@ -843,6 +1006,10 @@ impl BaseModelCache {
             class_anims: self.class_anims.clone(),
             burn_detail_tex_id: self.burn_detail_tex_id,
             burn_detail_meta: self.burn_detail_meta,
+            invuln_mat_ids: self.invuln_mat_ids,
+            special_mat_assets: self.special_mat_assets,
+            invuln_overlay_normal: self.invuln_overlay_normal.clone(),
+            invuln_overlay_tint: self.invuln_overlay_tint.clone(),
             viewmodel_arms_by_class: std::array::from_fn(|_| None),
             precache_vm_arms: FxHashMap::default(),
             class_default_weapons: self.class_default_weapons.clone(),
@@ -873,13 +1040,18 @@ impl ClassModelPack {
                 vec![255u8; 4 * 4 * 4],
                 true,
             ))],
+            cubemaps: vec![Arc::new(fallback_char_cubemap())],
             materials: vec![GpuModelMaterial::default()],
-            class_meshes: [[MeshSlice::default(); 2]; 10],
+            class_meshes: [[MeshSlice::default(); 4]; 10],
             class_bodyparts: std::array::from_fn(|_| Vec::new()),
             class_hitboxes: std::array::from_fn(|_| Vec::new()),
             class_anims: std::array::from_fn(|_| None),
             burn_detail_tex_id: 0,
             burn_detail_meta: 0,
+            invuln_mat_ids: [0, 0],
+            special_mat_assets: SpecialMatAssets::default(),
+            invuln_overlay_normal: None,
+            invuln_overlay_tint: None,
             viewmodel_arms_by_class: std::array::from_fn(|_| None),
             precache_vm_arms: FxHashMap::default(),
             class_default_weapons: std::array::from_fn(|_| None),
@@ -1867,6 +2039,7 @@ fn finish_demo_models_stage_bc(
         assets,
         stock_cache,
         &new_mats,
+        pack.special_mat_assets,
         &mut pack.textures,
         &mut pack.materials,
         vtf_cache,
@@ -2250,6 +2423,7 @@ fn resolve_and_load_materials_parallel(
     assets: &AssetStore,
     stock_cache: &StockAssetCache,
     new_mats: &[String],
+    special: SpecialMatAssets,
     textures: &mut Vec<Arc<DecodedVtf>>,
     materials: &mut Vec<GpuModelMaterial>,
     vtf_cache: &mut FxHashMap<String, u32>,
@@ -2308,9 +2482,22 @@ fn resolve_and_load_materials_parallel(
         // (raw UNORM fetch), whereas `UnLitTwoTexture`/`UnlitGeneric`/`VertexLitGeneric` read sRGB!
         enqueue_vtf(vmt.basetexture.as_deref(), vmt.is_modulate);
         enqueue_vtf(vmt.texture2.as_deref(), false);
-        enqueue_vtf(vmt.bumpmap.as_deref(), true);
+        let uses_water_anim_bump = special.water_bump_tex_id != 0
+            && vmt.animated_bump_fps > 0.1
+            && vmt
+                .bumpmap
+                .as_deref()
+                .is_some_and(|b| b.ends_with("water/tfwater001_normal.vtf"));
+        if !uses_water_anim_bump {
+            enqueue_vtf(vmt.bumpmap.as_deref(), true);
+        }
         enqueue_vtf(vmt.lightwarptexture.as_deref(), true);
         enqueue_vtf(vmt.phongexponenttexture.as_deref(), true);
+        // Load `$detail` sRGB texture for `$detailblendmode 5` (`TCOMBINE_RGB_ADDITIVE_SELFILLUM`,
+        // e.g. glowing yellow Ubercharge `eyeball_invun.vmt`!).
+        if vmt.detail_blend_mode == 5 {
+            enqueue_vtf(vmt.detail.as_deref(), false);
+        }
     }
 
     // 3. Read + decode ALL unique VTFs in parallel (LPT-sorted + session `StockAssetCache`!)
@@ -2431,9 +2618,33 @@ fn resolve_and_load_materials_parallel(
         }
         let albedo_slot = lookup_vtf(vtf_cache, vmt.basetexture.as_deref(), vmt.is_modulate);
         let tex2_slot = lookup_vtf(vtf_cache, vmt.texture2.as_deref(), false);
-        let bump_slot = lookup_vtf(vtf_cache, vmt.bumpmap.as_deref(), true);
+        let uses_water_anim_bump = special.water_bump_tex_id != 0
+            && vmt.animated_bump_fps > 0.1
+            && vmt
+                .bumpmap
+                .as_deref()
+                .is_some_and(|b| b.ends_with("water/tfwater001_normal.vtf"));
+        let bump_slot = if uses_water_anim_bump {
+            special.water_bump_tex_id
+        } else {
+            lookup_vtf(vtf_cache, vmt.bumpmap.as_deref(), true)
+        };
         let lightwarp_slot = lookup_vtf(vtf_cache, vmt.lightwarptexture.as_deref(), true);
         let phong_exp_slot = lookup_vtf(vtf_cache, vmt.phongexponenttexture.as_deref(), true);
+        let detail_add_slot = if vmt.detail_blend_mode == 5 {
+            lookup_vtf(vtf_cache, vmt.detail.as_deref(), false)
+        } else {
+            0
+        };
+        let char_cm_slot = match vmt.envmap_name.as_deref() {
+            Some(n) if n == "effects/invun_red" || n.ends_with("/invun_red") => {
+                special.invun_red_cm_slot
+            }
+            Some(n) if n == "effects/cubemapper" || n.ends_with("/cubemapper") => {
+                special.cubemapper_cm_slot
+            }
+            _ => 0,
+        };
 
         let blend_pass = if vmt.is_modulate {
             ModelBlendPass::Mod2x
@@ -2512,7 +2723,18 @@ fn resolve_and_load_materials_parallel(
                 extra |= MAT_EXTRA_MOD2X;
             }
         }
-        let fx_params = if let Some([p, mn, mx]) = vmt.sine_color {
+        let fx_params = if vmt.selfillum && vmt.selfillum_fresnel {
+            extra |= MAT_EXTRA_SELFILLUM_FRESNEL;
+            if vmt.has_invuln_proxy {
+                extra |= MAT_EXTRA_INVULN_PROXY;
+            }
+            [
+                vmt.selfillum_fresnel_minmaxexp[0],
+                vmt.selfillum_fresnel_minmaxexp[1],
+                vmt.selfillum_fresnel_minmaxexp[2],
+                vmt.alpha,
+            ]
+        } else if let Some([p, mn, mx]) = vmt.sine_color {
             extra |= MAT_EXTRA_SINE_COLOR;
             [p, mn, mx, vmt.alpha]
         } else if let Some([p, mn, mx]) = vmt.sine_alpha {
@@ -2520,6 +2742,16 @@ fn resolve_and_load_materials_parallel(
             [p, mn, mx, vmt.alpha]
         } else {
             [0.0, 1.0, 1.0, vmt.alpha]
+        };
+        let fx_slot_x = if uses_water_anim_bump {
+            extra |= MAT_EXTRA_ANIM_BUMP;
+            let fps_u8 = (vmt.animated_bump_fps.round().clamp(1.0, 240.0) as u32) & 0xFF;
+            special.water_bump_meta | (fps_u8 << 16)
+        } else if detail_add_slot != 0 {
+            extra |= MAT_EXTRA_DETAIL_ADDITIVE_SELFILLUM;
+            detail_add_slot
+        } else {
+            tex2_slot
         };
         let si_r = (vmt.selfillum_tint[0].clamp(0.0, 2.0) * 127.0).round() as u32;
         let si_g = (vmt.selfillum_tint[1].clamp(0.0, 2.0) * 127.0).round() as u32;
@@ -2536,8 +2768,10 @@ fn resolve_and_load_materials_parallel(
         } else {
             150.0
         };
+        let packed_tex = (albedo_slot & 0xFFFF) | ((bump_slot & 0xFFFF) << 16);
         let mat_idx = if materials.len() < 65535 {
             let id = materials.len() as u32;
+            let packed_flags_self = (f & 0xFFFF) | ((id & 0xFFFF) << 16);
             materials.push(GpuModelMaterial {
                 phong_params: [
                     vmt.phong_exponent,
@@ -2565,15 +2799,19 @@ fn resolve_and_load_materials_parallel(
                     vmt.scroll2_vel[1],
                 ],
                 fx_params,
-                fx_color: [vmt.color_tint[0], vmt.color_tint[1], vmt.color_tint[2], 1.0],
-                fx_slots: [tex2_slot, 0, 0, 0],
+                fx_color: [
+                    vmt.color_tint[0],
+                    vmt.color_tint[1],
+                    vmt.color_tint[2],
+                    vmt.detail_blend_factor,
+                ],
+                fx_slots: [fx_slot_x, char_cm_slot, packed_tex, packed_flags_self],
             });
             id
         } else {
             0
         };
 
-        let packed_tex = (albedo_slot & 0xFFFF) | ((bump_slot & 0xFFFF) << 16);
         let packed_flags = (f & 0xFFFF) | ((mat_idx & 0xFFFF) << 16);
         mat_cache.insert(mat_path.clone(), (packed_tex, packed_flags, blend_pass));
     }
@@ -2903,5 +3141,57 @@ mod tests {
         assert!(shifted.opaque.is_empty());
         assert_eq!(shifted.additive.first_index, 100);
         assert_eq!(shifted.mod2x.first_index, 106);
+    }
+
+    #[test]
+    fn loads_tf2_uber_invuln_skins_overrides_cubemaps_and_overlays() {
+        let tf_dir = PathBuf::from(std::env::var("HOME").unwrap_or_default())
+            .join(".local/share/Steam/steamapps/common/Team Fortress 2/tf");
+        if !tf_dir.join("tf2_misc_dir.vpk").exists() {
+            return;
+        }
+        let pack = ClassModelPack::load_from_tf_dir(&tf_dir);
+        for cid in 1..=9 {
+            for skin in 0..4 {
+                assert!(
+                    !pack.class_meshes[cid][skin].is_empty(),
+                    "class {cid} skin {skin} should have geometry"
+                );
+            }
+        }
+        assert!(pack.cubemaps.len() >= 3, "expected fallback + invun_red + cubemapper cubemaps");
+        assert!(pack.invuln_overlay_normal.is_some(), "missing invuln_overlay_normal.vtf");
+        assert!(pack.invuln_overlay_tint.is_some(), "missing invuln_overlay.vtf");
+        for (team_i, &mid) in pack.invuln_mat_ids.iter().enumerate() {
+            assert!(mid != 0, "invuln_mat_ids[{team_i}] should be non-zero");
+            let m = pack.materials[mid as usize];
+            let extra = m.tex_slots[2];
+            assert!((extra & MAT_EXTRA_SELFILLUM_FRESNEL) != 0);
+            assert!((extra & MAT_EXTRA_INVULN_PROXY) != 0);
+            assert!((extra & MAT_EXTRA_ANIM_BUMP) != 0);
+            assert_eq!(m.fx_slots[1], (team_i as u32) + 1);
+            assert_eq!(m.fresnel_rim, [11.0, 1.0, 8.0, 11.0]);
+            assert!((m.env_rim_tint[3] - 5.0).abs() < 1e-4);
+            assert_eq!(m.fx_params[1], 18.0);
+            assert_eq!(m.fx_params[2], 13.0);
+            assert_ne!(m.fx_slots[2] & 0xFFFF, 0, "invulnfx albedo missing");
+            assert_ne!(m.fx_slots[2] >> 16, 0, "invulnfx animated water bump missing");
+        }
+        // Verify Medic & Spy skin 2/3 vertices all resolved non-zero albedo (including backpack/mask `../../effects/invulnfx_*`!)
+        for cid in [5usize, 8usize] {
+            for skin in [2usize, 3usize] {
+                let sl = pack.class_meshes[cid][skin];
+                let start = sl.first_index as usize;
+                let end = start + sl.index_count as usize;
+                for &vi in &pack.indices[start..end] {
+                    let v = pack.vertices[vi as usize];
+                    assert_ne!(
+                        v.tex_id & 0xFFFF,
+                        0,
+                        "class {cid} skin {skin} has unresolved material (albedo=0)"
+                    );
+                }
+            }
+        }
     }
 }

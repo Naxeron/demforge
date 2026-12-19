@@ -2013,11 +2013,25 @@ impl ViewerApp {
                 let pitch_rad = p.pitch.to_radians();
                 let airborne = p.is_airborne();
                 let is_invuln = p.is_invulnerable();
+                let invuln_state: u8 = if is_invuln {
+                    if p.is_invuln_wearing_off() { 2 } else { 1 }
+                } else {
+                    0
+                };
+                // Exact Valve `C_TFPlayer::GetSkin()` (`c_tf_player.cpp:7827-7833`):
+                // skins 0/1 = RED/BLU normal, skins 2/3 = RED/BLU invulnerable (`*_invun.vmt` + `eyeball_invun.vmt`)!
+                let skin_slot = team_slot + if is_invuln { 2 } else { 0 };
+                // Exact Valve `ForcedMaterialOverride(*pOwner->GetInvulnMaterialRef())` for weapons & wearables!
+                let invuln_override_mat: u16 = if is_invuln {
+                    self.model_pack.invuln_mat_ids[team_slot]
+                } else {
+                    0
+                };
                 let is_crit = p.is_critboosted();
                 let uber_ready = p.uber_pct >= 90;
-                // Encoded glow: >= 1.5 = live metallic Ubercharge (1.8 RED, 2.5 BLU), 1.0 = Crit, 0.55 = Uber ready
+                // Encoded glow (non-invuln only): 1.0 = Crit, 0.55 = Uber ready (invuln uses authentic VMT shading!)
                 let uber_glow = if is_invuln {
-                    if p.team == 3 { 2.5 } else { 1.8 }
+                    0.0
                 } else if is_crit {
                     1.0
                 } else if uber_ready {
@@ -2046,20 +2060,7 @@ impl ViewerApp {
                     push_ground_shadow(p.origin, 20.0, 0.46, &mut self.fx_verts);
                 }
 
-                // Live Ubercharge dynamic light (live TF2 burning players do NOT cast a dlight —
-                // ground illumination comes from `burningplayer_glow` / `burningplayer_glow_blue`!)
-                if is_invuln {
-                    let lc = if p.team == 3 {
-                        [0.35, 0.78, 1.55]
-                    } else {
-                        [1.55, 0.36, 0.22]
-                    };
-                    self.dlights.push(DynamicLight {
-                        pos: [p.origin[0], p.origin[1], p.origin[2] + 44.0],
-                        radius: 175.0,
-                        color: lc,
-                    });
-                }
+                // Note: live TF2 does NOT allocate dynamic lights for Ubered or burning players!
                 let burn_level = if p.is_burning() && !is_invuln && self.gui.show_combat_fx {
                     self.timeline
                         .as_ref()
@@ -2070,7 +2071,7 @@ impl ViewerApp {
                 };
 
                 let class_slice = if self.gui.show_class_models {
-                    renderer.class_mesh(p.class_id, p.team)
+                    renderer.class_mesh(p.class_id, p.team, is_invuln)
                 } else {
                     Default::default()
                 };
@@ -2097,7 +2098,7 @@ impl ViewerApp {
                                 }
                                 let var_idx =
                                     ((p.body as usize) / (bp.base as usize).max(1)) % bp.variants.len();
-                                let sl = bp.variants[var_idx][team_slot];
+                                let sl = bp.variants[var_idx][skin_slot];
                                 if sl.index_count > 0 {
                                     draws.push(ModelDraw {
                                         slice: sl,
@@ -2111,6 +2112,8 @@ impl ViewerApp {
                                         amb_bot,
                                         bone_offset: boff,
                                         cubemap_id: p_cubemap_id,
+                                        override_mat_id: 0,
+                                        invuln_state,
                                     });
                                 }
                             }
@@ -2127,6 +2130,8 @@ impl ViewerApp {
                                 amb_bot,
                                 bone_offset: boff,
                                 cubemap_id: p_cubemap_id,
+                                override_mat_id: 0,
+                                invuln_state,
                             });
                         }
                     };
@@ -2324,7 +2329,11 @@ impl ViewerApp {
                                         weap_slice.for_each_non_empty(|slice, blend| {
                                             self.model_draws.push(ModelDraw {
                                                 slice,
-                                                blend,
+                                                blend: if invuln_override_mat != 0 {
+                                                    ModelBlendPass::Opaque
+                                                } else {
+                                                    blend
+                                                },
                                                 model_mat: m4,
                                                 tint: [1.0, 1.0, 1.0],
                                                 uber_glow,
@@ -2334,6 +2343,8 @@ impl ViewerApp {
                                                 amb_bot,
                                                 bone_offset: boff,
                                                 cubemap_id: p_cubemap_id,
+                                                override_mat_id: invuln_override_mat,
+                                                invuln_state,
                                             });
                                         });
                                         if let Some(m_local) = att_local {
@@ -2361,7 +2372,11 @@ impl ViewerApp {
                                             weap_slice.for_each_non_empty(|slice, blend| {
                                                 self.model_draws.push(ModelDraw {
                                                     slice,
-                                                    blend,
+                                                    blend: if invuln_override_mat != 0 {
+                                                        ModelBlendPass::Opaque
+                                                    } else {
+                                                        blend
+                                                    },
                                                     model_mat: w_mat,
                                                     tint: [1.0, 1.0, 1.0],
                                                     uber_glow,
@@ -2371,6 +2386,8 @@ impl ViewerApp {
                                                     amb_bot,
                                                     bone_offset: u32::MAX,
                                                     cubemap_id: p_cubemap_id,
+                                                    override_mat_id: invuln_override_mat,
+                                                    invuln_state,
                                                 });
                                             });
                                         }
@@ -2434,9 +2451,17 @@ impl ViewerApp {
                                         wr_slice.for_each_non_empty(|slice, blend| {
                                             self.model_draws.push(ModelDraw {
                                                 slice,
-                                                blend,
+                                                blend: if invuln_override_mat != 0 {
+                                                    ModelBlendPass::Opaque
+                                                } else {
+                                                    blend
+                                                },
                                                 model_mat: m4,
-                                                tint: wmesh.default_tint,
+                                                tint: if invuln_override_mat != 0 {
+                                                    [1.0, 1.0, 1.0]
+                                                } else {
+                                                    wmesh.default_tint
+                                                },
                                                 uber_glow,
                                                 // Exact Valve `CProxyBurnLevel::OnBind` (`c_tf_player.cpp:1848-1865`):
                                                 // only `C_TFPlayer` (including stock bodygroup hats) and `C_TFRagdoll`
@@ -2447,6 +2472,8 @@ impl ViewerApp {
                                                 amb_bot,
                                                 bone_offset: boff,
                                                 cubemap_id: p_cubemap_id,
+                                                override_mat_id: invuln_override_mat,
+                                                invuln_state,
                                             });
                                         });
                                     }
@@ -2559,10 +2586,25 @@ impl ViewerApp {
                 let pov_team_slot = pov_player
                     .map(|p| if p.team == 3 { 1usize } else { 0usize })
                     .unwrap_or(0);
+                let pov_is_invuln = pov_player.is_some_and(|p| p.is_invulnerable());
+                let pov_invuln_state: u8 = pov_player
+                    .map(|p| {
+                        if p.is_invulnerable() {
+                            if p.is_invuln_wearing_off() { 2 } else { 1 }
+                        } else {
+                            0
+                        }
+                    })
+                    .unwrap_or(0);
+                let pov_invuln_override: u16 = if pov_is_invuln {
+                    self.model_pack.invuln_mat_ids[pov_team_slot]
+                } else {
+                    0
+                };
                 let pov_uber_glow = pov_player
                     .map(|p| {
                         if p.is_invulnerable() {
-                            if p.team == 3 { 2.5 } else { 1.8 }
+                            0.0
                         } else if p.is_critboosted() {
                             1.0
                         } else {
@@ -2640,6 +2682,8 @@ impl ViewerApp {
                                 amb_bot: vm_amb_bot,
                                 bone_offset: arm_boff,
                                 cubemap_id: vm_cubemap_id,
+                                override_mat_id: pov_invuln_override,
+                                invuln_state: pov_invuln_state,
                             });
                         }
 
@@ -2725,7 +2769,11 @@ impl ViewerApp {
                                     weap_slice.for_each_non_empty(|slice, blend| {
                                         self.viewmodel_draws.push(ModelDraw {
                                             slice,
-                                            blend,
+                                            blend: if pov_invuln_override != 0 {
+                                                ModelBlendPass::Opaque
+                                            } else {
+                                                blend
+                                            },
                                             model_mat: m4,
                                             tint: [1.0, 1.0, 1.0],
                                             uber_glow: pov_uber_glow,
@@ -2735,6 +2783,8 @@ impl ViewerApp {
                                             amb_bot: vm_amb_bot,
                                             bone_offset: boff,
                                             cubemap_id: vm_cubemap_id,
+                                            override_mat_id: pov_invuln_override,
+                                            invuln_state: pov_invuln_state,
                                         });
                                     });
                                     if let Some(m_local) = att_local {
@@ -3025,6 +3075,8 @@ impl ViewerApp {
                             amb_bot,
                             bone_offset: u32::MAX,
                             cubemap_id: pr_cubemap_id,
+                            override_mat_id: 0,
+                            invuln_state: 0,
                         });
                     });
                 } else {
@@ -3132,6 +3184,8 @@ impl ViewerApp {
                                             amb_bot,
                                             bone_offset,
                                             cubemap_id: dp_cubemap_id,
+                                            override_mat_id: 0,
+                                            invuln_state: 0,
                                         });
                                     });
                                 };
@@ -3218,6 +3272,23 @@ impl ViewerApp {
         }
 
         let bloom_strength = if self.gui.show_bloom { 0.22 } else { 0.0 };
+        let pov_invuln_overlay: u8 = if self.cam_mode == CameraMode::Pov && self.gui.show_combat_fx
+        {
+            self.sampled
+                .players
+                .iter()
+                .find(|p| p.is_pov() && p.is_alive())
+                .and_then(|p| {
+                    if p.is_invulnerable() || p.is_megahealed() {
+                        Some(if p.team == 3 { 2u8 } else { 1u8 })
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0)
+        } else {
+            0
+        };
 
         let egui_draw = if !self.cached_egui_prims.is_empty() {
             Some(EguiDrawData {
@@ -3248,6 +3319,7 @@ impl ViewerApp {
                     &self.vm_fx_verts,
                     &self.dlights,
                     bloom_strength,
+                    pov_invuln_overlay,
                     &self.instances,
                     &self.hud_verts,
                     egui_draw.as_ref(),
@@ -3283,6 +3355,7 @@ impl ViewerApp {
             &self.vm_fx_verts,
             &self.dlights,
             bloom_strength,
+            pov_invuln_overlay,
             &self.instances,
             &self.hud_verts,
             egui_draw.as_ref(),
@@ -3389,6 +3462,7 @@ impl ViewerApp {
                             &self.vm_fx_verts,
                             &self.dlights,
                             bloom_strength,
+                            pov_invuln_overlay,
                             &self.instances,
                             &self.hud_verts,
                             egui_draw.as_ref(),
@@ -4373,7 +4447,8 @@ fn emit_combat_fx(
             let is_local_pov_eye = cam_mode == CameraMode::Pov && p.is_pov();
 
             // 2a. Burning player flames (`burningplayer_red` / `burningplayer_blue`)
-            if p.is_burning() && !is_local_pov_eye {
+            // Live TF2 `OnAddInvulnerable()` immediately clears burning; skip if invuln!
+            if p.is_burning() && !p.is_invulnerable() && !is_local_pov_eye {
                 let sys = if p.team == 3 {
                     "burningplayer_blue"
                 } else {
@@ -4407,7 +4482,7 @@ fn emit_combat_fx(
                     0.85,
                     bsp_opt,
                 );
-            } else if p.is_burning() && is_local_pov_eye {
+            } else if p.is_burning() && !p.is_invulnerable() && is_local_pov_eye {
                 // Exact Valve first-person burning screen overlay (`effects/imcookin.vmt` via `ViewDrawFade`)!
                 if pbank.burn_tiled_tex_id != 0
                     && pbank.burn_tiled_meta != 0
