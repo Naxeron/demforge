@@ -11,6 +11,7 @@
 use crate::vpk::AssetStore;
 
 const MSTUDIO_BONE_SIZE: usize = 216;
+const MSTUDIO_ATTACHMENT_SIZE: usize = 92;
 const MSTUDIO_VERTEX_SIZE: usize = 48;
 const MSTUDIO_TEXTURE_SIZE: usize = 64;
 const MSTUDIO_BODYPART_SIZE: usize = 16;
@@ -50,6 +51,14 @@ pub struct MdlBone {
     pub pose_to_bone: [[f32; 4]; 3],
 }
 
+/// Decoded `mstudioattachment_t` (92 bytes) attachment point (e.g., weapon `"muzzle"`).
+#[derive(Debug, Clone)]
+pub struct MdlAttachment {
+    pub name: String,
+    pub bone_idx: usize,
+    pub local: [[f32; 4]; 3],
+}
+
 #[derive(Debug, Clone)]
 pub struct MdlSubmesh {
     pub material_slot: usize, // index into skinref row
@@ -75,6 +84,7 @@ pub struct ParsedMdl {
     /// Per-strip-group LOD-0 VVD vertex index lists (for matching BSP `sp_hdr_*.vhv` vertex lighting).
     pub lod0_sg_vvd_indices: Vec<Vec<u32>>,
     pub bones: Vec<MdlBone>,
+    pub attachments: Vec<MdlAttachment>,
     pub texture_names: Vec<String>,
     pub cd_textures: Vec<String>,
     pub skin_table: Vec<i16>,
@@ -484,6 +494,7 @@ pub fn parse_mdl_buffers(mdl: &[u8], vvd: &[u8], vtx: &[u8]) -> Option<ParsedMdl
     }
 
     let bones = parse_mdl_bones(mdl);
+    let attachments = parse_mdl_attachments(mdl);
 
     Some(ParsedMdl {
         checksum,
@@ -492,6 +503,7 @@ pub fn parse_mdl_buffers(mdl: &[u8], vvd: &[u8], vtx: &[u8]) -> Option<ParsedMdl
         bodyparts,
         lod0_sg_vvd_indices,
         bones,
+        attachments,
         texture_names,
         cd_textures,
         skin_table,
@@ -560,6 +572,52 @@ pub fn parse_mdl_bones(mdl: &[u8]) -> Vec<MdlBone> {
         });
     }
     bones
+}
+
+/// Parse `mstudioattachment_t` entries (`numlocalattachments` @ 240, `localattachmentindex` @ 244)
+/// from a raw StudioMDL `.mdl` buffer (e.g., `"muzzle"` on TF2 `c_model` / `w_model` weapons).
+pub fn parse_mdl_attachments(mdl: &[u8]) -> Vec<MdlAttachment> {
+    if mdl.len() < 248 || &mdl[0..4] != b"IDST" {
+        return Vec::new();
+    }
+    let num_att = i32_le(mdl, 240).max(0) as usize;
+    let att_index = i32_le(mdl, 244).max(0) as usize;
+    let mut out = Vec::with_capacity(num_att.min(64));
+    for i in 0..num_att.min(64) {
+        let base = att_index + i * MSTUDIO_ATTACHMENT_SIZE;
+        if base + MSTUDIO_ATTACHMENT_SIZE > mdl.len() {
+            break;
+        }
+        let name_off = i32_le(mdl, base);
+        let name = read_cstr_rel(mdl, base, name_off).unwrap_or_default();
+        let local_bone = i32_le(mdl, base + 8).max(0) as usize;
+        let local = [
+            [
+                f32_le(mdl, base + 12),
+                f32_le(mdl, base + 16),
+                f32_le(mdl, base + 20),
+                f32_le(mdl, base + 24),
+            ],
+            [
+                f32_le(mdl, base + 28),
+                f32_le(mdl, base + 32),
+                f32_le(mdl, base + 36),
+                f32_le(mdl, base + 40),
+            ],
+            [
+                f32_le(mdl, base + 44),
+                f32_le(mdl, base + 48),
+                f32_le(mdl, base + 52),
+                f32_le(mdl, base + 56),
+            ],
+        ];
+        out.push(MdlAttachment {
+            name,
+            bone_idx: local_bone,
+            local,
+        });
+    }
+    out
 }
 
 fn parse_vvd_lod0(vvd: &[u8]) -> Option<Vec<MdlVertex>> {
@@ -666,4 +724,42 @@ fn u16_le(b: &[u8], o: usize) -> u16 {
 #[inline]
 fn f32_le(b: &[u8], o: usize) -> f32 {
     f32::from_le_bytes(b[o..o + 4].try_into().unwrap())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_mdl_attachments;
+
+    #[test]
+    fn parse_mdl_attachments_decodes_name_bone_and_3x4_local() {
+        let att_off = 256usize;
+        let name_off = att_off + 92;
+        let mut buf = vec![0u8; name_off + 16];
+        buf[0..4].copy_from_slice(b"IDST");
+        // numlocalattachments @ 240, localattachmentindex @ 244
+        buf[240..244].copy_from_slice(&1i32.to_le_bytes());
+        buf[244..248].copy_from_slice(&(att_off as i32).to_le_bytes());
+        // mstudioattachment_t @ att_off (92 bytes):
+        // sznameindex = 92, flags = 0, localbone = 3, local = 3x4 matrix
+        buf[att_off..att_off + 4].copy_from_slice(&92i32.to_le_bytes());
+        buf[att_off + 8..att_off + 12].copy_from_slice(&3i32.to_le_bytes());
+        let mat: [[f32; 4]; 3] = [
+            [1.0, 0.0, 0.0, 24.5],
+            [0.0, 1.0, 0.0, -1.25],
+            [0.0, 0.0, 1.0, 4.75],
+        ];
+        for r in 0..3 {
+            for c in 0..4 {
+                let o = att_off + 12 + (r * 4 + c) * 4;
+                buf[o..o + 4].copy_from_slice(&mat[r][c].to_le_bytes());
+            }
+        }
+        buf[name_off..name_off + 7].copy_from_slice(b"muzzle\0");
+
+        let atts = parse_mdl_attachments(&buf);
+        assert_eq!(atts.len(), 1);
+        assert_eq!(atts[0].name, "muzzle");
+        assert_eq!(atts[0].bone_idx, 3);
+        assert_eq!(atts[0].local, mat);
+    }
 }

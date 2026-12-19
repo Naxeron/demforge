@@ -96,6 +96,124 @@ pub enum ClassKind {
     TempParticleEffect,
 }
 
+/// Authentic Valve TF2 per-weapon muzzle flash particle style (`scripts/tf_weapon_*.ctx` +
+/// `particles/muzzle_flash.pcf`). Weapons without a front muzzle flash in stock TF2
+/// (Rocket Launchers, Flamethrower, Medigun, Huntsman, Crossbow, Rescue Ranger, Jarate,
+/// melee, PDAs, etc.) map strictly to `None`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum MuzzleFlashStyle {
+    #[default]
+    None = 0,
+    Scattergun = 1,
+    Shotgun = 2,
+    Pistol = 3,
+    Smg = 4,
+    SniperRifle = 5,
+    Revolver = 6,
+    Syringe = 7,
+    GrenadeLauncher = 8,
+    PipeLauncher = 9,
+    FlareGun = 10,
+    Minigun = 11,
+}
+
+impl MuzzleFlashStyle {
+    /// Classify a TF2 weapon ServerClass name (`CTFScatterGun`, `CTFPistol_Scout`, etc.)
+    /// into its exact Valve `MuzzleFlashParticleEffect` style.
+    pub fn from_class_name(name: &str) -> Self {
+        match name {
+            "CTFScatterGun" | "CTFSodaPopper" | "CTFPEPBrawlerBlaster" => Self::Scattergun,
+            "CTFShotgun"
+            | "CTFShotgun_Soldier"
+            | "CTFShotgun_HWG"
+            | "CTFShotgun_Pyro"
+            | "CTFSentryRevenge"
+            | "CTFShotgun_Revenge" => Self::Shotgun,
+            "CTFPistol"
+            | "CTFPistol_Scout"
+            | "CTFPistol_ScoutPrimary"
+            | "CTFPistol_ScoutSecondary"
+            | "CTFHandgunScoutPrimary"
+            | "CTFHandgunScoutSecondary" => Self::Pistol,
+            "CTFSMG" | "CTFChargedSMG" => Self::Smg,
+            "CTFSniperRifle" | "CTFSniperRifleClassic" | "CTFSniperRifleDecap" => Self::SniperRifle,
+            "CTFRevolver" => Self::Revolver,
+            "CTFSyringeGun" => Self::Syringe,
+            "CTFGrenadeLauncher" | "CTFCannon" => Self::GrenadeLauncher,
+            "CTFPipebombLauncher" => Self::PipeLauncher,
+            "CTFFlareGun" => Self::FlareGun,
+            "CTFMinigun" => Self::Minigun,
+            _ => Self::None,
+        }
+    }
+
+    /// Classify a TF2 `ETFWeaponType` numeric ID (`CTEFireBullets::m_iWeaponID`,
+    /// `tf_shareddefs.h:405-524`) into its exact muzzle flash style.
+    #[inline]
+    pub fn from_tf_weapon_id(weapon_id: u16) -> Self {
+        match weapon_id {
+            12..=15 | 69 => Self::Shotgun,
+            16 | 76 | 85 => Self::Scattergun,
+            17 | 77 | 99 => Self::SniperRifle,
+            18 => Self::Minigun,
+            19 | 103 => Self::Smg,
+            20 => Self::Syringe,
+            23 | 91 => Self::GrenadeLauncher,
+            24 => Self::PipeLauncher,
+            41 | 42 | 71 | 75 => Self::Pistol,
+            43 => Self::Revolver,
+            58 => Self::FlareGun,
+            _ => Self::None,
+        }
+    }
+
+    /// Valve `.pcf` particle system name in `particles/muzzle_flash.pcf`.
+    #[inline]
+    pub fn pcf_system_name(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Scattergun => Some("muzzle_scattergun"),
+            Self::Shotgun | Self::FlareGun => Some("muzzle_shotgun"),
+            Self::Pistol => Some("muzzle_pistol"),
+            Self::Smg => Some("muzzle_smg"),
+            Self::SniperRifle => Some("muzzle_sniperrifle"),
+            Self::Revolver => Some("muzzle_revolver"),
+            Self::Syringe => Some("muzzle_syringe"),
+            Self::GrenadeLauncher => Some("muzzle_grenadelauncher"),
+            Self::PipeLauncher => Some("muzzle_pipelauncher"),
+            Self::Minigun => Some("muzzle_minigun_constant"),
+        }
+    }
+
+    /// Approximate total active lifetime (seconds) for burst particle retention (flash + sparks + wispy smoke).
+    #[inline]
+    pub fn max_burst_age_secs(self) -> f32 {
+        match self {
+            Self::None | Self::Minigun => 0.0,
+            Self::Syringe => 0.16,
+            Self::Pistol | Self::Revolver | Self::Smg | Self::SniperRifle => 1.35,
+            Self::Scattergun | Self::Shotgun | Self::FlareGun => 1.35,
+            Self::GrenadeLauncher | Self::PipeLauncher => 1.35,
+        }
+    }
+
+    /// Brief dynamic light peak intensity & decay window (seconds) for crisp shot illumination.
+    #[inline]
+    pub fn dlight_params(self) -> Option<(f32, f32, f32)> {
+        // (duration_secs, radius_hu, intensity_scale)
+        match self {
+            Self::None => None,
+            Self::Syringe => Some((0.045, 110.0, 0.35)),
+            Self::Pistol | Self::Smg | Self::Revolver => Some((0.055, 150.0, 0.72)),
+            Self::SniperRifle => Some((0.065, 175.0, 0.90)),
+            Self::Scattergun | Self::Shotgun | Self::FlareGun => Some((0.070, 185.0, 0.95)),
+            Self::GrenadeLauncher | Self::PipeLauncher => Some((0.065, 150.0, 0.65)),
+            Self::Minigun => Some((0.080, 195.0, 0.85)),
+        }
+    }
+}
+
 /// Selective field tag assigned at SendTable compile time.
 /// Props tagged `None` take the skip-only fast path during entity decoding!
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,6 +263,7 @@ pub enum TrackSlot {
     PlaybackRate,     // m_flPlaybackRate
     NewSeqParity,     // m_nNewSequenceParity
     AnimParity,       // m_nAnimationParity
+    MuzzleFlashParity,// m_nMuzzleFlashParity (DT_BaseAnimating / DT_BaseViewModel)
     ViewModelIndex,   // m_nViewModelIndex
     ViewModelWeapon,  // m_hWeapon
     DisguiseWearable, // m_bDisguiseWearable
@@ -889,6 +1008,7 @@ pub struct CompiledClass {
     pub class_name: String,
     pub dt_name: String,
     pub kind: ClassKind,
+    pub muzzle_style: MuzzleFlashStyle,
     /// Hot 4-byte-per-prop skip/dispatch table (L1d-friendly).
     pub fast_props: Vec<FastProp>,
     /// Compact `Copy` L1d-hot decoders for tracked properties only (indexed by `K_TRACKED` payload).
@@ -1037,6 +1157,7 @@ impl DataTables {
                 class_name: String::new(),
                 dt_name: String::new(),
                 kind: ClassKind::Other,
+                muzzle_style: MuzzleFlashStyle::None,
                 fast_props: Vec::new(),
                 tracked_props: Vec::new(),
                 props: Vec::new(),
@@ -1046,6 +1167,11 @@ impl DataTables {
 
         for info in class_infos {
             let kind = classify_server_class(&info.class_name, &raw_tables, &info.dt_name, track_scene);
+            let muzzle_style = if kind == ClassKind::Weapon {
+                MuzzleFlashStyle::from_class_name(&info.class_name)
+            } else {
+                MuzzleFlashStyle::None
+            };
             let flat = flatten_send_table(&raw_tables, &info.dt_name, kind, track_scene)?;
             let tracked_class = kind != ClassKind::Other;
             let (fast_props, tracked_props) = CompiledClass::build_fast_tables(&flat, tracked_class);
@@ -1054,6 +1180,7 @@ impl DataTables {
                 class_name: info.class_name,
                 dt_name: info.dt_name,
                 kind,
+                muzzle_style,
                 fast_props,
                 tracked_props,
                 props: flat,
@@ -1212,6 +1339,7 @@ fn classify_track_slot(
             "m_hOwnerEntity" | "m_hOwner" => TrackSlot::OwnerEntity,
             "m_iClip1" if track_scene => TrackSlot::WeaponClip1,
             "m_iWeaponState" if track_scene => TrackSlot::WeaponState,
+            "m_nMuzzleFlashParity" if track_scene => TrackSlot::MuzzleFlashParity,
             _ => TrackSlot::None,
         },
         ClassKind::FlameManager => match prop {
@@ -1262,6 +1390,7 @@ fn classify_track_slot(
             "m_fEffects" => TrackSlot::Effects,
             "m_nNewSequenceParity" => TrackSlot::NewSeqParity,
             "m_nAnimationParity" => TrackSlot::AnimParity,
+            "m_nMuzzleFlashParity" => TrackSlot::MuzzleFlashParity,
             "m_nViewModelIndex" => TrackSlot::ViewModelIndex,
             "m_hWeapon" => TrackSlot::ViewModelWeapon,
             "m_hOwner" | "m_hOwnerEntity" => TrackSlot::OwnerEntity,
@@ -1434,4 +1563,54 @@ fn gather_props_iterate(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MuzzleFlashStyle;
+
+    #[test]
+    fn muzzle_style_classification_matches_tf2_weapons() {
+        // Hitscan & explosive launchers with real front muzzle flashes
+        assert_eq!(MuzzleFlashStyle::from_class_name("CTFScatterGun"), MuzzleFlashStyle::Scattergun);
+        assert_eq!(MuzzleFlashStyle::from_class_name("CTFShotgun_Soldier"), MuzzleFlashStyle::Shotgun);
+        assert_eq!(MuzzleFlashStyle::from_class_name("CTFPistol_Scout"), MuzzleFlashStyle::Pistol);
+        assert_eq!(MuzzleFlashStyle::from_class_name("CTFSMG"), MuzzleFlashStyle::Smg);
+        assert_eq!(MuzzleFlashStyle::from_class_name("CTFSniperRifle"), MuzzleFlashStyle::SniperRifle);
+        assert_eq!(MuzzleFlashStyle::from_class_name("CTFRevolver"), MuzzleFlashStyle::Revolver);
+        assert_eq!(MuzzleFlashStyle::from_class_name("CTFMinigun"), MuzzleFlashStyle::Minigun);
+        assert_eq!(MuzzleFlashStyle::from_class_name("CTFGrenadeLauncher"), MuzzleFlashStyle::GrenadeLauncher);
+        assert_eq!(MuzzleFlashStyle::from_class_name("CTFPipebombLauncher"), MuzzleFlashStyle::PipeLauncher);
+        assert_eq!(MuzzleFlashStyle::from_class_name("CTFFlareGun"), MuzzleFlashStyle::FlareGun);
+
+        // Weapons that NEVER produce a front muzzle flash in TF2
+        for cls in [
+            "CTFRocketLauncher",
+            "CTFRocketLauncher_DirectHit",
+            "CTFRocketLauncher_AirStrike",
+            "CTFFlameThrower",
+            "CWeaponMedigun",
+            "CTFCompoundBow",
+            "CTFCrossbow",
+            "CTFShotgun_Building_Rescue",
+            "CTFJar",
+            "CTFJarMilk",
+            "CTFBat",
+            "CTFKukri",
+            "CTFKnife",
+        ] {
+            assert_eq!(
+                MuzzleFlashStyle::from_class_name(cls),
+                MuzzleFlashStyle::None,
+                "{cls} must not produce a muzzle flash"
+            );
+        }
+
+        // TF_WEAPON_* IDs from CTEFireBullets (`tf_shareddefs.h`)
+        assert_eq!(MuzzleFlashStyle::from_tf_weapon_id(15), MuzzleFlashStyle::Shotgun);
+        assert_eq!(MuzzleFlashStyle::from_tf_weapon_id(16), MuzzleFlashStyle::Scattergun);
+        assert_eq!(MuzzleFlashStyle::from_tf_weapon_id(17), MuzzleFlashStyle::SniperRifle);
+        assert_eq!(MuzzleFlashStyle::from_tf_weapon_id(18), MuzzleFlashStyle::Minigun);
+        assert_eq!(MuzzleFlashStyle::from_tf_weapon_id(22), MuzzleFlashStyle::None); // RocketLauncher
+    }
 }

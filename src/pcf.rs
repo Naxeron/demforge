@@ -611,6 +611,34 @@ pub enum InitDef {
     },
     /// Jungle Inferno `Lifetime From Control Point Life Time`
     LifetimeFromCpLifeTime,
+    /// Exact Source `C_INIT_RemapScalar` (`builtin_initializers.cpp:2530`): maps creation time /
+    /// scalar field into lifetime (1), radius (3), alpha (7), or trail length (10).
+    RemapInitialScalar {
+        start_time: f32,
+        end_time: f32,
+        in_field: i32,
+        in_min: f32,
+        in_max: f32,
+        out_field: i32,
+        out_min: f32,
+        out_max: f32,
+        scale_initial: bool,
+        active_range: bool,
+    },
+    /// Exact Source `C_INIT_RemapScalarToVector` (`builtin_initializers.cpp:3077`): maps creation
+    /// time (field 8) to tapered muzzle cone positions along barrel local `+X` (`output_field = 0`).
+    RemapScalarToVector {
+        start_time: f32,
+        end_time: f32,
+        in_field: i32,
+        in_min: f32,
+        in_max: f32,
+        out_field: i32,
+        out_min: [f32; 3],
+        out_max: [f32; 3],
+        scale_initial: bool,
+        local_coords: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -675,6 +703,16 @@ pub enum OpDef {
         start_fadeout_max: f32,
         end_fadeout_min: f32,
         end_fadeout_max: f32,
+        lock_rotation: bool,
+    },
+    /// Exact Source `C_OP_RemapScalar` (e.g., `muzzle_minigun_constant_core` radius -> trail length).
+    RemapScalar {
+        in_field: i32,
+        in_min: f32,
+        in_max: f32,
+        out_field: i32,
+        out_min: f32,
+        out_max: f32,
     },
     /// Jungle Inferno `Movement Follow CP` (`new_flame_core` & `new_flame_pilot`)
     MovementFollowCp {
@@ -915,6 +953,20 @@ impl ParticleBank {
             "critical_rocket_blue",
             "crit_text",
             "minicrit_text",
+            "muzzle_scattergun",
+            "muzzle_shotgun",
+            "muzzle_pistol",
+            "muzzle_smg",
+            "muzzle_sniperrifle",
+            "muzzle_revolver",
+            "muzzle_syringe",
+            "muzzle_grenadelauncher",
+            "muzzle_pipelauncher",
+            "muzzle_minigun_constant",
+            "muzzle_minigun",
+            "muzzle_bignasty",
+            "muzzle_sentry",
+            "muzzle_sentry2",
         ];
 
         for &pcf_path in PCF_FILES {
@@ -954,6 +1006,7 @@ impl ParticleBank {
         ensure_vanilla_burning_player(&mut systems, &mut by_name, &mut resolve_vmt);
         ensure_vanilla_rocket_trail(&mut systems, &mut by_name, &mut resolve_vmt);
         ensure_vanilla_pyro_blast(&mut systems, &mut by_name, &mut resolve_vmt);
+        ensure_vanilla_muzzle_flashes(&mut systems, &mut by_name, &mut resolve_vmt);
 
         crate::prof::mark("pcf.load_bank", t0);
         Self {
@@ -1128,6 +1181,34 @@ fn compile_system_recursive<F: FnMut(&str) -> usize>(
                 "Lifetime From Control Point Life Time" => {
                     inits.push(InitDef::LifetimeFromCpLifeTime);
                 }
+                "Remap Initial Scalar" | "remap initial scalar" => {
+                    inits.push(InitDef::RemapInitialScalar {
+                        start_time: op.get_f32("emitter lifetime start time (seconds)", -1.0),
+                        end_time: op.get_f32("emitter lifetime end time (seconds)", -1.0),
+                        in_field: op.get_i32("input field", 8),
+                        in_min: op.get_f32("input minimum", 0.0),
+                        in_max: op.get_f32("input maximum", 1.0),
+                        out_field: op.get_i32("output field", 3),
+                        out_min: op.get_f32("output minimum", 0.0),
+                        out_max: op.get_f32("output maximum", 1.0),
+                        scale_initial: op.get_bool("output is scalar of initial random range", false),
+                        active_range: op.get_bool("only active within specified input range", false),
+                    });
+                }
+                "Remap Scalar to Vector" | "remap scalar to vector" => {
+                    inits.push(InitDef::RemapScalarToVector {
+                        start_time: op.get_f32("emitter lifetime start time (seconds)", -1.0),
+                        end_time: op.get_f32("emitter lifetime end time (seconds)", -1.0),
+                        in_field: op.get_i32("input field", 8),
+                        in_min: op.get_f32("input minimum", 0.0),
+                        in_max: op.get_f32("input maximum", 1.0),
+                        out_field: op.get_i32("output field", 0),
+                        out_min: op.get_vec3("output minimum", [0.0; 3]),
+                        out_max: op.get_vec3("output maximum", [1.0; 3]),
+                        scale_initial: op.get_bool("output is scalar of initial random range", false),
+                        local_coords: op.get_bool("use local system", true),
+                    });
+                }
                 _ => {}
             }
         }
@@ -1220,6 +1301,17 @@ fn compile_system_recursive<F: FnMut(&str) -> usize>(
                         start_fadeout_max: op.get_f32("start_fadeout_max", 1.0),
                         end_fadeout_min: op.get_f32("end_fadeout_min", 1.0),
                         end_fadeout_max: op.get_f32("end_fadeout_max", 1.0),
+                        lock_rotation: op.get_bool("lock rotation", false),
+                    });
+                }
+                "Remap Scalar" | "remap scalar" => {
+                    ops.push(OpDef::RemapScalar {
+                        in_field: op.get_i32("input field", 3),
+                        in_min: op.get_f32("input minimum", 0.0),
+                        in_max: op.get_f32("input maximum", 1.0),
+                        out_field: op.get_i32("output field", 10),
+                        out_min: op.get_f32("output minimum", 0.0),
+                        out_max: op.get_f32("output maximum", 1.0),
                     });
                 }
                 "Movement Follow CP" => {
@@ -1884,6 +1976,1720 @@ fn ensure_vanilla_pyro_blast<F: FnMut(&str) -> usize>(
     }
 }
 
+/// Restore authentic untouched vanilla TF2 `particles/muzzle_flash.pcf` definitions when a local
+/// TF2 install has had `muzzle_flash.pcf` stripped by an FPS config / preloader (detected via
+/// missing systems or `max_particles <= 2` / zero emitters & children). Uses TF2's real VMTs/VTFs!
+fn ensure_vanilla_muzzle_flashes<F: FnMut(&str) -> usize>(
+    systems: &mut Vec<ParticleSystemDef>,
+    by_name: &mut HashMap<String, usize>,
+    resolve_vmt: &mut F,
+) {
+    let needs_restore = |name: &str, systems: &[ParticleSystemDef], by_name: &HashMap<String, usize>| {
+        by_name
+            .get(name)
+            .and_then(|&i| systems.get(i))
+            .map(|s| s.max_particles <= 2 && s.children.is_empty() || (s.emitters.is_empty() && s.children.is_empty()))
+            .unwrap_or(true)
+    };
+    if !needs_restore("muzzle_scattergun", systems, by_name)
+        && !needs_restore("muzzle_pistol", systems, by_name)
+        && !needs_restore("muzzle_minigun_constant", systems, by_name)
+    {
+        return;
+    }
+
+    let star_mat = resolve_vmt("effects/starflash01.vmt");
+    let glow_mat = resolve_vmt("effects/brightglow_y_nomodel.vmt");
+    let soft_mat = resolve_vmt("effects/softglow.vmt");
+    let soft_tr_mat = resolve_vmt("effects/softglow_translucent.vmt");
+    let wispy_mat = resolve_vmt("effects/wispy_smoke.vmt");
+    let smokelit_mat = resolve_vmt("effects/smoke/smokelit.vmt");
+
+    let put_sys = |systems: &mut Vec<ParticleSystemDef>,
+                   by_name: &mut HashMap<String, usize>,
+                   name: &str,
+                   def: ParticleSystemDef|
+     -> usize {
+        if let Some(&idx) = by_name.get(name) {
+            systems[idx] = def;
+            idx
+        } else {
+            let idx = systems.len();
+            systems.push(def);
+            by_name.insert(name.to_string(), idx);
+            idx
+        }
+    };
+
+    let anim_sprite = || {
+        vec![RenderDef::AnimatedSprites {
+            anim_rate: 0.1,
+            use_fps: false,
+            fit_lifetime: false,
+            orientation_type: 0,
+        }]
+    };
+
+    // Shared children: tapered cone flash (`muzzle_scattergun_flash`), sparks, & wispy gunsmoke
+    let cone_flash_idx = put_sys(
+        systems,
+        by_name,
+        "muzzle_scattergun_flash",
+        ParticleSystemDef {
+            name: "muzzle_scattergun_flash".into(),
+            mat_idx: star_mat,
+            max_particles: 32,
+            default_radius: 5.0,
+            default_color: [1.0, 1.0, 1.0],
+            default_alpha: 1.0,
+            sort_particles: false,
+            emitters: vec![EmitterDef::Continuous {
+                rate: 512.0,
+                start_time: 0.0,
+                duration: 0.05,
+            }],
+            inits: vec![
+                InitDef::AlphaRandom {
+                    min: 32.0 / 255.0,
+                    max: 32.0 / 255.0,
+                    exp: 1.0,
+                },
+                InitDef::RadiusRandom {
+                    min: 32.0,
+                    max: 32.0,
+                    exp: 1.0,
+                },
+                InitDef::ColorRandom {
+                    c1: [255.0 / 255.0, 223.0 / 255.0, 94.0 / 255.0],
+                    c2: [218.0 / 255.0, 157.0 / 255.0, 77.0 / 255.0],
+                },
+                InitDef::RotationRandom {
+                    initial: 0.0,
+                    off_min: -15.0,
+                    off_max: 15.0,
+                    exp: 1.0,
+                },
+                InitDef::RemapScalarToVector {
+                    start_time: -1.0,
+                    end_time: -1.0,
+                    in_field: 8,
+                    in_min: 0.0,
+                    in_max: 0.05,
+                    out_field: 0,
+                    out_min: [2.0, 0.0, 0.0],
+                    out_max: [24.0, 0.0, 0.0],
+                    scale_initial: false,
+                    local_coords: true,
+                },
+                InitDef::RemapInitialScalar {
+                    start_time: -1.0,
+                    end_time: -1.0,
+                    in_field: 8,
+                    in_min: 0.0,
+                    in_max: 0.05,
+                    out_field: 1,
+                    out_min: 0.10,
+                    out_max: 0.05,
+                    scale_initial: false,
+                    active_range: false,
+                },
+                InitDef::RemapInitialScalar {
+                    start_time: 0.0,
+                    end_time: 0.015,
+                    in_field: 8,
+                    in_min: 0.0,
+                    in_max: 0.015,
+                    out_field: 3,
+                    out_min: 8.0,
+                    out_max: 5.0,
+                    scale_initial: false,
+                    active_range: false,
+                },
+                InitDef::RemapInitialScalar {
+                    start_time: 0.015,
+                    end_time: 0.06,
+                    in_field: 8,
+                    in_min: 0.015,
+                    in_max: 0.05,
+                    out_field: 3,
+                    out_min: 3.0,
+                    out_max: 0.5,
+                    scale_initial: false,
+                    active_range: false,
+                },
+                InitDef::RemapInitialScalar {
+                    start_time: -1.0,
+                    end_time: -1.0,
+                    in_field: 8,
+                    in_min: 0.0,
+                    in_max: 0.05,
+                    out_field: 7,
+                    out_min: 0.6,
+                    out_max: 0.0,
+                    scale_initial: false,
+                    active_range: false,
+                },
+            ],
+            ops: vec![
+                OpDef::MovementBasic {
+                    gravity: [0.0; 3],
+                    drag: 0.1,
+                },
+                OpDef::RadiusScale {
+                    start_time: 0.0,
+                    end_time: 1.0,
+                    start_scale: 1.0,
+                    end_scale: 0.0,
+                    bias: 0.5,
+                    ease_in_out: false,
+                },
+                OpDef::ColorFade {
+                    target: [255.0 / 255.0, 131.0 / 255.0, 11.0 / 255.0],
+                    start_time: 0.0,
+                    end_time: 1.0,
+                    ease_in_out: true,
+                },
+                OpDef::AlphaFadeAndDecay {
+                    start_alpha: 1.0,
+                    end_alpha: 0.0,
+                    start_fade_in: 0.0,
+                    end_fade_in: 0.5,
+                    start_fade_out: 0.5,
+                    end_fade_out: 1.0,
+                },
+                OpDef::MovementLockToCp {
+                    start_fadeout_min: 0.5,
+                    start_fadeout_max: 0.5,
+                    end_fadeout_min: 1.0,
+                    end_fadeout_max: 1.0,
+                    lock_rotation: true,
+                },
+            ],
+            renderers: anim_sprite(),
+            has_collision: false,
+            collision_bounce: 0.0,
+            children: Vec::new(),
+        },
+    );
+
+    let sg_sparks_idx = put_sys(
+        systems,
+        by_name,
+        "muzzle_shotgun_sparks",
+        ParticleSystemDef {
+            name: "muzzle_shotgun_sparks".into(),
+            mat_idx: glow_mat,
+            max_particles: 12,
+            default_radius: 5.0,
+            default_color: [1.0, 1.0, 1.0],
+            default_alpha: 1.0,
+            sort_particles: false,
+            emitters: vec![EmitterDef::Instantaneous {
+                num_to_emit: 8,
+                start_time: 0.0,
+            }],
+            inits: vec![
+                InitDef::PositionWithinSphere {
+                    dist_min: 0.0,
+                    dist_max: 1.0,
+                    dist_bias: [1.0; 3],
+                    speed_min: 0.0,
+                    speed_max: 0.0,
+                    speed_exp: 1.0,
+                    local_speed_min: [151.0, -40.0, -40.0],
+                    local_speed_max: [451.0, 40.0, 40.0],
+                    local_coords: false,
+                },
+                InitDef::AlphaRandom {
+                    min: 1.0,
+                    max: 1.0,
+                    exp: 1.0,
+                },
+                InitDef::ColorRandom {
+                    c1: [1.0, 1.0, 1.0],
+                    c2: [1.0, 1.0, 1.0],
+                },
+                InitDef::RadiusRandom {
+                    min: 1.0,
+                    max: 2.0,
+                    exp: 1.0,
+                },
+                InitDef::TrailLengthRandom {
+                    min: 0.1,
+                    max: 0.1,
+                    exp: 1.0,
+                },
+                InitDef::LifetimeRandom {
+                    min: 0.1,
+                    max: 0.3,
+                    exp: 1.0,
+                },
+                InitDef::PositionModifyOffset {
+                    min: [4.0, 0.0, 0.0],
+                    max: [6.0, 0.0, 0.0],
+                    local_space: true,
+                },
+            ],
+            ops: vec![
+                OpDef::MovementBasic {
+                    gravity: [0.0, 0.0, -30.0],
+                    drag: 0.2,
+                },
+                OpDef::AlphaFadeAndDecay {
+                    start_alpha: 1.0,
+                    end_alpha: 0.0,
+                    start_fade_in: 0.0,
+                    end_fade_in: 0.0,
+                    start_fade_out: 0.1,
+                    end_fade_out: 1.0,
+                },
+                OpDef::ColorFade {
+                    target: [1.0, 121.0 / 255.0, 1.0 / 255.0],
+                    start_time: 0.0,
+                    end_time: 0.5,
+                    ease_in_out: true,
+                },
+                OpDef::RadiusScale {
+                    start_time: 0.0,
+                    end_time: 1.0,
+                    start_scale: 0.4,
+                    end_scale: 0.0,
+                    bias: 0.5,
+                    ease_in_out: false,
+                },
+            ],
+            renderers: vec![RenderDef::SpriteTrail {
+                min_length: 0.0,
+                max_length: 4.0,
+                length_fade_in: 0.1,
+            }],
+            has_collision: false,
+            collision_bounce: 0.0,
+            children: Vec::new(),
+        },
+    );
+
+    let sg_smoke_idx = put_sys(
+        systems,
+        by_name,
+        "muzzle_shotgun_smoke",
+        ParticleSystemDef {
+            name: "muzzle_shotgun_smoke".into(),
+            mat_idx: soft_tr_mat,
+            max_particles: 40,
+            default_radius: 5.0,
+            default_color: [1.0, 1.0, 1.0],
+            default_alpha: 1.0,
+            sort_particles: false,
+            emitters: vec![EmitterDef::Instantaneous {
+                num_to_emit: 5,
+                start_time: 0.0,
+            }],
+            inits: vec![
+                InitDef::LifetimeRandom {
+                    min: 0.6,
+                    max: 1.3,
+                    exp: 1.0,
+                },
+                InitDef::PositionWithinSphere {
+                    dist_min: 0.0,
+                    dist_max: 0.0,
+                    dist_bias: [1.0; 3],
+                    speed_min: 0.0,
+                    speed_max: 12.0,
+                    speed_exp: 1.0,
+                    local_speed_min: [10.0, -10.0, -10.0],
+                    local_speed_max: [10.0, 10.0, 10.0],
+                    local_coords: false,
+                },
+                InitDef::AlphaRandom {
+                    min: 1.0 / 255.0,
+                    max: 12.0 / 255.0,
+                    exp: 1.0,
+                },
+                InitDef::RadiusRandom {
+                    min: 7.0,
+                    max: 16.0,
+                    exp: 1.0,
+                },
+                InitDef::ColorRandom {
+                    c1: [1.0, 1.0, 1.0],
+                    c2: [138.0 / 255.0, 130.0 / 255.0, 119.0 / 255.0],
+                },
+                InitDef::RotationRandom {
+                    initial: 0.0,
+                    off_min: -25.0,
+                    off_max: 25.0,
+                    exp: 1.0,
+                },
+            ],
+            ops: vec![
+                OpDef::AlphaFadeAndDecay {
+                    start_alpha: 0.0,
+                    end_alpha: 0.0,
+                    start_fade_in: 0.0,
+                    end_fade_in: 0.3,
+                    start_fade_out: 0.3,
+                    end_fade_out: 1.0,
+                },
+                OpDef::MovementBasic {
+                    gravity: [0.0, 0.0, 54.0],
+                    drag: 0.1,
+                },
+                OpDef::RadiusScale {
+                    start_time: 0.0,
+                    end_time: 1.0,
+                    start_scale: 0.3,
+                    end_scale: 0.5,
+                    bias: 1.0,
+                    ease_in_out: false,
+                },
+                OpDef::ColorFade {
+                    target: [212.0 / 255.0; 3],
+                    start_time: 0.0,
+                    end_time: 1.0,
+                    ease_in_out: true,
+                },
+            ],
+            renderers: anim_sprite(),
+            has_collision: false,
+            collision_bounce: 0.0,
+            children: Vec::new(),
+        },
+    );
+
+    let p_sparks_idx = put_sys(
+        systems,
+        by_name,
+        "muzzle_pistol_sparks",
+        ParticleSystemDef {
+            name: "muzzle_pistol_sparks".into(),
+            mat_idx: glow_mat,
+            max_particles: 24,
+            default_radius: 5.0,
+            default_color: [1.0, 1.0, 1.0],
+            default_alpha: 1.0,
+            sort_particles: false,
+            emitters: vec![EmitterDef::Instantaneous {
+                num_to_emit: 4,
+                start_time: 0.0,
+            }],
+            inits: vec![
+                InitDef::PositionWithinSphere {
+                    dist_min: 0.0,
+                    dist_max: 1.0,
+                    dist_bias: [1.0; 3],
+                    speed_min: 0.0,
+                    speed_max: 0.0,
+                    speed_exp: 1.0,
+                    local_speed_min: [0.0, -4.0, -4.0],
+                    local_speed_max: [451.0, 4.0, 4.0],
+                    local_coords: false,
+                },
+                InitDef::AlphaRandom {
+                    min: 1.0,
+                    max: 1.0,
+                    exp: 1.0,
+                },
+                InitDef::ColorRandom {
+                    c1: [1.0, 1.0, 1.0],
+                    c2: [1.0, 1.0, 1.0],
+                },
+                InitDef::RadiusRandom {
+                    min: 1.0,
+                    max: 2.0,
+                    exp: 1.0,
+                },
+                InitDef::TrailLengthRandom {
+                    min: 0.1,
+                    max: 0.1,
+                    exp: 1.0,
+                },
+                InitDef::LifetimeRandom {
+                    min: 0.1,
+                    max: 0.3,
+                    exp: 1.0,
+                },
+                InitDef::PositionModifyOffset {
+                    min: [3.0, 0.0, 0.0],
+                    max: [4.0, 0.0, 0.0],
+                    local_space: true,
+                },
+            ],
+            ops: vec![
+                OpDef::MovementBasic {
+                    gravity: [0.0, 0.0, -30.0],
+                    drag: 0.2,
+                },
+                OpDef::AlphaFadeAndDecay {
+                    start_alpha: 1.0,
+                    end_alpha: 0.0,
+                    start_fade_in: 0.0,
+                    end_fade_in: 0.0,
+                    start_fade_out: 0.1,
+                    end_fade_out: 1.0,
+                },
+                OpDef::ColorFade {
+                    target: [1.0, 121.0 / 255.0, 1.0 / 255.0],
+                    start_time: 0.0,
+                    end_time: 0.5,
+                    ease_in_out: true,
+                },
+                OpDef::RadiusScale {
+                    start_time: 0.0,
+                    end_time: 1.0,
+                    start_scale: 0.4,
+                    end_scale: 0.0,
+                    bias: 0.5,
+                    ease_in_out: false,
+                },
+            ],
+            renderers: vec![RenderDef::SpriteTrail {
+                min_length: 0.0,
+                max_length: 4.0,
+                length_fade_in: 0.1,
+            }],
+            has_collision: false,
+            collision_bounce: 0.0,
+            children: Vec::new(),
+        },
+    );
+
+    let p_smoke_idx = put_sys(
+        systems,
+        by_name,
+        "muzzle_pistol_smoke",
+        ParticleSystemDef {
+            name: "muzzle_pistol_smoke".into(),
+            mat_idx: wispy_mat,
+            max_particles: 64,
+            default_radius: 5.0,
+            default_color: [1.0, 1.0, 1.0],
+            default_alpha: 1.0,
+            sort_particles: false,
+            emitters: vec![EmitterDef::Continuous {
+                rate: 25.0,
+                start_time: 0.0,
+                duration: 0.1,
+            }],
+            inits: vec![
+                InitDef::LifetimeRandom {
+                    min: 0.6,
+                    max: 1.3,
+                    exp: 1.0,
+                },
+                InitDef::PositionWithinSphere {
+                    dist_min: 0.0,
+                    dist_max: 0.0,
+                    dist_bias: [1.0; 3],
+                    speed_min: 0.0,
+                    speed_max: 0.0,
+                    speed_exp: 1.0,
+                    local_speed_min: [10.0, -10.0, -10.0],
+                    local_speed_max: [10.0, 10.0, 10.0],
+                    local_coords: false,
+                },
+                InitDef::AlphaRandom {
+                    min: 32.0 / 255.0,
+                    max: 64.0 / 255.0,
+                    exp: 1.0,
+                },
+                InitDef::RadiusRandom {
+                    min: 4.0,
+                    max: 8.0,
+                    exp: 1.0,
+                },
+                InitDef::ColorRandom {
+                    c1: [1.0, 1.0, 1.0],
+                    c2: [138.0 / 255.0, 130.0 / 255.0, 119.0 / 255.0],
+                },
+                InitDef::RotationRandom {
+                    initial: 0.0,
+                    off_min: 25.0,
+                    off_max: 360.0,
+                    exp: 1.0,
+                },
+            ],
+            ops: vec![
+                OpDef::AlphaFadeAndDecay {
+                    start_alpha: 0.0,
+                    end_alpha: 0.0,
+                    start_fade_in: 0.0,
+                    end_fade_in: 0.3,
+                    start_fade_out: 0.3,
+                    end_fade_out: 1.0,
+                },
+                OpDef::MovementBasic {
+                    gravity: [0.0, 0.0, 54.0],
+                    drag: 0.1,
+                },
+                OpDef::RadiusScale {
+                    start_time: 0.0,
+                    end_time: 1.0,
+                    start_scale: 0.8,
+                    end_scale: 0.1,
+                    bias: 0.5,
+                    ease_in_out: false,
+                },
+                OpDef::ColorFade {
+                    target: [212.0 / 255.0; 3],
+                    start_time: 0.0,
+                    end_time: 1.0,
+                    ease_in_out: true,
+                },
+                OpDef::RotationSpinRoll {
+                    spin_deg_min: 0.0,
+                    spin_deg: 32.0,
+                },
+            ],
+            renderers: anim_sprite(),
+            has_collision: false,
+            collision_bounce: 0.0,
+            children: Vec::new(),
+        },
+    );
+
+    // 1. `muzzle_scattergun` & `muzzle_shotgun`
+    let make_shotgun_root = |name: &str, max_p: usize, num: u32, lock_cp: bool| ParticleSystemDef {
+        name: name.into(),
+        mat_idx: star_mat,
+        max_particles: max_p,
+        default_radius: 5.0,
+        default_color: [1.0, 1.0, 1.0],
+        default_alpha: 1.0,
+        sort_particles: false,
+        emitters: vec![EmitterDef::Instantaneous {
+            num_to_emit: num,
+            start_time: 0.0,
+        }],
+        inits: vec![
+            InitDef::LifetimeRandom {
+                min: 0.1,
+                max: 0.2,
+                exp: 1.0,
+            },
+            InitDef::PositionWithinSphere {
+                dist_min: 0.0,
+                dist_max: 0.0,
+                dist_bias: [1.0; 3],
+                speed_min: 0.0,
+                speed_max: 12.0,
+                speed_exp: 1.0,
+                local_speed_min: [10.0, -30.0, -30.0],
+                local_speed_max: [210.0, 30.0, 30.0],
+                local_coords: false,
+            },
+            InitDef::AlphaRandom {
+                min: 1.0 / 255.0,
+                max: 1.0,
+                exp: 1.0,
+            },
+            InitDef::RadiusRandom {
+                min: 1.0,
+                max: 1.0,
+                exp: 1.0,
+            },
+            InitDef::ColorRandom {
+                c1: [253.0 / 255.0, 251.0 / 255.0, 135.0 / 255.0],
+                c2: [1.0, 229.0 / 255.0, 192.0 / 255.0],
+            },
+            InitDef::PositionModifyOffset {
+                min: [0.0, 0.0, 0.0],
+                max: [10.0, 0.0, 0.0],
+                local_space: true,
+            },
+        ],
+        ops: {
+            let mut ops = vec![
+                OpDef::AlphaFadeAndDecay {
+                    start_alpha: 1.0,
+                    end_alpha: 0.0,
+                    start_fade_in: 0.0,
+                    end_fade_in: 0.3,
+                    start_fade_out: 0.3,
+                    end_fade_out: 1.0,
+                },
+                OpDef::MovementBasic {
+                    gravity: [0.0; 3],
+                    drag: 0.1,
+                },
+                OpDef::RadiusScale {
+                    start_time: 0.0,
+                    end_time: 1.0,
+                    start_scale: 1.0,
+                    end_scale: 0.0,
+                    bias: 0.5,
+                    ease_in_out: false,
+                },
+                OpDef::ColorFade {
+                    target: [205.0 / 255.0, 87.0 / 255.0, 0.0],
+                    start_time: 0.0,
+                    end_time: 1.0,
+                    ease_in_out: true,
+                },
+            ];
+            if lock_cp {
+                ops.push(OpDef::MovementLockToCp {
+                    start_fadeout_min: 1.0,
+                    start_fadeout_max: 1.0,
+                    end_fadeout_min: 1.0,
+                    end_fadeout_max: 1.0,
+                    lock_rotation: true,
+                });
+            }
+            ops
+        },
+        renderers: anim_sprite(),
+        has_collision: false,
+        collision_bounce: 0.0,
+        children: vec![
+            (sg_sparks_idx, 0.0),
+            (sg_smoke_idx, 0.0),
+            (cone_flash_idx, 0.0),
+        ],
+    };
+
+    put_sys(
+        systems,
+        by_name,
+        "muzzle_scattergun",
+        make_shotgun_root("muzzle_scattergun", 40, 24, true),
+    );
+    put_sys(
+        systems,
+        by_name,
+        "muzzle_shotgun",
+        make_shotgun_root("muzzle_shotgun", 76, 64, true),
+    );
+    put_sys(
+        systems,
+        by_name,
+        "muzzle_bignasty",
+        make_shotgun_root("muzzle_bignasty", 48, 32, true),
+    );
+
+    // 2. `muzzle_pistol`, `muzzle_revolver`, `muzzle_smg`, `muzzle_sniperrifle`, `muzzle_syringe`
+    let make_pistol_root = |name: &str, alpha_max: f32, children: Vec<(usize, f32)>| ParticleSystemDef {
+        name: name.into(),
+        mat_idx: star_mat,
+        max_particles: 40,
+        default_radius: 5.0,
+        default_color: [1.0, 1.0, 1.0],
+        default_alpha: 1.0,
+        sort_particles: false,
+        emitters: vec![EmitterDef::Instantaneous {
+            num_to_emit: 32,
+            start_time: 0.0,
+        }],
+        inits: vec![
+            InitDef::LifetimeRandom {
+                min: 0.05,
+                max: 0.10,
+                exp: 1.0,
+            },
+            InitDef::PositionWithinSphere {
+                dist_min: 0.0,
+                dist_max: 0.0,
+                dist_bias: [1.0; 3],
+                speed_min: 0.0,
+                speed_max: 12.0,
+                speed_exp: 1.0,
+                local_speed_min: [60.0, -3.0, -3.0],
+                local_speed_max: [110.0, 3.0, 3.0],
+                local_coords: false,
+            },
+            InitDef::AlphaRandom {
+                min: 1.0 / 255.0,
+                max: alpha_max,
+                exp: 1.0,
+            },
+            InitDef::RadiusRandom {
+                min: 2.0,
+                max: 3.0,
+                exp: 1.0,
+            },
+            InitDef::ColorRandom {
+                c1: [253.0 / 255.0, 218.0 / 255.0, 135.0 / 255.0],
+                c2: [1.0, 165.0 / 255.0, 38.0 / 255.0],
+            },
+            InitDef::PositionModifyOffset {
+                min: [0.0, 0.0, 0.0],
+                max: [10.0, 0.0, 0.0],
+                local_space: true,
+            },
+        ],
+        ops: vec![
+            OpDef::AlphaFadeAndDecay {
+                start_alpha: 1.0,
+                end_alpha: 0.0,
+                start_fade_in: 0.0,
+                end_fade_in: 0.3,
+                start_fade_out: 0.3,
+                end_fade_out: 1.0,
+            },
+            OpDef::MovementBasic {
+                gravity: [0.0; 3],
+                drag: 0.1,
+            },
+            OpDef::RadiusScale {
+                start_time: 0.0,
+                end_time: 1.0,
+                start_scale: 1.0,
+                end_scale: 0.0,
+                bias: 0.5,
+                ease_in_out: false,
+            },
+            OpDef::ColorFade {
+                target: [205.0 / 255.0, 87.0 / 255.0, 0.0],
+                start_time: 0.0,
+                end_time: 1.0,
+                ease_in_out: true,
+            },
+            OpDef::MovementLockToCp {
+                start_fadeout_min: 1.0,
+                start_fadeout_max: 1.0,
+                end_fadeout_min: 1.0,
+                end_fadeout_max: 1.0,
+                lock_rotation: true,
+            },
+        ],
+        renderers: anim_sprite(),
+        has_collision: false,
+        collision_bounce: 0.0,
+        children,
+    };
+
+    put_sys(
+        systems,
+        by_name,
+        "muzzle_pistol",
+        make_pistol_root("muzzle_pistol", 1.0, vec![(p_sparks_idx, 0.0), (p_smoke_idx, 0.0)]),
+    );
+    put_sys(
+        systems,
+        by_name,
+        "muzzle_revolver",
+        make_pistol_root("muzzle_revolver", 1.0, vec![(p_sparks_idx, 0.0), (p_smoke_idx, 0.0)]),
+    );
+    put_sys(
+        systems,
+        by_name,
+        "muzzle_smg",
+        make_pistol_root(
+            "muzzle_smg",
+            1.0,
+            vec![(p_smoke_idx, 0.0), (cone_flash_idx, 0.0), (p_sparks_idx, 0.0)],
+        ),
+    );
+    put_sys(
+        systems,
+        by_name,
+        "muzzle_sniperrifle",
+        make_pistol_root(
+            "muzzle_sniperrifle",
+            1.0,
+            vec![(p_smoke_idx, 0.0), (cone_flash_idx, 0.0)],
+        ),
+    );
+    put_sys(
+        systems,
+        by_name,
+        "muzzle_syringe",
+        make_pistol_root("muzzle_syringe", 21.0 / 255.0, Vec::new()),
+    );
+
+    // 3. `muzzle_grenadelauncher` & `muzzle_pipelauncher` (local +Z barrel axis!)
+    let gl_core_idx = put_sys(
+        systems,
+        by_name,
+        "muzzle_grenadelauncher_core",
+        ParticleSystemDef {
+            name: "muzzle_grenadelauncher_core".into(),
+            mat_idx: glow_mat,
+            max_particles: 20,
+            default_radius: 5.0,
+            default_color: [1.0, 1.0, 1.0],
+            default_alpha: 1.0,
+            sort_particles: false,
+            emitters: vec![EmitterDef::Continuous {
+                rate: 255.0,
+                start_time: 0.0,
+                duration: 0.05,
+            }],
+            inits: vec![
+                InitDef::LifetimeRandom {
+                    min: 0.1,
+                    max: 0.1,
+                    exp: 1.0,
+                },
+                InitDef::PositionWithinSphere {
+                    dist_min: 0.0,
+                    dist_max: 0.0,
+                    dist_bias: [1.0; 3],
+                    speed_min: 0.0,
+                    speed_max: 0.0,
+                    speed_exp: 1.0,
+                    local_speed_min: [0.0, 0.0, 710.0],
+                    local_speed_max: [0.0, 0.0, 910.0],
+                    local_coords: false,
+                },
+                InitDef::AlphaRandom {
+                    min: 24.0 / 255.0,
+                    max: 64.0 / 255.0,
+                    exp: 1.0,
+                },
+                InitDef::RadiusRandom {
+                    min: 16.0,
+                    max: 16.0,
+                    exp: 1.0,
+                },
+                InitDef::ColorRandom {
+                    c1: [1.0, 180.0 / 255.0, 49.0 / 255.0],
+                    c2: [1.0, 200.0 / 255.0, 152.0 / 255.0],
+                },
+                InitDef::PositionModifyOffset {
+                    min: [-3.0, -3.0, 0.0],
+                    max: [3.0, 3.0, 0.0],
+                    local_space: true,
+                },
+            ],
+            ops: vec![
+                OpDef::AlphaFadeAndDecay {
+                    start_alpha: 1.0,
+                    end_alpha: 0.0,
+                    start_fade_in: 0.0,
+                    end_fade_in: 0.3,
+                    start_fade_out: 0.3,
+                    end_fade_out: 1.0,
+                },
+                OpDef::MovementBasic {
+                    gravity: [0.0; 3],
+                    drag: 0.1,
+                },
+                OpDef::RadiusScale {
+                    start_time: 0.0,
+                    end_time: 1.0,
+                    start_scale: 1.0,
+                    end_scale: 0.1,
+                    bias: 0.8,
+                    ease_in_out: false,
+                },
+                OpDef::ColorFade {
+                    target: [161.0 / 255.0; 3],
+                    start_time: 0.0,
+                    end_time: 1.0,
+                    ease_in_out: true,
+                },
+                OpDef::MovementLockToCp {
+                    start_fadeout_min: 1.0,
+                    start_fadeout_max: 1.0,
+                    end_fadeout_min: 1.0,
+                    end_fadeout_max: 1.0,
+                    lock_rotation: true,
+                },
+            ],
+            renderers: vec![RenderDef::SpriteTrail {
+                min_length: 0.0,
+                max_length: 43.0,
+                length_fade_in: 0.1,
+            }],
+            has_collision: false,
+            collision_bounce: 0.0,
+            children: Vec::new(),
+        },
+    );
+
+    let gl_embers_idx = put_sys(
+        systems,
+        by_name,
+        "muzzle_grenadelauncher_embers",
+        ParticleSystemDef {
+            name: "muzzle_grenadelauncher_embers".into(),
+            mat_idx: glow_mat,
+            max_particles: 16,
+            default_radius: 5.0,
+            default_color: [1.0, 1.0, 1.0],
+            default_alpha: 1.0,
+            sort_particles: false,
+            emitters: vec![EmitterDef::Continuous {
+                rate: 255.0,
+                start_time: 0.0,
+                duration: 0.05,
+            }],
+            inits: vec![
+                InitDef::LifetimeRandom {
+                    min: 0.1,
+                    max: 1.0,
+                    exp: 1.0,
+                },
+                InitDef::PositionWithinSphere {
+                    dist_min: 0.0,
+                    dist_max: 0.0,
+                    dist_bias: [1.0; 3],
+                    speed_min: 0.0,
+                    speed_max: 0.0,
+                    speed_exp: 1.0,
+                    local_speed_min: [0.0, 0.0, 30.0],
+                    local_speed_max: [0.0, 0.0, 160.0],
+                    local_coords: false,
+                },
+                InitDef::AlphaRandom {
+                    min: 1.0,
+                    max: 1.0,
+                    exp: 1.0,
+                },
+                InitDef::RadiusRandom {
+                    min: 0.1,
+                    max: 0.5,
+                    exp: 1.0,
+                },
+                InitDef::ColorRandom {
+                    c1: [1.0, 180.0 / 255.0, 49.0 / 255.0],
+                    c2: [1.0, 200.0 / 255.0, 152.0 / 255.0],
+                },
+                InitDef::PositionModifyOffset {
+                    min: [-1.0, -1.0, 0.0],
+                    max: [1.0, 1.0, 0.0],
+                    local_space: true,
+                },
+            ],
+            ops: vec![
+                OpDef::AlphaFadeAndDecay {
+                    start_alpha: 1.0,
+                    end_alpha: 0.0,
+                    start_fade_in: 0.0,
+                    end_fade_in: 0.3,
+                    start_fade_out: 0.3,
+                    end_fade_out: 1.0,
+                },
+                OpDef::MovementBasic {
+                    gravity: [0.0, 0.0, -111.0],
+                    drag: 0.0,
+                },
+                OpDef::RadiusScale {
+                    start_time: 0.0,
+                    end_time: 1.0,
+                    start_scale: 1.0,
+                    end_scale: 0.1,
+                    bias: 0.8,
+                    ease_in_out: false,
+                },
+                OpDef::ColorFade {
+                    target: [161.0 / 255.0; 3],
+                    start_time: 0.0,
+                    end_time: 1.0,
+                    ease_in_out: true,
+                },
+                OpDef::MovementLockToCp {
+                    start_fadeout_min: 0.0,
+                    start_fadeout_max: 0.1,
+                    end_fadeout_min: 0.6,
+                    end_fadeout_max: 0.7,
+                    lock_rotation: false,
+                },
+            ],
+            renderers: vec![RenderDef::SpriteTrail {
+                min_length: 1.0,
+                max_length: 4.0,
+                length_fade_in: 0.0,
+            }],
+            has_collision: false,
+            collision_bounce: 0.0,
+            children: Vec::new(),
+        },
+    );
+
+    put_sys(
+        systems,
+        by_name,
+        "muzzle_grenadelauncher",
+        ParticleSystemDef {
+            name: "muzzle_grenadelauncher".into(),
+            mat_idx: smokelit_mat,
+            max_particles: 36,
+            default_radius: 5.0,
+            default_color: [1.0, 1.0, 1.0],
+            default_alpha: 1.0,
+            sort_particles: false,
+            emitters: vec![EmitterDef::Instantaneous {
+                num_to_emit: 6,
+                start_time: 0.0,
+            }],
+            inits: vec![
+                InitDef::LifetimeRandom {
+                    min: 0.6,
+                    max: 1.3,
+                    exp: 1.0,
+                },
+                InitDef::PositionWithinSphere {
+                    dist_min: 0.0,
+                    dist_max: 0.0,
+                    dist_bias: [1.0; 3],
+                    speed_min: 0.0,
+                    speed_max: 12.0,
+                    speed_exp: 1.0,
+                    local_speed_min: [10.0, -20.0, -20.0],
+                    local_speed_max: [10.0, 20.0, 20.0],
+                    local_coords: false,
+                },
+                InitDef::AlphaRandom {
+                    min: 1.0 / 255.0,
+                    max: 12.0 / 255.0,
+                    exp: 1.0,
+                },
+                InitDef::RadiusRandom {
+                    min: 7.0,
+                    max: 16.0,
+                    exp: 1.0,
+                },
+                InitDef::ColorRandom {
+                    c1: [1.0, 1.0, 1.0],
+                    c2: [138.0 / 255.0, 130.0 / 255.0, 119.0 / 255.0],
+                },
+                InitDef::RotationRandom {
+                    initial: 0.0,
+                    off_min: -25.0,
+                    off_max: 25.0,
+                    exp: 1.0,
+                },
+            ],
+            ops: vec![
+                OpDef::AlphaFadeAndDecay {
+                    start_alpha: 0.0,
+                    end_alpha: 0.0,
+                    start_fade_in: 0.0,
+                    end_fade_in: 0.3,
+                    start_fade_out: 0.3,
+                    end_fade_out: 1.0,
+                },
+                OpDef::MovementBasic {
+                    gravity: [0.0, 0.0, 54.0],
+                    drag: 0.1,
+                },
+                OpDef::RadiusScale {
+                    start_time: 0.0,
+                    end_time: 1.0,
+                    start_scale: 0.3,
+                    end_scale: 0.5,
+                    bias: 1.0,
+                    ease_in_out: false,
+                },
+                OpDef::ColorFade {
+                    target: [212.0 / 255.0; 3],
+                    start_time: 0.0,
+                    end_time: 1.0,
+                    ease_in_out: true,
+                },
+            ],
+            renderers: anim_sprite(),
+            has_collision: false,
+            collision_bounce: 0.0,
+            children: vec![(gl_core_idx, 0.0), (gl_embers_idx, 0.0)],
+        },
+    );
+
+    put_sys(
+        systems,
+        by_name,
+        "muzzle_pipelauncher",
+        ParticleSystemDef {
+            name: "muzzle_pipelauncher".into(),
+            mat_idx: soft_tr_mat,
+            max_particles: 40,
+            default_radius: 5.0,
+            default_color: [1.0, 1.0, 1.0],
+            default_alpha: 1.0,
+            sort_particles: false,
+            emitters: vec![EmitterDef::Instantaneous {
+                num_to_emit: 7,
+                start_time: 0.0,
+            }],
+            inits: vec![
+                InitDef::LifetimeRandom {
+                    min: 0.6,
+                    max: 1.3,
+                    exp: 1.0,
+                },
+                InitDef::PositionWithinSphere {
+                    dist_min: 0.0,
+                    dist_max: 0.0,
+                    dist_bias: [1.0; 3],
+                    speed_min: 0.0,
+                    speed_max: 12.0,
+                    speed_exp: 1.0,
+                    local_speed_min: [10.0, -30.0, -30.0],
+                    local_speed_max: [10.0, 30.0, 30.0],
+                    local_coords: false,
+                },
+                InitDef::AlphaRandom {
+                    min: 1.0 / 255.0,
+                    max: 12.0 / 255.0,
+                    exp: 1.0,
+                },
+                InitDef::RadiusRandom {
+                    min: 7.0,
+                    max: 16.0,
+                    exp: 1.0,
+                },
+                InitDef::ColorRandom {
+                    c1: [1.0, 1.0, 1.0],
+                    c2: [138.0 / 255.0, 130.0 / 255.0, 119.0 / 255.0],
+                },
+                InitDef::RotationRandom {
+                    initial: 0.0,
+                    off_min: -25.0,
+                    off_max: 25.0,
+                    exp: 1.0,
+                },
+            ],
+            ops: vec![
+                OpDef::AlphaFadeAndDecay {
+                    start_alpha: 0.0,
+                    end_alpha: 0.0,
+                    start_fade_in: 0.0,
+                    end_fade_in: 0.3,
+                    start_fade_out: 0.3,
+                    end_fade_out: 1.0,
+                },
+                OpDef::MovementBasic {
+                    gravity: [0.0, 0.0, 54.0],
+                    drag: 0.1,
+                },
+                OpDef::RadiusScale {
+                    start_time: 0.0,
+                    end_time: 1.0,
+                    start_scale: 0.3,
+                    end_scale: 0.5,
+                    bias: 1.0,
+                    ease_in_out: false,
+                },
+                OpDef::ColorFade {
+                    target: [212.0 / 255.0; 3],
+                    start_time: 0.0,
+                    end_time: 1.0,
+                    ease_in_out: true,
+                },
+            ],
+            renderers: anim_sprite(),
+            has_collision: false,
+            collision_bounce: 0.0,
+            children: vec![(gl_embers_idx, 0.0), (gl_core_idx, 0.0)],
+        },
+    );
+
+    // 4. `muzzle_minigun_constant` (continuous Heavy Minigun fire while `m_iWeaponState == 2`)
+    let mg_core_idx = put_sys(
+        systems,
+        by_name,
+        "muzzle_minigun_constant_core",
+        ParticleSystemDef {
+            name: "muzzle_minigun_constant_core".into(),
+            mat_idx: glow_mat,
+            max_particles: 24,
+            default_radius: 5.0,
+            default_color: [1.0, 1.0, 1.0],
+            default_alpha: 1.0,
+            sort_particles: false,
+            emitters: vec![EmitterDef::Continuous {
+                rate: 120.0,
+                start_time: 0.0,
+                duration: 0.0,
+            }],
+            inits: vec![
+                InitDef::LifetimeRandom {
+                    min: 0.10,
+                    max: 0.15,
+                    exp: 1.0,
+                },
+                InitDef::PositionWithinSphere {
+                    dist_min: 0.0,
+                    dist_max: 0.0,
+                    dist_bias: [1.0; 3],
+                    speed_min: 0.0,
+                    speed_max: 0.0,
+                    speed_exp: 1.0,
+                    local_speed_min: [710.0, 0.0, 0.0],
+                    local_speed_max: [910.0, 0.0, 0.0],
+                    local_coords: false,
+                },
+                InitDef::AlphaRandom {
+                    min: 64.0 / 255.0,
+                    max: 128.0 / 255.0,
+                    exp: 1.0,
+                },
+                InitDef::RadiusRandom {
+                    min: 400.0,
+                    max: 400.0,
+                    exp: 1.0,
+                },
+                InitDef::ColorRandom {
+                    c1: [1.0, 250.0 / 255.0, 200.0 / 255.0],
+                    c2: [1.0, 222.0 / 255.0, 152.0 / 255.0],
+                },
+                InitDef::PositionModifyOffset {
+                    min: [0.0, -3.0, -3.0],
+                    max: [0.0, 3.0, 3.0],
+                    local_space: true,
+                },
+                InitDef::TrailLengthRandom {
+                    min: 0.1,
+                    max: 0.1,
+                    exp: 1.0,
+                },
+            ],
+            ops: vec![
+                OpDef::AlphaFadeAndDecay {
+                    start_alpha: 1.0,
+                    end_alpha: 0.0,
+                    start_fade_in: 0.0,
+                    end_fade_in: 0.4,
+                    start_fade_out: 0.4,
+                    end_fade_out: 1.0,
+                },
+                OpDef::MovementBasic {
+                    gravity: [0.0; 3],
+                    drag: 0.1,
+                },
+                OpDef::RadiusScale {
+                    start_time: 0.0,
+                    end_time: 1.0,
+                    start_scale: 1.0,
+                    end_scale: 0.02,
+                    bias: 0.9,
+                    ease_in_out: false,
+                },
+                OpDef::MovementLockToCp {
+                    start_fadeout_min: 1.0,
+                    start_fadeout_max: 1.0,
+                    end_fadeout_min: 1.0,
+                    end_fadeout_max: 1.0,
+                    lock_rotation: true,
+                },
+                OpDef::RemapScalar {
+                    in_field: 3,
+                    in_min: 0.0,
+                    in_max: 250.0,
+                    out_field: 10,
+                    out_min: 0.2,
+                    out_max: 0.1,
+                },
+            ],
+            renderers: vec![RenderDef::SpriteTrail {
+                min_length: 0.0,
+                max_length: 50.0,
+                length_fade_in: 0.1,
+            }],
+            has_collision: false,
+            collision_bounce: 0.0,
+            children: Vec::new(),
+        },
+    );
+
+    let mg_flare_idx = put_sys(
+        systems,
+        by_name,
+        "muzzle_minigun_constant_flare",
+        ParticleSystemDef {
+            name: "muzzle_minigun_constant_flare".into(),
+            mat_idx: star_mat,
+            max_particles: 32,
+            default_radius: 5.0,
+            default_color: [1.0, 1.0, 1.0],
+            default_alpha: 1.0,
+            sort_particles: false,
+            emitters: vec![EmitterDef::Continuous {
+                rate: 128.0,
+                start_time: 0.0,
+                duration: 0.0,
+            }],
+            inits: vec![
+                InitDef::PositionWithinSphere {
+                    dist_min: 1.0,
+                    dist_max: 1.0,
+                    dist_bias: [1.0; 3],
+                    speed_min: 0.0,
+                    speed_max: 0.0,
+                    speed_exp: 1.0,
+                    local_speed_min: [500.0, 0.0, 0.0],
+                    local_speed_max: [900.0, 0.0, 0.0],
+                    local_coords: false,
+                },
+                InitDef::AlphaRandom {
+                    min: 70.0 / 255.0,
+                    max: 70.0 / 255.0,
+                    exp: 1.0,
+                },
+                InitDef::RadiusRandom {
+                    min: 16.0,
+                    max: 22.0,
+                    exp: 1.0,
+                },
+                InitDef::ColorRandom {
+                    c1: [1.0, 223.0 / 255.0, 94.0 / 255.0],
+                    c2: [218.0 / 255.0, 157.0 / 255.0, 77.0 / 255.0],
+                },
+                InitDef::RotationRandom {
+                    initial: 0.0,
+                    off_min: -15.0,
+                    off_max: 15.0,
+                    exp: 1.0,
+                },
+                InitDef::LifetimeRandom {
+                    min: 0.08,
+                    max: 0.08,
+                    exp: 1.0,
+                },
+                InitDef::PositionModifyOffset {
+                    min: [0.0, 0.0, 0.0],
+                    max: [10.0, 0.0, 0.0],
+                    local_space: true,
+                },
+            ],
+            ops: vec![
+                OpDef::MovementBasic {
+                    gravity: [0.0; 3],
+                    drag: 0.1,
+                },
+                OpDef::RadiusScale {
+                    start_time: 0.0,
+                    end_time: 1.0,
+                    start_scale: 1.0,
+                    end_scale: 0.1,
+                    bias: 0.7,
+                    ease_in_out: false,
+                },
+                OpDef::ColorFade {
+                    target: [1.0, 131.0 / 255.0, 11.0 / 255.0],
+                    start_time: 0.0,
+                    end_time: 1.0,
+                    ease_in_out: true,
+                },
+                OpDef::MovementLockToCp {
+                    start_fadeout_min: 1.0,
+                    start_fadeout_max: 1.0,
+                    end_fadeout_min: 1.0,
+                    end_fadeout_max: 1.0,
+                    lock_rotation: true,
+                },
+                OpDef::AlphaFadeAndDecay {
+                    start_alpha: 1.0,
+                    end_alpha: 0.0,
+                    start_fade_in: 0.0,
+                    end_fade_in: 0.5,
+                    start_fade_out: 0.5,
+                    end_fade_out: 1.0,
+                },
+            ],
+            renderers: anim_sprite(),
+            has_collision: false,
+            collision_bounce: 0.0,
+            children: Vec::new(),
+        },
+    );
+
+    let mg_star_idx = put_sys(
+        systems,
+        by_name,
+        "muzzle_minigun_constant_starflash",
+        ParticleSystemDef {
+            name: "muzzle_minigun_constant_starflash".into(),
+            mat_idx: soft_mat,
+            max_particles: 32,
+            default_radius: 5.0,
+            default_color: [1.0, 1.0, 1.0],
+            default_alpha: 1.0,
+            sort_particles: false,
+            emitters: vec![EmitterDef::Continuous {
+                rate: 256.0,
+                start_time: 0.0,
+                duration: 0.0,
+            }],
+            inits: vec![
+                InitDef::LifetimeRandom {
+                    min: 0.1,
+                    max: 0.1,
+                    exp: 1.0,
+                },
+                InitDef::PositionWithinSphere {
+                    dist_min: 0.0,
+                    dist_max: 0.0,
+                    dist_bias: [1.0; 3],
+                    speed_min: 0.0,
+                    speed_max: 0.0,
+                    speed_exp: 1.0,
+                    local_speed_min: [-125.0, -300.0, -300.0],
+                    local_speed_max: [-125.0, 300.0, 300.0],
+                    local_coords: false,
+                },
+                InitDef::AlphaRandom {
+                    min: 128.0 / 255.0,
+                    max: 200.0 / 255.0,
+                    exp: 1.0,
+                },
+                InitDef::RadiusRandom {
+                    min: 8.0,
+                    max: 8.0,
+                    exp: 1.0,
+                },
+                InitDef::ColorRandom {
+                    c1: [1.0, 159.0 / 255.0, 46.0 / 255.0],
+                    c2: [244.0 / 255.0, 144.0 / 255.0, 0.0],
+                },
+                InitDef::TrailLengthRandom {
+                    min: 0.5,
+                    max: 0.5,
+                    exp: 1.0,
+                },
+            ],
+            ops: vec![
+                OpDef::AlphaFadeAndDecay {
+                    start_alpha: 1.0,
+                    end_alpha: 0.0,
+                    start_fade_in: 0.0,
+                    end_fade_in: 0.3,
+                    start_fade_out: 0.3,
+                    end_fade_out: 1.0,
+                },
+                OpDef::MovementBasic {
+                    gravity: [0.0; 3],
+                    drag: 0.3,
+                },
+                OpDef::ColorFade {
+                    target: [205.0 / 255.0, 87.0 / 255.0, 0.0],
+                    start_time: 0.0,
+                    end_time: 1.0,
+                    ease_in_out: true,
+                },
+                OpDef::MovementLockToCp {
+                    start_fadeout_min: 1.0,
+                    start_fadeout_max: 1.0,
+                    end_fadeout_min: 1.0,
+                    end_fadeout_max: 1.0,
+                    lock_rotation: true,
+                },
+            ],
+            renderers: vec![RenderDef::SpriteTrail {
+                min_length: 0.0,
+                max_length: 24.0,
+                length_fade_in: 0.1,
+            }],
+            has_collision: false,
+            collision_bounce: 0.0,
+            children: Vec::new(),
+        },
+    );
+
+    let mg_sparks_idx = put_sys(
+        systems,
+        by_name,
+        "muzzle_minigun_constant_sparks",
+        ParticleSystemDef {
+            name: "muzzle_minigun_constant_sparks".into(),
+            mat_idx: glow_mat,
+            max_particles: 5,
+            default_radius: 5.0,
+            default_color: [1.0, 1.0, 1.0],
+            default_alpha: 1.0,
+            sort_particles: false,
+            emitters: vec![EmitterDef::Continuous {
+                rate: 100.0,
+                start_time: 0.0,
+                duration: 0.0,
+            }],
+            inits: vec![
+                InitDef::PositionWithinSphere {
+                    dist_min: 0.0,
+                    dist_max: 1.0,
+                    dist_bias: [1.0; 3],
+                    speed_min: 0.0,
+                    speed_max: 0.0,
+                    speed_exp: 1.0,
+                    local_speed_min: [151.0, -40.0, -40.0],
+                    local_speed_max: [851.0, 40.0, 40.0],
+                    local_coords: false,
+                },
+                InitDef::AlphaRandom {
+                    min: 1.0,
+                    max: 1.0,
+                    exp: 1.0,
+                },
+                InitDef::RadiusRandom {
+                    min: 1.0,
+                    max: 2.0,
+                    exp: 1.0,
+                },
+                InitDef::TrailLengthRandom {
+                    min: 0.1,
+                    max: 0.1,
+                    exp: 1.0,
+                },
+                InitDef::LifetimeRandom {
+                    min: 0.3,
+                    max: 0.6,
+                    exp: 1.0,
+                },
+                InitDef::PositionModifyOffset {
+                    min: [8.0, 0.0, 0.0],
+                    max: [10.0, 0.0, 0.0],
+                    local_space: true,
+                },
+            ],
+            ops: vec![
+                OpDef::MovementBasic {
+                    gravity: [0.0, 0.0, -330.0],
+                    drag: 0.2,
+                },
+                OpDef::AlphaFadeAndDecay {
+                    start_alpha: 1.0,
+                    end_alpha: 0.0,
+                    start_fade_in: 0.0,
+                    end_fade_in: 0.0,
+                    start_fade_out: 0.1,
+                    end_fade_out: 1.0,
+                },
+                OpDef::ColorFade {
+                    target: [1.0, 121.0 / 255.0, 1.0 / 255.0],
+                    start_time: 0.0,
+                    end_time: 0.5,
+                    ease_in_out: true,
+                },
+                OpDef::RadiusScale {
+                    start_time: 0.0,
+                    end_time: 1.0,
+                    start_scale: 0.4,
+                    end_scale: 0.0,
+                    bias: 0.5,
+                    ease_in_out: false,
+                },
+            ],
+            renderers: vec![RenderDef::SpriteTrail {
+                min_length: 0.0,
+                max_length: 4.0,
+                length_fade_in: 0.1,
+            }],
+            has_collision: false,
+            collision_bounce: 0.0,
+            children: Vec::new(),
+        },
+    );
+
+    let mg_smoke_idx = put_sys(
+        systems,
+        by_name,
+        "muzzle_minigun_constant_smoke",
+        ParticleSystemDef {
+            name: "muzzle_minigun_constant_smoke".into(),
+            mat_idx: wispy_mat,
+            max_particles: 25,
+            default_radius: 5.0,
+            default_color: [1.0, 1.0, 1.0],
+            default_alpha: 1.0,
+            sort_particles: false,
+            emitters: vec![EmitterDef::Continuous {
+                rate: 12.0,
+                start_time: 0.0,
+                duration: 0.0,
+            }],
+            inits: vec![
+                InitDef::LifetimeRandom {
+                    min: 2.0,
+                    max: 3.0,
+                    exp: 1.0,
+                },
+                InitDef::PositionWithinSphere {
+                    dist_min: 0.0,
+                    dist_max: 0.0,
+                    dist_bias: [1.0; 3],
+                    speed_min: 0.0,
+                    speed_max: 5.0,
+                    speed_exp: 1.0,
+                    local_speed_min: [10.0, -10.0, -10.0],
+                    local_speed_max: [10.0, 10.0, 10.0],
+                    local_coords: false,
+                },
+                InitDef::AlphaRandom {
+                    min: 32.0 / 255.0,
+                    max: 32.0 / 255.0,
+                    exp: 1.0,
+                },
+                InitDef::RadiusRandom {
+                    min: 13.0,
+                    max: 17.0,
+                    exp: 1.0,
+                },
+                InitDef::ColorRandom {
+                    c1: [1.0, 1.0, 1.0],
+                    c2: [138.0 / 255.0, 130.0 / 255.0, 119.0 / 255.0],
+                },
+            ],
+            ops: vec![
+                OpDef::AlphaFadeAndDecay {
+                    start_alpha: 0.0,
+                    end_alpha: 0.0,
+                    start_fade_in: 0.0,
+                    end_fade_in: 0.3,
+                    start_fade_out: 0.3,
+                    end_fade_out: 1.0,
+                },
+                OpDef::MovementBasic {
+                    gravity: [0.0, 0.0, 54.0],
+                    drag: 0.1,
+                },
+                OpDef::RadiusScale {
+                    start_time: 0.0,
+                    end_time: 1.0,
+                    start_scale: 0.3,
+                    end_scale: 0.5,
+                    bias: 1.0,
+                    ease_in_out: false,
+                },
+                OpDef::ColorFade {
+                    target: [212.0 / 255.0; 3],
+                    start_time: 0.0,
+                    end_time: 1.0,
+                    ease_in_out: true,
+                },
+                OpDef::RotationSpinRoll {
+                    spin_deg_min: 0.0,
+                    spin_deg: 21.0,
+                },
+            ],
+            renderers: anim_sprite(),
+            has_collision: false,
+            collision_bounce: 0.0,
+            children: Vec::new(),
+        },
+    );
+
+    put_sys(
+        systems,
+        by_name,
+        "muzzle_minigun_constant",
+        ParticleSystemDef {
+            name: "muzzle_minigun_constant".into(),
+            mat_idx: glow_mat,
+            max_particles: 0,
+            default_radius: 5.0,
+            default_color: [1.0, 1.0, 1.0],
+            default_alpha: 1.0,
+            sort_particles: false,
+            emitters: Vec::new(),
+            inits: Vec::new(),
+            ops: Vec::new(),
+            renderers: Vec::new(),
+            has_collision: false,
+            collision_bounce: 0.0,
+            children: vec![
+                (mg_core_idx, 0.0),
+                (mg_sparks_idx, 0.0),
+                (mg_star_idx, 0.0),
+                (mg_smoke_idx, 0.0),
+                (mg_flare_idx, 0.0),
+            ],
+        },
+    );
+}
+
 // =============================================================================
 // 4. DETERMINISTIC TF2 PARTICLE SIMULATOR & WORLD MANAGER
 // =============================================================================
@@ -1959,6 +3765,9 @@ pub struct ControlPoint0 {
     pub fwd: [f32; 3],
     pub right: [f32; 3],
     pub up: [f32; 3],
+    pub prev_fwd: [f32; 3],
+    pub prev_right: [f32; 3],
+    pub prev_up: [f32; 3],
 }
 
 impl ControlPoint0 {
@@ -1984,12 +3793,54 @@ impl ControlPoint0 {
             fwd,
             right,
             up,
+            prev_fwd: fwd,
+            prev_right: right,
+            prev_up: up,
         }
     }
 
     pub fn from_angles(pos: [f32; 3], pitch_deg: f32, yaw_deg: f32) -> Self {
         let fwd = source_angles_forward(pitch_deg, yaw_deg);
         Self::from_normal(pos, fwd)
+    }
+
+    /// Build CP0 directly from a Source StudioMDL world attachment 3×4 matrix using exact Valve
+    /// `MatrixVectors` (`mathlib_base.cpp:489-495`: `fwd=col0, right=-col1, up=col2`).
+    pub fn from_matrix3x4(m: [[f32; 4]; 3]) -> Self {
+        let norm3 = |v: [f32; 3], fallback: [f32; 3]| {
+            let l = len3(v);
+            if l > 1e-5 {
+                [v[0] / l, v[1] / l, v[2] / l]
+            } else {
+                fallback
+            }
+        };
+        let pos = [m[0][3], m[1][3], m[2][3]];
+        let fwd = norm3([m[0][0], m[1][0], m[2][0]], [1.0, 0.0, 0.0]);
+        let right = norm3([-m[0][1], -m[1][1], -m[2][1]], [0.0, -1.0, 0.0]);
+        let up = norm3([m[0][2], m[1][2], m[2][2]], [0.0, 0.0, 1.0]);
+        Self {
+            pos,
+            prev_pos: pos,
+            fwd,
+            right,
+            up,
+            prev_fwd: fwd,
+            prev_right: right,
+            prev_up: up,
+        }
+    }
+
+    #[inline]
+    fn update_transform(&mut self, next: ControlPoint0) {
+        self.prev_pos = self.pos;
+        self.prev_fwd = self.fwd;
+        self.prev_right = self.right;
+        self.prev_up = self.up;
+        self.pos = next.pos;
+        self.fwd = next.fwd;
+        self.right = next.right;
+        self.up = next.up;
     }
 
     /// Exact Valve `builtin_initializers.cpp:897-899`:
@@ -2354,7 +4205,16 @@ impl SubSystemInstance {
                             let avail = def.max_particles.saturating_sub(self.particles.len());
                             let n = (num_to_emit as usize).min(avail);
                             for _ in 0..n {
-                                self.spawn_one(def, mat, cp0, flame_sim, eff_dt, scale, color_override);
+                                self.spawn_one(
+                                    def,
+                                    mat,
+                                    cp0,
+                                    flame_sim,
+                                    eff_dt,
+                                    start_time.max(0.0),
+                                    scale,
+                                    color_override,
+                                );
                             }
                         }
                     }
@@ -2392,12 +4252,14 @@ impl SubSystemInstance {
                                     sub_cp.pos[k] = cp0.prev_pos[k]
                                         + (cp0.pos[k] - cp0.prev_pos[k]) * frac;
                                 }
+                                let spawn_time = step_start + emit_dt * frac;
                                 self.spawn_one(
                                     def,
                                     mat,
                                     &sub_cp,
                                     flame_sim,
                                     eff_dt,
+                                    spawn_time,
                                     scale,
                                     color_override,
                                 );
@@ -2419,6 +4281,7 @@ impl SubSystemInstance {
         let mut i = 0;
         while i < self.particles.len() {
             let p = &mut self.particles[i];
+            let is_first_step = p.age == 0.0;
             p.age += eff_dt;
             let life = p.lifetime.max(1e-4);
             let t = p.age / life;
@@ -2621,8 +4484,11 @@ impl SubSystemInstance {
                                 p.pos[k] += delta;
                             }
                         }
-                        OpDef::MovementLockToCp { .. } => {
-                            if cp_delta != [0.0; 3] {
+                        OpDef::MovementLockToCp { lock_rotation, .. } => {
+                            let has_rot = lock_rotation
+                                && (dot3(cp0.fwd, cp0.prev_fwd) < 0.99999
+                                    || dot3(cp0.up, cp0.prev_up) < 0.99999);
+                            if !is_first_step && (cp_delta != [0.0; 3] || has_rot) {
                                 let lock = if t < p.lock_start {
                                     1.0
                                 } else if t < p.lock_end {
@@ -2632,11 +4498,66 @@ impl SubSystemInstance {
                                     0.0
                                 };
                                 if lock > 0.0 {
-                                    for k in 0..3 {
-                                        p.pos[k] += cp_delta[k] * lock;
-                                        p.prev_pos[k] += cp_delta[k] * lock;
+                                    if has_rot {
+                                        let apply_rigid = |pt: [f32; 3]| -> [f32; 3] {
+                                            let rel = [
+                                                pt[0] - cp0.prev_pos[0],
+                                                pt[1] - cp0.prev_pos[1],
+                                                pt[2] - cp0.prev_pos[2],
+                                            ];
+                                            let lx = dot3(rel, cp0.prev_fwd);
+                                            let ly = -dot3(rel, cp0.prev_right);
+                                            let lz = dot3(rel, cp0.prev_up);
+                                            let nr = cp0.transform_local([lx, ly, lz]);
+                                            let tgt = [
+                                                cp0.pos[0] + nr[0],
+                                                cp0.pos[1] + nr[1],
+                                                cp0.pos[2] + nr[2],
+                                            ];
+                                            [
+                                                pt[0] + (tgt[0] - pt[0]) * lock,
+                                                pt[1] + (tgt[1] - pt[1]) * lock,
+                                                pt[2] + (tgt[2] - pt[2]) * lock,
+                                            ]
+                                        };
+                                        p.pos = apply_rigid(p.pos);
+                                        p.prev_pos = apply_rigid(p.prev_pos);
+                                    } else {
+                                        for k in 0..3 {
+                                            p.pos[k] += cp_delta[k] * lock;
+                                            p.prev_pos[k] += cp_delta[k] * lock;
+                                        }
                                     }
                                 }
+                            }
+                        }
+                        OpDef::RemapScalar {
+                            in_field,
+                            in_min,
+                            in_max,
+                            out_field,
+                            out_min,
+                            out_max,
+                        } => {
+                            let in_v = match in_field {
+                                1 => p.lifetime,
+                                3 => p.radius,
+                                7 => p.alpha,
+                                10 => p.trail_length,
+                                _ => p.radius,
+                            };
+                            let span = in_max - in_min;
+                            let u = if span.abs() > 1e-6 {
+                                ((in_v - in_min) / span).clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            let out_v = out_min + (out_max - out_min) * u;
+                            match out_field {
+                                3 => p.radius = out_v.max(0.05),
+                                7 => p.alpha = out_v.clamp(0.0, 1.0),
+                                10 => p.trail_length = out_v.max(0.005),
+                                _ => {}
                             }
                         }
                         OpDef::MovementFollowCp {
@@ -2809,6 +4730,7 @@ impl SubSystemInstance {
         cp0: &ControlPoint0,
         flame_sim: Option<&FlameManagerSim>,
         dt: f32,
+        spawn_time: f32,
         scale: f32,
         color_override: Option<[f32; 3]>,
     ) {
@@ -2984,6 +4906,131 @@ impl SubSystemInstance {
                         p.lifetime = JI_FLAME_LIFETIME;
                     }
                 }
+                InitDef::RemapInitialScalar {
+                    start_time,
+                    end_time,
+                    in_field,
+                    in_min,
+                    in_max,
+                    out_field,
+                    out_min,
+                    out_max,
+                    scale_initial,
+                    active_range,
+                } => {
+                    if start_time != -1.0
+                        && end_time != -1.0
+                        && (spawn_time < start_time || spawn_time >= end_time)
+                    {
+                        continue;
+                    }
+                    let in_v = match in_field {
+                        1 => p.lifetime,
+                        3 => p.init_radius,
+                        7 => p.init_alpha,
+                        8 => spawn_time,
+                        10 => p.trail_length,
+                        _ => spawn_time,
+                    };
+                    if active_range && (in_v < in_min || in_v > in_max) {
+                        continue;
+                    }
+                    let span = in_max - in_min;
+                    let u = if span.abs() > 1e-6 {
+                        ((in_v - in_min) / span).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let out_v = out_min + (out_max - out_min) * u;
+                    match out_field {
+                        1 => {
+                            let v = if scale_initial { p.lifetime * out_v } else { out_v };
+                            p.lifetime = v.max(0.015);
+                        }
+                        3 => {
+                            let v = if scale_initial {
+                                p.init_radius * out_v
+                            } else {
+                                out_v * scale
+                            };
+                            p.init_radius = v.max(0.05);
+                            p.radius = p.init_radius;
+                        }
+                        7 => {
+                            let v = if scale_initial { p.init_alpha * out_v } else { out_v };
+                            p.init_alpha = v.clamp(0.0, 1.0);
+                            p.alpha = p.init_alpha;
+                        }
+                        10 => {
+                            let v = if scale_initial {
+                                p.trail_length * out_v
+                            } else {
+                                out_v
+                            };
+                            p.trail_length = v.max(0.005);
+                        }
+                        _ => {}
+                    }
+                }
+                InitDef::RemapScalarToVector {
+                    start_time,
+                    end_time,
+                    in_field,
+                    in_min,
+                    in_max,
+                    out_field,
+                    out_min,
+                    out_max,
+                    scale_initial,
+                    local_coords,
+                } => {
+                    if start_time != -1.0
+                        && end_time != -1.0
+                        && (spawn_time < start_time || spawn_time >= end_time)
+                    {
+                        continue;
+                    }
+                    let in_v = match in_field {
+                        1 => p.lifetime,
+                        3 => p.init_radius,
+                        7 => p.init_alpha,
+                        8 => spawn_time,
+                        _ => spawn_time,
+                    };
+                    let span = in_max - in_min;
+                    let u = if span.abs() > 1e-6 {
+                        ((in_v - in_min) / span).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let raw = [
+                        (out_min[0] + (out_max[0] - out_min[0]) * u) * scale,
+                        (out_min[1] + (out_max[1] - out_min[1]) * u) * scale,
+                        (out_min[2] + (out_max[2] - out_min[2]) * u) * scale,
+                    ];
+                    if out_field == 0 {
+                        let ofs = if local_coords {
+                            cp0.transform_local(raw)
+                        } else {
+                            raw
+                        };
+                        let world_pos = [
+                            cp0.pos[0] + ofs[0],
+                            cp0.pos[1] + ofs[1],
+                            cp0.pos[2] + ofs[2],
+                        ];
+                        if scale_initial {
+                            for k in 0..3 {
+                                p.pos[k] *= world_pos[k];
+                            }
+                        } else {
+                            p.pos = world_pos;
+                        }
+                        // Exact Valve `C_INIT_RemapScalarToVector` (`builtin_initializers.cpp:3193-3194`):
+                        // writes BOTH `XYZ` and `PREV_XYZ`, zeroing any prior sphere speed.
+                        vel = [0.0; 3];
+                    }
+                }
             }
         }
 
@@ -3000,6 +5047,7 @@ impl SubSystemInstance {
                 start_fadeout_max,
                 end_fadeout_min,
                 end_fadeout_max,
+                ..
             } = *op
             {
                 p.lock_start = self.rng.range(start_fadeout_min, start_fadeout_max);
@@ -3173,6 +5221,8 @@ pub enum EffectKey {
     CritRocket(u16),
     CritText(usize),
     Fireball(u16),
+    MuzzleFlash(usize),
+    MinigunMuzzle(u8),
 }
 
 /// Emitted particle quad ready to sort back-to-front and convert into 6 `FxVertex` vertices.
@@ -3264,8 +5314,7 @@ impl ParticleWorldManager {
         let frame_seq = self.frame_seq;
         if let Some(eff) = self.effects.get_mut(&key) {
             eff.touched_frame = frame_seq;
-            eff.cp0.prev_pos = eff.cp0.pos;
-            eff.cp0.pos = cp0.pos;
+            eff.cp0.update_transform(cp0);
             if dt > 0.0 {
                 eff.step(bank, dt, bsp_tree);
             }
@@ -3309,11 +5358,7 @@ impl ParticleWorldManager {
         if let Some(eff) = self.effects.get_mut(&key) {
             eff.touched_frame = frame_seq;
             eff.emitting = true;
-            eff.cp0.prev_pos = eff.cp0.pos;
-            eff.cp0.pos = cp0.pos;
-            eff.cp0.fwd = cp0.fwd;
-            eff.cp0.right = cp0.right;
-            eff.cp0.up = cp0.up;
+            eff.cp0.update_transform(cp0);
             if dt > 0.0 {
                 eff.step(bank, dt, bsp_tree);
             }
@@ -3356,11 +5401,7 @@ impl ParticleWorldManager {
         if let Some(eff) = self.effects.get_mut(&key) {
             eff.touched_frame = frame_seq;
             eff.emitting = true;
-            eff.cp0.prev_pos = eff.cp0.pos;
-            eff.cp0.pos = cp0.pos;
-            eff.cp0.fwd = cp0.fwd;
-            eff.cp0.right = cp0.right;
-            eff.cp0.up = cp0.up;
+            eff.cp0.update_transform(cp0);
             if dt > 0.0 {
                 eff.step(bank, dt, bsp_tree);
             }
@@ -3933,5 +5974,66 @@ mod tests {
         );
         // Upward buoyancy `flame_up_speed = 50 HU/s` over ~0.6s -> ~30 HU rise above z=50
         assert!(max_z > 65.0, "expected upward flame curl, got max_z={max_z}");
+    }
+
+    #[test]
+    fn vanilla_muzzle_scattergun_builds_tapered_forward_cone() {
+        let mut systems = Vec::new();
+        let mut by_name = HashMap::new();
+        let mut resolve_vmt = |_vmt: &str| 0usize;
+        ensure_vanilla_muzzle_flashes(&mut systems, &mut by_name, &mut resolve_vmt);
+
+        let root_idx = *by_name.get("muzzle_scattergun").expect("muzzle_scattergun missing");
+        let flash_idx = *by_name
+            .get("muzzle_scattergun_flash")
+            .expect("muzzle_scattergun_flash missing");
+        assert!(!systems[root_idx].children.is_empty());
+
+        let mat = ParticleMaterial::default();
+        let cp0 = ControlPoint0::from_matrix3x4([
+            [1.0, 0.0, 0.0, 100.0],
+            [0.0, 1.0, 0.0, 200.0],
+            [0.0, 0.0, 1.0, 300.0],
+        ]);
+        let mut sub = SubSystemInstance::new(flash_idx, 0.0, 777, 128);
+        // Step 0.045s in 3x 1/60s substeps so the cone spans ~2..22 HU along +X
+        for _ in 0..3 {
+            sub.step(
+                &systems[flash_idx],
+                &mat,
+                &cp0,
+                None,
+                true,
+                0.015,
+                1.0,
+                None,
+                None,
+            );
+        }
+        // 512 particles/sec * 0.045s = 23.04 -> 23 particles
+        assert!(sub.particles.len() >= 20, "got {} particles", sub.particles.len());
+        let min_x = sub.particles.iter().map(|p| p.pos[0]).fold(f32::MAX, f32::min);
+        let max_x = sub.particles.iter().map(|p| p.pos[0]).fold(f32::MIN, f32::max);
+        assert!(
+            min_x >= 101.5 && max_x >= 118.0 && max_x <= 125.0,
+            "expected tapered +X cone 102..124, got {min_x:.2}..{max_x:.2}"
+        );
+        // Taper check: particles near barrel base (smaller x) should have larger init_radius than tip
+        let base_r = sub
+            .particles
+            .iter()
+            .min_by(|a, b| a.pos[0].total_cmp(&b.pos[0]))
+            .unwrap()
+            .init_radius;
+        let tip_r = sub
+            .particles
+            .iter()
+            .max_by(|a, b| a.pos[0].total_cmp(&b.pos[0]))
+            .unwrap()
+            .init_radius;
+        assert!(
+            base_r > tip_r * 2.0,
+            "expected tapered flash cone (base_r={base_r:.2} > tip_r={tip_r:.2})"
+        );
     }
 }

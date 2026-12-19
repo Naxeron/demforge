@@ -457,6 +457,7 @@ pub struct VkRenderer {
     sky3d_desc_set: vk::DescriptorSet,
     vm_desc_set: vk::DescriptorSet,
     fx_desc_set: vk::DescriptorSet,
+    vm_fx_desc_set: vk::DescriptorSet,
     fx_textures: Vec<GpuImage>,
     fx_tex_slabs: Vec<vk::DeviceMemory>,
     has_fx_bank_textures: bool,
@@ -861,43 +862,46 @@ impl VkRenderer {
                 )
                 .map_err(|e| format!("descriptor set layout: {e}"))?;
 
-            // Allocate FOUR Set 0 descriptor sets:
-            // [0] = main camera UBO, [1] = sky3d UBO, [2] = viewmodel UBO, [3] = persistent FX/PCF particle textures
+            // Allocate FIVE Set 0 descriptor sets:
+            // [0] = main camera UBO, [1] = sky3d UBO, [2] = viewmodel UBO,
+            // [3] = persistent FX/PCF particle textures (main camera),
+            // [4] = persistent FX/PCF particle textures (POV viewmodel FOV + depth)
             let pool_sizes = [
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::SAMPLER)
-                    .descriptor_count(8),
+                    .descriptor_count(10),
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .descriptor_count(4),
+                    .descriptor_count(5),
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::SAMPLED_IMAGE)
-                    .descriptor_count((MAX_BINDLESS_TEXTURES + MAX_BINDLESS_CUBEMAPS) * 4),
+                    .descriptor_count((MAX_BINDLESS_TEXTURES + MAX_BINDLESS_CUBEMAPS) * 5),
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::UNIFORM_BUFFER)
-                    .descriptor_count(4),
+                    .descriptor_count(5),
             ];
             let desc_pool = device
                 .create_descriptor_pool(
                     &vk::DescriptorPoolCreateInfo::default()
-                        .max_sets(4)
+                        .max_sets(5)
                         .pool_sizes(&pool_sizes),
                     None,
                 )
                 .map_err(|e| format!("descriptor pool: {e}"))?;
 
-            let set_layouts_4 = [desc_layout, desc_layout, desc_layout, desc_layout];
+            let set_layouts_5 = [desc_layout, desc_layout, desc_layout, desc_layout, desc_layout];
             let desc_sets = device
                 .allocate_descriptor_sets(
                     &vk::DescriptorSetAllocateInfo::default()
                         .descriptor_pool(desc_pool)
-                        .set_layouts(&set_layouts_4),
+                        .set_layouts(&set_layouts_5),
                 )
                 .map_err(|e| format!("alloc descriptor sets: {e}"))?;
             let desc_set = desc_sets[0];
             let sky3d_desc_set = desc_sets[1];
             let vm_desc_set = desc_sets[2];
             let fx_desc_set = desc_sets[3];
+            let vm_fx_desc_set = desc_sets[4];
 
             // Write descriptors for main world, 16x 3D skybox, and POV viewmodel sets
             let sampler_info = [vk::DescriptorImageInfo::default().sampler(world_sampler)];
@@ -940,6 +944,7 @@ impl VkRenderer {
                 (sky3d_desc_set, &ubo_sky3d_info),
                 (vm_desc_set, &ubo_vm_info),
                 (fx_desc_set, &ubo_main_info),
+                (vm_fx_desc_set, &ubo_vm_info),
             ] {
                 let writes = [
                     vk::WriteDescriptorSet::default()
@@ -1251,6 +1256,7 @@ impl VkRenderer {
                 sky3d_desc_set,
                 vm_desc_set,
                 fx_desc_set,
+                vm_fx_desc_set,
                 fx_textures: Vec::new(),
                 fx_tex_slabs: Vec::new(),
                 has_fx_bank_textures: false,
@@ -1610,15 +1616,17 @@ impl VkRenderer {
                 );
             }
             if !self.has_fx_bank_textures {
-                self.device.update_descriptor_sets(
-                    &[vk::WriteDescriptorSet::default()
-                        .dst_set(self.fx_desc_set)
-                        .dst_binding(2)
-                        .dst_array_element(start_idx as u32)
-                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                        .image_info(&infos)],
-                    &[],
-                );
+                for ds in [self.fx_desc_set, self.vm_fx_desc_set] {
+                    self.device.update_descriptor_sets(
+                        &[vk::WriteDescriptorSet::default()
+                            .dst_set(ds)
+                            .dst_binding(2)
+                            .dst_array_element(start_idx as u32)
+                            .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                            .image_info(&infos)],
+                        &[],
+                    );
+                }
             }
             crate::prof::mark("vk.append_world_textures", t_ap);
             Ok(())
@@ -1679,15 +1687,17 @@ impl VkRenderer {
             self.fx_tex_slabs = slabs;
             self.has_fx_bank_textures = true;
             self.fx_legacy_ids = legacy_ids;
-            self.device.update_descriptor_sets(
-                &[vk::WriteDescriptorSet::default()
-                    .dst_set(self.fx_desc_set)
-                    .dst_binding(2)
-                    .dst_array_element(0)
-                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                    .image_info(&infos)],
-                &[],
-            );
+            for ds in [self.fx_desc_set, self.vm_fx_desc_set] {
+                self.device.update_descriptor_sets(
+                    &[vk::WriteDescriptorSet::default()
+                        .dst_set(ds)
+                        .dst_binding(2)
+                        .dst_array_element(0)
+                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                        .image_info(&infos)],
+                    &[],
+                );
+            }
             crate::prof::mark("vk.upload_fx_textures", t0);
             Ok(())
         }
@@ -1944,7 +1954,13 @@ impl VkRenderer {
                 .sampler(self.lm_sampler)
                 .image_view(self.lightmap_img.view)
                 .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-            for ds in [self.desc_set, self.sky3d_desc_set, self.vm_desc_set, self.fx_desc_set] {
+            for ds in [
+                self.desc_set,
+                self.sky3d_desc_set,
+                self.vm_desc_set,
+                self.fx_desc_set,
+                self.vm_fx_desc_set,
+            ] {
                 let writes = [vk::WriteDescriptorSet::default()
                     .dst_set(ds)
                     .dst_binding(1)
@@ -2068,7 +2084,13 @@ impl VkRenderer {
                 })
                 .collect();
             if reuse_streamed_world_tex {
-                for ds in [self.desc_set, self.sky3d_desc_set, self.vm_desc_set, self.fx_desc_set] {
+                for ds in [
+                self.desc_set,
+                self.sky3d_desc_set,
+                self.vm_desc_set,
+                self.fx_desc_set,
+                self.vm_fx_desc_set,
+            ] {
                     let writes = [
                         vk::WriteDescriptorSet::default()
                             .dst_set(ds)
@@ -2114,38 +2136,42 @@ impl VkRenderer {
                     self.device.update_descriptor_sets(&writes, &[]);
                 }
                 if self.has_fx_bank_textures {
-                    let writes = [
-                        vk::WriteDescriptorSet::default()
-                            .dst_set(self.fx_desc_set)
-                            .dst_binding(1)
-                            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                            .image_info(&lm_info),
-                        vk::WriteDescriptorSet::default()
-                            .dst_set(self.fx_desc_set)
-                            .dst_binding(5)
-                            .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                            .image_info(&cube_infos),
-                    ];
-                    self.device.update_descriptor_sets(&writes, &[]);
+                    for ds in [self.fx_desc_set, self.vm_fx_desc_set] {
+                        let writes = [
+                            vk::WriteDescriptorSet::default()
+                                .dst_set(ds)
+                                .dst_binding(1)
+                                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                                .image_info(&lm_info),
+                            vk::WriteDescriptorSet::default()
+                                .dst_set(ds)
+                                .dst_binding(5)
+                                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                                .image_info(&cube_infos),
+                        ];
+                        self.device.update_descriptor_sets(&writes, &[]);
+                    }
                 } else {
-                    let writes = [
-                        vk::WriteDescriptorSet::default()
-                            .dst_set(self.fx_desc_set)
-                            .dst_binding(1)
-                            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                            .image_info(&lm_info),
-                        vk::WriteDescriptorSet::default()
-                            .dst_set(self.fx_desc_set)
-                            .dst_binding(2)
-                            .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                            .image_info(&tex_infos),
-                        vk::WriteDescriptorSet::default()
-                            .dst_set(self.fx_desc_set)
-                            .dst_binding(5)
-                            .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                            .image_info(&cube_infos),
-                    ];
-                    self.device.update_descriptor_sets(&writes, &[]);
+                    for ds in [self.fx_desc_set, self.vm_fx_desc_set] {
+                        let writes = [
+                            vk::WriteDescriptorSet::default()
+                                .dst_set(ds)
+                                .dst_binding(1)
+                                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                                .image_info(&lm_info),
+                            vk::WriteDescriptorSet::default()
+                                .dst_set(ds)
+                                .dst_binding(2)
+                                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                                .image_info(&tex_infos),
+                            vk::WriteDescriptorSet::default()
+                                .dst_set(ds)
+                                .dst_binding(5)
+                                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                                .image_info(&cube_infos),
+                        ];
+                        self.device.update_descriptor_sets(&writes, &[]);
+                    }
                 }
             }
             if let (Some(pack), Some((vb, ib, mat_buf, textures, slabs))) =
@@ -2387,6 +2413,7 @@ impl VkRenderer {
         viewmodel_draws: &[ModelDraw],
         bone_mats: &[[[f32; 4]; 4]],
         fx_verts: &[FxVertex],
+        vm_fx_verts: &[FxVertex],
         dlights: &[DynamicLight],
         bloom_strength: f32,
         instances: &[EntityInstance],
@@ -2452,6 +2479,14 @@ impl VkRenderer {
                     fx_count * size_of::<FxVertex>(),
                 );
             }
+            let vm_fx_count = vm_fx_verts.len().min(MAX_FX_VERTS.saturating_sub(fx_count));
+            if vm_fx_count > 0 {
+                std::ptr::copy_nonoverlapping(
+                    vm_fx_verts.as_ptr() as *const u8,
+                    frame.fx_buf.mapped.add(fx_count * size_of::<FxVertex>()),
+                    vm_fx_count * size_of::<FxVertex>(),
+                );
+            }
             let inst_count = instances.len().min(MAX_ENTITY_INSTANCES);
             if inst_count > 0 {
                 std::ptr::copy_nonoverlapping(
@@ -2500,6 +2535,7 @@ impl VkRenderer {
                 model_draws,
                 viewmodel_draws,
                 fx_count,
+                vm_fx_count,
                 dlights,
                 bloom_strength,
                 inst_count,
@@ -2568,6 +2604,7 @@ impl VkRenderer {
         model_draws: &[ModelDraw],
         viewmodel_draws: &[ModelDraw],
         fx_count: usize,
+        vm_fx_count: usize,
         dlights: &[DynamicLight],
         bloom_strength: f32,
         inst_count: usize,
@@ -3191,6 +3228,32 @@ impl VkRenderer {
                                 0,
                             );
                         }
+
+                        // 10b. POV Viewmodel FX pass (first-person muzzle flashes in viewmodel FOV & depth!)
+                        if vm_fx_count > 0 {
+                            self.device.cmd_bind_pipeline(
+                                cmd,
+                                vk::PipelineBindPoint::GRAPHICS,
+                                self.fx_pipeline,
+                            );
+                            self.device.cmd_bind_descriptor_sets(
+                                cmd,
+                                vk::PipelineBindPoint::GRAPHICS,
+                                self.fx_pipe_layout,
+                                0,
+                                std::slice::from_ref(&self.vm_fx_desc_set),
+                                &[],
+                            );
+                            self.device
+                                .cmd_bind_vertex_buffers(cmd, 0, &[frame.fx_buf.buffer], &[0]);
+                            self.device.cmd_draw(
+                                cmd,
+                                vm_fx_count as u32,
+                                1,
+                                fx_count as u32,
+                                0,
+                            );
+                        }
                     }
 
                     // 7. Map overlays (arrows, point signs, RED/BLU logos) & translucent/glass/water pass!
@@ -3412,6 +3475,32 @@ impl VkRenderer {
                                 1,
                                 md.slice.first_index,
                                 0,
+                                0,
+                            );
+                        }
+
+                        // 10b. POV Viewmodel FX pass (first-person muzzle flashes in viewmodel FOV & depth!)
+                        if vm_fx_count > 0 {
+                            self.device.cmd_bind_pipeline(
+                                cmd,
+                                vk::PipelineBindPoint::GRAPHICS,
+                                self.fx_pipeline,
+                            );
+                            self.device.cmd_bind_descriptor_sets(
+                                cmd,
+                                vk::PipelineBindPoint::GRAPHICS,
+                                self.fx_pipe_layout,
+                                0,
+                                std::slice::from_ref(&self.vm_fx_desc_set),
+                                &[],
+                            );
+                            self.device
+                                .cmd_bind_vertex_buffers(cmd, 0, &[frame.fx_buf.buffer], &[0]);
+                            self.device.cmd_draw(
+                                cmd,
+                                vm_fx_count as u32,
+                                1,
+                                fx_count as u32,
                                 0,
                             );
                         }
@@ -3905,6 +3994,7 @@ impl VkRenderer {
         viewmodel_draws: &[ModelDraw],
         bone_mats: &[[[f32; 4]; 4]],
         fx_verts: &[FxVertex],
+        vm_fx_verts: &[FxVertex],
         dlights: &[DynamicLight],
         bloom_strength: f32,
         instances: &[EntityInstance],
@@ -3969,6 +4059,14 @@ impl VkRenderer {
                     fx_count * size_of::<FxVertex>(),
                 );
             }
+            let vm_fx_count = vm_fx_verts.len().min(MAX_FX_VERTS.saturating_sub(fx_count));
+            if vm_fx_count > 0 {
+                std::ptr::copy_nonoverlapping(
+                    vm_fx_verts.as_ptr() as *const u8,
+                    frame.fx_buf.mapped.add(fx_count * size_of::<FxVertex>()),
+                    vm_fx_count * size_of::<FxVertex>(),
+                );
+            }
             let inst_count = instances.len().min(MAX_ENTITY_INSTANCES);
             if inst_count > 0 {
                 std::ptr::copy_nonoverlapping(
@@ -4016,6 +4114,7 @@ impl VkRenderer {
                 model_draws,
                 viewmodel_draws,
                 fx_count,
+                vm_fx_count,
                 dlights,
                 bloom_strength,
                 inst_count,

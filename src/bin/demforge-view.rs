@@ -1,14 +1,15 @@
 use demforge::analyzer::{analyze_file, AnalyzerConfig, HighlightKind, ScanMode};
 use demforge::anim::{
-    bonemerge_onto_skeleton, classify_weapon_stance, mat3x4_to_col_major_mat4, mul_mat3x4,
-    ActionGestureKind, AirMode, BoneMergeResult, JumpGestureKind, PlayerAnimState,
-    PlayerGestureInput, WeaponStance,
+    bonemerge_onto_skeleton, classify_weapon_stance, eval_bonemerged_attachment,
+    mat3x4_to_col_major_mat4, mul_mat3x4, ActionGestureKind, AirMode, BoneMergeResult,
+    JumpGestureKind, PlayerAnimState, PlayerGestureInput, WeaponStance,
 };
 use demforge::browser::{
     auto_detect_tf_dir, default_demo_dir, locate_map_bsp, scan_demo_dir, sort_demos, DemoSort,
     FolderScan, SequenceClip,
 };
 use demforge::bsp::{angle_matrix, load_bsp_streaming_full, BspTree, BspWorld, ReadyLightmap};
+use demforge::datatable::MuzzleFlashStyle;
 use demforge::demo::peek_header_file;
 use demforge::export::{render_json, render_sequence_json, render_sequence_vdm, render_vdm};
 use demforge::gui::{
@@ -19,7 +20,8 @@ use demforge::hud_assets::{PreloadedHudAssets, Tf2HudAssets};
 use demforge::math::{cross3, len3, source_angles_forward, source_angles_right, Mat4};
 use demforge::models::ClassModelPack;
 use demforge::pcf::{
-    ControlPoint0, EffectKey, FlameHistorySample, ParticleBank, ParticleWorldManager,
+    ControlPoint0, EffectKey, EmittedSpriteQuad, FlameHistorySample, ParticleBank,
+    ParticleWorldManager,
 };
 use demforge::timeline::{
     CombatTextKind, DemoTimeline, ExplosionKind, ModelStreamBatch, PlayerAnimEventKind,
@@ -526,6 +528,7 @@ struct ViewerApp {
     model_pack: ClassModelPack,
     particle_bank: ParticleBank,
     particle_mgr: ParticleWorldManager,
+    vm_particle_mgr: ParticleWorldManager,
 
     // Startup streaming / preload channels (all launched at t = 0 before EventLoop!)
     startup_t0: Instant,
@@ -580,7 +583,9 @@ struct ViewerApp {
     player_globals: Vec<[[f32; 4]; 3]>,
     vm_globals: Vec<[[f32; 4]; 3]>,
     player_anim_states: [PlayerAnimState; 128],
+    player_muzzle_cp0: [Option<ControlPoint0>; 128],
     fx_verts: Vec<FxVertex>,
+    vm_fx_verts: Vec<FxVertex>,
     dlights: Vec<DynamicLight>,
     trail_pts: Vec<[f32; 3]>,
     instances: Vec<EntityInstance>,
@@ -686,6 +691,7 @@ impl ViewerApp {
             model_pack: ClassModelPack::empty(),
             particle_bank: ParticleBank::empty(),
             particle_mgr: ParticleWorldManager::new(),
+            vm_particle_mgr: ParticleWorldManager::new(),
             startup_t0,
             startup_demo_path: opts.demo_path.clone(),
             startup_stream_rx,
@@ -726,7 +732,9 @@ impl ViewerApp {
             player_globals: Vec::with_capacity(128),
             vm_globals: Vec::with_capacity(96),
             player_anim_states: [PlayerAnimState::default(); 128],
+            player_muzzle_cp0: [None; 128],
             fx_verts: Vec::with_capacity(4096),
+            vm_fx_verts: Vec::with_capacity(512),
             dlights: Vec::with_capacity(32),
             trail_pts: Vec::with_capacity(32),
             instances: Vec::with_capacity(512),
@@ -847,6 +855,7 @@ impl ViewerApp {
             }
             self.particle_bank = bank;
             self.particle_mgr.clear();
+            self.vm_particle_mgr.clear();
         }
         if let Some(scan) = self.browser_scan_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.browser_scan_rx = None;
@@ -948,6 +957,7 @@ impl ViewerApp {
                     let is_stv = tl.is_stv;
                     self.timeline = Some(tl);
                     self.particle_mgr.clear();
+                    self.vm_particle_mgr.clear();
                     self.player_anim_states = [PlayerAnimState::default(); 128];
                     self.cur_tick = start_tick;
                     self.highlight_cursor = -1;
@@ -1687,6 +1697,8 @@ impl ViewerApp {
         self.viewmodel_draws.clear();
         self.bone_mats.clear();
         self.fx_verts.clear();
+        self.vm_fx_verts.clear();
+        self.player_muzzle_cp0.fill(None);
         self.dlights.clear();
         self.instances.clear();
 
@@ -2033,6 +2045,22 @@ impl ViewerApp {
                                             });
                                         }
                                     }
+                                    if let Some(att) = wm.muzzle_attachment.as_ref() {
+                                        if let Some(m) = eval_bonemerged_attachment(
+                                            world_p_3x4,
+                                            &self.player_globals,
+                                            &anim.bone_name_to_idx,
+                                            fb_hand,
+                                            &wm.bones,
+                                            att,
+                                        ) {
+                                            let idx = p.entity_id as usize;
+                                            if idx < self.player_muzzle_cp0.len() {
+                                                self.player_muzzle_cp0[idx] =
+                                                    Some(ControlPoint0::from_matrix3x4(m));
+                                            }
+                                        }
+                                    }
                                 }
                             }
 
@@ -2161,6 +2189,7 @@ impl ViewerApp {
 
             // First-person POV Viewmodel (`c_<class>_arms.mdl` + bone-merged active `c_model` weapon!)
             // Hidden while Sniper is scoped in (`pov_zoomed`), matching live TF2!
+            let mut vm_fx_active = false;
             if self.cam_mode == CameraMode::Pov
                 && !pov_zoomed
                 && self.gui.show_viewmodel
@@ -2229,33 +2258,6 @@ impl ViewerApp {
                             }
                         }
 
-                        // Synced POV Muzzle Flash + Dynamic Fire Light when a shooting sequence triggers!
-                        if self.gui.show_combat_fx
-                            && arms.anim.is_fire_sequence(vm.sequence)
-                            && elapsed < 0.075
-                        {
-                            let fl = (1.0 - elapsed / 0.075).clamp(0.0, 1.0);
-                            let muzzle_pos = [
-                                cam_pos[0] + cam_fwd[0] * 34.0 + cam_right[0] * 4.5 - cam_up[0] * 4.0,
-                                cam_pos[1] + cam_fwd[1] * 34.0 + cam_right[1] * 4.5 - cam_up[1] * 4.0,
-                                cam_pos[2] + cam_fwd[2] * 34.0 + cam_right[2] * 4.5 - cam_up[2] * 4.0,
-                            ];
-                            push_fx_billboard(
-                                muzzle_pos,
-                                10.5 * (0.65 + 0.45 * fl),
-                                cam_right,
-                                cam_up,
-                                [2.4 * fl, 1.45 * fl, 0.45 * fl, 0.0],
-                                5,
-                                &mut self.fx_verts,
-                            );
-                            self.dlights.push(DynamicLight {
-                                pos: muzzle_pos,
-                                radius: 220.0,
-                                color: [1.65 * fl, 1.05 * fl, 0.35 * fl],
-                            });
-                        }
-
                         let world_vm_3x4 = transform_3x4(vm_origin, [cam_pitch, cam_yaw, 0.0], 1.0);
                         let world_vm_mat4 = mat3x4_to_col_major_mat4(world_vm_3x4);
                         let (vm_amb_top, vm_amb_bot, vm_sun_vis) =
@@ -2290,14 +2292,15 @@ impl ViewerApp {
                             .precache_weapons
                             .get(&pov_wmi)
                             .or_else(|| self.model_pack.class_default_weapons[pov_cid].as_ref());
+                        let mut pov_muzzle_cp0: Option<ControlPoint0> = None;
                         if let Some(wm) = weap_opt {
                             let weap_slice = wm.skins[pov_team_slot];
+                            let fb_hand = if wm.use_left_hand {
+                                arms.anim.weapon_bone_l_idx.or(arms.anim.weapon_bone_idx)
+                            } else {
+                                arms.anim.weapon_bone_idx.or(arms.anim.weapon_bone_l_idx)
+                            };
                             if !weap_slice.is_empty() {
-                                let fb_hand = if wm.use_left_hand {
-                                    arms.anim.weapon_bone_l_idx.or(arms.anim.weapon_bone_idx)
-                                } else {
-                                    arms.anim.weapon_bone_idx.or(arms.anim.weapon_bone_l_idx)
-                                };
                                 if let Some(bm) = bonemerge_onto_skeleton(
                                     &self.vm_globals,
                                     &arms.anim.bone_name_to_idx,
@@ -2328,15 +2331,198 @@ impl ViewerApp {
                                     });
                                 }
                             }
+                            if let Some(att) = wm.muzzle_attachment.as_ref() {
+                                if let Some(m) = eval_bonemerged_attachment(
+                                    world_vm_3x4,
+                                    &self.vm_globals,
+                                    &arms.anim.bone_name_to_idx,
+                                    fb_hand,
+                                    &wm.bones,
+                                    att,
+                                ) {
+                                    pov_muzzle_cp0 = Some(ControlPoint0::from_matrix3x4(m));
+                                }
+                            }
                         }
 
                         if !self.viewmodel_draws.is_empty() {
                             let vm_proj =
                                 Mat4::perspective_reverse_z_vk(self.gui.vm_fov_deg, aspect, 0.5);
                             vm_view_proj = Some(vm_proj.mul(view));
+
+                            // Synced POV Muzzle Flash (rendered in Pass 10b with `vm_view_proj` & VM depth!)
+                            if self.gui.show_combat_fx {
+                                if let (Some(tl), Some(pp)) =
+                                    (self.timeline.as_ref(), pov_player)
+                                {
+                                    let cp0 = pov_muzzle_cp0.unwrap_or_else(|| {
+                                        let fallback_pos = [
+                                            vm_origin[0] + cam_fwd[0] * 28.0 + cam_right[0] * 5.0 - cam_up[0] * 4.0,
+                                            vm_origin[1] + cam_fwd[1] * 28.0 + cam_right[1] * 5.0 - cam_up[1] * 4.0,
+                                            vm_origin[2] + cam_fwd[2] * 28.0 + cam_right[2] * 5.0 - cam_up[2] * 4.0,
+                                        ];
+                                        ControlPoint0::from_angles(fallback_pos, cam_pitch, cam_yaw)
+                                    });
+                                    let has_pcf = !self.particle_bank.systems.is_empty();
+                                    let tick_dt_f64 = tl.tick_interval.max(0.001) as f64;
+                                    let cur_time_f64 = self.cur_tick * tick_dt_f64;
+                                    let (vm_dt, _) = if has_pcf {
+                                        self.vm_particle_mgr.begin_frame(cur_time_f64)
+                                    } else {
+                                        (0.0, false)
+                                    };
+                                    vm_fx_active = true;
+
+                                    if !tl.muzzle_flashes.is_empty() {
+                                        let lookback = (1.5 / tick_dt_f64).ceil() as i32;
+                                        let min_tick = (self.cur_tick.floor() as i32) - lookback;
+                                        let max_tick = self.cur_tick.ceil() as i32;
+                                        let start =
+                                            tl.muzzle_flashes.partition_point(|e| e.tick < min_tick);
+                                        let mut pov_minigun = false;
+                                        for (rel_i, ev) in
+                                            tl.muzzle_flashes[start..].iter().enumerate()
+                                        {
+                                            if ev.tick > max_tick {
+                                                break;
+                                            }
+                                            if ev.entity_id != pp.entity_id
+                                                || ev.style == MuzzleFlashStyle::None
+                                            {
+                                                continue;
+                                            }
+                                            let age_secs =
+                                                ((self.cur_tick - ev.tick as f64) * tick_dt_f64)
+                                                    as f32;
+                                            if age_secs < 0.0 {
+                                                continue;
+                                            }
+                                            if ev.style == MuzzleFlashStyle::Minigun {
+                                                if age_secs <= 0.14 {
+                                                    pov_minigun = true;
+                                                }
+                                                continue;
+                                            }
+                                            if age_secs > ev.style.max_burst_age_secs() {
+                                                continue;
+                                            }
+                                            let abs_idx = start + rel_i;
+                                            let seed = 0x4D5A_u64.wrapping_add(
+                                                (abs_idx as u64)
+                                                    .wrapping_mul(11400714819323198485),
+                                            );
+                                            if has_pcf {
+                                                if let Some(sys_name) = ev.style.pcf_system_name() {
+                                                    self.vm_particle_mgr.update_burst(
+                                                        &self.particle_bank,
+                                                        EffectKey::MuzzleFlash(abs_idx),
+                                                        sys_name,
+                                                        cp0,
+                                                        age_secs,
+                                                        vm_dt,
+                                                        seed,
+                                                        1.0,
+                                                        None,
+                                                        None,
+                                                    );
+                                                }
+                                            } else if age_secs < 0.06 {
+                                                let fl = (1.0 - age_secs / 0.06).clamp(0.0, 1.0);
+                                                let ang = ((seed & 0xFFFF) as f32 / 65535.0)
+                                                    * std::f32::consts::TAU;
+                                                push_rotated_fx_billboard(
+                                                    cp0.pos,
+                                                    8.0 * (0.55 + 0.45 * fl),
+                                                    ang,
+                                                    cam_right,
+                                                    cam_up,
+                                                    [2.1 * fl, 1.3 * fl, 0.42 * fl, 0.0],
+                                                    5,
+                                                    &mut self.vm_fx_verts,
+                                                );
+                                            }
+                                            if let Some((dur, radius, intensity)) =
+                                                ev.style.dlight_params()
+                                            {
+                                                if age_secs < dur {
+                                                    let fl = (1.0 - age_secs / dur).clamp(0.0, 1.0);
+                                                    let k = fl * fl * intensity;
+                                                    self.dlights.push(DynamicLight {
+                                                        pos: cp0.pos,
+                                                        radius,
+                                                        color: [1.45 * k, 0.96 * k, 0.34 * k],
+                                                    });
+                                                }
+                                            }
+                                        }
+                                        if pov_minigun {
+                                            let seed = 0x4D47_u64.wrapping_add(
+                                                (pp.entity_id as u64)
+                                                    .wrapping_mul(2862933555777941757),
+                                            );
+                                            if has_pcf {
+                                                self.vm_particle_mgr.update_continuous(
+                                                    &self.particle_bank,
+                                                    EffectKey::MinigunMuzzle(pp.entity_id),
+                                                    "muzzle_minigun_constant",
+                                                    cp0,
+                                                    vm_dt,
+                                                    seed,
+                                                    1.0,
+                                                    0.12,
+                                                    None,
+                                                    None,
+                                                );
+                                            } else {
+                                                let ang = time_secs * 37.0;
+                                                push_rotated_fx_billboard(
+                                                    cp0.pos,
+                                                    9.0,
+                                                    ang,
+                                                    cam_right,
+                                                    cam_up,
+                                                    [1.9, 1.2, 0.38, 0.0],
+                                                    5,
+                                                    &mut self.vm_fx_verts,
+                                                );
+                                            }
+                                            let flicker =
+                                                0.72 + 0.28 * (time_secs * 53.0).sin().abs();
+                                            if let Some((_, radius, intensity)) =
+                                                MuzzleFlashStyle::Minigun.dlight_params()
+                                            {
+                                                let k = intensity * flicker;
+                                                self.dlights.push(DynamicLight {
+                                                    pos: cp0.pos,
+                                                    radius,
+                                                    color: [1.45 * k, 0.96 * k, 0.34 * k],
+                                                });
+                                            }
+                                        }
+                                    }
+
+                                    if has_pcf {
+                                        self.vm_particle_mgr.finish_step(
+                                            &self.particle_bank,
+                                            vm_dt,
+                                            None,
+                                        );
+                                        let quads = self.vm_particle_mgr.collect_sorted_quads(
+                                            &self.particle_bank,
+                                            cam_pos,
+                                            cam_right,
+                                            cam_up,
+                                        );
+                                        emit_particle_quads(&quads, &mut self.vm_fx_verts);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
+            }
+            if !vm_fx_active {
+                self.vm_particle_mgr.clear();
             }
 
             // Live TF2 projectiles (rockets, pipes, stickies, arrows, flares, syringes!)
@@ -2482,6 +2668,7 @@ impl ViewerApp {
                         cam_pitch,
                         cam_yaw,
                         bsp_tree,
+                        &self.player_muzzle_cp0,
                         &self.particle_bank,
                         &mut self.particle_mgr,
                         &mut self.trail_pts,
@@ -2533,6 +2720,7 @@ impl ViewerApp {
                     &self.viewmodel_draws,
                     &self.bone_mats,
                     &self.fx_verts,
+                    &self.vm_fx_verts,
                     &self.dlights,
                     bloom_strength,
                     &self.instances,
@@ -2567,6 +2755,7 @@ impl ViewerApp {
             &self.viewmodel_draws,
             &self.bone_mats,
             &self.fx_verts,
+            &self.vm_fx_verts,
             &self.dlights,
             bloom_strength,
             &self.instances,
@@ -2618,6 +2807,7 @@ impl ViewerApp {
                             &self.viewmodel_draws,
                             &self.bone_mats,
                             &self.fx_verts,
+                            &self.vm_fx_verts,
                             &self.dlights,
                             bloom_strength,
                             &self.instances,
@@ -2726,6 +2916,7 @@ impl ApplicationHandler for ViewerApp {
                     }
                     self.particle_bank = bank;
                     self.particle_mgr.clear();
+                    self.vm_particle_mgr.clear();
                 }
             }
             // Pre-allocate & single-thread pre-fault the persistent 2x64 MiB StagingRing while the
@@ -3301,6 +3492,7 @@ fn emit_combat_fx(
     cam_pitch: f32,
     cam_yaw: f32,
     bsp_tree: &BspTree,
+    player_muzzle_cp0: &[Option<ControlPoint0>; 128],
     pbank: &ParticleBank,
     pmgr: &mut ParticleWorldManager,
     trail_pts: &mut Vec<[f32; 3]>,
@@ -3829,7 +4021,13 @@ fn emit_combat_fx(
         }
     }
 
-    // 6. Crisp Bullet Tracers, Third-Person Muzzle Flash Stars, & Hit Impact Sparks (`player_hurt`)
+    let pov_eid = if cam_mode == CameraMode::Pov {
+        sampled.players.iter().find(|p| p.is_pov()).map(|p| p.entity_id)
+    } else {
+        None
+    };
+
+    // 6. Crisp Bullet Tracers & Hit Impact Sparks (`player_hurt`)
     if !tl.tracers.is_empty() {
         let min_tr_tick = (cur_tick.floor() as i32) - 5;
         let max_tr_tick = cur_tick.ceil() as i32;
@@ -3858,32 +4056,33 @@ fn emit_combat_fx(
                 [1.85 * fade, 1.42 * fade, 0.58 * fade, 0.0]
             };
 
-            if dist > 96.0 {
-                let s_frac = (36.0 / dist).min(0.4);
-                let p0 = [
+            let is_pov_shot = Some(tr.attacker_entity) == pov_eid;
+            let min_dist = if is_pov_shot { 140.0 } else { 96.0 };
+            if dist > min_dist {
+                let mut s_frac = ((if is_pov_shot { 96.0 } else { 36.0 }) / dist).min(0.45);
+                let mut p0 = [
                     tr.start_pos[0] + dx * s_frac,
                     tr.start_pos[1] + dy * s_frac,
                     tr.start_pos[2] + dz * s_frac,
                 ];
-                let w = if tr.is_crit { 2.6 } else { 1.45 };
-                push_fx_ribbon(&[p0, tr.end_pos], w, w * 0.8, cam_pos, col, 3, out);
-
-                if age < 2.2 {
-                    let cdx = p0[0] - cam_pos[0];
-                    let cdy = p0[1] - cam_pos[1];
-                    let cdz = p0[2] - cam_pos[2];
-                    if cdx * cdx + cdy * cdy + cdz * cdz > 70.0 * 70.0 {
-                        let mf = 1.0 - age / 2.2;
-                        push_fx_billboard(
-                            p0,
-                            11.5 * mf,
-                            cam_right,
-                            cam_up,
-                            [2.4 * mf, 1.55 * mf, 0.5 * mf, 0.0],
-                            5,
-                            out,
-                        );
-                    }
+                // Keep tracer start safely clear of the camera near plane when the shooter moves fast
+                let cam_d2 = (p0[0] - cam_pos[0]).powi(2)
+                    + (p0[1] - cam_pos[1]).powi(2)
+                    + (p0[2] - cam_pos[2]).powi(2);
+                if cam_d2 < 72.0 * 72.0 {
+                    s_frac = (s_frac + 72.0 / dist).min(0.85);
+                    p0 = [
+                        tr.start_pos[0] + dx * s_frac,
+                        tr.start_pos[1] + dy * s_frac,
+                        tr.start_pos[2] + dz * s_frac,
+                    ];
+                }
+                let p0_cam_d2 = (p0[0] - cam_pos[0]).powi(2)
+                    + (p0[1] - cam_pos[1]).powi(2)
+                    + (p0[2] - cam_pos[2]).powi(2);
+                if s_frac < 0.82 && p0_cam_d2 >= 56.0 * 56.0 {
+                    let w = if tr.is_crit { 2.6 } else { 1.45 };
+                    push_fx_ribbon(&[p0, tr.end_pos], w, w * 0.8, cam_pos, col, 3, out);
                 }
             }
             let spark_r = if tr.is_crit { 17.5 } else { 11.0 } * (0.5 + 0.5 * fade);
@@ -3891,19 +4090,200 @@ fn emit_combat_fx(
         }
     }
 
+    // 6b. Synced Third-Person Muzzle Flashes (`m_nMuzzleFlashParity` / `CTEFireBullets` / Minigun)
+    //     Attached directly to each shooter's bone-merged weapon `"muzzle"` attachment!
+    if !tl.muzzle_flashes.is_empty() {
+        let lookback = (1.5 / tick_dt).ceil() as i32;
+        let min_mf_tick = (cur_tick.floor() as i32) - lookback;
+        let max_mf_tick = cur_tick.ceil() as i32;
+        let start = tl.muzzle_flashes.partition_point(|e| e.tick < min_mf_tick);
+        let mut minigun_cp0: [Option<ControlPoint0>; 128] = [None; 128];
+
+        let resolve_cp0 = |eid: u8| -> Option<ControlPoint0> {
+            let idx = eid as usize;
+            if idx < player_muzzle_cp0.len() {
+                if let Some(cp) = player_muzzle_cp0[idx] {
+                    return Some(cp);
+                }
+            }
+            let p = sampled
+                .players
+                .iter()
+                .find(|p| p.entity_id == eid && p.is_alive())?;
+            if p.is_stealthed() && !p.is_pov() {
+                return None;
+            }
+            let eye_h = if p.is_ducking() { 45.0 } else { 64.0 };
+            let fwd = source_angles_forward(p.pitch, p.yaw);
+            let right = source_angles_right(p.yaw);
+            let up = cross3(right, fwd);
+            let pos = [
+                p.origin[0] + fwd[0] * 28.0 + right[0] * 7.0 - up[0] * 6.0,
+                p.origin[1] + fwd[1] * 28.0 + right[1] * 7.0 - up[1] * 6.0,
+                p.origin[2] + eye_h + fwd[2] * 28.0 + right[2] * 7.0 - up[2] * 6.0,
+            ];
+            Some(ControlPoint0::from_angles(pos, p.pitch, p.yaw))
+        };
+
+        for (rel_i, ev) in tl.muzzle_flashes[start..].iter().enumerate() {
+            if ev.tick > max_mf_tick {
+                break;
+            }
+            if ev.style == MuzzleFlashStyle::None || Some(ev.entity_id) == pov_eid {
+                continue;
+            }
+            let age_secs = ((cur_tick - ev.tick as f64) * tick_dt) as f32;
+            if age_secs < 0.0 {
+                continue;
+            }
+            if ev.style == MuzzleFlashStyle::Minigun {
+                if age_secs <= 0.14 {
+                    let idx = ev.entity_id as usize;
+                    if idx < minigun_cp0.len() && minigun_cp0[idx].is_none() {
+                        minigun_cp0[idx] = resolve_cp0(ev.entity_id);
+                    }
+                }
+                continue;
+            }
+            if age_secs > ev.style.max_burst_age_secs() {
+                continue;
+            }
+            let Some(cp0) = resolve_cp0(ev.entity_id) else {
+                continue;
+            };
+            let abs_idx = start + rel_i;
+            let seed =
+                0x4D5A_u64.wrapping_add((abs_idx as u64).wrapping_mul(11400714819323198485));
+            if has_pcf {
+                if let Some(sys_name) = ev.style.pcf_system_name() {
+                    pmgr.update_burst(
+                        pbank,
+                        EffectKey::MuzzleFlash(abs_idx),
+                        sys_name,
+                        cp0,
+                        age_secs,
+                        sim_dt,
+                        seed,
+                        1.0,
+                        None,
+                        None,
+                    );
+                }
+            } else if age_secs < 0.06 {
+                let fl = (1.0 - age_secs / 0.06).clamp(0.0, 1.0);
+                let ang = ((seed & 0xFFFF) as f32 / 65535.0) * std::f32::consts::TAU;
+                push_rotated_fx_billboard(
+                    cp0.pos,
+                    8.5 * (0.55 + 0.45 * fl),
+                    ang,
+                    cam_right,
+                    cam_up,
+                    [2.1 * fl, 1.3 * fl, 0.42 * fl, 0.0],
+                    5,
+                    out,
+                );
+            }
+            if let Some((dur, radius, intensity)) = ev.style.dlight_params() {
+                if age_secs < dur {
+                    let fl = (1.0 - age_secs / dur).clamp(0.0, 1.0);
+                    let k = fl * fl * intensity;
+                    dlights.push(DynamicLight {
+                        pos: cp0.pos,
+                        radius,
+                        color: [1.45 * k, 0.96 * k, 0.34 * k],
+                    });
+                }
+            }
+        }
+
+        for (eid, cp_opt) in minigun_cp0.iter().enumerate() {
+            let Some(cp0) = *cp_opt else {
+                continue;
+            };
+            let seed =
+                0x4D47_u64.wrapping_add((eid as u64).wrapping_mul(2862933555777941757));
+            if has_pcf {
+                pmgr.update_continuous(
+                    pbank,
+                    EffectKey::MinigunMuzzle(eid as u8),
+                    "muzzle_minigun_constant",
+                    cp0,
+                    sim_dt,
+                    seed,
+                    1.0,
+                    0.12,
+                    None,
+                    None,
+                );
+            } else {
+                let ang = time_secs * 37.0 + eid as f32;
+                push_rotated_fx_billboard(
+                    cp0.pos,
+                    9.5,
+                    ang,
+                    cam_right,
+                    cam_up,
+                    [1.9, 1.2, 0.38, 0.0],
+                    5,
+                    out,
+                );
+            }
+            let flicker = 0.72 + 0.28 * (time_secs * 53.0 + eid as f32).sin().abs();
+            if let Some((_, radius, intensity)) = MuzzleFlashStyle::Minigun.dlight_params() {
+                let k = intensity * flicker;
+                dlights.push(DynamicLight {
+                    pos: cp0.pos,
+                    radius,
+                    color: [1.45 * k, 0.96 * k, 0.34 * k],
+                });
+            }
+        }
+    }
+
     // 7. Finalize PCF particle stepping & emit back-to-front depth-sorted `SpriteCard` quads!
     if has_pcf {
         pmgr.finish_step(pbank, sim_dt, bsp_opt);
         let quads = pmgr.collect_sorted_quads(pbank, cam_pos, cam_right, cam_up);
-        out.reserve(quads.len() * 6);
-        for q in quads {
-            let v0 = FxVertex::sprite_card(q.corners[0], q.uv0[0], q.uv1[0], q.color, q.params, q.tex_id);
-            let v1 = FxVertex::sprite_card(q.corners[1], q.uv0[1], q.uv1[1], q.color, q.params, q.tex_id);
-            let v2 = FxVertex::sprite_card(q.corners[2], q.uv0[2], q.uv1[2], q.color, q.params, q.tex_id);
-            let v3 = FxVertex::sprite_card(q.corners[3], q.uv0[3], q.uv1[3], q.color, q.params, q.tex_id);
-            out.extend_from_slice(&[v0, v1, v2, v0, v2, v3]);
-        }
+        emit_particle_quads(&quads, out);
     }
+}
+
+#[inline]
+fn emit_particle_quads(quads: &[EmittedSpriteQuad], out: &mut Vec<FxVertex>) {
+    out.reserve(quads.len() * 6);
+    for q in quads {
+        let v0 = FxVertex::sprite_card(q.corners[0], q.uv0[0], q.uv1[0], q.color, q.params, q.tex_id);
+        let v1 = FxVertex::sprite_card(q.corners[1], q.uv0[1], q.uv1[1], q.color, q.params, q.tex_id);
+        let v2 = FxVertex::sprite_card(q.corners[2], q.uv0[2], q.uv1[2], q.color, q.params, q.tex_id);
+        let v3 = FxVertex::sprite_card(q.corners[3], q.uv0[3], q.uv1[3], q.color, q.params, q.tex_id);
+        out.extend_from_slice(&[v0, v1, v2, v0, v2, v3]);
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn push_rotated_fx_billboard(
+    center: [f32; 3],
+    radius: f32,
+    angle_rad: f32,
+    cam_right: [f32; 3],
+    cam_up: [f32; 3],
+    color: [f32; 4],
+    kind: u32,
+    out: &mut Vec<FxVertex>,
+) {
+    let (s, c) = angle_rad.sin_cos();
+    let rr = [
+        cam_right[0] * c + cam_up[0] * s,
+        cam_right[1] * c + cam_up[1] * s,
+        cam_right[2] * c + cam_up[2] * s,
+    ];
+    let ru = [
+        -cam_right[0] * s + cam_up[0] * c,
+        -cam_right[1] * s + cam_up[1] * c,
+        -cam_right[2] * s + cam_up[2] * c,
+    ];
+    push_fx_billboard(center, radius, rr, ru, color, kind, out);
 }
 
 /// Emit a horizontal soft contact shadow disc just above ground level (`z + 0.85 HU`).

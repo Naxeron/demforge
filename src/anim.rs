@@ -4,7 +4,7 @@
 //! Valve RLE/compressed track formats (`Quaternion48`, `Quaternion64`, `Vector48`,
 //! `mstudioanimvalue_t`) from `source-sdk-2013/src/public/{studio.h,bone_setup.cpp,compressed_vector.h}`.
 
-use crate::mdl::{parse_mdl_bones, MdlBone};
+use crate::mdl::{parse_mdl_bones, MdlAttachment, MdlBone};
 use crate::vpk::AssetStore;
 use std::collections::{HashMap, HashSet};
 
@@ -2301,6 +2301,60 @@ pub fn bonemerge_onto_skeleton(
         out_gpu_mats.push(mat3x4_to_col_major_mat4(skin));
     }
     Some(BoneMergeResult::Skinned(bone_offset))
+}
+
+/// Evaluate the exact world-space 3×4 transform of a StudioMDL attachment (e.g., `"muzzle"`)
+/// on a bone-merged weapon (`ConcatTransforms(GetBone(iBone), pattachment.local, world)`).
+/// Walks only the ancestor chain of `att.bone_idx` with zero heap allocations!
+pub fn eval_bonemerged_attachment(
+    world_parent_3x4: [[f32; 4]; 3],
+    parent_globals: &[[[f32; 4]; 3]],
+    parent_name_to_idx: &HashMap<String, usize>,
+    fallback_parent_bone: Option<usize>,
+    child_bones: &[MdlBone],
+    att: &MdlAttachment,
+) -> Option<[[f32; 4]; 3]> {
+    if child_bones.is_empty() || parent_globals.is_empty() {
+        return None;
+    }
+    // Collect ancestor chain from `att.bone_idx` up to the first matched parent bone or root
+    let mut chain = [0usize; 16];
+    let mut chain_len = 0usize;
+    let mut cur = att.bone_idx.min(child_bones.len() - 1);
+    let mut base_mat: Option<[[f32; 4]; 3]> = None;
+
+    for _ in 0..chain.len() {
+        let cb = &child_bones[cur];
+        if let Some(&pi) = parent_name_to_idx.get(&cb.name.to_ascii_lowercase()) {
+            if let Some(&pg) = parent_globals.get(pi) {
+                base_mat = Some(pg);
+                break;
+            }
+        }
+        chain[chain_len] = cur;
+        chain_len += 1;
+        if cb.parent >= 0 && (cb.parent as usize) < cur {
+            cur = cb.parent as usize;
+        } else {
+            break;
+        }
+    }
+
+    let mut bone_global = match base_mat {
+        Some(m) => m,
+        None => {
+            // Root bone binds directly to `fallback_parent_bone` (matching `bonemerge_onto_skeleton`)
+            chain_len = chain_len.saturating_sub(1);
+            *fallback_parent_bone.and_then(|idx| parent_globals.get(idx))?
+        }
+    };
+    for k in (0..chain_len).rev() {
+        let cb = &child_bones[chain[k]];
+        let local_bind = quat_pos_to_mat3x4(cb.quat, cb.pos);
+        bone_global = mul_mat3x4(bone_global, local_bind);
+    }
+    let att_parent = mul_mat3x4(bone_global, att.local);
+    Some(mul_mat3x4(world_parent_3x4, att_parent))
 }
 
 impl ViewModelAnimSet {

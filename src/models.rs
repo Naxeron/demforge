@@ -5,7 +5,7 @@
 
 use crate::anim::{ClassAnimSet, ViewModelAnimSet, IDENTITY_3X4};
 use crate::fxhash::{FxHashMap, FxHashSet};
-use crate::mdl::{load_mdl, MdlBone, MdlSubmesh, ParsedMdl};
+use crate::mdl::{load_mdl, MdlAttachment, MdlBone, MdlSubmesh, ParsedMdl};
 use crate::timeline::{DemoTimeline, ModelStreamBatch, UsedDemoModels};
 use crate::vpk::{AssetStore, VmtInfo, ZipPak};
 use crate::vtf::{decode_vtf, decode_vtf_linear, DecodedVtf};
@@ -112,6 +112,7 @@ pub struct WeaponMesh {
     pub root_pose_to_bone: [[f32; 4]; 3],
     pub use_left_hand: bool,
     pub path_lower: String,
+    pub muzzle_attachment: Option<MdlAttachment>,
 }
 
 /// Bone-merged TF2 player cosmetic / hat / coat / backpack / shield (`CTFWearable`).
@@ -2354,12 +2355,25 @@ fn pack_weapon_mesh_ref(
         s0
     };
 
+    let muzzle_attachment = parsed
+        .attachments
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case("muzzle"))
+        .or_else(|| {
+            parsed
+                .attachments
+                .iter()
+                .find(|a| a.name.eq_ignore_ascii_case("muzzle_flash"))
+        })
+        .cloned();
+
     Some(WeaponMesh {
         skins: [s0, s1],
         bones: parsed.bones.clone(),
         root_pose_to_bone,
         use_left_hand,
         path_lower: path.replace('\\', "/").to_ascii_lowercase(),
+        muzzle_attachment,
     })
 }
 

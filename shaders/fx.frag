@@ -160,17 +160,18 @@ void main() {
     } else {
         // Authentic TF2 muzzle flash star (`materials/effects/starflash01.vtf`!)
         uint tex_id = u_scene.fx_tex_ids.w;
+        float intensity = clamp(max(v_color.r, max(v_color.g, v_color.b)), 0.0, 1.0);
         if (tex_id != 0u) {
             vec4 s = texture(sampler2D(u_textures[nonuniformEXT(tex_id)], u_clamp_sampler), clamp(uv01, 0.0, 1.0));
             float m = max(s.r, max(s.g, s.b)) * s.a;
             if (m < 0.005) discard;
-            vec3 rgb = v_color.rgb * s.rgb * 2.2 + vec3(0.9, 0.8, 0.55) * (m * m);
+            vec3 rgb = v_color.rgb * s.rgb * 2.2 + vec3(0.9, 0.8, 0.55) * (m * m) * intensity;
             out_color = vec4(rgb, 0.0);
         } else {
             float r = length(p);
             if (r >= 1.0) discard;
             float core = exp(-r * r * 9.5);
-            out_color = vec4(v_color.rgb * (1.0 - r) * 1.5 + vec3(1.1, 1.0, 0.7) * core, 0.0);
+            out_color = vec4(v_color.rgb * (1.0 - r) * 1.5 + vec3(1.1, 1.0, 0.7) * core * intensity, 0.0);
         }
     }
 }

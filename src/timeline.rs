@@ -3,7 +3,7 @@
 
 use crate::analyzer::{AnalyzerConfig, ClipWindow, Highlight, HighlightTracker, ScanMode};
 use crate::bitreader::PaddedBuf;
-use crate::datatable::{ClassKind, DataTables};
+use crate::datatable::{ClassKind, DataTables, MuzzleFlashStyle};
 use crate::demo::{parse_header, DemoError, DemoFrame, DemoHeader, FrameIter};
 use crate::entity::{
     decode_temp_entities, iter_u128_ones, read_usercmd_buttons, DecodedTempEvent, EntityWorld,
@@ -234,6 +234,16 @@ pub struct AirblastEvent {
     pub angles: [f32; 3],
 }
 
+/// Exact server-synced weapon muzzle flash event (POV & third-person), captured from
+/// `CTFWeaponBase::m_nMuzzleFlashParity`, `CTFViewModel::m_nMuzzleFlashParity`,
+/// `CTEFireBullets`, and `CTFMinigun::m_iWeaponState == 2`.
+#[derive(Debug, Clone, Copy)]
+pub struct MuzzleFlashEvent {
+    pub tick: i32,
+    pub entity_id: u8,
+    pub style: MuzzleFlashStyle,
+}
+
 /// Recorded damage/kill shot for deterministic bullet tracer & hit-spark FX.
 #[derive(Debug, Clone, Copy)]
 pub struct TracerEvent {
@@ -391,6 +401,7 @@ pub struct DemoTimeline {
     pub explosions: Vec<ExplosionEvent>,
     pub damage_numbers: Vec<DamageNumberEvent>,
     pub airblasts: Vec<AirblastEvent>,
+    pub muzzle_flashes: Vec<MuzzleFlashEvent>,
     pub tracers: Vec<TracerEvent>,
     pub kills: Vec<KillMarker>,
     pub anim_events: Vec<PlayerAnimEvent>,
@@ -601,7 +612,9 @@ impl DemoTimeline {
         let mut explosions: Vec<ExplosionEvent> = Vec::with_capacity(256);
         let mut damage_numbers: Vec<DamageNumberEvent> = Vec::with_capacity(1024);
         let mut airblasts: Vec<AirblastEvent> = Vec::with_capacity(64);
+        let mut muzzle_flashes: Vec<MuzzleFlashEvent> = Vec::with_capacity(1024);
         let mut tracers: Vec<TracerEvent> = Vec::with_capacity(1024);
+        let mut last_minigun_mf_tick = [i32::MIN / 2; 128];
         let mut prev_weapon_state = [0u8; 128];
         let mut prev_projs: Vec<(u16, [f32; 3], u8, bool, u16)> = Vec::with_capacity(16);
         let mut vanished_scratch: Vec<(u16, [f32; 3], u8, bool, u16)> = Vec::with_capacity(16);
@@ -808,17 +821,28 @@ impl DemoTimeline {
                                                     mode,
                                                     delay_cs,
                                                 } => {
-                                                    // Exact Valve `tf_fx_shared.cpp:196`: skip Minigun (18),
-                                                    // which drives its firing gesture via CTEPlayerAnimEvent.
-                                                    if weapon_id == 18 {
-                                                        continue;
-                                                    }
                                                     let delay_t = if delay_cs != 0 && tick_interval > 0.0 {
                                                         ((delay_cs as f32 * 0.01) / tick_interval).round() as i32
                                                     } else {
                                                         0
                                                     };
                                                     let ev_tick = (tick + delay_t).max(0);
+                                                    let mf_style = MuzzleFlashStyle::from_tf_weapon_id(weapon_id);
+                                                    if mf_style != MuzzleFlashStyle::None
+                                                        && entity_id >= 1
+                                                        && entity_id < 128
+                                                    {
+                                                        muzzle_flashes.push(MuzzleFlashEvent {
+                                                            tick: ev_tick,
+                                                            entity_id,
+                                                            style: mf_style,
+                                                        });
+                                                    }
+                                                    // Exact Valve `tf_fx_shared.cpp:196`: skip Minigun (18),
+                                                    // which drives its firing gesture via CTEPlayerAnimEvent.
+                                                    if weapon_id == 18 {
+                                                        continue;
+                                                    }
                                                     let eid = entity_id as usize;
                                                     let k = if mode == 0 {
                                                         if ev_tick - last_atk1_tick[eid] <= 1 {
@@ -1326,6 +1350,20 @@ impl DemoTimeline {
                             let (weapon_model_index, clip1) =
                                 world.player_weapon_model_and_clip(p.active_weapon_ehandle);
                             let w_state = world.player_weapon_state(p.active_weapon_ehandle);
+                            let w_muzzle_style =
+                                world.weapon_muzzle_style_from_ehandle(p.active_weapon_ehandle);
+                            if w_muzzle_style == MuzzleFlashStyle::Minigun
+                                && w_state == 2
+                                && p.life_state == 0
+                                && tick - last_minigun_mf_tick[eid] >= 4
+                            {
+                                last_minigun_mf_tick[eid] = tick;
+                                muzzle_flashes.push(MuzzleFlashEvent {
+                                    tick,
+                                    entity_id: eid as u8,
+                                    style: MuzzleFlashStyle::Minigun,
+                                });
+                            }
                             let w_is_flamethrower = st
                                 .model_precache
                                 .get(weapon_model_index as usize)
@@ -1732,6 +1770,24 @@ impl DemoTimeline {
                                 .unwrap_or(false);
                             if pov_alive {
                                 if let Some((_, vm, wmi)) = world.resolve_pov_viewmodel(pov_eid) {
+                                    if vm.last_muzzle_tick == tick {
+                                        let mut style =
+                                            world.weapon_muzzle_style_from_ehandle(vm.weapon_ehandle);
+                                        if style == MuzzleFlashStyle::None {
+                                            if let Some(pp) = world.players.get(pov_eid as usize) {
+                                                style = world.weapon_muzzle_style_from_ehandle(
+                                                    pp.active_weapon_ehandle,
+                                                );
+                                            }
+                                        }
+                                        if style != MuzzleFlashStyle::None {
+                                            muzzle_flashes.push(MuzzleFlashEvent {
+                                                tick,
+                                                entity_id: pov_eid as u8,
+                                                style,
+                                            });
+                                        }
+                                    }
                                     vm_snap = PovViewModelSnapshot {
                                         arms_model_index: vm.model_index,
                                         weapon_model_index: wmi,
@@ -1842,6 +1898,33 @@ impl DemoTimeline {
                             }
                         }
 
+                        // Drain exact weapon `m_nMuzzleFlashParity` shot events recorded this tick
+                        if !world.fired_weapons.is_empty() {
+                            for &(weid, style) in &world.fired_weapons {
+                                let w = &world.weapons[weid as usize];
+                                let mut owner = w.owner_entity as usize;
+                                if owner == 0 || owner >= 128 {
+                                    owner = 0;
+                                    for peid in iter_u128_ones(world.active_players) {
+                                        if (world.players[peid].active_weapon_ehandle & 0x7FF) as u16
+                                            == weid
+                                        {
+                                            owner = peid;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if owner >= 1 && owner < 128 && world.players[owner].life_state == 0 {
+                                    muzzle_flashes.push(MuzzleFlashEvent {
+                                        tick,
+                                        entity_id: owner as u8,
+                                        style,
+                                    });
+                                }
+                            }
+                            world.fired_weapons.clear();
+                        }
+
                         // Stream newly discovered models to `ClassModelPack` incrementally while parsing!
                         if pending_has_new
                             && !st.model_precache.is_empty()
@@ -1887,6 +1970,8 @@ impl DemoTimeline {
                             beam_len,
                             vm: vm_snap,
                         });
+                    } else if !world.fired_weapons.is_empty() {
+                        world.fired_weapons.clear();
                     }
                 }
                 _ => {}
@@ -1987,6 +2072,25 @@ impl DemoTimeline {
         damage_numbers.sort_by_key(|e| e.tick);
         airblasts.sort_by_key(|e| e.tick);
 
+        // Sort & deduplicate muzzle flash events (collapses simultaneous Weapon MF_PARITY,
+        // ViewModel MF_PARITY, and CTEFireBullets for the same shot into one exact burst!).
+        muzzle_flashes.sort_by_key(|e| (e.tick, e.entity_id));
+        if muzzle_flashes.len() > 1 {
+            let mut last_by_ent = [i32::MIN / 2; 128];
+            let mut write = 0usize;
+            for read in 0..muzzle_flashes.len() {
+                let ev = muzzle_flashes[read];
+                let ei = (ev.entity_id as usize).min(127);
+                if ev.tick - last_by_ent[ei] <= 2 {
+                    continue;
+                }
+                last_by_ent[ei] = ev.tick;
+                muzzle_flashes[write] = ev;
+                write += 1;
+            }
+            muzzle_flashes.truncate(write);
+        }
+
         Ok(Self {
             header,
             tick_interval,
@@ -2003,6 +2107,7 @@ impl DemoTimeline {
             explosions,
             damage_numbers,
             airblasts,
+            muzzle_flashes,
             tracers,
             kills,
             anim_events,
@@ -3508,6 +3613,7 @@ mod tests {
             explosions: Vec::new(),
             damage_numbers: Vec::new(),
             airblasts: Vec::new(),
+            muzzle_flashes: Vec::new(),
             tracers: Vec::new(),
             kills: Vec::new(),
             anim_events: Vec::new(),

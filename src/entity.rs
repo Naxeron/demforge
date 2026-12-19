@@ -4,7 +4,9 @@
 //! skipping the ~98% of properties we don't track with zero heap allocations.
 
 use crate::bitreader::BitReader;
-use crate::datatable::{ClassKind, CompiledClass, DataTables, DecodedValue, TrackSlot};
+use crate::datatable::{
+    ClassKind, CompiledClass, DataTables, DecodedValue, MuzzleFlashStyle, TrackSlot,
+};
 use crate::demo::DemoError;
 use crate::stringtable::StringTableStore;
 
@@ -239,15 +241,19 @@ pub struct MedigunState {
     pub charge_level: f32,
 }
 
-/// Tracked live weapon world-model index, clip, & flamethrower weapon state.
+/// Tracked live weapon world-model index, clip, weapon state, & muzzle flash parity.
 #[derive(Debug, Clone, Copy)]
 pub struct WeaponState {
     pub active: bool,
     pub world_model_index: u16,
     pub model_index: u16,
+    pub owner_entity: u16,
     pub clip1: i16,
-    /// `CTFWeaponFlameThrower::m_iWeaponState` (0=idle, 1=start, 2=firing, 3=secondary/airblast).
+    /// `CTFWeaponFlameThrower::m_iWeaponState` / `CTFMinigun::m_iWeaponState` (2=firing, 3=airblast/spun).
     pub weapon_state: u8,
+    pub muzzle_style: MuzzleFlashStyle,
+    pub muzzle_parity: u8,
+    pub last_muzzle_tick: i32,
 }
 
 impl Default for WeaponState {
@@ -256,8 +262,12 @@ impl Default for WeaponState {
             active: false,
             world_model_index: 0,
             model_index: 0,
+            owner_entity: 0,
             clip1: -1,
             weapon_state: 0,
+            muzzle_style: MuzzleFlashStyle::None,
+            muzzle_parity: 0,
+            last_muzzle_tick: i32::MIN / 2,
         }
     }
 }
@@ -345,6 +355,8 @@ pub struct ViewModelState {
     pub new_seq_parity: u8,
     pub anim_parity: u8,
     pub seq_start_tick: i32,
+    pub muzzle_parity: u8,
+    pub last_muzzle_tick: i32,
     pub effects: u16,
 }
 
@@ -362,6 +374,8 @@ impl Default for ViewModelState {
             new_seq_parity: 0,
             anim_parity: 0,
             seq_start_tick: 0,
+            muzzle_parity: 0,
+            last_muzzle_tick: i32::MIN / 2,
             effects: 0,
         }
     }
@@ -467,6 +481,8 @@ pub struct EntityWorld {
     pub props_decoded: u64,
     /// Latest `net_Tick` server tick count (used to unwrap `m_flSimulationTime`).
     pub server_tick: i32,
+    /// Weapon entities whose `m_nMuzzleFlashParity` changed during this packet (`(weapon_eid, style)`).
+    pub fired_weapons: Vec<(u16, MuzzleFlashStyle)>,
 }
 
 impl Default for EntityWorld {
@@ -509,6 +525,7 @@ impl EntityWorld {
             entities_decoded: 0,
             props_decoded: 0,
             server_tick: 0,
+            fired_weapons: Vec::with_capacity(8),
         }
     }
 
@@ -563,6 +580,19 @@ impl EntityWorld {
             }
         }
         mask
+    }
+
+    /// Resolve the active weapon's `MuzzleFlashStyle` from a weapon EHandle (`m_hActiveWeapon` or `CTFViewModel::m_hWeapon`).
+    #[inline(always)]
+    pub fn weapon_muzzle_style_from_ehandle(&self, weapon_ehandle: u32) -> MuzzleFlashStyle {
+        if weapon_ehandle == 0 || weapon_ehandle == 0x1F_FFFF {
+            return MuzzleFlashStyle::None;
+        }
+        let weid = (weapon_ehandle & 0x7FF) as usize;
+        self.weapons
+            .get(weid)
+            .map(|w| w.muzzle_style)
+            .unwrap_or(MuzzleFlashStyle::None)
     }
 
     /// Resolve both a player's active weapon `modelprecache` index and `m_iClip1` in ONE lookup.
@@ -826,7 +856,24 @@ impl EntityWorld {
                     };
                     let prev_vm_timing = if class.kind == ClassKind::ViewModel {
                         let vm = self.viewmodels[eid];
-                        Some((vm.sequence, vm.new_seq_parity, vm.anim_parity, vm.seq_start_tick))
+                        Some((
+                            vm.sequence,
+                            vm.new_seq_parity,
+                            vm.anim_parity,
+                            vm.seq_start_tick,
+                            vm.muzzle_parity,
+                            vm.last_muzzle_tick,
+                        ))
+                    } else {
+                        None
+                    };
+                    let prev_weapon_mf = if class.kind == ClassKind::Weapon
+                        && was_in_pvs
+                        && prev_slot.class_id == class_id
+                        && prev_slot.serial == serial
+                    {
+                        let w = self.weapons[eid];
+                        Some((w.muzzle_parity, w.last_muzzle_tick))
                     } else {
                         None
                     };
@@ -903,17 +950,39 @@ impl EntityWorld {
                         } else {
                             self.parented_props.remove(eid);
                         }
+                    } else if class.kind == ClassKind::Weapon {
+                        let w = &mut self.weapons[eid];
+                        w.muzzle_style = class.muzzle_style;
+                        if let Some((prev_p, prev_t)) = prev_weapon_mf {
+                            if w.muzzle_parity != prev_p {
+                                w.last_muzzle_tick = tick;
+                                if class.muzzle_style != MuzzleFlashStyle::None {
+                                    self.fired_weapons.push((eid as u16, class.muzzle_style));
+                                }
+                            } else {
+                                w.last_muzzle_tick = prev_t;
+                            }
+                        } else {
+                            w.last_muzzle_tick = i32::MIN / 2;
+                        }
                     } else if class.kind == ClassKind::ViewModel {
+                        let vm = &mut self.viewmodels[eid];
                         if was_in_pvs {
-                            if let Some((seq, nsp, ap, start_t)) = prev_vm_timing {
-                                let vm = &mut self.viewmodels[eid];
+                            if let Some((seq, nsp, ap, start_t, prev_mfp, prev_mft)) = prev_vm_timing {
                                 if vm.sequence == seq
                                     && vm.new_seq_parity == nsp
                                     && vm.anim_parity == ap
                                 {
                                     vm.seq_start_tick = start_t;
                                 }
+                                if vm.muzzle_parity != prev_mfp {
+                                    vm.last_muzzle_tick = tick;
+                                } else {
+                                    vm.last_muzzle_tick = prev_mft;
+                                }
                             }
+                        } else {
+                            vm.last_muzzle_tick = i32::MIN / 2;
                         }
                     } else if class.kind == ClassKind::Projectile {
                         if let Some((st_t, st_orig)) = prev_proj_spawn {
@@ -953,7 +1022,8 @@ impl EntityWorld {
                         }
                         ClassKind::Weapon => {
                             self.weapons[eid].active = true;
-                            self.decode_weapon_prop_list(eid, class, tick, r)?;
+                            self.weapons[eid].muzzle_style = class.muzzle_style;
+                            self.decode_weapon_prop_list(eid, class, tick, true, r)?;
                         }
                         ClassKind::DynamicProp => {
                             let dp = &mut self.dynamic_props[eid];
@@ -974,11 +1044,11 @@ impl EntityWorld {
                                 self.active_wearables.insert(eid);
                                 self.wearables_dirty = true;
                             }
-                            self.decode_prop_list(eid, class, tick, r)?;
+                            self.decode_prop_list(eid, class, tick, true, r)?;
                         }
                         other_kind => {
                             self.mark_in_pvs(eid, other_kind);
-                            self.decode_prop_list(eid, class, tick, r)?;
+                            self.decode_prop_list(eid, class, tick, true, r)?;
                         }
                     }
                     self.entities_decoded += 1;
@@ -1290,19 +1360,13 @@ impl EntityWorld {
                 self.active_mediguns.insert(eid);
                 self.weapons[eid] = WeaponState {
                     active: true,
-                    world_model_index: 0,
-                    model_index: 0,
-                    clip1: -1,
-                    weapon_state: 0,
+                    ..WeaponState::default()
                 };
             }
             ClassKind::Weapon => {
                 self.weapons[eid] = WeaponState {
                     active: true,
-                    world_model_index: 0,
-                    model_index: 0,
-                    clip1: -1,
-                    weapon_state: 0,
+                    ..WeaponState::default()
                 };
             }
             ClassKind::Projectile => {
@@ -1435,9 +1499,9 @@ impl EntityWorld {
     ) -> Result<(), DemoError> {
         match class.kind {
             ClassKind::Player => self.decode_player_prop_list(eid, class, tick, r),
-            ClassKind::Weapon => self.decode_weapon_prop_list(eid, class, tick, r),
+            ClassKind::Weapon => self.decode_weapon_prop_list(eid, class, tick, false, r),
             ClassKind::DynamicProp => self.decode_dynprop_prop_list(eid, class, tick, r),
-            _ => self.decode_prop_list(eid, class, tick, r),
+            _ => self.decode_prop_list(eid, class, tick, false, r),
         }
     }
 
@@ -1604,6 +1668,7 @@ impl EntityWorld {
         eid: usize,
         class: &CompiledClass,
         tick: i32,
+        record_muzzle: bool,
         r: &mut BitReader<'_>,
     ) -> Result<(), DemoError> {
         let mut br = *r;
@@ -1613,6 +1678,7 @@ impl EntityWorld {
         let cold = &class.props;
         let w = &mut self.weapons[eid];
         let mut count = 0u64;
+        let mut muzzle_fired = false;
 
         while let Some(diff) = br.read_prop_index_delta()? {
             prop_idx += 1 + diff as i32;
@@ -1636,11 +1702,29 @@ impl EntityWorld {
                     let mi = hp.decoder.decode_i32(&mut br, cold)?;
                     w.model_index = if mi > 0 { mi as u16 } else { 0 };
                 }
+                TrackSlot::OwnerEntity => {
+                    let h = hp.decoder.decode_i32(&mut br, cold)? as u32;
+                    w.owner_entity = if h == 0 || h == 0x1F_FFFF || (h & 0x7FF) == 0x7FF {
+                        0
+                    } else {
+                        (h & 0x7FF) as u16
+                    };
+                }
                 TrackSlot::WeaponClip1 => {
                     w.clip1 = hp.decoder.decode_i32(&mut br, cold)?.clamp(-1, 999) as i16;
                 }
                 TrackSlot::WeaponState => {
                     w.weapon_state = hp.decoder.decode_i32(&mut br, cold)?.clamp(0, 255) as u8;
+                }
+                TrackSlot::MuzzleFlashParity => {
+                    let pv = (hp.decoder.decode_i32(&mut br, cold)? as u32 & 0xFF) as u8;
+                    if pv != w.muzzle_parity {
+                        w.muzzle_parity = pv;
+                        if record_muzzle && class.muzzle_style != MuzzleFlashStyle::None {
+                            w.last_muzzle_tick = tick;
+                            muzzle_fired = true;
+                        }
+                    }
                 }
                 _ => {
                     let _ = hp.decoder.skip(&mut br, cold)?;
@@ -1649,6 +1733,9 @@ impl EntityWorld {
         }
         *r = br;
         self.props_decoded += count;
+        if muzzle_fired {
+            self.fired_weapons.push((eid as u16, class.muzzle_style));
+        }
         Ok(())
     }
 
@@ -1801,6 +1888,7 @@ impl EntityWorld {
         eid: usize,
         class: &CompiledClass,
         tick: i32,
+        record_muzzle: bool,
         r: &mut BitReader<'_>,
     ) -> Result<(), DemoError> {
         let mut br = *r;
@@ -1826,7 +1914,7 @@ impl EntityWorld {
 
             let hp = tracked[fp.payload()];
             let val = hp.decoder.decode(&mut br, cold)?;
-            self.apply_tracked_value(eid, class.kind, hp.track, tick, val);
+            self.apply_tracked_value(eid, class.kind, hp.track, tick, record_muzzle, val);
         }
         *r = br;
         self.props_decoded += count;
@@ -1840,6 +1928,7 @@ impl EntityWorld {
         kind: ClassKind,
         slot: TrackSlot,
         tick: i32,
+        record_muzzle: bool,
         val: DecodedValue,
     ) {
         match kind {
@@ -2191,6 +2280,15 @@ impl EntityWorld {
                         if pv != vm.anim_parity {
                             vm.anim_parity = pv;
                             vm.seq_start_tick = tick;
+                        }
+                    }
+                    (TrackSlot::MuzzleFlashParity, DecodedValue::Int(p)) => {
+                        let pv = (p as u32 & 0xFF) as u8;
+                        if pv != vm.muzzle_parity {
+                            vm.muzzle_parity = pv;
+                            if record_muzzle {
+                                vm.last_muzzle_tick = tick;
+                            }
                         }
                     }
                     (TrackSlot::ViewModelIndex, DecodedValue::Int(idx)) => {
@@ -2606,7 +2704,8 @@ mod tests {
     use super::{decode_simulation_tick, decode_temp_entities, read_usercmd_buttons, DecodedTempEvent};
     use crate::bitreader::PaddedBuf;
     use crate::datatable::{
-        ClassKind, CompiledClass, CompiledProp, DataTables, PropDecoder, TrackSlot,
+        ClassKind, CompiledClass, CompiledProp, DataTables, MuzzleFlashStyle, PropDecoder,
+        TrackSlot,
     };
 
     struct BitWriter {
@@ -2679,6 +2778,7 @@ mod tests {
                     class_name: "CTEPlayerAnimEvent".into(),
                     dt_name: "DT_TEPlayerAnimEvent".into(),
                     kind: ClassKind::TempAnimEvent,
+                    muzzle_style: MuzzleFlashStyle::None,
                     fast_props: anim_fast,
                     tracked_props: anim_tracked,
                     props: anim_props,
@@ -2688,6 +2788,7 @@ mod tests {
                     class_name: "CTEFireBullets".into(),
                     dt_name: "DT_TEFireBullets".into(),
                     kind: ClassKind::TempFireBullets,
+                    muzzle_style: MuzzleFlashStyle::None,
                     fast_props: fb_fast,
                     tracked_props: fb_tracked,
                     props: fb_props,
