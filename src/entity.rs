@@ -158,6 +158,7 @@ pub struct PlayerEntityState {
     pub active_weapon_ehandle: u32,
     pub body: u16,
     pub player_cond: u32,
+    pub condition_bits: u32,
     /// `DT_TFPlayerShared::m_bJumping` — true while player is in an active jump arc.
     pub jumping: bool,
     /// `DT_TFPlayerShared::m_iAirDash` — Scout double-jump counter (>0 while air-dashing).
@@ -197,6 +198,7 @@ impl Default for PlayerEntityState {
             active_weapon_ehandle: 0,
             body: 0,
             player_cond: 0,
+            condition_bits: 0,
             jumping: false,
             air_dash: 0,
             airborne_ticks: 0,
@@ -211,6 +213,11 @@ impl Default for PlayerEntityState {
 }
 
 impl PlayerEntityState {
+    #[inline]
+    pub fn effective_cond(&self) -> u32 {
+        self.player_cond | self.condition_bits
+    }
+
     #[inline]
     pub fn is_airborne(&self) -> bool {
         self.has_flags && (self.flags & FL_ONGROUND) == 0 && (self.flags & FL_INWATER) == 0
@@ -1647,6 +1654,9 @@ impl EntityWorld {
                 TrackSlot::PlayerCond => {
                     p.player_cond = hp.decoder.decode_i32(&mut br, cold)? as u32;
                 }
+                TrackSlot::ConditionBits => {
+                    p.condition_bits = hp.decoder.decode_i32(&mut br, cold)? as u32;
+                }
                 TrackSlot::SimTime => {
                     let addt = hp.decoder.decode_i32(&mut br, cold)?;
                     if server_tick > 0 {
@@ -1992,6 +2002,9 @@ impl EntityWorld {
                     }
                     (TrackSlot::PlayerCond, DecodedValue::Int(c)) => {
                         p.player_cond = c as u32;
+                    }
+                    (TrackSlot::ConditionBits, DecodedValue::Int(c)) => {
+                        p.condition_bits = c as u32;
                     }
                     (TrackSlot::SimTime, DecodedValue::Int(addt)) => {
                         if self.server_tick > 0 {

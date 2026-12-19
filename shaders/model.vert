@@ -35,11 +35,11 @@ layout(push_constant) uniform ModelPush {
     mat4 model;        // 64B
     vec4 tint_uber;    // 16B: rgb = tint multiplier, a = uber/crit glow
     vec4 amb_top_sun;  // 16B: rgb = VRAD leaf upper ambient, a = sun visibility [0..1]
-    vec4 amb_bot_pad;  // 16B: rgb = VRAD leaf lower ambient, a = unused
+    vec4 amb_bot_burn; // 16B: rgb = VRAD leaf lower ambient, a = BurnLevel [0..1]
     uint bone_offset;  // 4B:  0xFFFFFFFF = rigid unskinned model
     uint cubemap_id;   // 4B:  nearest baked BSP env_cubemap slot
-    uint _p1;
-    uint _p2;
+    uint burn_tex_id;  // 4B:  animated fireLayeredSlowTiled512 atlas slot in u_char_textures
+    uint burn_meta;    // 4B:  (cols << 16) | frame_count
 } pc; // 128B exact Vulkan guaranteed push constant budget
 
 layout(location = 0) out vec3 v_world_pos;
@@ -49,8 +49,9 @@ layout(location = 3) out flat uint v_tex_id;
 layout(location = 4) out flat uint v_flags;
 layout(location = 5) out vec4 v_tint_uber;
 layout(location = 6) out vec4 v_amb_top_sun;
-layout(location = 7) out vec3 v_amb_bot;
+layout(location = 7) out vec4 v_amb_bot_burn;
 layout(location = 8) out flat uint v_cubemap_id;
+layout(location = 9) out flat uvec2 v_burn_info;
 
 void main() {
     vec3 local_pos = in_pos;
@@ -73,6 +74,7 @@ void main() {
     v_flags = in_flags;
     v_tint_uber = pc.tint_uber;
     v_amb_top_sun = pc.amb_top_sun;
-    v_amb_bot = pc.amb_bot_pad.rgb;
+    v_amb_bot_burn = pc.amb_bot_burn;
     v_cubemap_id = pc.cubemap_id;
+    v_burn_info = uvec2(pc.burn_tex_id, pc.burn_meta);
 }

@@ -5,10 +5,10 @@
 
 use crate::anim::{ClassAnimSet, ViewModelAnimSet, IDENTITY_3X4};
 use crate::fxhash::{FxHashMap, FxHashSet};
-use crate::mdl::{load_mdl, MdlAttachment, MdlBone, MdlSubmesh, ParsedMdl};
+use crate::mdl::{load_mdl, MdlAttachment, MdlBone, MdlHitbox, MdlSubmesh, ParsedMdl};
 use crate::timeline::{DemoTimeline, ModelStreamBatch, UsedDemoModels};
 use crate::vpk::{AssetStore, VmtInfo, ZipPak};
-use crate::vtf::{decode_vtf, decode_vtf_linear, DecodedVtf};
+use crate::vtf::{decode_vtf, decode_vtf_animated_atlas, decode_vtf_linear, DecodedVtf};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -30,6 +30,7 @@ pub const MAT_EXTRA_HALFLAMBERT: u32 = 1 << 0;
 pub const MAT_EXTRA_RIMMASK: u32 = 1 << 1;
 pub const MAT_EXTRA_NORMAL_ALPHA_ENVMASK: u32 = 1 << 2;
 pub const MAT_EXTRA_BASE_ALPHA_ENVMASK: u32 = 1 << 3;
+pub const MAT_EXTRA_BURN_DETAIL: u32 = 1 << 4;
 
 // TF2 `TFClass_*` enum order (1..=9):
 const CLASS_INFO: [(usize, &str, &str); 9] = [
@@ -148,8 +149,14 @@ pub struct ClassModelPack {
     pub class_meshes: [[MeshSlice; 2]; 10],
     /// Live `m_nBody` bodypart slices per class (`1..=9`).
     pub class_bodyparts: [Vec<BodyPartSlices>; 10],
+    /// StudioMDL hitbox sets per class (`1..=9`) for Valve `Position on Model Random` & `Lock to Bone`.
+    pub class_hitboxes: [Vec<MdlHitbox>; 10],
     /// Skeletal animation sets per class (`1..=9`). When `Some`, class mesh uses GPU skinning!
     pub class_anims: [Option<Arc<ClassAnimSet>>; 10],
+    /// Animated 121-frame `effects/tiledfire/fireLayeredSlowTiled512.vtf` atlas slot in `textures` (0 = none).
+    pub burn_detail_tex_id: u32,
+    /// Packed burn fire atlas metadata: `(cols << 16) | frame_count`.
+    pub burn_detail_meta: u32,
     /// First-person POV viewmodel arms per class (`1..=9`).
     pub viewmodel_arms_by_class: [Option<ViewModelArmPack>; 10],
     /// First-person POV viewmodel arms indexed directly by demo `modelprecache` index.
@@ -328,7 +335,10 @@ struct BaseModelCache {
     colortint_cache: FxHashMap<String, [f32; 3]>,
     class_meshes: [[MeshSlice; 2]; 10],
     class_bodyparts: [Vec<BodyPartSlices>; 10],
+    class_hitboxes: [Vec<MdlHitbox>; 10],
     class_anims: [Option<Arc<ClassAnimSet>>; 10],
+    burn_detail_tex_id: u32,
+    burn_detail_meta: u32,
     class_default_weapons: [Option<WeaponMesh>; 10],
     rocket_mesh: MeshSlice,
 }
@@ -532,6 +542,16 @@ impl BaseModelCache {
         }
 
         let mut textures = vec![Arc::new(DecodedVtf::solid_rgba8(4, 4, vec![255u8; 4 * 4 * 4], true))];
+        let (burn_detail_tex_id, burn_detail_meta) = assets
+            .read_file("materials/effects/tiledfire/firelayeredslowtiled512.vtf")
+            .and_then(|raw| decode_vtf_animated_atlas(&raw, true, 2))
+            .map(|atlas| {
+                let id = textures.len() as u32;
+                textures.push(Arc::new(atlas.vtf));
+                let meta = ((atlas.cols & 0xFFFF) << 16) | (atlas.frame_count & 0xFFFF);
+                (id, meta)
+            })
+            .unwrap_or((0, 0));
         let mut materials = vec![GpuModelMaterial::default()];
         let mut vtf_cache: FxHashMap<String, u32> = FxHashMap::default();
         vtf_cache.reserve(128);
@@ -560,6 +580,7 @@ impl BaseModelCache {
         let mut remap = ModelRemapScratch::new();
         let mut class_meshes = [[MeshSlice::default(); 2]; 10];
         let mut class_bodyparts: [Vec<BodyPartSlices>; 10] = std::array::from_fn(|_| Vec::new());
+        let mut class_hitboxes: [Vec<MdlHitbox>; 10] = std::array::from_fn(|_| Vec::new());
         let mut class_anims: [Option<Arc<ClassAnimSet>>; 10] = std::array::from_fn(|_| None);
         let mut class_default_weapons: [Option<WeaponMesh>; 10] = std::array::from_fn(|_| None);
         let mut rocket_mesh = MeshSlice::default();
@@ -567,6 +588,7 @@ impl BaseModelCache {
         for &(cls_id, _, _) in &CLASS_INFO {
             if let Some(c) = classes[cls_id].take() {
                 class_anims[cls_id] = c.anim.map(Arc::new);
+                class_hitboxes[cls_id] = c.parsed.hitboxes.clone();
                 for team_slot in 0..2 {
                     class_meshes[cls_id][team_slot] = append_submeshes_preresolved(
                         &c.parsed,
@@ -651,7 +673,10 @@ impl BaseModelCache {
             colortint_cache,
             class_meshes,
             class_bodyparts,
+            class_hitboxes,
             class_anims,
+            burn_detail_tex_id,
+            burn_detail_meta,
             class_default_weapons,
             rocket_mesh,
         }
@@ -668,7 +693,10 @@ impl BaseModelCache {
             colortint_cache: FxHashMap::default(),
             class_meshes: [[MeshSlice::default(); 2]; 10],
             class_bodyparts: std::array::from_fn(|_| Vec::new()),
+            class_hitboxes: std::array::from_fn(|_| Vec::new()),
             class_anims: std::array::from_fn(|_| None),
+            burn_detail_tex_id: 0,
+            burn_detail_meta: 0,
             class_default_weapons: std::array::from_fn(|_| None),
             rocket_mesh: MeshSlice::default(),
         }
@@ -689,7 +717,10 @@ impl BaseModelCache {
             materials: self.materials.clone(),
             class_meshes: self.class_meshes,
             class_bodyparts: self.class_bodyparts.clone(),
+            class_hitboxes: self.class_hitboxes.clone(),
             class_anims: self.class_anims.clone(),
+            burn_detail_tex_id: self.burn_detail_tex_id,
+            burn_detail_meta: self.burn_detail_meta,
             viewmodel_arms_by_class: std::array::from_fn(|_| None),
             precache_vm_arms: HashMap::new(),
             class_default_weapons: self.class_default_weapons.clone(),
@@ -723,7 +754,10 @@ impl ClassModelPack {
             materials: vec![GpuModelMaterial::default()],
             class_meshes: [[MeshSlice::default(); 2]; 10],
             class_bodyparts: std::array::from_fn(|_| Vec::new()),
+            class_hitboxes: std::array::from_fn(|_| Vec::new()),
             class_anims: std::array::from_fn(|_| None),
+            burn_detail_tex_id: 0,
+            burn_detail_meta: 0,
             viewmodel_arms_by_class: std::array::from_fn(|_| None),
             precache_vm_arms: HashMap::new(),
             class_default_weapons: std::array::from_fn(|_| None),
@@ -2240,10 +2274,23 @@ fn resolve_and_load_materials_parallel(
         if vmt.basemap_alpha_envmap_mask {
             extra |= MAT_EXTRA_BASE_ALPHA_ENVMASK;
         }
+        let has_burn_detail = vmt.detail_blend_mode == 6
+            || vmt
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.contains("firelayeredslowtiled"));
+        if has_burn_detail {
+            extra |= MAT_EXTRA_BURN_DETAIL;
+        }
         let si_r = (vmt.selfillum_tint[0].clamp(0.0, 2.0) * 127.0).round() as u32;
         let si_g = (vmt.selfillum_tint[1].clamp(0.0, 2.0) * 127.0).round() as u32;
         let si_b = (vmt.selfillum_tint[2].clamp(0.0, 2.0) * 127.0).round() as u32;
-        let si_packed = (si_r & 0xFF) | ((si_g & 0xFF) << 8) | ((si_b & 0xFF) << 16);
+        // Pack `$detailscale` as U4.4 fixed point (0.0..15.9375, e.g. 5.0 -> 80, 1.0 -> 16) in top byte!
+        let detail_scale_q4 = (vmt.detail_scale.clamp(0.25, 15.9) * 16.0).round() as u32;
+        let si_packed = (si_r & 0xFF)
+            | ((si_g & 0xFF) << 8)
+            | ((si_b & 0xFF) << 16)
+            | ((detail_scale_q4 & 0xFF) << 24);
 
         let exp_factor = if vmt.phong_exponent_factor > 0.1 {
             vmt.phong_exponent_factor

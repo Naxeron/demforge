@@ -45,8 +45,9 @@ layout(location = 3) in flat uint v_tex_id;
 layout(location = 4) in flat uint v_flags;
 layout(location = 5) in vec4 v_tint_uber;
 layout(location = 6) in vec4 v_amb_top_sun;
-layout(location = 7) in vec3 v_amb_bot;
+layout(location = 7) in vec4 v_amb_bot_burn;
 layout(location = 8) in flat uint v_cubemap_id;
+layout(location = 9) in flat uvec2 v_burn_info;
 
 layout(location = 0) out vec4 out_color;
 
@@ -170,6 +171,7 @@ void main() {
     bool use_rimmask         = (extra_flags & 2u) != 0u;
     bool norm_alpha_envmask  = (extra_flags & 4u) != 0u;
     bool base_alpha_envmask  = (extra_flags & 8u) != 0u;
+    bool has_burn_detail     = (extra_flags & 16u) != 0u;
 
     vec4 albedo = texture(sampler2D(u_char_textures[nonuniformEXT(albedo_id)], u_world_sampler), v_uv);
 
@@ -207,7 +209,7 @@ void main() {
 
     // 1. Per-entity linear HDR VRAD Leaf Ambient Hemisphere
     float sun_vis = v_amb_top_sun.a;
-    vec3 vrad_amb = mix(v_amb_bot, v_amb_top_sun.rgb, n.z * 0.5 + 0.5);
+    vec3 vrad_amb = mix(v_amb_bot_burn.rgb, v_amb_top_sun.rgb, n.z * 0.5 + 0.5);
 
     // 2. Exact Valve TF2 Illustrative Rendering (`$lightwarptexture` VTF sampled linearly * 2.0!)
     float warp_u = use_halflambert ? clamp(ndotl_raw * 0.5 + 0.5, 0.0, 1.0) : ndotl_pos;
@@ -288,7 +290,34 @@ void main() {
         env_spec = env_refl * env_tint * (env_mask * (0.12 + 0.38 * fresnel4));
     }
 
-    vec3 lit = base_rgb * diffuse_light + specular + rim + env_spec;
+    vec3 diffuse_component = base_rgb * diffuse_light;
+
+    // Exact Valve TF2 burning skin & cosmetic `$detail` overlay (`fireLayeredSlowTiled512.vtf` @ 30 FPS,
+    // `$detailblendmode 6` = `TCOMBINE_RGB_ADDITIVE_SELFILLUM_THRESHOLD_FADE` in `common_ps_fxc.h:732-745`,
+    // driven by `CProxyBurnLevel`!)
+    float burn_level = clamp(v_amb_bot_burn.a, 0.0, 1.0);
+    if (has_burn_detail && burn_level > 0.001 && is_invuln < 0.5 && v_burn_info.x != 0u && v_burn_info.y != 0u) {
+        uint burn_tex = v_burn_info.x;
+        uint n_frames = max(v_burn_info.y & 0xFFFFu, 1u);
+        uint cols = max(v_burn_info.y >> 16u, 1u);
+        uint rows = (n_frames + cols - 1u) / cols;
+        uint fi = uint(mod(floor(max(u_scene.cam_pos_pad.w, 0.0) * 30.0), float(n_frames)));
+        uint col = fi % cols;
+        uint row = fi / cols;
+        vec2 tex_sz = vec2(textureSize(sampler2D(u_char_textures[nonuniformEXT(burn_tex)], u_clamp_sampler), 0));
+        vec2 cell_px = tex_sz / vec2(float(cols), float(rows));
+        vec2 tile_px = max(cell_px - vec2(4.0), vec2(1.0));
+        float detail_scale = max(float(mat.tex_slots.w >> 24u) / 16.0, 0.25);
+        vec2 tile_uv = fract(v_uv * detail_scale);
+        vec2 atlas_uv = (vec2(float(col), float(row)) * cell_px + vec2(2.0) + tile_uv * tile_px) / tex_sz;
+        vec3 detail_col = textureLod(sampler2D(u_char_textures[nonuniformEXT(burn_tex)], u_clamp_sampler), atlas_uv, 0.0).rgb;
+        float f = burn_level - 0.5;
+        float f_mult = (f >= 0.0) ? (1.0 / max(burn_level, 0.001)) : (4.0 * burn_level);
+        float f_add = (f >= 0.0) ? (1.0 - f_mult) : (-0.5 * f_mult);
+        diffuse_component += clamp(f_mult * detail_col + vec3(f_add), 0.0, 1.0);
+    }
+
+    vec3 lit = diffuse_component + specular + rim + env_spec;
 
     if (is_invuln > 0.5) {
         // Iconic TF2 glossy metallic Ubercharge invulnerability sheen!

@@ -40,6 +40,30 @@ layout(location = 0) out vec4 out_color;
 // - Modes 0..5: Legacy TF2 combat FX (softglow, puff, medigun beam, tracer ribbon, contact shadow, muzzle star).
 void main() {
     uint high_mode = v_kind >> 24u;
+    if (high_mode == 7u) {
+        // Exact Source `effects/imcookin.vmt` (`UnlitTwoTexture`, `$additive 1`, 40 FPS
+        // `fireLayeredSlowTiled512.vtf` scrolling upward at 0.5/s × `effects/imcookin_2.vtf` border mask!)
+        uint fire_tex_id = v_kind & 0x00FFFFFFu;
+        uint mask_tex_id = uint(v_params.x + 0.5);
+        uint cols = max(uint(v_uv1.x + 0.5), 1u);
+        uint n_frames = max(uint(v_uv1.y + 0.5), 1u);
+        uint rows = (n_frames + cols - 1u) / cols;
+        uint fi = uint(mod(floor(max(v_time, 0.0) * v_params.z), float(n_frames)));
+        uint col = fi % cols;
+        uint row = fi / cols;
+        vec2 tex_sz = vec2(textureSize(sampler2D(u_textures[nonuniformEXT(fire_tex_id)], u_clamp_sampler), 0));
+        vec2 cell_px = tex_sz / vec2(float(cols), float(rows));
+        vec2 tile_px = max(cell_px - vec2(4.0), vec2(1.0));
+        vec2 fire_uv = fract(vec2(v_uv.x, v_uv.y + v_time * v_params.y));
+        vec2 atlas_uv = (vec2(float(col), float(row)) * cell_px + vec2(2.0) + fire_uv * tile_px) / tex_sz;
+        vec3 fire_col = textureLod(sampler2D(u_textures[nonuniformEXT(fire_tex_id)], u_clamp_sampler), atlas_uv, 0.0).rgb;
+        vec3 mask_col = texture(sampler2D(u_textures[nonuniformEXT(mask_tex_id)], u_clamp_sampler), clamp(v_uv, 0.0, 1.0)).rgb;
+        float inv_exp = 1.0 / clamp(u_scene.shadow_col_exposure.w, 0.55, 1.25);
+        vec3 rgb = fire_col * mask_col * v_color.rgb * inv_exp;
+        if (max(rgb.r, max(rgb.g, rgb.b)) < 0.002) discard;
+        out_color = vec4(rgb, 0.0);
+        return;
+    }
     if (high_mode == 6u) {
         uint tex_id = v_kind & 0x00FFFFFFu;
         vec4 t0 = texture(sampler2D(u_textures[nonuniformEXT(tex_id)], u_clamp_sampler), v_uv);

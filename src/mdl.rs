@@ -12,6 +12,8 @@ use crate::vpk::AssetStore;
 
 const MSTUDIO_BONE_SIZE: usize = 216;
 const MSTUDIO_ATTACHMENT_SIZE: usize = 92;
+const MSTUDIO_HITBOXSET_SIZE: usize = 12;
+const MSTUDIO_BBOX_SIZE: usize = 68;
 const MSTUDIO_VERTEX_SIZE: usize = 48;
 const MSTUDIO_TEXTURE_SIZE: usize = 64;
 const MSTUDIO_BODYPART_SIZE: usize = 16;
@@ -59,6 +61,16 @@ pub struct MdlAttachment {
     pub local: [[f32; 4]; 3],
 }
 
+/// Decoded `mstudiobbox_t` (68 bytes) hitbox attached to a StudioMDL skeleton bone
+/// (used by Valve's `Position on Model Random` & `Movement Lock to Bone` particle ops!).
+#[derive(Debug, Clone, Copy)]
+pub struct MdlHitbox {
+    pub bone_idx: usize,
+    pub group: i32,
+    pub bbmin: [f32; 3],
+    pub bbmax: [f32; 3],
+}
+
 #[derive(Debug, Clone)]
 pub struct MdlSubmesh {
     pub material_slot: usize, // index into skinref row
@@ -85,6 +97,7 @@ pub struct ParsedMdl {
     pub lod0_sg_vvd_indices: Vec<Vec<u32>>,
     pub bones: Vec<MdlBone>,
     pub attachments: Vec<MdlAttachment>,
+    pub hitboxes: Vec<MdlHitbox>,
     pub texture_names: Vec<String>,
     pub cd_textures: Vec<String>,
     pub skin_table: Vec<i16>,
@@ -495,6 +508,7 @@ pub fn parse_mdl_buffers(mdl: &[u8], vvd: &[u8], vtx: &[u8]) -> Option<ParsedMdl
 
     let bones = parse_mdl_bones(mdl);
     let attachments = parse_mdl_attachments(mdl);
+    let hitboxes = parse_mdl_hitboxes(mdl);
 
     Some(ParsedMdl {
         checksum,
@@ -504,6 +518,7 @@ pub fn parse_mdl_buffers(mdl: &[u8], vvd: &[u8], vtx: &[u8]) -> Option<ParsedMdl
         lod0_sg_vvd_indices,
         bones,
         attachments,
+        hitboxes,
         texture_names,
         cd_textures,
         skin_table,
@@ -620,6 +635,53 @@ pub fn parse_mdl_attachments(mdl: &[u8]) -> Vec<MdlAttachment> {
     out
 }
 
+/// Parse hitbox set 0 (`mstudiohitboxset_t` @ `numhitboxsets` 172 / `hitboxsetindex` 176 ->
+/// `mstudiobbox_t` 68B entries) from a raw StudioMDL `.mdl` buffer.
+pub fn parse_mdl_hitboxes(mdl: &[u8]) -> Vec<MdlHitbox> {
+    if mdl.len() < 180 || &mdl[0..4] != b"IDST" {
+        return Vec::new();
+    }
+    let num_sets = i32_le(mdl, 172).max(0) as usize;
+    let set_index = i32_le(mdl, 176).max(0) as usize;
+    if num_sets == 0 || set_index + MSTUDIO_HITBOXSET_SIZE > mdl.len() {
+        return Vec::new();
+    }
+    let num_hitboxes = i32_le(mdl, set_index + 4).max(0) as usize;
+    let hb_rel = i32_le(mdl, set_index + 8);
+    let Some(hb_start) = checked_rel(set_index, hb_rel, mdl.len(), 0) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(num_hitboxes.min(64));
+    for i in 0..num_hitboxes.min(64) {
+        let base = hb_start + i * MSTUDIO_BBOX_SIZE;
+        if base + MSTUDIO_BBOX_SIZE > mdl.len() {
+            break;
+        }
+        let bone = i32_le(mdl, base);
+        if bone < 0 {
+            continue;
+        }
+        let group = i32_le(mdl, base + 4);
+        let bbmin = [
+            f32_le(mdl, base + 8),
+            f32_le(mdl, base + 12),
+            f32_le(mdl, base + 16),
+        ];
+        let bbmax = [
+            f32_le(mdl, base + 20),
+            f32_le(mdl, base + 24),
+            f32_le(mdl, base + 28),
+        ];
+        out.push(MdlHitbox {
+            bone_idx: bone as usize,
+            group,
+            bbmin,
+            bbmax,
+        });
+    }
+    out
+}
+
 fn parse_vvd_lod0(vvd: &[u8]) -> Option<Vec<MdlVertex>> {
     if vvd.len() < 64 || &vvd[0..4] != b"IDSV" {
         return None;
@@ -728,7 +790,37 @@ fn f32_le(b: &[u8], o: usize) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_mdl_attachments;
+    use super::{parse_mdl_attachments, parse_mdl_hitboxes};
+
+    #[test]
+    fn parse_mdl_hitboxes_decodes_bone_and_bounds() {
+        let set_off = 256usize;
+        let hb_off = set_off + 12;
+        let mut buf = vec![0u8; hb_off + 68];
+        buf[0..4].copy_from_slice(b"IDST");
+        // numhitboxsets @ 172, hitboxsetindex @ 176
+        buf[172..176].copy_from_slice(&1i32.to_le_bytes());
+        buf[176..180].copy_from_slice(&(set_off as i32).to_le_bytes());
+        // mstudiohitboxset_t @ set_off: sznameindex=0, numhitboxes=1, hitboxindex=12
+        buf[set_off + 4..set_off + 8].copy_from_slice(&1i32.to_le_bytes());
+        buf[set_off + 8..set_off + 12].copy_from_slice(&12i32.to_le_bytes());
+        // mstudiobbox_t @ hb_off: bone=6, group=1, bbmin, bbmax
+        buf[hb_off..hb_off + 4].copy_from_slice(&6i32.to_le_bytes());
+        buf[hb_off + 4..hb_off + 8].copy_from_slice(&1i32.to_le_bytes());
+        let bmin = [-6.2f32, -9.0, -7.6];
+        let bmax = [6.2f32, 5.0, 5.4];
+        for k in 0..3 {
+            buf[hb_off + 8 + k * 4..hb_off + 12 + k * 4].copy_from_slice(&bmin[k].to_le_bytes());
+            buf[hb_off + 20 + k * 4..hb_off + 24 + k * 4].copy_from_slice(&bmax[k].to_le_bytes());
+        }
+
+        let hbs = parse_mdl_hitboxes(&buf);
+        assert_eq!(hbs.len(), 1);
+        assert_eq!(hbs[0].bone_idx, 6);
+        assert_eq!(hbs[0].group, 1);
+        assert_eq!(hbs[0].bbmin, bmin);
+        assert_eq!(hbs[0].bbmax, bmax);
+    }
 
     #[test]
     fn parse_mdl_attachments_decodes_name_bone_and_3x4_local() {

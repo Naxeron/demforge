@@ -20,8 +20,8 @@ use demforge::hud_assets::{PreloadedHudAssets, Tf2HudAssets};
 use demforge::math::{cross3, len3, source_angles_forward, source_angles_right, Mat4};
 use demforge::models::ClassModelPack;
 use demforge::pcf::{
-    ControlPoint0, EffectKey, EmittedSpriteQuad, FlameHistorySample, ParticleBank,
-    ParticleWorldManager,
+    ControlPoint0, EffectKey, EmittedSpriteQuad, FlameHistorySample, HitboxWorldPose,
+    ModelHitboxSet, ParticleBank, ParticleWorldManager,
 };
 use demforge::timeline::{
     CombatTextKind, DemoTimeline, ExplosionKind, ModelStreamBatch, PlayerAnimEventKind,
@@ -584,6 +584,8 @@ struct ViewerApp {
     vm_globals: Vec<[[f32; 4]; 3]>,
     player_anim_states: [PlayerAnimState; 128],
     player_muzzle_cp0: [Option<ControlPoint0>; 128],
+    player_burn_hitboxes: Vec<Option<ModelHitboxSet>>,
+    player_burn_yaws: [f32; 128],
     fx_verts: Vec<FxVertex>,
     vm_fx_verts: Vec<FxVertex>,
     dlights: Vec<DynamicLight>,
@@ -733,6 +735,8 @@ impl ViewerApp {
             vm_globals: Vec::with_capacity(96),
             player_anim_states: [PlayerAnimState::default(); 128],
             player_muzzle_cp0: [None; 128],
+            player_burn_hitboxes: vec![None; 128],
+            player_burn_yaws: [0.0; 128],
             fx_verts: Vec::with_capacity(4096),
             vm_fx_verts: Vec::with_capacity(512),
             dlights: Vec::with_capacity(32),
@@ -1699,6 +1703,9 @@ impl ViewerApp {
         self.fx_verts.clear();
         self.vm_fx_verts.clear();
         self.player_muzzle_cp0.fill(None);
+        for slot in &mut self.player_burn_hitboxes {
+            *slot = None;
+        }
         self.dlights.clear();
         self.instances.clear();
 
@@ -1839,7 +1846,8 @@ impl ViewerApp {
                     push_ground_shadow(p.origin, 20.0, 0.46, &mut self.fx_verts);
                 }
 
-                // Live Ubercharge or Burning player dynamic light + fire particles!
+                // Live Ubercharge dynamic light (live TF2 burning players do NOT cast a dlight —
+                // ground illumination comes from `burningplayer_glow` / `burningplayer_glow_blue`!)
                 if is_invuln {
                     let lc = if p.team == 3 {
                         [0.35, 0.78, 1.55]
@@ -1852,13 +1860,14 @@ impl ViewerApp {
                         color: lc,
                     });
                 }
-                if p.is_burning() && self.gui.show_combat_fx {
-                    self.dlights.push(DynamicLight {
-                        pos: [p.origin[0], p.origin[1], p.origin[2] + 42.0],
-                        radius: 145.0,
-                        color: [1.18, 0.44, 0.10],
-                    });
-                }
+                let burn_level = if p.is_burning() && !is_invuln && self.gui.show_combat_fx {
+                    self.timeline
+                        .as_ref()
+                        .map(|tl| tl.burn_level_at(p.entity_id, self.cur_tick))
+                        .unwrap_or(0.0)
+                } else {
+                    0.0
+                };
 
                 let class_slice = if self.gui.show_class_models {
                     renderer.class_mesh(p.class_id, p.team)
@@ -1895,6 +1904,7 @@ impl ViewerApp {
                                         model_mat: m4,
                                         tint: [1.0, 1.0, 1.0],
                                         uber_glow,
+                                        burn_level,
                                         amb_top,
                                         sun_vis,
                                         amb_bot,
@@ -1908,6 +1918,7 @@ impl ViewerApp {
                                 model_mat: m4,
                                 tint: [1.0, 1.0, 1.0],
                                 uber_glow,
+                                burn_level,
                                 amb_top,
                                 sun_vis,
                                 amb_bot,
@@ -1987,6 +1998,28 @@ impl ViewerApp {
                             );
                             push_player_body(&mut self.model_draws, bone_offset, world_p_mat4);
 
+                            // Capture animated world-space StudioMDL hitboxes for burning players
+                            // (`Position on Model Random` + `Movement Lock to Bone` + floor glow!)
+                            if p.is_burning() && self.gui.show_combat_fx {
+                                let hbs = &self.model_pack.class_hitboxes[cid];
+                                let mut world_boxes = Vec::with_capacity(hbs.len());
+                                for hb in hbs {
+                                    if let Some(&bm) = self.player_globals.get(hb.bone_idx) {
+                                        world_boxes.push(HitboxWorldPose {
+                                            bone_world: mul_mat3x4(world_p_3x4, bm),
+                                            bbmin: hb.bbmin,
+                                            bbmax: hb.bbmax,
+                                        });
+                                    }
+                                }
+                                self.player_burn_yaws[eid] = anim_st.feet_yaw;
+                                self.player_burn_hitboxes[eid] = Some(ModelHitboxSet {
+                                    boxes: world_boxes,
+                                    prev_boxes: Vec::new(),
+                                    grounded_floor_z: if !airborne { Some(p.origin[2]) } else { None },
+                                });
+                            }
+
                             // Bone-merge the player's active TF2 weapon (or stock primary) into their animated hand!
                             if let Some(wm) = weap_opt {
                                 let weap_slice = wm.skins[team_slot];
@@ -2019,6 +2052,7 @@ impl ViewerApp {
                                             model_mat: m4,
                                             tint: [1.0, 1.0, 1.0],
                                             uber_glow,
+                                            burn_level: 0.0,
                                             amb_top,
                                             sun_vis,
                                             amb_bot,
@@ -2038,6 +2072,7 @@ impl ViewerApp {
                                                 model_mat: mat3x4_to_col_major_mat4(weap_world),
                                                 tint: [1.0, 1.0, 1.0],
                                                 uber_glow,
+                                                burn_level: 0.0,
                                                 amb_top,
                                                 sun_vis,
                                                 amb_bot,
@@ -2107,6 +2142,10 @@ impl ViewerApp {
                                             model_mat: m4,
                                             tint: wmesh.default_tint,
                                             uber_glow,
+                                            // Exact Valve `CProxyBurnLevel::OnBind` (`c_tf_player.cpp:1848-1865`):
+                                            // only `C_TFPlayer` (including stock bodygroup hats) and `C_TFRagdoll`
+                                            // receive the burning skin `$detail` — separate `CTFWearable` entities do not!
+                                            burn_level: 0.0,
                                             amb_top,
                                             sun_vis,
                                             amb_bot,
@@ -2274,6 +2313,7 @@ impl ViewerApp {
                                 model_mat: world_vm_mat4,
                                 tint: [1.0, 1.0, 1.0],
                                 uber_glow: pov_uber_glow,
+                                burn_level: 0.0,
                                 amb_top: vm_amb_top,
                                 sun_vis: vm_sun_vis,
                                 amb_bot: vm_amb_bot,
@@ -2324,6 +2364,7 @@ impl ViewerApp {
                                         model_mat: m4,
                                         tint: [1.0, 1.0, 1.0],
                                         uber_glow: pov_uber_glow,
+                                        burn_level: 0.0,
                                         amb_top: vm_amb_top,
                                         sun_vis: vm_sun_vis,
                                         amb_bot: vm_amb_bot,
@@ -2579,6 +2620,7 @@ impl ViewerApp {
                         model_mat: mat3x4_to_col_major_mat4(m),
                         tint,
                         uber_glow: if pr.critical { 1.0 } else { 0.35 },
+                        burn_level: 0.0,
                         amb_top,
                         sun_vis,
                         amb_bot,
@@ -2637,6 +2679,7 @@ impl ViewerApp {
                                     model_mat: mat3x4_to_col_major_mat4(m),
                                     tint: [1.0, 1.0, 1.0],
                                     uber_glow: 0.0,
+                                    burn_level: 0.0,
                                     amb_top,
                                     sun_vis,
                                     amb_bot,
@@ -2673,10 +2716,13 @@ impl ViewerApp {
                         cam_yaw,
                         bsp_tree,
                         &self.player_muzzle_cp0,
+                        &self.player_burn_hitboxes,
+                        &self.player_burn_yaws,
                         &self.particle_bank,
                         &mut self.particle_mgr,
                         &mut self.trail_pts,
                         &mut self.fx_verts,
+                        &mut self.vm_fx_verts,
                         &mut self.dlights,
                     );
                 }
@@ -3497,10 +3543,13 @@ fn emit_combat_fx(
     cam_yaw: f32,
     bsp_tree: &BspTree,
     player_muzzle_cp0: &[Option<ControlPoint0>; 128],
+    player_burn_hitboxes: &[Option<ModelHitboxSet>],
+    player_burn_yaws: &[f32; 128],
     pbank: &ParticleBank,
     pmgr: &mut ParticleWorldManager,
     trail_pts: &mut Vec<[f32; 3]>,
     out: &mut Vec<FxVertex>,
+    vm_out: &mut Vec<FxVertex>,
     dlights: &mut Vec<DynamicLight>,
 ) {
     let tick_dt = tl.tick_interval.max(0.001) as f64;
@@ -3599,19 +3648,76 @@ fn emit_combat_fx(
                 } else {
                     "burningplayer_red"
                 };
-                let cp0 = ControlPoint0::from_normal(p.origin, [1.0, 0.0, 0.0]);
-                pmgr.update_continuous(
+                let eid = (p.entity_id as usize).min(127);
+                let yaw = if player_burn_hitboxes[eid].is_some() {
+                    player_burn_yaws[eid]
+                } else {
+                    p.yaw
+                };
+                let cp0 = ControlPoint0::from_angles(p.origin, 0.0, yaw);
+                let hb = player_burn_hitboxes[eid].clone().unwrap_or_else(|| ModelHitboxSet {
+                    boxes: Vec::new(),
+                    prev_boxes: Vec::new(),
+                    grounded_floor_z: if !p.is_airborne() { Some(p.origin[2]) } else { None },
+                });
+                pmgr.update_continuous_on_model(
                     pbank,
                     EffectKey::BurningPlayer(p.entity_id),
                     sys,
                     cp0,
+                    p.vel,
+                    hb,
                     sim_dt,
                     0xB001_u64.wrapping_add(p.entity_id as u64 * 131),
                     1.0,
-                    0.55,
-                    None,
+                    0.85,
                     bsp_opt,
                 );
+            } else if p.is_burning() && is_local_pov_eye {
+                // Exact Valve first-person burning screen overlay (`effects/imcookin.vmt` via `ViewDrawFade`)!
+                if pbank.burn_tiled_tex_id != 0
+                    && pbank.burn_tiled_meta != 0
+                    && pbank.burn_screen_mask_tex_id != 0
+                {
+                    let cols = (pbank.burn_tiled_meta >> 16) as f32;
+                    let n_frames = (pbank.burn_tiled_meta & 0xFFFF) as f32;
+                    let kind = (7u32 << 24) | (pbank.burn_tiled_tex_id & 0x00FF_FFFF);
+                    let params = [pbank.burn_screen_mask_tex_id as f32, 0.5, 40.0, 0.0];
+                    let col = [1.0, 1.0, 1.0, 1.0];
+                    let v0 = FxVertex {
+                        pos: [-1.0, -1.0, 0.0],
+                        uv: [0.0, 0.0],
+                        uv1: [cols, n_frames],
+                        color: col,
+                        params,
+                        kind,
+                    };
+                    let v1 = FxVertex {
+                        pos: [1.0, -1.0, 0.0],
+                        uv: [1.0, 0.0],
+                        uv1: [cols, n_frames],
+                        color: col,
+                        params,
+                        kind,
+                    };
+                    let v2 = FxVertex {
+                        pos: [1.0, 1.0, 0.0],
+                        uv: [1.0, 1.0],
+                        uv1: [cols, n_frames],
+                        color: col,
+                        params,
+                        kind,
+                    };
+                    let v3 = FxVertex {
+                        pos: [-1.0, 1.0, 0.0],
+                        uv: [0.0, 1.0],
+                        uv1: [cols, n_frames],
+                        color: col,
+                        params,
+                        kind,
+                    };
+                    vm_out.extend_from_slice(&[v0, v1, v2, v0, v2, v3]);
+                }
             }
 
             // 2b. Post-Jungle Inferno Flamethrower (`CTFFlameManager` 30-point wall-curling stream

@@ -66,6 +66,7 @@ pub struct ModelDraw {
     pub model_mat: [[f32; 4]; 4], // column-major 4x4 transform
     pub tint: [f32; 3],
     pub uber_glow: f32,
+    pub burn_level: f32,   // Valve `CProxyBurnLevel` [0..1] for `$detailblendmode 6` fire overlay
     pub amb_top: [f32; 3], // baked VRAD leaf upper ambient
     pub sun_vis: f32,      // baked VRAD leaf sun visibility [0..1]
     pub amb_bot: [f32; 3], // baked VRAD leaf lower ambient
@@ -195,10 +196,11 @@ struct ModelPush {
     model: [[f32; 4]; 4],
     tint_uber: [f32; 4],
     amb_top_sun: [f32; 4],
-    amb_bot_pad: [f32; 4],
+    amb_bot_burn: [f32; 4],
     bone_offset: u32,
     cubemap_id: u32,
-    _pad: [u32; 2],
+    burn_tex_id: u32,
+    burn_meta: u32,
 }
 
 #[repr(C)]
@@ -490,6 +492,8 @@ pub struct VkRenderer {
     model_pipeline: vk::Pipeline,
     class_meshes: [[MeshSlice; 2]; 10],
     rocket_mesh: MeshSlice,
+    burn_detail_tex_id: u32,
+    burn_detail_meta: u32,
 
     // Native Vulkan 1.3 egui overlay pass
     egui_desc_layout: vk::DescriptorSetLayout,
@@ -1286,6 +1290,8 @@ impl VkRenderer {
                 model_pipeline,
                 class_meshes: init_pack.class_meshes,
                 rocket_mesh: init_pack.rocket_mesh,
+                burn_detail_tex_id: init_pack.burn_detail_tex_id,
+                burn_detail_meta: init_pack.burn_detail_meta,
                 egui_desc_layout,
                 egui_desc_pool,
                 egui_pipe_layout,
@@ -1458,6 +1464,8 @@ impl VkRenderer {
             }
             self.class_meshes = pack.class_meshes;
             self.rocket_mesh = pack.rocket_mesh;
+            self.burn_detail_tex_id = pack.burn_detail_tex_id;
+            self.burn_detail_meta = pack.burn_detail_meta;
             crate::prof::mark("vk.upload_class_models", t_up);
             Ok(())
         }
@@ -1795,6 +1803,8 @@ impl VkRenderer {
             }
             self.class_meshes = pack.class_meshes;
             self.rocket_mesh = pack.rocket_mesh;
+            self.burn_detail_tex_id = pack.burn_detail_tex_id;
+            self.burn_detail_meta = pack.burn_detail_meta;
             crate::prof::mark("vk.finalize_class_models", t_fin);
             Ok(())
         }
@@ -2215,6 +2225,8 @@ impl VkRenderer {
                 }
                 self.class_meshes = pack.class_meshes;
                 self.rocket_mesh = pack.rocket_mesh;
+                self.burn_detail_tex_id = pack.burn_detail_tex_id;
+                self.burn_detail_meta = pack.burn_detail_meta;
             }
             update_post_descriptors(
                 &self.device,
@@ -3203,10 +3215,16 @@ impl VkRenderer {
                                 model: md.model_mat,
                                 tint_uber: [md.tint[0], md.tint[1], md.tint[2], md.uber_glow],
                                 amb_top_sun: [md.amb_top[0], md.amb_top[1], md.amb_top[2], md.sun_vis],
-                                amb_bot_pad: [md.amb_bot[0], md.amb_bot[1], md.amb_bot[2], 0.0],
+                                amb_bot_burn: [
+                                    md.amb_bot[0],
+                                    md.amb_bot[1],
+                                    md.amb_bot[2],
+                                    md.burn_level,
+                                ],
                                 bone_offset: md.bone_offset,
                                 cubemap_id: self.bsp_tree.nearest_cubemap(ent_pos),
-                                _pad: [0; 2],
+                                burn_tex_id: self.burn_detail_tex_id,
+                                burn_meta: self.burn_detail_meta,
                             };
                             let mp_bytes = std::slice::from_raw_parts(
                                 &mp as *const ModelPush as *const u8,
@@ -3453,10 +3471,16 @@ impl VkRenderer {
                                     md.amb_top[2],
                                     md.sun_vis,
                                 ],
-                                amb_bot_pad: [md.amb_bot[0], md.amb_bot[1], md.amb_bot[2], 0.0],
+                                amb_bot_burn: [
+                                    md.amb_bot[0],
+                                    md.amb_bot[1],
+                                    md.amb_bot[2],
+                                    md.burn_level,
+                                ],
                                 bone_offset: md.bone_offset,
                                 cubemap_id: cam_cubemap,
-                                _pad: [0; 2],
+                                burn_tex_id: self.burn_detail_tex_id,
+                                burn_meta: self.burn_detail_meta,
                             };
                             let mp_bytes = std::slice::from_raw_parts(
                                 &mp as *const ModelPush as *const u8,
@@ -3478,32 +3502,37 @@ impl VkRenderer {
                                 0,
                             );
                         }
+                    }
 
-                        // 10b. POV Viewmodel FX pass (first-person muzzle flashes in viewmodel FOV & depth!)
-                        if vm_fx_count > 0 {
-                            self.device.cmd_bind_pipeline(
-                                cmd,
-                                vk::PipelineBindPoint::GRAPHICS,
-                                self.fx_pipeline,
-                            );
-                            self.device.cmd_bind_descriptor_sets(
-                                cmd,
-                                vk::PipelineBindPoint::GRAPHICS,
-                                self.fx_pipe_layout,
-                                0,
-                                std::slice::from_ref(&self.vm_fx_desc_set),
-                                &[],
-                            );
-                            self.device
-                                .cmd_bind_vertex_buffers(cmd, 0, &[frame.fx_buf.buffer], &[0]);
-                            self.device.cmd_draw(
-                                cmd,
-                                vm_fx_count as u32,
-                                1,
-                                fx_count as u32,
-                                0,
-                            );
-                        }
+                    // 10b. POV Viewmodel FX & Screen Overlay pass (muzzle flashes in VM FOV + `effects/imcookin`)
+                    if vm_fx_count > 0 {
+                        let ds = if vm_view_proj.is_some() {
+                            &self.vm_fx_desc_set
+                        } else {
+                            &self.fx_desc_set
+                        };
+                        self.device.cmd_bind_pipeline(
+                            cmd,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            self.fx_pipeline,
+                        );
+                        self.device.cmd_bind_descriptor_sets(
+                            cmd,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            self.fx_pipe_layout,
+                            0,
+                            std::slice::from_ref(ds),
+                            &[],
+                        );
+                        self.device
+                            .cmd_bind_vertex_buffers(cmd, 0, &[frame.fx_buf.buffer], &[0]);
+                        self.device.cmd_draw(
+                            cmd,
+                            vm_fx_count as u32,
+                            1,
+                            fx_count as u32,
+                            0,
+                        );
                     }
                 }
                 self.device.cmd_end_rendering(cmd);

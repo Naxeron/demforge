@@ -1118,7 +1118,7 @@ impl DemoTimeline {
                                                                 is_large,
                                                                 is_crit: ev.crit || ev.bonus_effect == 0,
                                                                 is_minicrit: ev.minicrit || ev.bonus_effect == 1,
-                                                                victim_stealthed: (vp.player_cond & (1 << 4)) != 0,
+                                                                victim_stealthed: (vp.effective_cond() & (1 << 4)) != 0,
                                                                 kind: CombatTextKind::Damage,
                                                             });
                                                         }
@@ -1436,7 +1436,7 @@ impl DemoTimeline {
                                     yaw,
                                     spread: 0.08,
                                     seed: (tick as u8).wrapping_mul(37).wrapping_add(eid as u8),
-                                    is_crit: (p.player_cond & (1 << 11)) != 0,
+                                    is_crit: (p.effective_cond() & (1 << 11)) != 0,
                                     from_te: false,
                                     shot_seq: 0,
                                 });
@@ -1527,7 +1527,7 @@ impl DemoTimeline {
                                     weapon_model_index,
                                     body: p.body,
                                     clip1,
-                                    cond: p.player_cond,
+                                    cond: p.effective_cond(),
                                     origin: p.origin,
                                     vel: p.velocity,
                                     pitch,
@@ -1889,7 +1889,7 @@ impl DemoTimeline {
                                                     seed: (tick as u8)
                                                         .wrapping_mul(37)
                                                         .wrapping_add(pov_eid as u8),
-                                                    is_crit: (pp.player_cond & (1 << 11)) != 0,
+                                                    is_crit: (pp.effective_cond() & (1 << 11)) != 0,
                                                     from_te: false,
                                                     shot_seq: 0,
                                                 });
@@ -2455,6 +2455,47 @@ impl DemoTimeline {
         let ba = &self.medibeams_flat
             [a.beam_start as usize..a.beam_start as usize + a.beam_len as usize];
         out.medibeams.extend_from_slice(ba);
+    }
+
+    /// Exact Valve `CProxyBurnLevel::OnBind` (`c_tf_player.cpp:1868-1885`) burn skin intensity
+    /// in `[0.0, 1.0]` for `entity_id` at `tick_f`: ramps `0 -> 1` in `0.3s`, then fades `1 -> 0`
+    /// over `TF_BURNING_FLAME_LIFE = 10.0s` from the tick `TF_COND_BURNING` was applied.
+    pub fn burn_level_at(&self, entity_id: u8, tick_f: f64) -> f32 {
+        let Some(track) = self
+            .player_tracks
+            .iter()
+            .find(|tr| tr.entity_id == entity_id)
+        else {
+            return 0.0;
+        };
+        let target = tick_f.floor() as i32;
+        if target < track.min_tick || target > track.max_tick || track.ticks.is_empty() {
+            return 0.0;
+        }
+        let pos = track.ticks.partition_point(|&t| t <= target);
+        if pos == 0 {
+            return 0.0;
+        }
+        let ia = pos - 1;
+        let cur = track.samples[ia];
+        if !cur.is_alive() || !cur.is_burning() {
+            return 0.0;
+        }
+        // Walk backwards to the exact ignition tick (`OnAddBurning` sets `m_flBurnEffectStartTime`)
+        let mut j = ia;
+        let max_back = ((11.0 / self.tick_interval.max(0.005)) as usize).min(1200);
+        let floor_j = ia.saturating_sub(max_back);
+        while j > floor_j {
+            let prev = track.samples[j - 1];
+            let dt_ticks = track.ticks[j] - track.ticks[j - 1];
+            if !prev.is_alive() || !prev.is_burning() || dt_ticks > 32 {
+                break;
+            }
+            j -= 1;
+        }
+        let burn_start_tick = track.ticks[j] as f64;
+        let elapsed = ((tick_f - burn_start_tick) * self.tick_interval as f64).max(0.0) as f32;
+        eval_tf2_burn_level(elapsed)
     }
 
     /// Sample up to `max_pts` recent historical positions for a live projectile (head -> tail),
@@ -3833,5 +3874,31 @@ mod tests {
         assert!(out.players.is_empty());
         assert_eq!(out.dynamic_props.len(), 1);
         assert_eq!(out.dynamic_props[0].entity_id, 100);
+    }
+
+    #[test]
+    fn eval_tf2_burn_level_matches_cproxyburnlevel_curve() {
+        assert!((eval_tf2_burn_level(0.0) - 0.0).abs() < 1e-5);
+        assert!((eval_tf2_burn_level(0.15) - 0.5).abs() < 1e-4);
+        assert!((eval_tf2_burn_level(0.30) - 1.0).abs() < 1e-4);
+        // Halfway between 0.3s and 10.0s -> 5.15s -> 0.5
+        assert!((eval_tf2_burn_level(5.15) - 0.5).abs() < 1e-3);
+        assert!((eval_tf2_burn_level(10.0) - 0.0).abs() < 1e-5);
+        assert!((eval_tf2_burn_level(12.0) - 0.0).abs() < 1e-5);
+    }
+}
+
+/// Exact Valve `CProxyBurnLevel::OnBind` (`c_tf_player.cpp:1870-1884`):
+/// fades `0 -> 1` in `0.3s`, then fades `1 -> 0` over the remaining `9.7s` of `TF_BURNING_FLAME_LIFE = 10.0s`.
+#[inline]
+pub fn eval_tf2_burn_level(elapsed_secs: f32) -> f32 {
+    const PEAK: f32 = 0.3;
+    const LIFE: f32 = 10.0;
+    if elapsed_secs <= 0.0 {
+        0.0
+    } else if elapsed_secs < PEAK {
+        (elapsed_secs / PEAK).clamp(0.0, 1.0)
+    } else {
+        (1.0 - (elapsed_secs - PEAK) / (LIFE - PEAK)).clamp(0.0, 1.0)
     }
 }

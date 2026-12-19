@@ -34,7 +34,12 @@ layout(location = 4) out flat uint v_kind;
 layout(location = 5) out float v_time;
 
 void main() {
-    gl_Position = u_scene.view_proj * vec4(in_pos, 1.0);
+    if ((in_kind >> 24u) == 7u) {
+        // Fullscreen NDC screen-space overlay (e.g. POV `effects/imcookin.vmt`), Reverse-Z near plane
+        gl_Position = vec4(in_pos.xy, 1.0, 1.0);
+    } else {
+        gl_Position = u_scene.view_proj * vec4(in_pos, 1.0);
+    }
     v_uv = in_uv;
     v_uv1 = in_uv1;
     v_color = in_color;

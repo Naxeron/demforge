@@ -695,6 +695,96 @@ pub fn decode_vtf_cubemap(bytes: &[u8]) -> Option<DecodedCubemap> {
     })
 }
 
+/// Multi-frame animated VTF packed into a 2D GPU tile atlas with wrap-seamless cell borders
+/// (e.g. `effects/tiledfire/fireLayeredSlowTiled512.vtf`: 121 × 64×64 frames -> 11×11 grid of 68×68 cells).
+#[derive(Debug, Clone)]
+pub struct DecodedAnimAtlas {
+    pub vtf: DecodedVtf,
+    pub frame_count: u32,
+    pub cols: u32,
+    pub rows: u32,
+}
+
+/// Decode all mip-0 animation frames of a multi-frame VTF into a wrap-bordered 2D RGBA8 GPU atlas
+/// so shaders can sample any frame seamlessly with hardware bilinear filtering and zero cell bleed.
+pub fn decode_vtf_animated_atlas(
+    bytes: &[u8],
+    srgb: bool,
+    border_px: u32,
+) -> Option<DecodedAnimAtlas> {
+    let hdr = parse_vtf_header(bytes)?;
+    let mut last_valid: Option<(u32, u32, usize, usize, usize)> = None;
+    let mut cursor = hdr.image_data_offset;
+    for mip in (0..hdr.mip_count).rev() {
+        let mw = (hdr.width >> mip).max(1);
+        let mh = (hdr.height >> mip).max(1);
+        let md = (hdr.depth >> mip).max(1);
+        let slice_sz = mip_byte_size(mw, mh, hdr.image_fmt)?;
+        let frame_stride = slice_sz * md * hdr.faces;
+        let total_mip_sz = frame_stride * hdr.num_frames;
+        if cursor + slice_sz > bytes.len() {
+            break;
+        }
+        last_valid = Some((mw, mh, cursor, slice_sz, frame_stride));
+        cursor += total_mip_sz;
+    }
+    let (tw, th, mip0_off, slice_sz, frame_stride) = last_valid?;
+    let max_frames = hdr.num_frames.min(256);
+    // Cap atlas size to <= 4096px
+    let border = border_px.min(4);
+    let cell_w = tw + border * 2;
+    let cell_h = th + border * 2;
+    let cols = ((max_frames as f32).sqrt().ceil() as u32).max(1);
+    let rows = ((max_frames as u32) + cols - 1) / cols;
+    let atlas_w = cols * cell_w;
+    let atlas_h = rows * cell_h;
+    if atlas_w > 4096 || atlas_h > 4096 {
+        return None;
+    }
+
+    let mut atlas = vec![0u8; (atlas_w as usize) * (atlas_h as usize) * 4];
+    let mut frame_rgba = Vec::with_capacity((tw as usize) * (th as usize) * 4);
+    let mut decoded_frames = 0u32;
+
+    for fi in 0..max_frames {
+        let foff = mip0_off + fi * frame_stride;
+        let Some(raw) = bytes.get(foff..foff + slice_sz) else {
+            break;
+        };
+        frame_rgba.clear();
+        convert_slice_into_rgba8(raw, tw, th, hdr.image_fmt, &mut frame_rgba)?;
+        let col = (fi as u32) % cols;
+        let row = (fi as u32) / cols;
+        let dst_x0 = (col * cell_w) as usize;
+        let dst_y0 = (row * cell_h) as usize;
+        let b = border as i32;
+        let tw_i = tw as i32;
+        let th_i = th as i32;
+        for py in 0..cell_h as usize {
+            let sy = (py as i32 - b).rem_euclid(th_i) as usize;
+            let src_row = sy * (tw as usize) * 4;
+            let dst_row = (dst_y0 + py) * (atlas_w as usize) * 4;
+            for px in 0..cell_w as usize {
+                let sx = (px as i32 - b).rem_euclid(tw_i) as usize;
+                let s = src_row + sx * 4;
+                let d = dst_row + (dst_x0 + px) * 4;
+                atlas[d..d + 4].copy_from_slice(&frame_rgba[s..s + 4]);
+            }
+        }
+        decoded_frames += 1;
+    }
+    if decoded_frames == 0 {
+        return None;
+    }
+    let vtf = DecodedVtf::solid_rgba8(atlas_w, atlas_h, atlas, srgb);
+    Some(DecodedAnimAtlas {
+        vtf,
+        frame_count: decoded_frames,
+        cols,
+        rows,
+    })
+}
+
 /// Decode mip 0 of any VTF (including DXT1/DXT3/DXT5) to CPU RGBA8 for egui HUD / killfeed atlases.
 pub fn decode_vtf_to_rgba8(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let hdr = parse_vtf_header(bytes)?;
@@ -1296,5 +1386,44 @@ mod tests {
             assert!((g - v * 0.5).abs() <= v * 0.02 + 1e-4, "g={g} v={v}");
             assert!((b - v * 1.25).abs() <= v * 0.05 + 1e-4, "b={b} v={v}");
         }
+    }
+
+    #[test]
+    fn decode_vtf_animated_atlas_packs_multiframe_with_wrap_border() {
+        // Minimal VTF v7.2 4x4 RGBA8888 with 4 frames, 1 mip
+        let mut buf = vec![0u8; 64 + 4 * 4 * 4 * 4];
+        buf[0..4].copy_from_slice(b"VTF\0");
+        buf[4..8].copy_from_slice(&7u32.to_le_bytes());
+        buf[8..12].copy_from_slice(&2u32.to_le_bytes());
+        buf[12..16].copy_from_slice(&64u32.to_le_bytes());
+        buf[16..18].copy_from_slice(&4u16.to_le_bytes());
+        buf[18..20].copy_from_slice(&4u16.to_le_bytes());
+        buf[24..26].copy_from_slice(&4u16.to_le_bytes()); // 4 frames
+        buf[52..56].copy_from_slice(&0i32.to_le_bytes()); // FMT_RGBA8888
+        buf[56] = 1; // 1 mip
+        buf[57..61].copy_from_slice(&(-1i32).to_le_bytes()); // no lowres
+        for f in 0..4usize {
+            let base = 64 + f * 64;
+            for p in 0..16usize {
+                buf[base + p * 4] = (f * 60 + p) as u8;
+                buf[base + p * 4 + 1] = 128;
+                buf[base + p * 4 + 2] = 64;
+                buf[base + p * 4 + 3] = 255;
+            }
+        }
+        let atlas = decode_vtf_animated_atlas(&buf, true, 2).expect("atlas decode");
+        assert_eq!(atlas.frame_count, 4);
+        assert_eq!(atlas.cols, 2);
+        assert_eq!(atlas.rows, 2);
+        // Each cell is (4 + 4) = 8x8 -> 16x16 atlas
+        assert_eq!(atlas.vtf.width, 16);
+        assert_eq!(atlas.vtf.height, 16);
+        assert_eq!(atlas.vtf.format, GpuTexFormat::Rgba8Srgb);
+        // Frame 3 is at cell (col=1, row=1), offset (8, 8).
+        // Border pixel (1, 2) inside cell should wrap to sx=3, sy=0 -> p = 3 -> R = 3*60 + 3 = 183!
+        let px = 8 + 1;
+        let py = 8 + 2;
+        let idx = (py * 16 + px) * 4;
+        assert_eq!(atlas.vtf.data[idx], 183);
     }
 }
