@@ -3,7 +3,7 @@
 
 use crate::analyzer::{AnalyzerConfig, ClipWindow, Highlight, HighlightTracker, ScanMode};
 use crate::bitreader::PaddedBuf;
-use crate::datatable::{ClassKind, DataTables, MuzzleFlashStyle};
+use crate::datatable::{BulletTracerStyle, ClassKind, DataTables, MuzzleFlashStyle};
 use crate::demo::{parse_header, DemoError, DemoFrame, DemoHeader, FrameIter};
 use crate::entity::{
     decode_temp_entities, iter_u128_ones, read_usercmd_buttons, DecodedTempEvent, EntityWorld,
@@ -244,17 +244,33 @@ pub struct MuzzleFlashEvent {
     pub style: MuzzleFlashStyle,
 }
 
-/// Recorded damage/kill shot for deterministic bullet tracer & hit-spark FX.
+/// Synced TF2 hitscan bullet shot event (`CTEFireBullets` + POV hitscan synthesis)
+/// for authentic `particles/bullet_tracers.pcf` projectile streaks and impact sparks.
 #[derive(Debug, Clone, Copy)]
-pub struct TracerEvent {
+pub struct BulletShotEvent {
     pub tick: i32,
-    pub attacker_entity: u8,
-    pub victim_entity: u8,
+    pub entity_id: u8,
+    pub team: u8,
+    pub style: BulletTracerStyle,
+    pub origin: [f32; 3],
+    pub pitch: f32,
+    pub yaw: f32,
+    pub spread: f32,
+    pub seed: u8,
+    pub is_crit: bool,
+    pub from_te: bool,
+    pub shot_seq: u32,
+}
+
+/// Explicit server-dispatched Sniper railgun beam (`dxhr_sniper_rail_red/blue` Machina/Shooting Star/Heatmaker
+/// or `tfc_sniper_distortion_trail` Classic) from `CTETFParticleEffect`.
+#[derive(Debug, Clone, Copy)]
+pub struct SniperRailEvent {
+    pub tick: i32,
     pub start_pos: [f32; 3],
     pub end_pos: [f32; 3],
     pub team: u8,
-    pub is_crit: bool,
-    pub damage: i16,
+    pub is_classic: bool,
 }
 
 /// Kill event indexed along the timeline for killfeed / marker rendering.
@@ -402,7 +418,8 @@ pub struct DemoTimeline {
     pub damage_numbers: Vec<DamageNumberEvent>,
     pub airblasts: Vec<AirblastEvent>,
     pub muzzle_flashes: Vec<MuzzleFlashEvent>,
-    pub tracers: Vec<TracerEvent>,
+    pub tracers: Vec<BulletShotEvent>,
+    pub sniper_rails: Vec<SniperRailEvent>,
     pub kills: Vec<KillMarker>,
     pub anim_events: Vec<PlayerAnimEvent>,
     pub highlights: Vec<Highlight>,
@@ -613,8 +630,11 @@ impl DemoTimeline {
         let mut damage_numbers: Vec<DamageNumberEvent> = Vec::with_capacity(1024);
         let mut airblasts: Vec<AirblastEvent> = Vec::with_capacity(64);
         let mut muzzle_flashes: Vec<MuzzleFlashEvent> = Vec::with_capacity(1024);
-        let mut tracers: Vec<TracerEvent> = Vec::with_capacity(1024);
+        let mut tracers: Vec<BulletShotEvent> = Vec::with_capacity(1024);
+        let mut sniper_rails: Vec<SniperRailEvent> = Vec::with_capacity(64);
+        let mut pov_crit_hurt_ticks: Vec<i32> = Vec::with_capacity(64);
         let mut last_minigun_mf_tick = [i32::MIN / 2; 128];
+        let mut last_pov_minigun_shot_tick = i32::MIN / 2;
         let mut prev_weapon_state = [0u8; 128];
         let mut prev_projs: Vec<(u16, [f32; 3], u8, bool, u16)> = Vec::with_capacity(16);
         let mut vanished_scratch: Vec<(u16, [f32; 3], u8, bool, u16)> = Vec::with_capacity(16);
@@ -819,6 +839,12 @@ impl DemoTimeline {
                                                     entity_id,
                                                     weapon_id,
                                                     mode,
+                                                    origin,
+                                                    pitch,
+                                                    yaw,
+                                                    seed,
+                                                    spread,
+                                                    is_crit,
                                                     delay_cs,
                                                 } => {
                                                     let delay_t = if delay_cs != 0 && tick_interval > 0.0 {
@@ -836,6 +862,33 @@ impl DemoTimeline {
                                                             tick: ev_tick,
                                                             entity_id,
                                                             style: mf_style,
+                                                        });
+                                                    }
+                                                    let tr_style = BulletTracerStyle::from_tf_weapon_id(weapon_id);
+                                                    if tr_style != BulletTracerStyle::None
+                                                        && entity_id >= 1
+                                                        && entity_id < 128
+                                                    {
+                                                        let eid = entity_id as usize;
+                                                        let team = world
+                                                            .players
+                                                            .get(eid)
+                                                            .map(|p| p.team as u8)
+                                                            .filter(|&t| t == 2 || t == 3)
+                                                            .unwrap_or(known_team[eid]);
+                                                        tracers.push(BulletShotEvent {
+                                                            tick: ev_tick,
+                                                            entity_id,
+                                                            team,
+                                                            style: tr_style,
+                                                            origin,
+                                                            pitch,
+                                                            yaw,
+                                                            spread,
+                                                            seed,
+                                                            is_crit,
+                                                            from_te: true,
+                                                            shot_seq: 0,
                                                         });
                                                     }
                                                     // Exact Valve `tf_fx_shared.cpp:196`: skip Minigun (18),
@@ -941,6 +994,7 @@ impl DemoTimeline {
                                                 DecodedTempEvent::TfParticleEffect {
                                                     origin,
                                                     start: _,
+                                                    cp1,
                                                     angles,
                                                     particle_idx,
                                                     ent_index: _,
@@ -957,6 +1011,30 @@ impl DemoTimeline {
                                                     };
                                                     let ev_tick = (tick + delay_t).max(0);
                                                     let pl = pname.to_ascii_lowercase();
+                                                    if pl == "dxhr_sniper_rail_red"
+                                                        || pl == "dxhr_sniper_rail_blue"
+                                                        || pl == "tfc_sniper_distortion_trail"
+                                                    {
+                                                        if let Some(end_pos) = cp1 {
+                                                            if dist3_sq(origin, end_pos) > 16.0 * 16.0 {
+                                                                let team = if pl.ends_with("_blue") {
+                                                                    3
+                                                                } else if pl.ends_with("_red") {
+                                                                    2
+                                                                } else {
+                                                                    0
+                                                                };
+                                                                sniper_rails.push(SniperRailEvent {
+                                                                    tick: ev_tick,
+                                                                    start_pos: origin,
+                                                                    end_pos,
+                                                                    team,
+                                                                    is_classic: pl == "tfc_sniper_distortion_trail",
+                                                                });
+                                                            }
+                                                        }
+                                                        continue;
+                                                    }
                                                     let kind_opt = if pl == "explosioncore_buildings" {
                                                         Some((ExplosionKind::Building, 1.15))
                                                     } else if pl == "explosioncore_sapperdestroyed" {
@@ -1015,10 +1093,7 @@ impl DemoTimeline {
                                                 ) {
                                                     let aeid = ai.entity_id as usize;
                                                     let veid = vi.entity_id as usize;
-                                                    if let (Some(ap), Some(vp)) = (
-                                                        world.players.get(aeid),
-                                                        world.players.get(veid),
-                                                    ) {
+                                                    if let Some(vp) = world.players.get(veid) {
                                                         if vp.in_pvs && vp.origin != [0.0; 3] {
                                                             let v_scale = if vp.model_scale > 0.05 { vp.model_scale } else { 1.0 };
                                                             // Exact Valve `tf_hud_account.cpp:688-696` + `g_BonusEffects`:
@@ -1047,34 +1122,8 @@ impl DemoTimeline {
                                                                 kind: CombatTextKind::Damage,
                                                             });
                                                         }
-                                                        if ap.in_pvs
-                                                            && vp.in_pvs
-                                                            && ap.origin != [0.0; 3]
-                                                            && vp.origin != [0.0; 3]
-                                                        {
-                                                            let s_pos = [
-                                                                ap.origin[0],
-                                                                ap.origin[1],
-                                                                ap.origin[2] + ap.view_offset_z.clamp(32.0, 74.0) - 4.0,
-                                                            ];
-                                                            let e_pos = [
-                                                                vp.origin[0],
-                                                                vp.origin[1],
-                                                                vp.origin[2] + 44.0,
-                                                            ];
-                                                            let dsq = dist3_sq(s_pos, e_pos);
-                                                            if dsq > 24.0 * 24.0 && dsq < 4200.0 * 4200.0 {
-                                                                tracers.push(TracerEvent {
-                                                                    tick,
-                                                                    attacker_entity: aeid as u8,
-                                                                    victim_entity: veid as u8,
-                                                                    start_pos: s_pos,
-                                                                    end_pos: e_pos,
-                                                                    team: ap.team as u8,
-                                                                    is_crit: ev.crit || ev.minicrit,
-                                                                    damage: ev.damage,
-                                                                });
-                                                            }
+                                                        if ev.crit && Some(aeid as u16) == pov_entity_id {
+                                                            pov_crit_hurt_ticks.push(tick);
                                                         }
                                                     }
                                                 }
@@ -1362,6 +1411,34 @@ impl DemoTimeline {
                                     tick,
                                     entity_id: eid as u8,
                                     style: MuzzleFlashStyle::Minigun,
+                                });
+                            }
+                            if is_pov
+                                && !is_stv
+                                && w_muzzle_style == MuzzleFlashStyle::Minigun
+                                && w_state == 2
+                                && p.life_state == 0
+                                && tick - last_pov_minigun_shot_tick >= 7
+                            {
+                                last_pov_minigun_shot_tick = tick;
+                                let eye_orig = if pov_origin != [0.0; 3] {
+                                    pov_origin
+                                } else {
+                                    [p.origin[0], p.origin[1], p.origin[2] + p.view_offset_z.clamp(32.0, 74.0)]
+                                };
+                                tracers.push(BulletShotEvent {
+                                    tick,
+                                    entity_id: eid as u8,
+                                    team: p.team as u8,
+                                    style: BulletTracerStyle::Minigun,
+                                    origin: eye_orig,
+                                    pitch,
+                                    yaw,
+                                    spread: 0.08,
+                                    seed: (tick as u8).wrapping_mul(37).wrapping_add(eid as u8),
+                                    is_crit: (p.player_cond & (1 << 11)) != 0,
+                                    from_te: false,
+                                    shot_seq: 0,
                                 });
                             }
                             let w_is_flamethrower = st
@@ -1773,11 +1850,49 @@ impl DemoTimeline {
                                     if vm.last_muzzle_tick == tick {
                                         let mut style =
                                             world.weapon_muzzle_style_from_ehandle(vm.weapon_ehandle);
-                                        if style == MuzzleFlashStyle::None {
-                                            if let Some(pp) = world.players.get(pov_eid as usize) {
+                                        let mut tr_style =
+                                            world.weapon_tracer_style_from_ehandle(vm.weapon_ehandle);
+                                        if let Some(pp) = world.players.get(pov_eid as usize) {
+                                            if style == MuzzleFlashStyle::None {
                                                 style = world.weapon_muzzle_style_from_ehandle(
                                                     pp.active_weapon_ehandle,
                                                 );
+                                            }
+                                            if tr_style == BulletTracerStyle::None {
+                                                tr_style = world.weapon_tracer_style_from_ehandle(
+                                                    pp.active_weapon_ehandle,
+                                                );
+                                            }
+                                            if !is_stv
+                                                && tr_style != BulletTracerStyle::None
+                                                && tr_style != BulletTracerStyle::Minigun
+                                            {
+                                                let eye_orig = if pov_origin != [0.0; 3] {
+                                                    pov_origin
+                                                } else {
+                                                    [
+                                                        pp.origin[0],
+                                                        pp.origin[1],
+                                                        pp.origin[2] + pp.view_offset_z.clamp(32.0, 74.0),
+                                                    ]
+                                                };
+                                                let (_, default_spread, _) = tr_style.firing_params();
+                                                tracers.push(BulletShotEvent {
+                                                    tick,
+                                                    entity_id: pov_eid as u8,
+                                                    team: pp.team as u8,
+                                                    style: tr_style,
+                                                    origin: eye_orig,
+                                                    pitch: pov_angles[0],
+                                                    yaw: pov_angles[1],
+                                                    spread: default_spread,
+                                                    seed: (tick as u8)
+                                                        .wrapping_mul(37)
+                                                        .wrapping_add(pov_eid as u8),
+                                                    is_crit: (pp.player_cond & (1 << 11)) != 0,
+                                                    from_te: false,
+                                                    shot_seq: 0,
+                                                });
                                             }
                                         }
                                         if style != MuzzleFlashStyle::None {
@@ -1920,6 +2035,40 @@ impl DemoTimeline {
                                         entity_id: owner as u8,
                                         style,
                                     });
+                                    // Synthesize POV hitscan tracers (since CTEFireBullets excludes local POV client!)
+                                    if !is_stv
+                                        && Some(owner as u16) == pov_entity_id
+                                        && w.tracer_style != BulletTracerStyle::None
+                                        && w.tracer_style != BulletTracerStyle::Minigun
+                                    {
+                                        let pp = &world.players[owner];
+                                        let eye_orig = if pov_origin != [0.0; 3] {
+                                            pov_origin
+                                        } else {
+                                            [
+                                                pp.origin[0],
+                                                pp.origin[1],
+                                                pp.origin[2] + pp.view_offset_z.clamp(32.0, 74.0),
+                                            ]
+                                        };
+                                        let (_, default_spread, _) = w.tracer_style.firing_params();
+                                        tracers.push(BulletShotEvent {
+                                            tick,
+                                            entity_id: owner as u8,
+                                            team: pp.team as u8,
+                                            style: w.tracer_style,
+                                            origin: eye_orig,
+                                            pitch: pov_angles[0],
+                                            yaw: pov_angles[1],
+                                            spread: default_spread,
+                                            seed: (tick as u8)
+                                                .wrapping_mul(37)
+                                                .wrapping_add(owner as u8),
+                                            is_crit: (pp.player_cond & (1 << 11)) != 0,
+                                            from_te: false,
+                                            shot_seq: 0,
+                                        });
+                                    }
                                 }
                             }
                             world.fired_weapons.clear();
@@ -2091,6 +2240,43 @@ impl DemoTimeline {
             muzzle_flashes.truncate(write);
         }
 
+        // Sort & deduplicate hitscan bullet shot events: exact `CTEFireBullets` (`from_te = true`)
+        // always takes priority over synthesized POV shots on the same tick; back-fill team & random crits,
+        // and assign deterministic global `shot_seq` matching Valve's `static int tracerCount`!
+        tracers.sort_by_key(|e| (e.tick, e.entity_id, !e.from_te));
+        if !tracers.is_empty() {
+            pov_crit_hurt_ticks.sort_unstable();
+            let mut last_by_ent = [i32::MIN / 2; 128];
+            let mut write = 0usize;
+            let mut global_pellet_seq = 0u32;
+            for read in 0..tracers.len() {
+                let mut ev = tracers[read];
+                let ei = (ev.entity_id as usize).min(127);
+                if !ev.from_te && ev.tick - last_by_ent[ei] <= 2 {
+                    continue;
+                }
+                last_by_ent[ei] = ev.tick;
+                if ev.team == 0 {
+                    ev.team = known_team[ei];
+                }
+                if !ev.from_te && !ev.is_crit && !pov_crit_hurt_ticks.is_empty() {
+                    let i = pov_crit_hurt_ticks.partition_point(|&t| t < ev.tick);
+                    if let Some(&ht) = pov_crit_hurt_ticks.get(i) {
+                        if ht <= ev.tick + 2 {
+                            ev.is_crit = true;
+                        }
+                    }
+                }
+                ev.shot_seq = global_pellet_seq;
+                global_pellet_seq =
+                    global_pellet_seq.wrapping_add(ev.style.firing_params().0.max(1) as u32);
+                tracers[write] = ev;
+                write += 1;
+            }
+            tracers.truncate(write);
+        }
+        sniper_rails.sort_by_key(|e| e.tick);
+
         Ok(Self {
             header,
             tick_interval,
@@ -2109,6 +2295,7 @@ impl DemoTimeline {
             airblasts,
             muzzle_flashes,
             tracers,
+            sniper_rails,
             kills,
             anim_events,
             highlights,
@@ -3615,6 +3802,7 @@ mod tests {
             airblasts: Vec::new(),
             muzzle_flashes: Vec::new(),
             tracers: Vec::new(),
+            sniper_rails: Vec::new(),
             kills: Vec::new(),
             anim_events: Vec::new(),
             highlights: Vec::new(),

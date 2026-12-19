@@ -639,6 +639,23 @@ pub enum InitDef {
         scale_initial: bool,
         local_coords: bool,
     },
+    /// `Position Within Sphere Random` with `control_point_number == 1` (bullet impact sparks at CP1!).
+    PositionWithinSphereCp1 {
+        dist_min: f32,
+        dist_max: f32,
+        dist_bias: [f32; 3],
+        speed_min: f32,
+        speed_max: f32,
+        speed_exp: f32,
+    },
+    /// Exact Source `C_INIT_MoveBetweenPoints` (`builtin_initializers.cpp:2452`): launches a particle
+    /// from CP0 to CP1 at `flVel ∈ [speed_min, speed_max]` with exact `lifetime = dist / flVel`.
+    MoveBetweenPoints {
+        speed_min: f32,
+        speed_max: f32,
+        end_spread: f32,
+        start_offset: f32,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -926,6 +943,7 @@ impl ParticleBank {
             "particles/rockettrail.pcf",
             "particles/crit.pcf",
             "particles/muzzle_flash.pcf",
+            "particles/bullet_tracers.pcf",
         ];
 
         const WANTED_ROOTS: &[&str] = &[
@@ -967,6 +985,23 @@ impl ParticleBank {
             "muzzle_bignasty",
             "muzzle_sentry",
             "muzzle_sentry2",
+            "bullet_tracer01",
+            "bullet_tracer01_red",
+            "bullet_tracer01_blue",
+            "bullet_tracer01_red_crit",
+            "bullet_tracer01_blue_crit",
+            "bullet_scattergun_tracer01_red",
+            "bullet_scattergun_tracer01_blue",
+            "bullet_scattergun_tracer01_red_crit",
+            "bullet_scattergun_tracer01_blue_crit",
+            "bullet_shotgun_tracer01_red",
+            "bullet_shotgun_tracer01_blue",
+            "bullet_shotgun_tracer01_red_crit",
+            "bullet_shotgun_tracer01_blue_crit",
+            "bullet_pistol_tracer01_red",
+            "bullet_pistol_tracer01_blue",
+            "bullet_pistol_tracer01_red_crit",
+            "bullet_pistol_tracer01_blue_crit",
         ];
 
         for &pcf_path in PCF_FILES {
@@ -1007,6 +1042,7 @@ impl ParticleBank {
         ensure_vanilla_rocket_trail(&mut systems, &mut by_name, &mut resolve_vmt);
         ensure_vanilla_pyro_blast(&mut systems, &mut by_name, &mut resolve_vmt);
         ensure_vanilla_muzzle_flashes(&mut systems, &mut by_name, &mut resolve_vmt);
+        ensure_vanilla_bullet_tracers(&mut systems, &mut by_name, &mut resolve_vmt);
 
         crate::prof::mark("pcf.load_bank", t0);
         Self {
@@ -1147,16 +1183,39 @@ fn compile_system_recursive<F: FnMut(&str) -> usize>(
                     });
                 }
                 "Position Within Sphere Random" | "create_within_sphere" => {
-                    inits.push(InitDef::PositionWithinSphere {
-                        dist_min: op.get_f32("distance_min", 0.0),
-                        dist_max: op.get_f32("distance_max", 0.0),
-                        dist_bias: op.get_vec3("distance_bias", [1.0, 1.0, 1.0]),
-                        speed_min: op.get_f32("speed_min", 0.0),
-                        speed_max: op.get_f32("speed_max", 0.0),
-                        speed_exp: op.get_f32("speed_random_exponent", 1.0),
-                        local_speed_min: op.get_vec3("speed_in_local_coordinate_system_min", [0.0; 3]),
-                        local_speed_max: op.get_vec3("speed_in_local_coordinate_system_max", [0.0; 3]),
-                        local_coords: op.get_bool("bias in local system", false),
+                    let cp_num = op.get_i32("control_point_number", 0);
+                    if cp_num == 1 {
+                        inits.push(InitDef::PositionWithinSphereCp1 {
+                            dist_min: op.get_f32("distance_min", 0.0),
+                            dist_max: op.get_f32("distance_max", 0.0),
+                            dist_bias: op.get_vec3("distance_bias", [1.0, 1.0, 1.0]),
+                            speed_min: op.get_f32("speed_min", 0.0),
+                            speed_max: op.get_f32("speed_max", 0.0),
+                            speed_exp: op.get_f32("speed_random_exponent", 1.0),
+                        });
+                    } else {
+                        inits.push(InitDef::PositionWithinSphere {
+                            dist_min: op.get_f32("distance_min", 0.0),
+                            dist_max: op.get_f32("distance_max", 0.0),
+                            dist_bias: op.get_vec3("distance_bias", [1.0, 1.0, 1.0]),
+                            speed_min: op.get_f32("speed_min", 0.0),
+                            speed_max: op.get_f32("speed_max", 0.0),
+                            speed_exp: op.get_f32("speed_random_exponent", 1.0),
+                            local_speed_min: op
+                                .get_vec3("speed_in_local_coordinate_system_min", [0.0; 3]),
+                            local_speed_max: op
+                                .get_vec3("speed_in_local_coordinate_system_max", [0.0; 3]),
+                            local_coords: op.get_bool("bias in local system", false),
+                        });
+                    }
+                }
+                "Move Particles Between 2 Control Points"
+                | "move particles between 2 control points" => {
+                    inits.push(InitDef::MoveBetweenPoints {
+                        speed_min: op.get_f32("minimum speed", 5000.0),
+                        speed_max: op.get_f32("maximum speed", 5000.0),
+                        end_spread: op.get_f32("end spread", 0.0),
+                        start_offset: op.get_f32("start offset", 0.0),
                     });
                 }
                 "Position Within Box Random" | "create_within_box" => {
@@ -3690,6 +3749,379 @@ fn ensure_vanilla_muzzle_flashes<F: FnMut(&str) -> usize>(
     );
 }
 
+/// Restore untouched vanilla TF2 `particles/bullet_tracers.pcf` definitions when a local FPS
+/// mod stripped `bullet_tracers.pcf`, using TF2's authentic `effects/tracer1.vmt` and
+/// `effects/brightglow_y_nomodel.vmt`.
+fn ensure_vanilla_bullet_tracers<F: FnMut(&str) -> usize>(
+    systems: &mut Vec<ParticleSystemDef>,
+    by_name: &mut HashMap<String, usize>,
+    resolve_vmt: &mut F,
+) {
+    let needs_restore = |name: &str, systems: &[ParticleSystemDef], by_name: &HashMap<String, usize>| {
+        by_name
+            .get(name)
+            .and_then(|&i| systems.get(i))
+            .map(|s| s.emitters.is_empty() && s.children.is_empty())
+            .unwrap_or(true)
+    };
+    if !needs_restore("bullet_tracer01_red", systems, by_name)
+        && !needs_restore("bullet_scattergun_tracer01_red", systems, by_name)
+        && !needs_restore("bullet_pistol_tracer01_red", systems, by_name)
+    {
+        return;
+    }
+
+    let tracer_mat = resolve_vmt("effects/tracer1.vmt");
+    let glow_mat = resolve_vmt("effects/brightglow_y_nomodel.vmt");
+
+    let put_sys = |systems: &mut Vec<ParticleSystemDef>,
+                   by_name: &mut HashMap<String, usize>,
+                   name: &str,
+                   def: ParticleSystemDef|
+     -> usize {
+        if let Some(&idx) = by_name.get(name) {
+            systems[idx] = def;
+            idx
+        } else {
+            let idx = systems.len();
+            systems.push(def);
+            by_name.insert(name.to_string(), idx);
+            idx
+        }
+    };
+
+    let make_streak = |name: &str,
+                       speed_min: f32,
+                       speed_max: f32,
+                       rad_min: f32,
+                       rad_max: f32,
+                       max_len: f32,
+                       alpha: f32,
+                       c1: [f32; 3],
+                       c2: [f32; 3],
+                       children: Vec<(usize, f32)>| ParticleSystemDef {
+        name: name.into(),
+        mat_idx: tracer_mat,
+        max_particles: 2,
+        default_radius: 5.0,
+        default_color: [1.0; 3],
+        default_alpha: 1.0,
+        sort_particles: false,
+        emitters: vec![EmitterDef::Instantaneous {
+            num_to_emit: 1,
+            start_time: 0.0,
+        }],
+        inits: vec![
+            InitDef::MoveBetweenPoints {
+                speed_min,
+                speed_max,
+                end_spread: 0.0,
+                start_offset: 0.0,
+            },
+            InitDef::AlphaRandom {
+                min: alpha,
+                max: alpha,
+                exp: 1.0,
+            },
+            InitDef::RadiusRandom {
+                min: rad_min,
+                max: rad_max,
+                exp: 1.0,
+            },
+            InitDef::ColorRandom { c1, c2 },
+        ],
+        ops: vec![OpDef::MovementBasic {
+            gravity: [0.0; 3],
+            drag: 0.0,
+        }],
+        renderers: vec![RenderDef::SpriteTrail {
+            min_length: 0.0,
+            max_length: max_len,
+            length_fade_in: 0.1,
+        }],
+        has_collision: false,
+        collision_bounce: 0.0,
+        children,
+    };
+
+    let sg_impact_idx = put_sys(
+        systems,
+        by_name,
+        "bullet_scattergun_impact01",
+        ParticleSystemDef {
+            name: "bullet_scattergun_impact01".into(),
+            mat_idx: glow_mat,
+            max_particles: 24,
+            default_radius: 5.0,
+            default_color: [1.0; 3],
+            default_alpha: 1.0,
+            sort_particles: false,
+            emitters: vec![EmitterDef::Instantaneous {
+                num_to_emit: 8,
+                start_time: 0.0,
+            }],
+            inits: vec![
+                InitDef::ColorRandom {
+                    c1: [253.0 / 255.0, 209.0 / 255.0, 1.0 / 255.0],
+                    c2: [176.0 / 255.0, 106.0 / 255.0, 5.0 / 255.0],
+                },
+                InitDef::PositionWithinSphereCp1 {
+                    dist_min: 12.0,
+                    dist_max: 24.0,
+                    dist_bias: [1.0; 3],
+                    speed_min: 64.0,
+                    speed_max: 144.0,
+                    speed_exp: 1.0,
+                },
+                InitDef::LifetimeRandom {
+                    min: 0.1,
+                    max: 1.0,
+                    exp: 1.0,
+                },
+                InitDef::RadiusRandom {
+                    min: 0.1,
+                    max: 0.3,
+                    exp: 1.0,
+                },
+                InitDef::TrailLengthRandom {
+                    min: 0.1,
+                    max: 0.1,
+                    exp: 1.0,
+                },
+            ],
+            ops: vec![
+                OpDef::MovementBasic {
+                    gravity: [0.0, 0.0, -300.0],
+                    drag: 0.0,
+                },
+                OpDef::RadiusScale {
+                    start_time: 0.0,
+                    end_time: 1.0,
+                    start_scale: 32.0,
+                    end_scale: 1.0,
+                    bias: 0.98,
+                    ease_in_out: false,
+                },
+                OpDef::AlphaFadeAndDecay {
+                    start_alpha: 1.0,
+                    end_alpha: 0.0,
+                    start_fade_in: 0.0,
+                    end_fade_in: 0.5,
+                    start_fade_out: 0.5,
+                    end_fade_out: 1.0,
+                },
+            ],
+            renderers: vec![RenderDef::SpriteTrail {
+                min_length: 2.0,
+                max_length: 5.0,
+                length_fade_in: 0.2,
+            }],
+            has_collision: false,
+            collision_bounce: 0.0,
+            children: Vec::new(),
+        },
+    );
+
+    let make_crit_impact = |name: &str, c1: [f32; 3], c2: [f32; 3]| ParticleSystemDef {
+        name: name.into(),
+        mat_idx: glow_mat,
+        max_particles: 32,
+        default_radius: 5.0,
+        default_color: [1.0; 3],
+        default_alpha: 1.0,
+        sort_particles: false,
+        emitters: vec![EmitterDef::Instantaneous {
+            num_to_emit: 12,
+            start_time: 0.0,
+        }],
+        inits: vec![
+            InitDef::ColorRandom { c1, c2 },
+            InitDef::PositionWithinSphereCp1 {
+                dist_min: 0.0,
+                dist_max: 0.0,
+                dist_bias: [1.0; 3],
+                speed_min: 24.0,
+                speed_max: 95.0,
+                speed_exp: 1.0,
+            },
+            InitDef::LifetimeRandom {
+                min: 0.1,
+                max: 0.65,
+                exp: 1.0,
+            },
+            InitDef::RadiusRandom {
+                min: 0.1,
+                max: 0.5,
+                exp: 1.0,
+            },
+        ],
+        ops: vec![
+            OpDef::MovementBasic {
+                gravity: [0.0, 0.0, -200.0],
+                drag: 0.03,
+            },
+            OpDef::RadiusScale {
+                start_time: 0.0,
+                end_time: 1.0,
+                start_scale: 32.0,
+                end_scale: 1.0,
+                bias: 0.98,
+                ease_in_out: false,
+            },
+            OpDef::AlphaFadeAndDecay {
+                start_alpha: 1.0,
+                end_alpha: 0.0,
+                start_fade_in: 0.0,
+                end_fade_in: 0.5,
+                start_fade_out: 0.5,
+                end_fade_out: 1.0,
+            },
+        ],
+        renderers: vec![RenderDef::SpriteTrail {
+            min_length: 0.0,
+            max_length: 2.0,
+            length_fade_in: 0.1,
+        }],
+        has_collision: false,
+        collision_bounce: 0.0,
+        children: Vec::new(),
+    };
+
+    let imp_red_idx = put_sys(
+        systems,
+        by_name,
+        "bullet_impact1_red_crit",
+        make_crit_impact(
+            "bullet_impact1_red_crit",
+            [253.0 / 255.0, 126.0 / 255.0, 1.0 / 255.0],
+            [176.0 / 255.0, 65.0 / 255.0, 5.0 / 255.0],
+        ),
+    );
+    let imp_blu_idx = put_sys(
+        systems,
+        by_name,
+        "bullet_impact1_blue_crit",
+        make_crit_impact(
+            "bullet_impact1_blue_crit",
+            [64.0 / 255.0, 140.0 / 255.0, 1.0],
+            [10.0 / 255.0, 60.0 / 255.0, 220.0 / 255.0],
+        ),
+    );
+
+    let gold1 = [255.0 / 255.0, 201.0 / 255.0, 138.0 / 255.0];
+    let gold2 = [255.0 / 255.0, 234.0 / 255.0, 151.0 / 255.0];
+    let crit_r1 = [1.0, 0.0, 24.0 / 255.0];
+    let crit_r2 = [1.0, 2.0 / 255.0, 2.0 / 255.0];
+    let crit_b1 = [0.0, 30.0 / 255.0, 1.0];
+    let crit_b2 = [2.0 / 255.0, 38.0 / 255.0, 1.0];
+
+    let core_idx = put_sys(
+        systems,
+        by_name,
+        "bullet_tracer01",
+        make_streak("bullet_tracer01", 5000.0, 5000.0, 3.0, 3.0, 5000.0, 1.0, gold1, gold2, Vec::new()),
+    );
+    put_sys(
+        systems,
+        by_name,
+        "bullet_tracer01_red",
+        make_streak("bullet_tracer01_red", 5000.0, 5000.0, 2.0, 2.0, 5000.0, 1.0, gold1, gold2, Vec::new()),
+    );
+    put_sys(
+        systems,
+        by_name,
+        "bullet_tracer01_blue",
+        make_streak("bullet_tracer01_blue", 5000.0, 5000.0, 3.0, 3.0, 5000.0, 1.0, gold1, gold2, Vec::new()),
+    );
+    put_sys(
+        systems,
+        by_name,
+        "bullet_tracer01_red_crit",
+        make_streak("bullet_tracer01_red_crit", 5000.0, 5000.0, 7.0, 7.0, 5000.0, 200.0 / 255.0, crit_r1, crit_r2, vec![(core_idx, 0.0), (imp_red_idx, 0.0)]),
+    );
+    put_sys(
+        systems,
+        by_name,
+        "bullet_tracer01_blue_crit",
+        make_streak("bullet_tracer01_blue_crit", 5000.0, 5000.0, 7.0, 7.0, 5000.0, 200.0 / 255.0, crit_b1, crit_b2, vec![(core_idx, 0.0), (imp_blu_idx, 0.0)]),
+    );
+
+    let sg_r = put_sys(
+        systems,
+        by_name,
+        "bullet_scattergun_tracer01_red",
+        make_streak("bullet_scattergun_tracer01_red", 3000.0, 6000.0, 1.0, 2.0, 500.0, 1.0, gold1, gold2, vec![(sg_impact_idx, 0.0)]),
+    );
+    let sg_b = put_sys(
+        systems,
+        by_name,
+        "bullet_scattergun_tracer01_blue",
+        make_streak("bullet_scattergun_tracer01_blue", 3000.0, 6000.0, 2.0, 3.0, 500.0, 1.0, gold1, gold2, vec![(sg_impact_idx, 0.0)]),
+    );
+    put_sys(
+        systems,
+        by_name,
+        "bullet_scattergun_tracer01_red_crit",
+        make_streak("bullet_scattergun_tracer01_red_crit", 3000.0, 6000.0, 3.0, 6.0, 700.0, 1.0, [1.0, 0.0, 0.0], [1.0, 0.4, 0.0], vec![(sg_r, 0.0), (imp_red_idx, 0.0)]),
+    );
+    put_sys(
+        systems,
+        by_name,
+        "bullet_scattergun_tracer01_blue_crit",
+        make_streak("bullet_scattergun_tracer01_blue_crit", 3000.0, 6000.0, 3.0, 6.0, 700.0, 1.0, crit_b1, crit_b2, vec![(sg_b, 0.0), (imp_blu_idx, 0.0)]),
+    );
+
+    let sh_r = put_sys(
+        systems,
+        by_name,
+        "bullet_shotgun_tracer01_red",
+        make_streak("bullet_shotgun_tracer01_red", 6000.0, 8000.0, 2.0, 2.0, 5000.0, 1.0, gold1, gold2, Vec::new()),
+    );
+    let sh_b = put_sys(
+        systems,
+        by_name,
+        "bullet_shotgun_tracer01_blue",
+        make_streak("bullet_shotgun_tracer01_blue", 6000.0, 8000.0, 3.0, 3.0, 5000.0, 1.0, gold1, gold2, Vec::new()),
+    );
+    put_sys(
+        systems,
+        by_name,
+        "bullet_shotgun_tracer01_red_crit",
+        make_streak("bullet_shotgun_tracer01_red_crit", 6000.0, 8000.0, 6.0, 6.0, 5000.0, 1.0, [1.0, 0.0, 0.0], [247.0 / 255.0, 114.0 / 255.0, 6.0 / 255.0], vec![(sh_r, 0.0), (imp_red_idx, 0.0)]),
+    );
+    put_sys(
+        systems,
+        by_name,
+        "bullet_shotgun_tracer01_blue_crit",
+        make_streak("bullet_shotgun_tracer01_blue_crit", 6000.0, 8000.0, 6.0, 6.0, 5000.0, 1.0, crit_b1, crit_b2, vec![(sh_b, 0.0), (imp_blu_idx, 0.0)]),
+    );
+
+    let p_r = put_sys(
+        systems,
+        by_name,
+        "bullet_pistol_tracer01_red",
+        make_streak("bullet_pistol_tracer01_red", 8000.0, 8000.0, 2.0, 2.0, 5000.0, 1.0, gold1, gold2, Vec::new()),
+    );
+    let p_b = put_sys(
+        systems,
+        by_name,
+        "bullet_pistol_tracer01_blue",
+        make_streak("bullet_pistol_tracer01_blue", 8000.0, 8000.0, 3.0, 3.0, 5000.0, 1.0, gold1, gold2, Vec::new()),
+    );
+    put_sys(
+        systems,
+        by_name,
+        "bullet_pistol_tracer01_red_crit",
+        make_streak("bullet_pistol_tracer01_red_crit", 8000.0, 8000.0, 6.0, 6.0, 5000.0, 1.0, [1.0, 0.0, 0.0], [247.0 / 255.0, 114.0 / 255.0, 6.0 / 255.0], vec![(p_r, 0.0), (imp_red_idx, 0.0)]),
+    );
+    put_sys(
+        systems,
+        by_name,
+        "bullet_pistol_tracer01_blue_crit",
+        make_streak("bullet_pistol_tracer01_blue_crit", 8000.0, 8000.0, 6.0, 6.0, 5000.0, 1.0, crit_b1, crit_b2, vec![(p_b, 0.0), (imp_blu_idx, 0.0)]),
+    );
+}
+
 // =============================================================================
 // 4. DETERMINISTIC TF2 PARTICLE SIMULATOR & WORLD MANAGER
 // =============================================================================
@@ -4172,6 +4604,7 @@ impl SubSystemInstance {
         def: &ParticleSystemDef,
         mat: &ParticleMaterial,
         cp0: &ControlPoint0,
+        cp1_pos: [f32; 3],
         flame_sim: Option<&FlameManagerSim>,
         emitting: bool,
         dt: f32,
@@ -4209,8 +4642,9 @@ impl SubSystemInstance {
                                     def,
                                     mat,
                                     cp0,
+                                    cp1_pos,
                                     flame_sim,
-                                    eff_dt,
+                                    self.prev_dt.max(1e-6),
                                     start_time.max(0.0),
                                     scale,
                                     color_override,
@@ -4257,8 +4691,9 @@ impl SubSystemInstance {
                                     def,
                                     mat,
                                     &sub_cp,
+                                    cp1_pos,
                                     flame_sim,
-                                    eff_dt,
+                                    self.prev_dt.max(1e-6),
                                     spawn_time,
                                     scale,
                                     color_override,
@@ -4276,7 +4711,7 @@ impl SubSystemInstance {
             cp0.pos[1] - cp0.prev_pos[1],
             cp0.pos[2] - cp0.prev_pos[2],
         ];
-        let prev_dt = self.prev_dt.max(1e-4);
+        let prev_dt = self.prev_dt.max(1e-6);
 
         let mut i = 0;
         while i < self.particles.len() {
@@ -4728,6 +5163,7 @@ impl SubSystemInstance {
         def: &ParticleSystemDef,
         mat: &ParticleMaterial,
         cp0: &ControlPoint0,
+        cp1_pos: [f32; 3],
         flame_sim: Option<&FlameManagerSim>,
         dt: f32,
         spawn_time: f32,
@@ -5031,6 +5467,88 @@ impl SubSystemInstance {
                         vel = [0.0; 3];
                     }
                 }
+                InitDef::PositionWithinSphereCp1 {
+                    dist_min,
+                    dist_max,
+                    dist_bias,
+                    speed_min,
+                    speed_max,
+                    speed_exp,
+                } => {
+                    let z = self.rng.range(-1.0, 1.0);
+                    let phi = self.rng.range(0.0, std::f32::consts::TAU);
+                    let rxy = (1.0 - z * z).max(0.0).sqrt();
+                    let dir = [rxy * phi.cos(), rxy * phi.sin(), z];
+
+                    let (dlo, dhi) = if dist_min <= dist_max {
+                        (dist_min, dist_max)
+                    } else {
+                        (dist_max, dist_min)
+                    };
+                    let dist = self.rng.range(dlo, dhi) * scale;
+                    for k in 0..3 {
+                        p.pos[k] = cp1_pos[k] + dir[k] * dist * dist_bias[k];
+                    }
+                    if speed_min.abs() > 1e-4 || speed_max.abs() > 1e-4 {
+                        let (slo, shi) = if speed_min <= speed_max {
+                            (speed_min, speed_max)
+                        } else {
+                            (speed_max, speed_min)
+                        };
+                        let spd = self.rng.range_exp(slo, shi, speed_exp) * scale;
+                        for k in 0..3 {
+                            vel[k] += dir[k] * spd;
+                        }
+                    }
+                }
+                InitDef::MoveBetweenPoints {
+                    speed_min,
+                    speed_max,
+                    end_spread,
+                    start_offset,
+                } => {
+                    // Exact Valve `C_INIT_MoveBetweenPoints::InitNewParticlesScalar`
+                    // (`builtin_initializers.cpp:2463-2522`): sets velocity along CP0->CP1 and
+                    // exact lifetime = dist / speed so tracer dies the instant it hits CP1!
+                    let mut target = cp1_pos;
+                    if end_spread > 1e-4 {
+                        let z = self.rng.range(-1.0, 1.0);
+                        let phi = self.rng.range(0.0, std::f32::consts::TAU);
+                        let rxy = (1.0 - z * z).max(0.0).sqrt();
+                        let r = self.rng.range(0.0, end_spread);
+                        target[0] += rxy * phi.cos() * r;
+                        target[1] += rxy * phi.sin() * r;
+                        target[2] += z * r;
+                    }
+                    let mut delta = [
+                        target[0] - p.pos[0],
+                        target[1] - p.pos[1],
+                        target[2] - p.pos[2],
+                    ];
+                    let mut dist = len3(delta);
+                    if start_offset > 0.0 && dist > start_offset + 1.0 {
+                        let s = start_offset / dist;
+                        for k in 0..3 {
+                            p.pos[k] += delta[k] * s;
+                            delta[k] = target[k] - p.pos[k];
+                        }
+                        dist = len3(delta);
+                    }
+                    let (slo, shi) = if speed_min <= speed_max {
+                        (speed_min, speed_max)
+                    } else {
+                        (speed_max, speed_min)
+                    };
+                    let spd = self.rng.range(slo, shi).max(1.0);
+                    if dist > 1.0 {
+                        p.lifetime = (dist / spd).max(0.004);
+                        let inv_d = spd / dist;
+                        vel = [delta[0] * inv_d, delta[1] * inv_d, delta[2] * inv_d];
+                    } else {
+                        p.lifetime = 0.001;
+                        vel = [0.0; 3];
+                    }
+                }
             }
         }
 
@@ -5108,6 +5626,7 @@ impl SubSystemInstance {
 pub struct ActiveEffect {
     subs: Vec<SubSystemInstance>,
     cp0: ControlPoint0,
+    cp1_pos: [f32; 3],
     attacker_vel: [f32; 3],
     flame_sim: Option<Box<FlameManagerSim>>,
     scale: f32,
@@ -5130,6 +5649,7 @@ impl ActiveEffect {
         Self {
             subs,
             cp0,
+            cp1_pos: cp0.pos,
             attacker_vel: [0.0; 3],
             flame_sim: None,
             scale,
@@ -5157,6 +5677,7 @@ impl ActiveEffect {
                     def,
                     mat,
                     &self.cp0,
+                    self.cp1_pos,
                     sim_ref,
                     self.emitting,
                     s,
@@ -5223,6 +5744,7 @@ pub enum EffectKey {
     Fireball(u16),
     MuzzleFlash(usize),
     MinigunMuzzle(u8),
+    BulletTracer(usize, u8),
 }
 
 /// Emitted particle quad ready to sort back-to-front and convert into 6 `FxVertex` vertices.
@@ -5332,6 +5854,54 @@ impl ParticleWorldManager {
         while rem > 1e-5 {
             let s = rem.min(step);
             eff.step(bank, s, bsp_tree);
+            rem -= s;
+        }
+        self.effects.insert(key, eff);
+    }
+
+    /// Ensure a two-control-point burst effect (e.g., `bullet_tracers.pcf` flying from CP0 muzzle
+    /// to CP1 world/player impact) exists and steps deterministically. The `make_endpoints` closure
+    /// runs ONLY ONCE on spawn (zero per-frame raycasts, and the tracer stays locked to its shot ray!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_burst_cp1<F>(
+        &mut self,
+        bank: &ParticleBank,
+        key: EffectKey,
+        sys_name: &str,
+        age_secs: f32,
+        dt: f32,
+        seed: u64,
+        scale: f32,
+        make_endpoints: F,
+    ) where
+        F: FnOnce() -> Option<(ControlPoint0, [f32; 3])>,
+    {
+        if age_secs < 0.0 {
+            return;
+        }
+        let frame_seq = self.frame_seq;
+        if let Some(eff) = self.effects.get_mut(&key) {
+            eff.touched_frame = frame_seq;
+            if dt > 0.0 {
+                eff.step(bank, dt, None);
+            }
+            return;
+        }
+        let Some(def_idx) = bank.find(sys_name) else {
+            return;
+        };
+        let Some((cp0, cp1_pos)) = make_endpoints() else {
+            return;
+        };
+        let mut eff = ActiveEffect::spawn(bank, def_idx, cp0, seed, scale, None);
+        eff.cp1_pos = cp1_pos;
+        eff.touched_frame = frame_seq;
+        let sim_target = age_secs.max(1.0 / 120.0).min(1.5);
+        let mut rem = sim_target;
+        let step = 1.0 / 60.0;
+        while rem > 1e-5 {
+            let s = rem.min(step);
+            eff.step(bank, s, None);
             rem -= s;
         }
         self.effects.insert(key, eff);
@@ -5565,8 +6135,10 @@ impl ParticleWorldManager {
                 if dt > 0.0 {
                     eff.step(bank, dt, bsp_tree);
                 }
+                !eff.is_dead(bank)
+            } else {
+                true
             }
-            !eff.is_dead(bank)
         });
     }
 
@@ -5591,7 +6163,7 @@ impl ParticleWorldManager {
                 if mat.tex_id == 0 {
                     continue;
                 }
-                let prev_dt = sub.prev_dt.max(1.0 / 240.0);
+                let prev_dt = sub.prev_dt.max(1e-6);
 
                 for rend in &def.renderers {
                     match *rend {
@@ -5765,13 +6337,20 @@ impl ParticleWorldManager {
                                     (head[1] + tail[1]) * 0.5,
                                     (head[2] + tail[2]) * 0.5,
                                 ];
-                                let to_cam = [
+                                let to_cam_mid = [
                                     cam_pos[0] - mid[0],
                                     cam_pos[1] - mid[1],
                                     cam_pos[2] - mid[2],
                                 ];
-                                let dist_sq = dot3(to_cam, to_cam);
-                                let mut side = cross3(dir, to_cam);
+                                let dist_sq = dot3(to_cam_mid, to_cam_mid);
+                                // Exact Valve `builtin_particle_render_ops.cpp:1506-1507`:
+                                // `vDirToBeam = head - cam_pos`, `vTangentY = cross(vDirToBeam, tail - head)`
+                                let dir_to_beam = [
+                                    head[0] - cam_pos[0],
+                                    head[1] - cam_pos[1],
+                                    head[2] - cam_pos[2],
+                                ];
+                                let mut side = cross3(dir_to_beam, dir);
                                 let sl = len3(side);
                                 if sl < 1e-4 {
                                     side = cam_right;
@@ -5942,7 +6521,7 @@ mod tests {
         let mat = ParticleMaterial::default();
         let cp0 = ControlPoint0::from_normal([0.0; 3], [0.0, 0.0, 1.0]);
         let mut sub = SubSystemInstance::new(0, 0.0, 12345, 45);
-        sub.step(&def, &mat, &cp0, None, true, 1.0 / 60.0, 1.0, None, None);
+        sub.step(&def, &mat, &cp0, [0.0; 3], None, true, 1.0 / 60.0, 1.0, None, None);
         assert_eq!(sub.particles.len(), 30);
     }
 
@@ -6002,6 +6581,7 @@ mod tests {
                 &systems[flash_idx],
                 &mat,
                 &cp0,
+                [0.0; 3],
                 None,
                 true,
                 0.015,
@@ -6035,5 +6615,110 @@ mod tests {
             base_r > tip_r * 2.0,
             "expected tapered flash cone (base_r={base_r:.2} > tip_r={tip_r:.2})"
         );
+    }
+
+    #[test]
+    fn bullet_tracer_flies_at_exact_speed_and_spawns_cp1_impact_sparks() {
+        let mut systems = Vec::new();
+        let mut by_name = HashMap::new();
+        let mut resolve_vmt = |_vmt: &str| 0usize;
+        ensure_vanilla_bullet_tracers(&mut systems, &mut by_name, &mut resolve_vmt);
+
+        let tr_idx = *by_name.get("bullet_tracer01_red").expect("bullet_tracer01_red missing");
+        let imp_idx = *by_name
+            .get("bullet_scattergun_impact01")
+            .expect("bullet_scattergun_impact01 missing");
+
+        let mat = ParticleMaterial::default();
+        let cp0 = ControlPoint0::from_normal([100.0, 0.0, 50.0], [1.0, 0.0, 0.0]);
+        let cp1 = [600.0, 0.0, 50.0]; // 500 HU downrange -> 0.10s at 5000 HU/s
+
+        // Step at high-refresh 240Hz (`dt = 1/240s`) for 12 steps (0.05s = exact halfway -> x = 350!)
+        let mut sub = SubSystemInstance::new(tr_idx, 0.0, 42, 4);
+        let dt = 1.0 / 240.0;
+        for _ in 0..12 {
+            sub.step(&systems[tr_idx], &mat, &cp0, cp1, None, true, dt, 1.0, None, None);
+        }
+        assert_eq!(sub.particles.len(), 1);
+        let p = &sub.particles[0];
+        assert!(
+            (p.pos[0] - 350.0).abs() < 2.0,
+            "expected bullet head at x=350 after 0.05s at 5000 HU/s (240Hz), got {:.2}",
+            p.pos[0]
+        );
+        assert!((p.lifetime - 0.10).abs() < 1e-3);
+
+        // Step another 14 steps -> age > 0.10s -> tracer reaches CP1 and dies cleanly
+        for _ in 0..14 {
+            sub.step(&systems[tr_idx], &mat, &cp0, cp1, None, true, dt, 1.0, None, None);
+        }
+        assert!(sub.particles.is_empty(), "tracer should die upon reaching CP1");
+
+        // High-FPS SpriteTrail check (1000Hz, dt = 0.001s): trail length must remain exact
+        // `fade_in * speed * 0.1 = 0.5 * 5000 * 0.1 = 250 HU` at age=0.05s (no 240Hz clamp shrink!).
+        let mut bank_mat = ParticleMaterial::default();
+        bank_mat.tex_id = 1;
+        let bank = ParticleBank {
+            textures: Vec::new(),
+            legacy_fx_tex_ids: [0; 6],
+            materials: vec![bank_mat],
+            systems: systems.clone(),
+            by_name: by_name.clone(),
+        };
+        let mut mgr = ParticleWorldManager::new();
+        mgr.begin_frame(1.0);
+        mgr.update_burst_cp1(
+            &bank,
+            EffectKey::BulletTracer(1, 0),
+            "bullet_tracer01_red",
+            0.048,
+            0.0,
+            42,
+            1.0,
+            || Some((cp0, cp1)),
+        );
+        // Step two 1000Hz frames (dt = 0.001s) -> total age = 0.050s
+        for f in 1..=2 {
+            let (fdt, _) = mgr.begin_frame(1.0 + f as f64 * 0.001);
+            mgr.update_burst_cp1(
+                &bank,
+                EffectKey::BulletTracer(1, 0),
+                "bullet_tracer01_red",
+                0.048 + f as f32 * 0.001,
+                fdt,
+                42,
+                1.0,
+                || unreachable!("endpoints must be cached on spawn"),
+            );
+        }
+        let quads = mgr.collect_sorted_quads(&bank, [350.0, -200.0, 50.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        assert_eq!(quads.len(), 1);
+        let head = [
+            0.5 * (quads[0].corners[0][0] + quads[0].corners[1][0]),
+            0.5 * (quads[0].corners[0][1] + quads[0].corners[1][1]),
+            0.5 * (quads[0].corners[0][2] + quads[0].corners[1][2]),
+        ];
+        let tail = [
+            0.5 * (quads[0].corners[2][0] + quads[0].corners[3][0]),
+            0.5 * (quads[0].corners[2][1] + quads[0].corners[3][1]),
+            0.5 * (quads[0].corners[2][2] + quads[0].corners[3][2]),
+        ];
+        let trail_len = len3([head[0] - tail[0], head[1] - tail[1], head[2] - tail[2]]);
+        assert!(
+            (trail_len - 250.0).abs() < 6.0,
+            "expected full 250 HU SpriteTrail at 1000Hz, got {trail_len:.2}"
+        );
+
+        // Impact sparks spawn at CP1 (x ~= 600), not CP0 (x = 100)!
+        let mut imp = SubSystemInstance::new(imp_idx, 0.0, 99, 24);
+        imp.step(&systems[imp_idx], &mat, &cp0, cp1, None, true, 1.0 / 60.0, 1.0, None, None);
+        assert_eq!(imp.particles.len(), 8);
+        for sp in &imp.particles {
+            assert!(
+                (sp.pos[0] - 600.0).abs() < 40.0,
+                "expected impact spark near CP1 x=600, got {:.2}",
+                sp.pos[0]
+            );
+        }
     }
 }

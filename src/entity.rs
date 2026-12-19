@@ -5,7 +5,8 @@
 
 use crate::bitreader::BitReader;
 use crate::datatable::{
-    ClassKind, CompiledClass, DataTables, DecodedValue, MuzzleFlashStyle, TrackSlot,
+    BulletTracerStyle, ClassKind, CompiledClass, DataTables, DecodedValue, MuzzleFlashStyle,
+    TrackSlot,
 };
 use crate::demo::DemoError;
 use crate::stringtable::StringTableStore;
@@ -252,6 +253,7 @@ pub struct WeaponState {
     /// `CTFWeaponFlameThrower::m_iWeaponState` / `CTFMinigun::m_iWeaponState` (2=firing, 3=airblast/spun).
     pub weapon_state: u8,
     pub muzzle_style: MuzzleFlashStyle,
+    pub tracer_style: BulletTracerStyle,
     pub muzzle_parity: u8,
     pub last_muzzle_tick: i32,
 }
@@ -266,6 +268,7 @@ impl Default for WeaponState {
             clip1: -1,
             weapon_state: 0,
             muzzle_style: MuzzleFlashStyle::None,
+            tracer_style: BulletTracerStyle::None,
             muzzle_parity: 0,
             last_muzzle_tick: i32::MIN / 2,
         }
@@ -593,6 +596,19 @@ impl EntityWorld {
             .get(weid)
             .map(|w| w.muzzle_style)
             .unwrap_or(MuzzleFlashStyle::None)
+    }
+
+    /// Resolve the active weapon's `BulletTracerStyle` from a weapon EHandle (`m_hActiveWeapon` or `CTFViewModel::m_hWeapon`).
+    #[inline(always)]
+    pub fn weapon_tracer_style_from_ehandle(&self, weapon_ehandle: u32) -> BulletTracerStyle {
+        if weapon_ehandle == 0 || weapon_ehandle == 0x1F_FFFF {
+            return BulletTracerStyle::None;
+        }
+        let weid = (weapon_ehandle & 0x7FF) as usize;
+        self.weapons
+            .get(weid)
+            .map(|w| w.tracer_style)
+            .unwrap_or(BulletTracerStyle::None)
     }
 
     /// Resolve both a player's active weapon `modelprecache` index and `m_iClip1` in ONE lookup.
@@ -953,6 +969,7 @@ impl EntityWorld {
                     } else if class.kind == ClassKind::Weapon {
                         let w = &mut self.weapons[eid];
                         w.muzzle_style = class.muzzle_style;
+                        w.tracer_style = class.tracer_style;
                         if let Some((prev_p, prev_t)) = prev_weapon_mf {
                             if w.muzzle_parity != prev_p {
                                 w.last_muzzle_tick = tick;
@@ -1023,6 +1040,7 @@ impl EntityWorld {
                         ClassKind::Weapon => {
                             self.weapons[eid].active = true;
                             self.weapons[eid].muzzle_style = class.muzzle_style;
+                            self.weapons[eid].tracer_style = class.tracer_style;
                             self.decode_weapon_prop_list(eid, class, tick, true, r)?;
                         }
                         ClassKind::DynamicProp => {
@@ -2386,11 +2404,17 @@ pub enum DecodedTempEvent {
         data: u16,
         delay_cs: i8,
     },
-    /// `CTEFireBullets` (`DT_TEFireBullets`): hitscan shot (`m_iPlayer + 1`, `m_iWeaponID`, `m_iMode`).
+    /// `CTEFireBullets` (`DT_TEFireBullets`): full hitscan shot (`m_iPlayer + 1`, origin, aim angles, weapon, seed, spread, crit).
     FireBullets {
         entity_id: u8,
         weapon_id: u16,
         mode: u8,
+        origin: [f32; 3],
+        pitch: f32,
+        yaw: f32,
+        seed: u8,
+        spread: f32,
+        is_crit: bool,
         delay_cs: i8,
     },
     /// `CTETFExplosion` (`DT_TETFExplosion`): authentic TF2 rocket/pipe/sticky/flare detonation with surface normal!
@@ -2402,10 +2426,11 @@ pub enum DecodedTempEvent {
         custom_particle_idx: i32,
         delay_cs: i8,
     },
-    /// `CTETFParticleEffect` (`DT_TETFParticleEffect`): explicit server particle burst (building explosions, flares, etc.).
+    /// `CTETFParticleEffect` (`DT_TETFParticleEffect`): explicit server particle burst (building explosions, flares, Machina/Classic sniper rails).
     TfParticleEffect {
         origin: [f32; 3],
         start: [f32; 3],
+        cp1: Option<[f32; 3]>,
         angles: [f32; 3],
         particle_idx: u16,
         ent_index: u16,
@@ -2439,8 +2464,16 @@ pub fn decode_temp_entities(
     let mut fb_player: i32 = -1;
     let mut fb_weapon_id: u16 = 0;
     let mut fb_mode: u8 = 0;
+    let mut fb_origin = [0.0f32; 3];
+    let mut fb_pitch: f32 = 0.0;
+    let mut fb_yaw: f32 = 0.0;
+    let mut fb_seed: u8 = 0;
+    let mut fb_spread: f32 = 0.0;
+    let mut fb_crit: bool = false;
     let mut te_origin = [0.0f32; 3];
     let mut te_start = [0.0f32; 3];
+    let mut te_cp1_flag: bool = false;
+    let mut te_cp1 = [0.0f32; 3];
     let mut te_normal = [0.0f32; 3];
     let mut te_angles = [0.0f32; 3];
     let mut te_weapon_id: u16 = 0;
@@ -2471,8 +2504,16 @@ pub fn decode_temp_entities(
             fb_player = -1;
             fb_weapon_id = 0;
             fb_mode = 0;
+            fb_origin = [0.0; 3];
+            fb_pitch = 0.0;
+            fb_yaw = 0.0;
+            fb_seed = 0;
+            fb_spread = 0.0;
+            fb_crit = false;
             te_origin = [0.0; 3];
             te_start = [0.0; 3];
+            te_cp1_flag = false;
+            te_cp1 = [0.0; 3];
             te_normal = [0.0; 3];
             te_angles = [0.0; 3];
             te_weapon_id = 0;
@@ -2542,13 +2583,23 @@ pub fn decode_temp_entities(
                     }
                     let hp = tracked[fp.payload()];
                     let val = hp.decoder.decode(r, cold)?;
-                    if let DecodedValue::Int(v) = val {
-                        match hp.track {
-                            TrackSlot::TePlayer => fb_player = v,
-                            TrackSlot::TeWeaponId => fb_weapon_id = v.clamp(0, 65535) as u16,
-                            TrackSlot::TeMode => fb_mode = v.clamp(0, 255) as u8,
-                            _ => {}
+                    match (hp.track, val) {
+                        (TrackSlot::TeOriginVec, DecodedValue::Vec3(v)) => fb_origin = v,
+                        (TrackSlot::TeAnglePitch, DecodedValue::Float(v)) => fb_pitch = v,
+                        (TrackSlot::TeAngleYaw, DecodedValue::Float(v)) => fb_yaw = v,
+                        (TrackSlot::TePlayer, DecodedValue::Int(v)) => fb_player = v,
+                        (TrackSlot::TeWeaponId, DecodedValue::Int(v)) => {
+                            fb_weapon_id = v.clamp(0, 65535) as u16;
                         }
+                        (TrackSlot::TeMode, DecodedValue::Int(v)) => {
+                            fb_mode = v.clamp(0, 255) as u8;
+                        }
+                        (TrackSlot::TeSeed, DecodedValue::Int(v)) => {
+                            fb_seed = (v as u32 & 0xFF) as u8;
+                        }
+                        (TrackSlot::TeSpread, DecodedValue::Float(v)) => fb_spread = v,
+                        (TrackSlot::TeCritical, DecodedValue::Int(v)) => fb_crit = v != 0,
+                        _ => {}
                     }
                 }
                 if fb_player >= 0 && fb_player < 127 {
@@ -2556,6 +2607,12 @@ pub fn decode_temp_entities(
                         entity_id: (fb_player + 1) as u8,
                         weapon_id: fb_weapon_id,
                         mode: fb_mode,
+                        origin: fb_origin,
+                        pitch: fb_pitch,
+                        yaw: fb_yaw,
+                        seed: fb_seed,
+                        spread: fb_spread,
+                        is_crit: fb_crit,
                         delay_cs,
                     });
                 }
@@ -2631,12 +2688,17 @@ pub fn decode_temp_entities(
                         (TrackSlot::TeAttachType, DecodedValue::Int(v)) => {
                             te_attach_type = v.clamp(0, 255) as u8;
                         }
+                        (TrackSlot::TeCp1Flag, DecodedValue::Int(v)) => te_cp1_flag = v != 0,
+                        (TrackSlot::TeCp1X, DecodedValue::Float(v)) => te_cp1[0] = v,
+                        (TrackSlot::TeCp1Y, DecodedValue::Float(v)) => te_cp1[1] = v,
+                        (TrackSlot::TeCp1Z, DecodedValue::Float(v)) => te_cp1[2] = v,
                         _ => {}
                     }
                 }
                 out.push(DecodedTempEvent::TfParticleEffect {
                     origin: te_origin,
                     start: te_start,
+                    cp1: if te_cp1_flag { Some(te_cp1) } else { None },
                     angles: te_angles,
                     particle_idx: te_particle_idx,
                     ent_index: te_ent_index,
@@ -2704,8 +2766,8 @@ mod tests {
     use super::{decode_simulation_tick, decode_temp_entities, read_usercmd_buttons, DecodedTempEvent};
     use crate::bitreader::PaddedBuf;
     use crate::datatable::{
-        ClassKind, CompiledClass, CompiledProp, DataTables, MuzzleFlashStyle, PropDecoder,
-        TrackSlot,
+        BulletTracerStyle, ClassKind, CompiledClass, CompiledProp, DataTables, MuzzleFlashStyle,
+        PropDecoder, TrackSlot,
     };
 
     struct BitWriter {
@@ -2779,6 +2841,7 @@ mod tests {
                     dt_name: "DT_TEPlayerAnimEvent".into(),
                     kind: ClassKind::TempAnimEvent,
                     muzzle_style: MuzzleFlashStyle::None,
+                    tracer_style: BulletTracerStyle::None,
                     fast_props: anim_fast,
                     tracked_props: anim_tracked,
                     props: anim_props,
@@ -2789,6 +2852,7 @@ mod tests {
                     dt_name: "DT_TEFireBullets".into(),
                     kind: ClassKind::TempFireBullets,
                     muzzle_style: MuzzleFlashStyle::None,
+                    tracer_style: BulletTracerStyle::None,
                     fast_props: fb_fast,
                     tracked_props: fb_tracked,
                     props: fb_props,

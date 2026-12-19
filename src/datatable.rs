@@ -214,6 +214,110 @@ impl MuzzleFlashStyle {
     }
 }
 
+/// Exact Valve TF2 bullet tracer style from `scripts/tf_weapon_*.ctx` `TracerEffect`,
+/// `CTFWeaponBase::GetTracerType()` (`tf_weaponbase.cpp:2856`), and `particles/bullet_tracers.pcf`.
+/// Note: Stock Sniper Rifles, Rocket/Grenade/Sticky Launchers, Flamethrower, Medigun, Crossbow,
+/// Huntsman, Rescue Ranger, Syringe Gun, Flare Guns, and Melee return `None` (no bullet tracers in TF2;
+/// Machina/Shooting Star/Classic sniper rails are dispatched separately via `CTETFParticleEffect`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum BulletTracerStyle {
+    #[default]
+    None = 0,
+    Minigun = 1,     // `bullet_tracer01_red/blue[_crit]`, 4 pellets, spread 0.08, freq 4
+    Scattergun = 2,  // `bullet_scattergun_tracer01_red/blue[_crit]`, 10 pellets, spread 0.0675, freq 2
+    Shotgun = 3,     // `bullet_shotgun_tracer01_red/blue[_crit]`, 10 pellets, spread 0.0675, freq 2
+    Pistol = 4,      // `bullet_pistol_tracer01_red/blue[_crit]`, 1 bullet, spread 0.04, freq 2
+    Shortstop = 5,   // `bullet_pistol_tracer01_red/blue[_crit]`, 4 pellets, spread 0.04, freq 2
+    SmgRevolver = 6, // `bullet_pistol_tracer01_red/blue[_crit]`, 1 bullet, spread 0.025, freq 2
+}
+
+impl BulletTracerStyle {
+    /// Classify a TF2 weapon ServerClass name (`CTFScatterGun`, `CTFPistol_Scout`, etc.)
+    /// into its exact Valve `TracerEffect` bullet tracer style.
+    pub fn from_class_name(name: &str) -> Self {
+        match name {
+            "CTFMinigun" => Self::Minigun,
+            "CTFScatterGun" | "CTFSodaPopper" | "CTFPEPBrawlerBlaster" => Self::Scattergun,
+            "CTFShotgun"
+            | "CTFShotgun_Soldier"
+            | "CTFShotgun_HWG"
+            | "CTFShotgun_Pyro"
+            | "CTFSentryRevenge"
+            | "CTFShotgun_Revenge" => Self::Shotgun,
+            "CTFHandgunScoutPrimary" | "CTFPistol_ScoutPrimary" => Self::Shortstop,
+            "CTFPistol"
+            | "CTFPistol_Scout"
+            | "CTFPistol_ScoutSecondary"
+            | "CTFHandgunScoutSecondary" => Self::Pistol,
+            "CTFSMG" | "CTFChargedSMG" | "CTFRevolver" => Self::SmgRevolver,
+            _ => Self::None,
+        }
+    }
+
+    /// Classify a TF2 `ETFWeaponType` numeric ID (`CTEFireBullets::m_iWeaponID`,
+    /// `tf_shareddefs.h:405-524`) into its exact bullet tracer style.
+    #[inline]
+    pub fn from_tf_weapon_id(weapon_id: u16) -> Self {
+        match weapon_id {
+            12..=15 | 69 => Self::Shotgun,
+            16 | 76 | 85 => Self::Scattergun,
+            18 | 54 => Self::Minigun, // Minigun + Sentry bullet
+            19 | 43 | 103 => Self::SmgRevolver,
+            41 | 42 | 75 => Self::Pistol,
+            71 => Self::Shortstop,
+            _ => Self::None,
+        }
+    }
+
+    /// Exact Valve `(bullets_per_shot, default_spread, tracer_freq)` from `tf_weapon_*.ctx`
+    /// and `tf_fx_shared.cpp:283-286` (`m_iTracerFreq = 4` for Minigun, `2` for all other hitscan).
+    #[inline]
+    pub fn firing_params(self) -> (u8, f32, u8) {
+        match self {
+            Self::None => (0, 0.0, 0),
+            Self::Minigun => (4, 0.08, 4),
+            Self::Scattergun | Self::Shotgun => (10, 0.0675, 2),
+            Self::Shortstop => (4, 0.04, 2),
+            Self::Pistol => (1, 0.04, 2),
+            Self::SmgRevolver => (1, 0.025, 2),
+        }
+    }
+
+    /// Exact Valve `.pcf` particle system name in `particles/bullet_tracers.pcf`.
+    #[inline]
+    pub fn pcf_system_name(self, team: u8, is_crit: bool) -> Option<&'static str> {
+        let blu = team == 3;
+        match (self, blu, is_crit) {
+            (Self::None, _, _) => None,
+            (Self::Minigun, false, false) => Some("bullet_tracer01_red"),
+            (Self::Minigun, true, false) => Some("bullet_tracer01_blue"),
+            (Self::Minigun, false, true) => Some("bullet_tracer01_red_crit"),
+            (Self::Minigun, true, true) => Some("bullet_tracer01_blue_crit"),
+            (Self::Scattergun, false, false) => Some("bullet_scattergun_tracer01_red"),
+            (Self::Scattergun, true, false) => Some("bullet_scattergun_tracer01_blue"),
+            (Self::Scattergun, false, true) => Some("bullet_scattergun_tracer01_red_crit"),
+            (Self::Scattergun, true, true) => Some("bullet_scattergun_tracer01_blue_crit"),
+            (Self::Shotgun, false, false) => Some("bullet_shotgun_tracer01_red"),
+            (Self::Shotgun, true, false) => Some("bullet_shotgun_tracer01_blue"),
+            (Self::Shotgun, false, true) => Some("bullet_shotgun_tracer01_red_crit"),
+            (Self::Shotgun, true, true) => Some("bullet_shotgun_tracer01_blue_crit"),
+            (Self::Pistol | Self::Shortstop | Self::SmgRevolver, false, false) => {
+                Some("bullet_pistol_tracer01_red")
+            }
+            (Self::Pistol | Self::Shortstop | Self::SmgRevolver, true, false) => {
+                Some("bullet_pistol_tracer01_blue")
+            }
+            (Self::Pistol | Self::Shortstop | Self::SmgRevolver, false, true) => {
+                Some("bullet_pistol_tracer01_red_crit")
+            }
+            (Self::Pistol | Self::Shortstop | Self::SmgRevolver, true, true) => {
+                Some("bullet_pistol_tracer01_blue_crit")
+            }
+        }
+    }
+}
+
 /// Selective field tag assigned at SendTable compile time.
 /// Props tagged `None` take the skip-only fast path during entity decoding!
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -285,6 +389,16 @@ pub enum TrackSlot {
     TeStartX,         // m_vecStart[0]
     TeStartY,         // m_vecStart[1]
     TeStartZ,         // m_vecStart[2]
+    TeOriginVec,      // CTEFireBullets::m_vecOrigin (Vector)
+    TeAnglePitch,     // CTEFireBullets::m_vecAngles[0]
+    TeAngleYaw,       // CTEFireBullets::m_vecAngles[1]
+    TeSeed,           // CTEFireBullets::m_iSeed
+    TeSpread,         // CTEFireBullets::m_flSpread
+    TeCritical,       // CTEFireBullets::m_bCritical
+    TeCp1Flag,        // CTETFParticleEffect::m_bControlPoint1
+    TeCp1X,           // CTETFParticleEffect::m_ControlPoint1.m_vecOffset[0]
+    TeCp1Y,           // CTETFParticleEffect::m_ControlPoint1.m_vecOffset[1]
+    TeCp1Z,           // CTETFParticleEffect::m_ControlPoint1.m_vecOffset[2]
 }
 
 /// Pre-decoded float encoding strategy.
@@ -1009,6 +1123,7 @@ pub struct CompiledClass {
     pub dt_name: String,
     pub kind: ClassKind,
     pub muzzle_style: MuzzleFlashStyle,
+    pub tracer_style: BulletTracerStyle,
     /// Hot 4-byte-per-prop skip/dispatch table (L1d-friendly).
     pub fast_props: Vec<FastProp>,
     /// Compact `Copy` L1d-hot decoders for tracked properties only (indexed by `K_TRACKED` payload).
@@ -1158,6 +1273,7 @@ impl DataTables {
                 dt_name: String::new(),
                 kind: ClassKind::Other,
                 muzzle_style: MuzzleFlashStyle::None,
+                tracer_style: BulletTracerStyle::None,
                 fast_props: Vec::new(),
                 tracked_props: Vec::new(),
                 props: Vec::new(),
@@ -1172,6 +1288,11 @@ impl DataTables {
             } else {
                 MuzzleFlashStyle::None
             };
+            let tracer_style = if kind == ClassKind::Weapon {
+                BulletTracerStyle::from_class_name(&info.class_name)
+            } else {
+                BulletTracerStyle::None
+            };
             let flat = flatten_send_table(&raw_tables, &info.dt_name, kind, track_scene)?;
             let tracked_class = kind != ClassKind::Other;
             let (fast_props, tracked_props) = CompiledClass::build_fast_tables(&flat, tracked_class);
@@ -1181,6 +1302,7 @@ impl DataTables {
                 dt_name: info.dt_name,
                 kind,
                 muzzle_style,
+                tracer_style,
                 fast_props,
                 tracked_props,
                 props: flat,
@@ -1411,9 +1533,15 @@ fn classify_track_slot(
             _ => TrackSlot::None,
         },
         ClassKind::TempFireBullets => match prop {
+            "m_vecOrigin" => TrackSlot::TeOriginVec,
+            "m_vecAngles[0]" => TrackSlot::TeAnglePitch,
+            "m_vecAngles[1]" => TrackSlot::TeAngleYaw,
             "m_iPlayer" => TrackSlot::TePlayer,
             "m_iWeaponID" => TrackSlot::TeWeaponId,
             "m_iMode" => TrackSlot::TeMode,
+            "m_iSeed" => TrackSlot::TeSeed,
+            "m_flSpread" => TrackSlot::TeSpread,
+            "m_bCritical" => TrackSlot::TeCritical,
             _ => TrackSlot::None,
         },
         ClassKind::TempExplosion => match prop {
@@ -1437,6 +1565,10 @@ fn classify_track_slot(
             "m_iParticleSystemIndex" => TrackSlot::TeParticleIndex,
             "entindex" => TrackSlot::TeEntIndex,
             "m_iAttachType" => TrackSlot::TeAttachType,
+            "m_bControlPoint1" => TrackSlot::TeCp1Flag,
+            "m_ControlPoint1.m_vecOffset[0]" => TrackSlot::TeCp1X,
+            "m_ControlPoint1.m_vecOffset[1]" => TrackSlot::TeCp1Y,
+            "m_ControlPoint1.m_vecOffset[2]" => TrackSlot::TeCp1Z,
             _ => TrackSlot::None,
         },
         _ => TrackSlot::None,
@@ -1612,5 +1744,54 @@ mod tests {
         assert_eq!(MuzzleFlashStyle::from_tf_weapon_id(17), MuzzleFlashStyle::SniperRifle);
         assert_eq!(MuzzleFlashStyle::from_tf_weapon_id(18), MuzzleFlashStyle::Minigun);
         assert_eq!(MuzzleFlashStyle::from_tf_weapon_id(22), MuzzleFlashStyle::None); // RocketLauncher
+    }
+
+    #[test]
+    fn bullet_tracer_style_matches_tf2_ctx_scripts() {
+        use super::BulletTracerStyle;
+
+        assert_eq!(BulletTracerStyle::from_class_name("CTFScatterGun"), BulletTracerStyle::Scattergun);
+        assert_eq!(BulletTracerStyle::from_class_name("CTFShotgun_Soldier"), BulletTracerStyle::Shotgun);
+        assert_eq!(BulletTracerStyle::from_class_name("CTFHandgunScoutPrimary"), BulletTracerStyle::Shortstop);
+        assert_eq!(BulletTracerStyle::from_class_name("CTFPistol_Scout"), BulletTracerStyle::Pistol);
+        assert_eq!(BulletTracerStyle::from_class_name("CTFSMG"), BulletTracerStyle::SmgRevolver);
+        assert_eq!(BulletTracerStyle::from_class_name("CTFRevolver"), BulletTracerStyle::SmgRevolver);
+        assert_eq!(BulletTracerStyle::from_class_name("CTFMinigun"), BulletTracerStyle::Minigun);
+
+        // Stock Sniper Rifles & projectiles have NO standard bullet tracer in live TF2!
+        for cls in [
+            "CTFSniperRifle",
+            "CTFSniperRifleDecap",
+            "CTFSniperRifleClassic",
+            "CTFRocketLauncher",
+            "CTFGrenadeLauncher",
+            "CTFPipebombLauncher",
+            "CTFFlameThrower",
+            "CTFFlareGun",
+            "CTFSyringeGun",
+            "CWeaponMedigun",
+            "CTFCompoundBow",
+            "CTFCrossbow",
+            "CTFKnife",
+        ] {
+            assert_eq!(BulletTracerStyle::from_class_name(cls), BulletTracerStyle::None, "{cls}");
+        }
+
+        // Valve firing params `(bullets_per_shot, spread, tracer_freq)`
+        assert_eq!(BulletTracerStyle::Minigun.firing_params(), (4, 0.08, 4));
+        assert_eq!(BulletTracerStyle::Scattergun.firing_params(), (10, 0.0675, 2));
+        assert_eq!(BulletTracerStyle::Shortstop.firing_params(), (4, 0.04, 2));
+        assert_eq!(BulletTracerStyle::Pistol.firing_params(), (1, 0.04, 2));
+
+        assert_eq!(
+            BulletTracerStyle::Scattergun.pcf_system_name(3, true),
+            Some("bullet_scattergun_tracer01_blue_crit")
+        );
+        assert_eq!(
+            BulletTracerStyle::Minigun.pcf_system_name(2, false),
+            Some("bullet_tracer01_red")
+        );
+        assert_eq!(BulletTracerStyle::from_tf_weapon_id(17), BulletTracerStyle::None); // Sniper
+        assert_eq!(BulletTracerStyle::from_tf_weapon_id(71), BulletTracerStyle::Shortstop);
     }
 }

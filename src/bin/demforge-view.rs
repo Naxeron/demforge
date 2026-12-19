@@ -9,7 +9,7 @@ use demforge::browser::{
     FolderScan, SequenceClip,
 };
 use demforge::bsp::{angle_matrix, load_bsp_streaming_full, BspTree, BspWorld, ReadyLightmap};
-use demforge::datatable::MuzzleFlashStyle;
+use demforge::datatable::{BulletTracerStyle, MuzzleFlashStyle};
 use demforge::demo::peek_header_file;
 use demforge::export::{render_json, render_sequence_json, render_sequence_vdm, render_vdm};
 use demforge::gui::{
@@ -2363,6 +2363,10 @@ impl ViewerApp {
                                         ];
                                         ControlPoint0::from_angles(fallback_pos, cam_pitch, cam_yaw)
                                     });
+                                    let pov_idx = pp.entity_id as usize;
+                                    if pov_idx < self.player_muzzle_cp0.len() {
+                                        self.player_muzzle_cp0[pov_idx] = Some(cp0);
+                                    }
                                     let has_pcf = !self.particle_bank.systems.is_empty();
                                     let tick_dt_f64 = tl.tick_interval.max(0.001) as f64;
                                     let cur_time_f64 = self.cur_tick * tick_dt_f64;
@@ -4027,66 +4031,229 @@ fn emit_combat_fx(
         None
     };
 
-    // 6. Crisp Bullet Tracers & Hit Impact Sparks (`player_hurt`)
+    // 6. Authentic Valve TF2 Bullet Tracers (`particles/bullet_tracers.pcf`: high-speed flying
+    //    `tracer1.vmt` streaks from weapon muzzle CP0 to BSP/player impact CP1 + crit/scattergun
+    //    impact sparks, driven by exact `CTEFireBullets` + POV hitscan shot ticks & `m_iTracerFreq`!)
     if !tl.tracers.is_empty() {
-        let min_tr_tick = (cur_tick.floor() as i32) - 5;
+        let lookback = (1.2 / tick_dt).ceil() as i32;
+        let min_tr_tick = (cur_tick.floor() as i32) - lookback;
         let max_tr_tick = cur_tick.ceil() as i32;
         let start = tl.tracers.partition_point(|e| e.tick < min_tr_tick);
-        for tr in &tl.tracers[start..] {
-            if tr.tick > max_tr_tick {
+        for (rel_i, ev) in tl.tracers[start..].iter().enumerate() {
+            if ev.tick > max_tr_tick {
                 break;
             }
-            let age = (cur_tick - tr.tick as f64) as f32;
-            if !(0.0..=4.5).contains(&age) {
+            if ev.style == BulletTracerStyle::None {
                 continue;
             }
-            let fade = (1.0 - age / 4.5).clamp(0.0, 1.0);
-            let dx = tr.end_pos[0] - tr.start_pos[0];
-            let dy = tr.end_pos[1] - tr.start_pos[1];
-            let dz = tr.end_pos[2] - tr.start_pos[2];
-            let dist = (dx * dx + dy * dy + dz * dz).sqrt();
-
-            let col = if tr.is_crit {
-                if tr.team == 3 {
-                    [0.45 * fade, 1.25 * fade, 2.75 * fade, 0.0]
-                } else {
-                    [2.75 * fade, 0.48 * fade, 0.25 * fade, 0.0]
-                }
-            } else {
-                [1.85 * fade, 1.42 * fade, 0.58 * fade, 0.0]
+            let age_secs = ((cur_tick - ev.tick as f64) * tick_dt) as f32;
+            if !(0.0..=1.15).contains(&age_secs) {
+                continue;
+            }
+            let (n_bullets, default_spread, tracer_freq) = ev.style.firing_params();
+            if n_bullets == 0 || tracer_freq == 0 {
+                continue;
+            }
+            let Some(sys_name) = ev.style.pcf_system_name(ev.team, ev.is_crit) else {
+                continue;
             };
+            let spread = if ev.spread > 0.0 {
+                ev.spread
+            } else {
+                default_spread
+            };
+            let abs_idx = start + rel_i;
+            let is_pov_shot = Some(ev.entity_id) == pov_eid;
 
-            let is_pov_shot = Some(tr.attacker_entity) == pov_eid;
-            let min_dist = if is_pov_shot { 140.0 } else { 96.0 };
-            if dist > min_dist {
-                let mut s_frac = ((if is_pov_shot { 96.0 } else { 36.0 }) / dist).min(0.45);
-                let mut p0 = [
-                    tr.start_pos[0] + dx * s_frac,
-                    tr.start_pos[1] + dy * s_frac,
-                    tr.start_pos[2] + dz * s_frac,
-                ];
-                // Keep tracer start safely clear of the camera near plane when the shooter moves fast
-                let cam_d2 = (p0[0] - cam_pos[0]).powi(2)
-                    + (p0[1] - cam_pos[1]).powi(2)
-                    + (p0[2] - cam_pos[2]).powi(2);
-                if cam_d2 < 72.0 * 72.0 {
-                    s_frac = (s_frac + 72.0 / dist).min(0.85);
-                    p0 = [
-                        tr.start_pos[0] + dx * s_frac,
-                        tr.start_pos[1] + dy * s_frac,
-                        tr.start_pos[2] + dz * s_frac,
-                    ];
+            for i_bullet in 0..n_bullets {
+                if (ev.shot_seq.wrapping_add(i_bullet as u32)) % (tracer_freq as u32) != 0 {
+                    continue;
                 }
-                let p0_cam_d2 = (p0[0] - cam_pos[0]).powi(2)
-                    + (p0[1] - cam_pos[1]).powi(2)
-                    + (p0[2] - cam_pos[2]).powi(2);
-                if s_frac < 0.82 && p0_cam_d2 >= 56.0 * 56.0 {
-                    let w = if tr.is_crit { 2.6 } else { 1.45 };
-                    push_fx_ribbon(&[p0, tr.end_pos], w, w * 0.8, cam_pos, col, 3, out);
+                let seed = 0x5452_u64
+                    .wrapping_add((abs_idx as u64).wrapping_mul(11400714819323198485))
+                    .wrapping_add((i_bullet as u64).wrapping_mul(2862933555777941757));
+
+                let build_endpoints = || -> Option<(ControlPoint0, [f32; 3])> {
+                    let fwd = source_angles_forward(ev.pitch, ev.yaw);
+                    let right = source_angles_right(ev.yaw);
+                    let up = cross3(right, fwd);
+                    let (sx, sy) = if i_bullet == 0 && n_bullets > 1 {
+                        (0.0, 0.0)
+                    } else {
+                        let mut rng = SourceUniformRng::new(
+                            (ev.seed as i32).wrapping_add(i_bullet as i32),
+                        );
+                        (
+                            rng.range(-0.5, 0.5) + rng.range(-0.5, 0.5),
+                            rng.range(-0.5, 0.5) + rng.range(-0.5, 0.5),
+                        )
+                    };
+                    let raw_dir = [
+                        fwd[0] + (sx * spread) * right[0] + (sy * spread) * up[0],
+                        fwd[1] + (sx * spread) * right[1] + (sy * spread) * up[1],
+                        fwd[2] + (sx * spread) * right[2] + (sy * spread) * up[2],
+                    ];
+                    let dl = len3(raw_dir).max(1e-5);
+                    let dir = [raw_dir[0] / dl, raw_dir[1] / dl, raw_dir[2] / dl];
+
+                    let cp1 = trace_bullet_endpoint(
+                        ev.origin,
+                        dir,
+                        ev.entity_id,
+                        ev.team,
+                        sampled,
+                        bsp_tree,
+                    );
+                    let muzzle_pos = if age_secs <= 0.045 {
+                        player_muzzle_cp0
+                            .get(ev.entity_id as usize)
+                            .and_then(|c| *c)
+                            .map(|m| {
+                                if is_pov_shot {
+                                    // Exact Valve `fx_tracer.cpp:162-163` (`ParticleTracerCallback`):
+                                    // shift viewmodel muzzle +4 right, -0.5 Z so world-FOV tracer exits barrel cleanly
+                                    [
+                                        m.pos[0] + right[0] * 4.0,
+                                        m.pos[1] + right[1] * 4.0,
+                                        m.pos[2] + right[2] * 4.0 - 0.5,
+                                    ]
+                                } else {
+                                    m.pos
+                                }
+                            })
+                    } else {
+                        None
+                    }
+                    .unwrap_or_else(|| {
+                        [
+                            ev.origin[0] + fwd[0] * 22.0 + right[0] * 6.0 - up[0] * 5.0,
+                            ev.origin[1] + fwd[1] * 22.0 + right[1] * 6.0 - up[1] * 5.0,
+                            ev.origin[2] + fwd[2] * 22.0 + right[2] * 6.0 - up[2] * 5.0,
+                        ]
+                    });
+                    let dx = cp1[0] - muzzle_pos[0];
+                    let dy = cp1[1] - muzzle_pos[1];
+                    let dz = cp1[2] - muzzle_pos[2];
+                    if dx * dx + dy * dy + dz * dz < 16.0 * 16.0 {
+                        return None;
+                    }
+                    Some((ControlPoint0::from_normal(muzzle_pos, dir), cp1))
+                };
+
+                if has_pcf {
+                    pmgr.update_burst_cp1(
+                        pbank,
+                        EffectKey::BulletTracer(abs_idx, i_bullet),
+                        sys_name,
+                        age_secs,
+                        sim_dt,
+                        seed,
+                        1.0,
+                        build_endpoints,
+                    );
+                } else if age_secs < 0.25 {
+                    if let Some((cp0, cp1)) = build_endpoints() {
+                        let d = [
+                            cp1[0] - cp0.pos[0],
+                            cp1[1] - cp0.pos[1],
+                            cp1[2] - cp0.pos[2],
+                        ];
+                        let total = len3(d);
+                        let speed = 6000.0f32;
+                        let head_dist = age_secs * speed;
+                        if total > 16.0 && head_dist < total {
+                            let inv = 1.0 / total;
+                            let dir = [d[0] * inv, d[1] * inv, d[2] * inv];
+                            let tail_dist = (head_dist - (head_dist.min(360.0))).max(0.0);
+                            let p0 = [
+                                cp0.pos[0] + dir[0] * tail_dist,
+                                cp0.pos[1] + dir[1] * tail_dist,
+                                cp0.pos[2] + dir[2] * tail_dist,
+                            ];
+                            let p1 = [
+                                cp0.pos[0] + dir[0] * head_dist,
+                                cp0.pos[1] + dir[1] * head_dist,
+                                cp0.pos[2] + dir[2] * head_dist,
+                            ];
+                            let col = if ev.is_crit {
+                                if ev.team == 3 {
+                                    [0.35, 0.95, 2.5, 0.0]
+                                } else {
+                                    [2.5, 0.35, 0.20, 0.0]
+                                }
+                            } else {
+                                [1.8, 1.45, 0.72, 0.0]
+                            };
+                            let w = if ev.is_crit { 3.0 } else { 1.2 };
+                            push_fx_ribbon(&[p0, p1], w * 0.4, w, cam_pos, col, 3, out);
+                        }
+                    }
                 }
             }
-            let spark_r = if tr.is_crit { 17.5 } else { 11.0 } * (0.5 + 0.5 * fade);
-            push_fx_billboard(tr.end_pos, spark_r, cam_right, cam_up, col, 0, out);
+        }
+    }
+
+    // 6c. Machina / Shooting Star / Heatmaker Focus (`dxhr_sniper_rail_red/blue`) & Classic
+    //     (`tfc_sniper_distortion_trail`) lingering sniper railgun trails (`CTETFParticleEffect`)!
+    if !tl.sniper_rails.is_empty() {
+        let lookback = (1.35 / tick_dt).ceil() as i32;
+        let min_r_tick = (cur_tick.floor() as i32) - lookback;
+        let max_r_tick = cur_tick.ceil() as i32;
+        let start = tl.sniper_rails.partition_point(|e| e.tick < min_r_tick);
+        for rail in &tl.sniper_rails[start..] {
+            if rail.tick > max_r_tick {
+                break;
+            }
+            let age_secs = ((cur_tick - rail.tick as f64) * tick_dt) as f32;
+            if !(0.0..=1.25).contains(&age_secs) {
+                continue;
+            }
+            // Exact Valve `sniper_dxhr_rail_red/blue`: 1.25s life, fade out over final 0.5s,
+            // radius shrinks 6.0 -> 1.0 in first 0.3s (scale_bias 0.9).
+            let fade = if age_secs <= 0.75 {
+                1.0
+            } else {
+                (1.0 - (age_secs - 0.75) / 0.5).clamp(0.0, 1.0)
+            };
+            let w_u = (age_secs / 0.30).clamp(0.0, 1.0);
+            let width = if rail.is_classic {
+                2.2 * (0.6 + 0.4 * fade)
+            } else {
+                (6.0 - 5.0 * w_u.powf(0.15)) * 0.55
+            };
+            let dx = rail.end_pos[0] - rail.start_pos[0];
+            let dy = rail.end_pos[1] - rail.start_pos[1];
+            let dz = rail.end_pos[2] - rail.start_pos[2];
+            let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+            if dist < 24.0 {
+                continue;
+            }
+            // Valve fades alpha from 0..1 over first 100 HU from start; also keep clear of camera near plane
+            let mut s_frac = (32.0 / dist).min(0.35);
+            let mut p0 = [
+                rail.start_pos[0] + dx * s_frac,
+                rail.start_pos[1] + dy * s_frac,
+                rail.start_pos[2] + dz * s_frac,
+            ];
+            let cam_d2 = (p0[0] - cam_pos[0]).powi(2)
+                + (p0[1] - cam_pos[1]).powi(2)
+                + (p0[2] - cam_pos[2]).powi(2);
+            if cam_d2 < 56.0 * 56.0 {
+                s_frac = (s_frac + 56.0 / dist).min(0.75);
+                p0 = [
+                    rail.start_pos[0] + dx * s_frac,
+                    rail.start_pos[1] + dy * s_frac,
+                    rail.start_pos[2] + dz * s_frac,
+                ];
+            }
+            let col = if rail.is_classic {
+                [0.75 * fade, 0.80 * fade, 0.88 * fade, 0.25 * fade]
+            } else if rail.team == 3 {
+                [0.52 * fade, 0.65 * fade, 1.75 * fade, 0.0]
+            } else {
+                [1.75 * fade, 0.52 * fade, 0.48 * fade, 0.0]
+            };
+            push_fx_ribbon(&[p0, rail.end_pos], width, width, cam_pos, col, 3, out);
         }
     }
 
@@ -4246,6 +4413,143 @@ fn emit_combat_fx(
         let quads = pmgr.collect_sorted_quads(pbank, cam_pos, cam_right, cam_up);
         emit_particle_quads(&quads, out);
     }
+}
+
+/// Exact Valve `CUniformRandomStream` (Park-Miller Lehmer + Bays-Durham shuffle,
+/// `vstdlib/random.cpp:85-150`) so `CTEFireBullets` pellet spread matches live TF2 bit-for-bit!
+struct SourceUniformRng {
+    idum: i32,
+    iy: i32,
+    iv: [i32; 32],
+}
+
+impl SourceUniformRng {
+    #[inline]
+    fn new(seed: i32) -> Self {
+        Self {
+            idum: if seed < 0 { seed } else { -seed },
+            iy: 0,
+            iv: [0; 32],
+        }
+    }
+
+    #[inline]
+    fn next_i32(&mut self) -> i32 {
+        const IA: i32 = 16807;
+        const IM: i32 = 2_147_483_647;
+        const IQ: i32 = 127_773;
+        const IR: i32 = 2836;
+        const NTAB: usize = 32;
+        const NDIV: i32 = 1 + (IM - 1) / (NTAB as i32);
+
+        if self.idum <= 0 || self.iy == 0 {
+            if -self.idum < 1 {
+                self.idum = 1;
+            } else {
+                self.idum = -self.idum;
+            }
+            for j in (0..NTAB + 8).rev() {
+                let k = self.idum / IQ;
+                self.idum = IA.wrapping_mul(self.idum - k * IQ) - IR * k;
+                if self.idum < 0 {
+                    self.idum += IM;
+                }
+                if j < NTAB {
+                    self.iv[j] = self.idum;
+                }
+            }
+            self.iy = self.iv[0];
+        }
+        let k = self.idum / IQ;
+        self.idum = IA.wrapping_mul(self.idum - k * IQ) - IR * k;
+        if self.idum < 0 {
+            self.idum += IM;
+        }
+        let j = ((self.iy / NDIV) as usize) & (NTAB - 1);
+        self.iy = self.iv[j];
+        self.iv[j] = self.idum;
+        self.iy
+    }
+
+    #[inline]
+    fn range(&mut self, low: f32, high: f32) -> f32 {
+        const AM: f32 = 1.0 / 2_147_483_647.0;
+        const RNMX: f32 = 1.0 - 1.2e-7;
+        let fl = (AM * self.next_i32() as f32).min(RNMX);
+        fl * (high - low) + low
+    }
+}
+
+/// Trace a hitscan bullet ray against BSP world brushes and opposing-team TF2 player hulls
+/// (exact `VEC_HULL_MIN/MAX`: `[-24..24, -24..24, 0..82/62]`; passes through teammates as in TF2).
+fn trace_bullet_endpoint(
+    origin: [f32; 3],
+    dir: [f32; 3],
+    shooter_eid: u8,
+    shooter_team: u8,
+    sampled: &SampledFrame,
+    bsp_tree: &BspTree,
+) -> [f32; 3] {
+    const MAX_DIST: f32 = 4096.0;
+    let far = [
+        origin[0] + dir[0] * MAX_DIST,
+        origin[1] + dir[1] * MAX_DIST,
+        origin[2] + dir[2] * MAX_DIST,
+    ];
+    let mut best_dist = bsp_tree
+        .trace_brush_ray(origin, far)
+        .map(|(frac, _)| frac * MAX_DIST)
+        .unwrap_or(MAX_DIST);
+
+    // Slab ray-AABB intersection against living enemy player hulls
+    let inv_dir = [
+        if dir[0].abs() > 1e-6 { 1.0 / dir[0] } else { f32::INFINITY },
+        if dir[1].abs() > 1e-6 { 1.0 / dir[1] } else { f32::INFINITY },
+        if dir[2].abs() > 1e-6 { 1.0 / dir[2] } else { f32::INFINITY },
+    ];
+    for p in &sampled.players {
+        if p.entity_id == shooter_eid
+            || !p.is_alive()
+            || (shooter_team != 0 && p.team == shooter_team)
+        {
+            continue;
+        }
+        let h = if p.is_ducking() { 62.0 } else { 82.0 };
+        let bmin = [p.origin[0] - 24.0, p.origin[1] - 24.0, p.origin[2]];
+        let bmax = [p.origin[0] + 24.0, p.origin[1] + 24.0, p.origin[2] + h];
+        let mut tmin = 0.0f32;
+        let mut tmax = best_dist;
+        let mut hit = true;
+        for k in 0..3 {
+            if inv_dir[k].is_infinite() {
+                if origin[k] < bmin[k] || origin[k] > bmax[k] {
+                    hit = false;
+                    break;
+                }
+            } else {
+                let mut t1 = (bmin[k] - origin[k]) * inv_dir[k];
+                let mut t2 = (bmax[k] - origin[k]) * inv_dir[k];
+                if t1 > t2 {
+                    std::mem::swap(&mut t1, &mut t2);
+                }
+                tmin = tmin.max(t1);
+                tmax = tmax.min(t2);
+                if tmin > tmax {
+                    hit = false;
+                    break;
+                }
+            }
+        }
+        if hit && tmin > 8.0 && tmin < best_dist {
+            best_dist = tmin;
+        }
+    }
+
+    [
+        origin[0] + dir[0] * best_dist,
+        origin[1] + dir[1] * best_dist,
+        origin[2] + dir[2] * best_dist,
+    ]
 }
 
 #[inline]
