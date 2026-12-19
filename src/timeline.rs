@@ -400,6 +400,8 @@ pub struct PlayerTrack {
     pub max_tick: i32,
     pub ticks: Vec<i32>,
     pub samples: Vec<PlayerSnapshot>,
+    /// Precomputed contiguous burning intervals `(start_tick, valid_end_tick)` for O(1) `burn_level_at`.
+    pub burn_runs: Vec<(i32, i32)>,
 }
 
 /// Sparse per-entity dynamic prop track storing only state change-points `(tick, Option<snapshot>)`.
@@ -425,6 +427,10 @@ pub struct SampledFrame {
     pub dynamic_props: Vec<DynamicPropSnapshot>,
     pub wearables: Vec<WearableSnapshot>,
     pub medibeams: Vec<MediBeamSnapshot>,
+    // Internal sequential playback cursors (always validated; fall back to binary search on seeks).
+    cursor_tick_idx: usize,
+    cursor_player_idx: Vec<usize>,
+    cursor_prop_idx: Vec<usize>,
 }
 
 /// Incremental batch of newly-discovered model references streamed out of `DemoTimeline`
@@ -477,6 +483,8 @@ pub struct DemoTimeline {
     pub ticks: Vec<TimelineTick>,
     pub pov_bob_keys: Vec<PovBobKey>,
     pub player_tracks: Vec<PlayerTrack>,
+    /// Direct O(1) lookup from `entity_id (0..128)` -> index in `player_tracks` (`u16::MAX` = absent).
+    pub player_track_by_eid: [u16; 128],
     pub projectiles_flat: Vec<ProjectileSnapshot>,
     pub prop_tracks: Vec<DynamicPropTrack>,
     pub wearables_flat: Vec<WearableSnapshot>,
@@ -1009,22 +1017,22 @@ impl DemoTimeline {
                                                     let custom_name = if custom_particle_idx >= 0 {
                                                         st.particle_effect_names
                                                             .get(custom_particle_idx as usize)
-                                                            .map(|s| s.to_ascii_lowercase())
+                                                            .map(|s| s.as_str())
                                                     } else {
                                                         None
                                                     };
-                                                    let kind = if let Some(ref cn) = custom_name {
-                                                        if cn.contains("flare") {
+                                                    let kind = if let Some(cn) = custom_name {
+                                                        if contains_ascii_ci(cn, b"flare") {
                                                             ExplosionKind::Flare
-                                                        } else if cn.contains("jumper") {
+                                                        } else if contains_ascii_ci(cn, b"jumper") {
                                                             ExplosionKind::Jumper
-                                                        } else if cn.contains("building") {
+                                                        } else if contains_ascii_ci(cn, b"building") {
                                                             ExplosionKind::Building
-                                                        } else if cn.contains("sapper") {
+                                                        } else if contains_ascii_ci(cn, b"sapper") {
                                                             ExplosionKind::Sapper
-                                                        } else if cn.contains("midair") {
+                                                        } else if contains_ascii_ci(cn, b"midair") {
                                                             ExplosionKind::MidAir
-                                                        } else if cn.contains("wall") {
+                                                        } else if contains_ascii_ci(cn, b"wall") {
                                                             ExplosionKind::Wall
                                                         } else if in_air || is_player {
                                                             ExplosionKind::MidAir
@@ -1081,16 +1089,15 @@ impl DemoTimeline {
                                                         0
                                                     };
                                                     let ev_tick = (tick + delay_t).max(0);
-                                                    let pl = pname.to_ascii_lowercase();
-                                                    if pl == "dxhr_sniper_rail_red"
-                                                        || pl == "dxhr_sniper_rail_blue"
-                                                        || pl == "tfc_sniper_distortion_trail"
+                                                    if pname.eq_ignore_ascii_case("dxhr_sniper_rail_red")
+                                                        || pname.eq_ignore_ascii_case("dxhr_sniper_rail_blue")
+                                                        || pname.eq_ignore_ascii_case("tfc_sniper_distortion_trail")
                                                     {
                                                         if let Some(end_pos) = cp1 {
                                                             if dist3_sq(origin, end_pos) > 16.0 * 16.0 {
-                                                                let team = if pl.ends_with("_blue") {
+                                                                let team = if ends_with_ascii_ci(pname, b"_blue") {
                                                                     3
-                                                                } else if pl.ends_with("_red") {
+                                                                } else if ends_with_ascii_ci(pname, b"_red") {
                                                                     2
                                                                 } else {
                                                                     0
@@ -1100,21 +1107,21 @@ impl DemoTimeline {
                                                                     start_pos: origin,
                                                                     end_pos,
                                                                     team,
-                                                                    is_classic: pl == "tfc_sniper_distortion_trail",
+                                                                    is_classic: pname.eq_ignore_ascii_case("tfc_sniper_distortion_trail"),
                                                                 });
                                                             }
                                                         }
                                                         continue;
                                                     }
-                                                    let kind_opt = if pl == "explosioncore_buildings" {
+                                                    let kind_opt = if pname.eq_ignore_ascii_case("explosioncore_buildings") {
                                                         Some((ExplosionKind::Building, 1.15))
-                                                    } else if pl == "explosioncore_sapperdestroyed" {
+                                                    } else if pname.eq_ignore_ascii_case("explosioncore_sapperdestroyed") {
                                                         Some((ExplosionKind::Sapper, 0.75))
-                                                    } else if pl == "explosioncore_midair_flare" {
+                                                    } else if pname.eq_ignore_ascii_case("explosioncore_midair_flare") {
                                                         Some((ExplosionKind::Flare, 0.55))
-                                                    } else if pl == "explosioncore_wall" {
+                                                    } else if pname.eq_ignore_ascii_case("explosioncore_wall") {
                                                         Some((ExplosionKind::Wall, 1.0))
-                                                    } else if pl == "explosioncore_midair" {
+                                                    } else if pname.eq_ignore_ascii_case("explosioncore_midair") {
                                                         Some((ExplosionKind::MidAir, 1.0))
                                                     } else {
                                                         None
@@ -1508,11 +1515,8 @@ impl DemoTimeline {
                                 (p.eye_pitch, p.eye_yaw)
                             };
                             let uber = if has_mediguns { uber_by_owner[eid] } else { 0 };
-                            let (weapon_model_index, clip1) =
-                                world.player_weapon_model_and_clip(p.active_weapon_ehandle);
-                            let w_state = world.player_weapon_state(p.active_weapon_ehandle);
-                            let w_muzzle_style =
-                                world.weapon_muzzle_style_from_ehandle(p.active_weapon_ehandle);
+                            let (weapon_model_index, clip1, w_state, w_muzzle_style) =
+                                world.player_weapon_info(p.active_weapon_ehandle);
                             if w_muzzle_style == MuzzleFlashStyle::Minigun
                                 && w_state == 2
                                 && p.life_state == 0
@@ -1588,16 +1592,9 @@ impl DemoTimeline {
                                 });
                             }
                             let w_is_flamethrower = st
-                                .model_precache
+                                .model_is_flamethrower
                                 .get(weapon_model_index as usize)
-                                .map(|s| {
-                                    let sl = s.to_ascii_lowercase();
-                                    sl.contains("flamethrower")
-                                        || sl.contains("degreaser")
-                                        || sl.contains("backburner")
-                                        || sl.contains("phlogistinator")
-                                        || sl.contains("rainblower")
-                                })
+                                .copied()
                                 .unwrap_or(false);
                             let is_flaming = (fm_firing_mask & (1u128 << eid)) != 0
                                 || (w_is_flamethrower && (w_state == 1 || w_state == 2))
@@ -1746,14 +1743,10 @@ impl DemoTimeline {
                             }
                             let (init_dir, has_exact_iv) = compute_projectile_intrinsic_dir(pr);
                             let cls_opt = dt.get_class(pr.class_id);
-                            let is_straight = cls_opt.is_some_and(|c| c.is_straight_projectile());
-                            let is_fireball = cls_opt
-                                .is_some_and(|c| c.class_name == "CTFProjectile_BallOfFire");
+                            let is_straight = cls_opt.is_some_and(|c| c.is_straight_proj);
+                            let is_fireball = cls_opt.is_some_and(|c| c.is_fireball_proj);
                             let is_no_model = pr.render_mode == K_RENDER_NONE
-                                || is_fireball
-                                || cls_opt.is_some_and(|c| {
-                                    c.class_name == "CTFProjectile_EnergyRing"
-                                });
+                                || cls_opt.is_some_and(|c| c.is_no_model_proj);
                             let pflags = (if is_no_model { PROJ_FLAG_NO_MODEL } else { 0 })
                                 | (if is_fireball { PROJ_FLAG_FIREBALL } else { 0 });
                             let meta = (if is_straight { PMETA_STRAIGHT } else { 0 })
@@ -2386,6 +2379,7 @@ impl DemoTimeline {
                 max_tick,
                 ticks: ticks_v,
                 samples: samples_v,
+                burn_runs: Vec::new(),
             });
             track_sim_ticks.push(sims_v);
         }
@@ -2471,6 +2465,14 @@ impl DemoTimeline {
         }
         sniper_rails.sort_by_key(|e| e.tick);
 
+        let mut player_track_by_eid = [u16::MAX; 128];
+        for (ti, tr) in player_tracks.iter().enumerate() {
+            let eid = tr.entity_id as usize;
+            if eid < 128 {
+                player_track_by_eid[eid] = ti as u16;
+            }
+        }
+
         Ok(Self {
             header,
             tick_interval,
@@ -2481,6 +2483,7 @@ impl DemoTimeline {
             ticks,
             pov_bob_keys,
             player_tracks,
+            player_track_by_eid,
             projectiles_flat,
             prop_tracks,
             wearables_flat,
@@ -2528,10 +2531,25 @@ impl DemoTimeline {
         let target = clamped.floor() as i32;
         out.tick = target;
 
-        let idx = match self.ticks.binary_search_by_key(&target, |t| t.tick) {
-            Ok(i) => i,
-            Err(i) => i.saturating_sub(1),
-        };
+        let n_ticks = self.ticks.len();
+        let mut idx = out.cursor_tick_idx;
+        if idx < n_ticks
+            && self.ticks[idx].tick <= target
+            && (idx + 1 >= n_ticks || self.ticks[idx + 1].tick > target)
+        {
+            // Sequential same-tick hit (common during sub-tick interpolation & pause)
+        } else if idx + 1 < n_ticks
+            && self.ticks[idx + 1].tick <= target
+            && (idx + 2 >= n_ticks || self.ticks[idx + 2].tick > target)
+        {
+            idx += 1;
+        } else {
+            idx = match self.ticks.binary_search_by_key(&target, |t| t.tick) {
+                Ok(i) => i,
+                Err(i) => i.saturating_sub(1),
+            };
+        }
+        out.cursor_tick_idx = idx;
         let a = &self.ticks[idx];
         let b = self.ticks.get(idx + 1).unwrap_or(a);
 
@@ -2557,12 +2575,25 @@ impl DemoTimeline {
 
         let mut pov_speed_a = 0.0f32;
         let mut pov_speed_b = 0.0f32;
-        for track in &self.player_tracks {
+        if out.cursor_player_idx.len() < self.player_tracks.len() {
+            out.cursor_player_idx.resize(self.player_tracks.len(), 0);
+        }
+        for (ti, track) in self.player_tracks.iter().enumerate() {
             if a.tick < track.min_tick || a.tick > track.max_tick {
                 continue;
             }
-            let Ok(ia) = track.ticks.binary_search(&a.tick) else {
-                continue;
+            let c = out.cursor_player_idx[ti];
+            let ia = if track.ticks.get(c) == Some(&a.tick) {
+                c
+            } else if track.ticks.get(c + 1) == Some(&a.tick) {
+                out.cursor_player_idx[ti] = c + 1;
+                c + 1
+            } else {
+                let Ok(i) = track.ticks.binary_search(&a.tick) else {
+                    continue;
+                };
+                out.cursor_player_idx[ti] = i;
+                i
             };
             let sa = track.samples[ia];
             let mut snap = sa;
@@ -2641,18 +2672,34 @@ impl DemoTimeline {
             out.projectiles.push(snap);
         }
 
-        for tr in &self.prop_tracks {
+        if out.cursor_prop_idx.len() < self.prop_tracks.len() {
+            out.cursor_prop_idx.resize(self.prop_tracks.len(), 0);
+        }
+        for (pi, tr) in self.prop_tracks.iter().enumerate() {
             if a.tick < tr.min_tick || a.tick > tr.max_tick {
                 continue;
             }
-            let ia = if tr.ticks.len() == 1 {
+            let n = tr.ticks.len();
+            let ia = if n == 1 {
                 0
             } else {
-                let pos = tr.ticks.partition_point(|&t| t <= a.tick);
-                if pos == 0 {
-                    continue;
+                let c = out.cursor_prop_idx[pi];
+                if c < n && tr.ticks[c] <= a.tick && (c + 1 >= n || tr.ticks[c + 1] > a.tick) {
+                    c
+                } else if c + 1 < n
+                    && tr.ticks[c + 1] <= a.tick
+                    && (c + 2 >= n || tr.ticks[c + 2] > a.tick)
+                {
+                    out.cursor_prop_idx[pi] = c + 1;
+                    c + 1
+                } else {
+                    let pos = tr.ticks.partition_point(|&t| t <= a.tick);
+                    if pos == 0 {
+                        continue;
+                    }
+                    out.cursor_prop_idx[pi] = pos - 1;
+                    pos - 1
                 }
-                pos - 1
             };
             let Some(sa) = tr.states[ia] else {
                 continue;
@@ -2746,40 +2793,28 @@ impl DemoTimeline {
     /// in `[0.0, 1.0]` for `entity_id` at `tick_f`: ramps `0 -> 1` in `0.3s`, then fades `1 -> 0`
     /// over `TF_BURNING_FLAME_LIFE = 10.0s` from the tick `TF_COND_BURNING` was applied.
     pub fn burn_level_at(&self, entity_id: u8, tick_f: f64) -> f32 {
-        let Some(track) = self
-            .player_tracks
-            .iter()
-            .find(|tr| tr.entity_id == entity_id)
-        else {
-            return 0.0;
+        let idx_slot = self.player_track_by_eid.get(entity_id as usize).copied().unwrap_or(u16::MAX);
+        let track = if idx_slot != u16::MAX {
+            &self.player_tracks[idx_slot as usize]
+        } else {
+            let Some(tr) = self.player_tracks.iter().find(|tr| tr.entity_id == entity_id) else {
+                return 0.0;
+            };
+            tr
         };
         let target = tick_f.floor() as i32;
-        if target < track.min_tick || target > track.max_tick || track.ticks.is_empty() {
+        if target < track.min_tick || target > track.max_tick || track.burn_runs.is_empty() {
             return 0.0;
         }
-        let pos = track.ticks.partition_point(|&t| t <= target);
+        let pos = track.burn_runs.partition_point(|&(start, _)| start <= target);
         if pos == 0 {
             return 0.0;
         }
-        let ia = pos - 1;
-        let cur = track.samples[ia];
-        if !cur.is_alive() || !cur.is_burning() {
+        let (start_tick, valid_end) = track.burn_runs[pos - 1];
+        if target > valid_end {
             return 0.0;
         }
-        // Walk backwards to the exact ignition tick (`OnAddBurning` sets `m_flBurnEffectStartTime`)
-        let mut j = ia;
-        let max_back = ((11.0 / self.tick_interval.max(0.005)) as usize).min(1200);
-        let floor_j = ia.saturating_sub(max_back);
-        while j > floor_j {
-            let prev = track.samples[j - 1];
-            let dt_ticks = track.ticks[j] - track.ticks[j - 1];
-            if !prev.is_alive() || !prev.is_burning() || dt_ticks > 32 {
-                break;
-            }
-            j -= 1;
-        }
-        let burn_start_tick = track.ticks[j] as f64;
-        let elapsed = ((tick_f - burn_start_tick) * self.tick_interval as f64).max(0.0) as f32;
+        let elapsed = ((tick_f - start_tick as f64) * self.tick_interval as f64).max(0.0) as f32;
         eval_tf2_burn_level(elapsed)
     }
 
@@ -2842,7 +2877,7 @@ impl DemoTimeline {
             return &[];
         }
         let start = self.anim_events.partition_point(|e| e.tick < min_tick);
-        let end = self.anim_events.partition_point(|e| e.tick <= max_tick);
+        let end = start + self.anim_events[start..].partition_point(|e| e.tick <= max_tick);
         if start < end {
             &self.anim_events[start..end]
         } else {
@@ -3167,6 +3202,7 @@ fn smooth_and_finalize_player_tracks(
                 tick_interval,
                 &mut all_extra_events,
             );
+            tr.burn_runs = compute_burn_runs(&tr.ticks, &tr.samples, tr.max_tick);
         }
     } else {
         let _smooth_guard = crate::sched::restrict_worker_live();
@@ -3219,6 +3255,8 @@ fn smooth_and_finalize_player_tracks(
                             tick_interval,
                             &mut local_ev,
                         );
+                        tr_ref.burn_runs =
+                            compute_burn_runs(&tr_ref.ticks, &tr_ref.samples, tr_ref.max_tick);
                     }
                     *extra_ref[tid].lock().unwrap() = local_ev;
                 });
@@ -4039,12 +4077,14 @@ mod tests {
     fn mk_track(eid: u8, ticks: Vec<i32>, samples: Vec<PlayerSnapshot>) -> PlayerTrack {
         let min_tick = ticks.first().copied().unwrap_or(i32::MAX);
         let max_tick = ticks.last().copied().unwrap_or(i32::MIN);
+        let burn_runs = compute_burn_runs(&ticks, &samples, max_tick);
         PlayerTrack {
             entity_id: eid,
             min_tick,
             max_tick,
             ticks,
             samples,
+            burn_runs,
         }
     }
 
@@ -4358,6 +4398,7 @@ mod tests {
                     mk_snap(2, [30.0, 0.0, 0.0], [10.0, 0.0, 0.0], 0.0, 30.0),
                 ],
             )],
+            player_track_by_eid: [u16::MAX; 128],
             projectiles_flat: Vec::new(),
             prop_tracks: vec![
                 // Static prop present for entire demo
@@ -4580,6 +4621,7 @@ mod tests {
             ticks,
             pov_bob_keys,
             player_tracks,
+            player_track_by_eid: [u16::MAX; 128],
             projectiles_flat: Vec::new(),
             prop_tracks: Vec::new(),
             wearables_flat: Vec::new(),
@@ -4798,6 +4840,7 @@ mod tests {
             ticks,
             pov_bob_keys: Vec::new(),
             player_tracks: Vec::new(),
+            player_track_by_eid: [u16::MAX; 128],
             projectiles_flat: projs,
             prop_tracks: Vec::new(),
             wearables_flat: Vec::new(),
@@ -4864,6 +4907,71 @@ mod tests {
             fl_exp
         );
     }
+}
+
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle_lower: &[u8]) -> bool {
+    let hb = haystack.as_bytes();
+    let n = needle_lower.len();
+    if n == 0 || hb.len() < n {
+        return false;
+    }
+    let first = needle_lower[0];
+    for i in 0..=hb.len() - n {
+        if hb[i].to_ascii_lowercase() == first
+            && hb[i + 1..i + n]
+                .iter()
+                .zip(&needle_lower[1..])
+                .all(|(&a, &b)| a.to_ascii_lowercase() == b)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn ends_with_ascii_ci(haystack: &str, suffix_lower: &[u8]) -> bool {
+    let hb = haystack.as_bytes();
+    let n = suffix_lower.len();
+    if hb.len() < n {
+        return false;
+    }
+    hb[hb.len() - n..]
+        .iter()
+        .zip(suffix_lower)
+        .all(|(&a, &b)| a.to_ascii_lowercase() == b)
+}
+
+fn compute_burn_runs(ticks: &[i32], samples: &[PlayerSnapshot], max_tick: i32) -> Vec<(i32, i32)> {
+    let mut runs = Vec::new();
+    let n = ticks.len();
+    let mut i = 0;
+    while i < n {
+        let s = samples[i];
+        if !s.is_alive() || !s.is_burning() {
+            i += 1;
+            continue;
+        }
+        let start_tick = ticks[i];
+        let mut end_i = i;
+        while end_i + 1 < n {
+            let next_s = samples[end_i + 1];
+            let dt = ticks[end_i + 1] - ticks[end_i];
+            if !next_s.is_alive() || !next_s.is_burning() || dt > 32 {
+                break;
+            }
+            end_i += 1;
+        }
+        let valid_end = if end_i + 1 < n {
+            ticks[end_i + 1] - 1
+        } else {
+            max_tick
+        };
+        runs.push((start_tick, valid_end));
+        i = end_i + 1;
+    }
+    runs
 }
 
 /// Exact Valve `CProxyBurnLevel::OnBind` (`c_tf_player.cpp:1870-1884`):

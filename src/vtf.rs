@@ -72,6 +72,8 @@ pub struct VtfSheetSequence {
     pub seq_num: u32,
     pub clamp: bool,
     pub total_time: f32,
+    /// `> 0.0` when all frames have identical duration (enables O(1) indexing in `sample_seq`).
+    pub uniform_dur: f32,
     pub frames: Vec<VtfSheetFrame>,
 }
 
@@ -93,6 +95,7 @@ impl VtfSheet {
                 seq_num: 0,
                 clamp: true,
                 total_time: 1.0,
+                uniform_dur: 1.0,
                 frames: vec![VtfSheetFrame {
                     duration: 1.0,
                     uv0: [0.0, 0.0, 1.0, 1.0],
@@ -118,13 +121,9 @@ impl VtfSheet {
             .unwrap_or(1.0)
     }
 
-    /// Sample `(uv_frame_a, uv_frame_b, blend)` for normalized sequence phase `phase` (1.0 = one full cycle).
-    /// Matches Source Engine `psheet.cpp` + `GetSampleForSequence` (`builtin_particle_render_ops.cpp:316`).
+    /// Sample `(uv_frame_a, uv_frame_b, blend)` directly from a resolved `VtfSheetSequence`.
     #[inline]
-    pub fn sample(&self, seq_num: usize, phase: f32) -> ([f32; 4], [f32; 4], f32) {
-        let Some(seq) = self.get_seq(seq_num) else {
-            return ([0.0, 0.0, 1.0, 1.0], [0.0, 0.0, 1.0, 1.0], 0.0);
-        };
+    pub fn sample_seq(seq: &VtfSheetSequence, phase: f32) -> ([f32; 4], [f32; 4], f32) {
         let n = seq.frames.len();
         if n == 0 {
             return ([0.0, 0.0, 1.0, 1.0], [0.0, 0.0, 1.0, 1.0], 0.0);
@@ -138,6 +137,19 @@ impl VtfSheet {
         } else {
             phase.rem_euclid(1.0)
         };
+        if seq.uniform_dur > 0.0 {
+            let f = p * (n as f32);
+            let i = (f as usize).min(n - 1);
+            let frac = (f - i as f32).clamp(0.0, 1.0);
+            let next_i = if i + 1 < n {
+                i + 1
+            } else if seq.clamp {
+                i
+            } else {
+                0
+            };
+            return (seq.frames[i].uv0, seq.frames[next_i].uv0, frac);
+        }
         let target_t = p * seq.total_time.max(1e-4);
         let mut acc = 0.0f32;
         for i in 0..n {
@@ -157,6 +169,16 @@ impl VtfSheet {
         }
         let last = seq.frames[n - 1].uv0;
         (last, last, 0.0)
+    }
+
+    /// Sample `(uv_frame_a, uv_frame_b, blend)` for normalized sequence phase `phase` (1.0 = one full cycle).
+    /// Matches Source Engine `psheet.cpp` + `GetSampleForSequence` (`builtin_particle_render_ops.cpp:316`).
+    #[inline]
+    pub fn sample(&self, seq_num: usize, phase: f32) -> ([f32; 4], [f32; 4], f32) {
+        let Some(seq) = self.get_seq(seq_num) else {
+            return ([0.0, 0.0, 1.0, 1.0], [0.0, 0.0, 1.0, 1.0], 0.0);
+        };
+        Self::sample_seq(seq, phase)
     }
 }
 
@@ -237,10 +259,25 @@ pub fn parse_vtf_sheet(bytes: &[u8]) -> Option<VtfSheet> {
             if first_seq.is_none() {
                 first_seq = Some(idx);
             }
+            let eff_total = if total_time > 0.0 { total_time } else { sum_dur.max(1.0) };
+            let uniform_dur = if let Some(first) = frames.first() {
+                let d0 = first.duration;
+                if d0 >= 1e-4
+                    && frames.iter().all(|f| (f.duration - d0).abs() <= 1e-5)
+                    && (eff_total - d0 * frames.len() as f32).abs() <= 1e-3
+                {
+                    d0
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
             sequences[idx] = Some(VtfSheetSequence {
                 seq_num,
                 clamp,
-                total_time: if total_time > 0.0 { total_time } else { sum_dur.max(1.0) },
+                total_time: eff_total,
+                uniform_dur,
                 frames,
             });
         }
@@ -758,17 +795,39 @@ pub fn decode_vtf_animated_atlas(
         let dst_x0 = (col * cell_w) as usize;
         let dst_y0 = (row * cell_h) as usize;
         let b = border as i32;
+        let bu = border as usize;
+        let tw_u = tw as usize;
         let tw_i = tw as i32;
         let th_i = th as i32;
+        let row_bytes = tw_u * 4;
+        let border_bytes = bu * 4;
         for py in 0..cell_h as usize {
             let sy = (py as i32 - b).rem_euclid(th_i) as usize;
-            let src_row = sy * (tw as usize) * 4;
-            let dst_row = (dst_y0 + py) * (atlas_w as usize) * 4;
-            for px in 0..cell_w as usize {
-                let sx = (px as i32 - b).rem_euclid(tw_i) as usize;
-                let s = src_row + sx * 4;
-                let d = dst_row + (dst_x0 + px) * 4;
-                atlas[d..d + 4].copy_from_slice(&frame_rgba[s..s + 4]);
+            let src_row = sy * row_bytes;
+            let dst_row = (dst_y0 + py) * (atlas_w as usize) * 4 + dst_x0 * 4;
+            if tw_u >= bu {
+                if border_bytes > 0 {
+                    // Left wrap border (last `border` pixels of source row)
+                    atlas[dst_row..dst_row + border_bytes].copy_from_slice(
+                        &frame_rgba[src_row + row_bytes - border_bytes..src_row + row_bytes],
+                    );
+                }
+                // Interior pixels (bulk memcpy)
+                atlas[dst_row + border_bytes..dst_row + border_bytes + row_bytes]
+                    .copy_from_slice(&frame_rgba[src_row..src_row + row_bytes]);
+                if border_bytes > 0 {
+                    // Right wrap border (first `border` pixels of source row)
+                    let r_dst = dst_row + border_bytes + row_bytes;
+                    atlas[r_dst..r_dst + border_bytes]
+                        .copy_from_slice(&frame_rgba[src_row..src_row + border_bytes]);
+                }
+            } else {
+                for px in 0..cell_w as usize {
+                    let sx = (px as i32 - b).rem_euclid(tw_i) as usize;
+                    let s = src_row + sx * 4;
+                    let d = dst_row + px * 4;
+                    atlas[d..d + 4].copy_from_slice(&frame_rgba[s..s + 4]);
+                }
             }
         }
         decoded_frames += 1;

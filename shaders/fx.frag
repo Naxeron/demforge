@@ -58,7 +58,7 @@ void main() {
         vec2 atlas_uv = (vec2(float(col), float(row)) * cell_px + vec2(2.0) + fire_uv * tile_px) / tex_sz;
         vec3 fire_col = textureLod(sampler2D(u_textures[nonuniformEXT(fire_tex_id)], u_clamp_sampler), atlas_uv, 0.0).rgb;
         vec3 mask_col = texture(sampler2D(u_textures[nonuniformEXT(mask_tex_id)], u_clamp_sampler), clamp(v_uv, 0.0, 1.0)).rgb;
-        float inv_exp = 1.0 / clamp(u_scene.shadow_col_exposure.w, 0.55, 1.25);
+        float inv_exp = u_scene.sky_vscale_1.w;
         vec3 rgb = fire_col * mask_col * v_color.rgb * inv_exp;
         if (max(rgb.r, max(rgb.g, rgb.b)) < 0.002) discard;
         out_color = vec4(rgb, 0.0);
@@ -76,7 +76,7 @@ void main() {
         float a = clamp(t.a * v_color.a, 0.0, 1.0);
         // Compensate for map tonemap exposure just like `world.frag`/`model.frag`/`sky.frag`
         // (Source `TONEMAP_SCALE_LINEAR` keeps unlit FX & fire vibrant on bright sunlit maps!)
-        float inv_exp = 1.0 / clamp(u_scene.shadow_col_exposure.w, 0.55, 1.25);
+        float inv_exp = u_scene.sky_vscale_1.w;
 
         if (is_additive > 0.5) {
             // Exact Source SpriteCard `$additive 1`: HW (SRC_ALPHA, ONE) => FB += (t.rgb * overbright * v_color.rgb) * a

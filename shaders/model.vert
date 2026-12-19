@@ -47,9 +47,9 @@ layout(location = 1) out vec3 v_normal;
 layout(location = 2) out vec2 v_uv;
 layout(location = 3) out flat uint v_tex_id;
 layout(location = 4) out flat uint v_flags;
-layout(location = 5) out vec4 v_tint_uber;
-layout(location = 6) out vec4 v_amb_top_sun;
-layout(location = 7) out vec4 v_amb_bot_burn;
+layout(location = 5) out flat vec4 v_tint_uber;
+layout(location = 6) out flat vec4 v_amb_top_sun;
+layout(location = 7) out flat vec4 v_amb_bot_burn;
 layout(location = 8) out flat uint v_cubemap_id;
 layout(location = 9) out flat uvec2 v_burn_info;
 
@@ -58,9 +58,13 @@ void main() {
     vec3 local_nrm = in_normal;
 
     if (pc.bone_offset != 0xFFFFFFFFu) {
-        mat4 skin = u_bones[pc.bone_offset + in_bone_ids.x] * in_bone_weights.x
-                  + u_bones[pc.bone_offset + in_bone_ids.y] * in_bone_weights.y
-                  + u_bones[pc.bone_offset + in_bone_ids.z] * in_bone_weights.z;
+        mat4 skin = u_bones[pc.bone_offset + in_bone_ids.x] * in_bone_weights.x;
+        if (in_bone_weights.y > 0.0) {
+            skin += u_bones[pc.bone_offset + in_bone_ids.y] * in_bone_weights.y;
+        }
+        if (in_bone_weights.z > 0.0) {
+            skin += u_bones[pc.bone_offset + in_bone_ids.z] * in_bone_weights.z;
+        }
         local_pos = (skin * vec4(in_pos, 1.0)).xyz;
         local_nrm = mat3(skin) * in_normal;
     }

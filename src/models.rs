@@ -3,7 +3,10 @@
 //! bone-merged active weapons, projectiles, Engineer buildings, payload carts, and live demo dynamic props
 //! loaded directly from TF2's VPKs & BSP pakfiles via `src/mdl.rs` + `src/anim.rs`.
 
-use crate::anim::{ClassAnimSet, PropIdleAnim, ViewModelAnimSet, IDENTITY_3X4};
+use crate::anim::{
+    classify_weapon_stance, ClassAnimSet, PropIdleAnim, ViewModelAnimSet, WeaponStance,
+    IDENTITY_3X4,
+};
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::mdl::{load_mdl, MdlAttachment, MdlBone, MdlHitbox, MdlSubmesh, ParsedMdl};
 use crate::timeline::{DemoTimeline, ModelStreamBatch, UsedDemoModels};
@@ -45,6 +48,7 @@ pub const MAT_EXTRA_SINE_ALPHA: u32 = 1 << 12;
 pub enum ModelBlendPass {
     #[default]
     Opaque,
+    OpaqueNoCull,
     Translucent,
     Additive,
     Mod2x,
@@ -131,6 +135,7 @@ impl MeshSlice {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ModelSlices {
     pub opaque: MeshSlice,
+    pub opaque_nocull: MeshSlice,
     pub translucent: MeshSlice,
     pub additive: MeshSlice,
     pub mod2x: MeshSlice,
@@ -140,6 +145,7 @@ impl ModelSlices {
     #[inline]
     pub fn is_empty(self) -> bool {
         self.opaque.is_empty()
+            && self.opaque_nocull.is_empty()
             && self.translucent.is_empty()
             && self.additive.is_empty()
             && self.mod2x.is_empty()
@@ -159,6 +165,7 @@ impl ModelSlices {
         };
         Self {
             opaque: sh(self.opaque),
+            opaque_nocull: sh(self.opaque_nocull),
             translucent: sh(self.translucent),
             additive: sh(self.additive),
             mod2x: sh(self.mod2x),
@@ -169,6 +176,9 @@ impl ModelSlices {
     pub fn for_each_non_empty(self, mut f: impl FnMut(MeshSlice, ModelBlendPass)) {
         if !self.opaque.is_empty() {
             f(self.opaque, ModelBlendPass::Opaque);
+        }
+        if !self.opaque_nocull.is_empty() {
+            f(self.opaque_nocull, ModelBlendPass::OpaqueNoCull);
         }
         if !self.translucent.is_empty() {
             f(self.translucent, ModelBlendPass::Translucent);
@@ -199,6 +209,8 @@ pub struct WeaponMesh {
     pub root_pose_to_bone: [[f32; 4]; 3],
     pub use_left_hand: bool,
     pub path_lower: String,
+    pub stance_by_class: [WeaponStance; 10],
+    pub is_tfc_sniper: bool,
     pub muzzle_attachment: Option<MdlAttachment>,
 }
 
@@ -235,16 +247,13 @@ pub struct DynamicModelEntry {
     /// Optional looping client-side idle animation (e.g., spinning `cappoint_hologram.mdl`).
     pub idle_anim: Option<Arc<PropIdleAnim>>,
     pub is_y_aligned_proj: bool,
+    pub has_geometry: bool,
 }
 
 impl DynamicModelEntry {
     #[inline]
     pub fn has_any_geometry(&self) -> bool {
-        !self.slices.is_empty()
-            || self
-                .bodyparts
-                .iter()
-                .any(|bp| bp.variants.iter().any(|v| !v.is_empty()))
+        self.has_geometry
     }
 }
 
@@ -270,15 +279,15 @@ pub struct ClassModelPack {
     /// First-person POV viewmodel arms per class (`1..=9`).
     pub viewmodel_arms_by_class: [Option<ViewModelArmPack>; 10],
     /// First-person POV viewmodel arms indexed directly by demo `modelprecache` index.
-    pub precache_vm_arms: HashMap<u16, ViewModelArmPack>,
+    pub precache_vm_arms: FxHashMap<u16, ViewModelArmPack>,
     /// Fallback stock primary weapons per class (`1..=9`).
     pub class_default_weapons: [Option<WeaponMesh>; 10],
     /// Live active weapons indexed by demo `modelprecache` index.
-    pub precache_weapons: HashMap<u16, WeaponMesh>,
+    pub precache_weapons: FxHashMap<u16, WeaponMesh>,
     /// Live player cosmetics / hats / shields indexed by demo `modelprecache` index.
-    pub precache_wearables: HashMap<u16, WearableMesh>,
+    pub precache_wearables: FxHashMap<u16, WearableMesh>,
     /// Live dynamic props & projectiles indexed by `(model_index, skin)`.
-    pub precache_props: HashMap<(u16, i32), DynamicModelEntry>,
+    pub precache_props: FxHashMap<(u16, i32), DynamicModelEntry>,
     /// Fallback rocket mesh when `model_index == 0`.
     pub rocket_mesh: MeshSlice,
     pub loaded_dynamic_models: usize,
@@ -834,11 +843,11 @@ impl BaseModelCache {
             burn_detail_tex_id: self.burn_detail_tex_id,
             burn_detail_meta: self.burn_detail_meta,
             viewmodel_arms_by_class: std::array::from_fn(|_| None),
-            precache_vm_arms: HashMap::new(),
+            precache_vm_arms: FxHashMap::default(),
             class_default_weapons: self.class_default_weapons.clone(),
-            precache_weapons: HashMap::new(),
-            precache_wearables: HashMap::new(),
-            precache_props: HashMap::new(),
+            precache_weapons: FxHashMap::default(),
+            precache_wearables: FxHashMap::default(),
+            precache_props: FxHashMap::default(),
             rocket_mesh: self.rocket_mesh,
             loaded_dynamic_models: 0,
             loaded_wearables: 0,
@@ -871,11 +880,11 @@ impl ClassModelPack {
             burn_detail_tex_id: 0,
             burn_detail_meta: 0,
             viewmodel_arms_by_class: std::array::from_fn(|_| None),
-            precache_vm_arms: HashMap::new(),
+            precache_vm_arms: FxHashMap::default(),
             class_default_weapons: std::array::from_fn(|_| None),
-            precache_weapons: HashMap::new(),
-            precache_wearables: HashMap::new(),
-            precache_props: HashMap::new(),
+            precache_weapons: FxHashMap::default(),
+            precache_wearables: FxHashMap::default(),
+            precache_props: FxHashMap::default(),
             rocket_mesh: MeshSlice::default(),
             loaded_dynamic_models: 0,
             loaded_wearables: 0,
@@ -2109,6 +2118,10 @@ fn finish_demo_models_stage_bc(
                                     }
                                     (s, packed_bps)
                                 };
+                                let has_geometry = !slices.is_empty()
+                                    || bodyparts
+                                        .iter()
+                                        .any(|bp| bp.variants.iter().any(|v| !v.is_empty()));
                                 let entry = DynamicModelEntry {
                                     slices,
                                     bodyparts,
@@ -2118,6 +2131,7 @@ fn finish_demo_models_stage_bc(
                                     } else {
                                         false
                                     },
+                                    has_geometry,
                                 };
                                 if entry.has_any_geometry() {
                                     entries.push((skin, entry));
@@ -2434,12 +2448,14 @@ fn resolve_and_load_materials_parallel(
             ModelBlendPass::Additive
         } else if vmt.translucent && !vmt.alphatest {
             ModelBlendPass::Translucent
+        } else if vmt.alphatest || vmt.nocull {
+            ModelBlendPass::OpaqueNoCull
         } else {
             ModelBlendPass::Opaque
         };
 
         let mut f = 0u32;
-        if vmt.alphatest && blend_pass == ModelBlendPass::Opaque {
+        if vmt.alphatest && blend_pass == ModelBlendPass::OpaqueNoCull {
             f |= MODEL_FLAG_ALPHATEST;
         }
         if vmt.selfillum {
@@ -2653,12 +2669,18 @@ fn pack_weapon_mesh_ref(
         })
         .cloned();
 
+    let path_lower = path.replace('\\', "/").to_ascii_lowercase();
+    let stance_by_class = std::array::from_fn(|cid| classify_weapon_stance(cid, &path_lower));
+    let is_tfc_sniper = path_lower.contains("tfc_sniper");
+
     Some(WeaponMesh {
         skins: [s0, s1],
         bones: parsed.bones.clone(),
         root_pose_to_bone,
         use_left_hand,
-        path_lower: path.replace('\\', "/").to_ascii_lowercase(),
+        path_lower,
+        stance_by_class,
+        is_tfc_sniper,
         muzzle_attachment,
     })
 }
@@ -2742,7 +2764,7 @@ fn append_submeshes_by_pass(
     remap: &mut ModelRemapScratch,
 ) -> ModelSlices {
     let mut out = ModelSlices::default();
-    let mut has_pass = [false; 4];
+    let mut has_pass = [false; 5];
     for sub_i in 0..submeshes.len() {
         let pass = mat_paths
             .get(sub_i)
@@ -2753,6 +2775,7 @@ fn append_submeshes_by_pass(
     }
     let passes = [
         ModelBlendPass::Opaque,
+        ModelBlendPass::OpaqueNoCull,
         ModelBlendPass::Translucent,
         ModelBlendPass::Additive,
         ModelBlendPass::Mod2x,
@@ -2779,6 +2802,7 @@ fn append_submeshes_by_pass(
         };
         match target_pass {
             ModelBlendPass::Opaque => out.opaque = slice,
+            ModelBlendPass::OpaqueNoCull => out.opaque_nocull = slice,
             ModelBlendPass::Translucent => out.translucent = slice,
             ModelBlendPass::Additive => out.additive = slice,
             ModelBlendPass::Mod2x => out.mod2x = slice,

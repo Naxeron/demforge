@@ -41,6 +41,9 @@ pub struct StringTableStore {
     pub instance_baselines: Vec<Option<PaddedBuf>>,
     /// `modelprecache` model paths indexed by `m_nModelIndex` (`.mdl` or `*N` BSP submodels).
     pub model_precache: Vec<String>,
+    /// Precomputed flag per `model_precache` index indicating a Pyro flamethrower weapon model
+    /// (eliminates millions of per-player per-tick `to_ascii_lowercase()` allocations in `timeline.rs`).
+    pub model_is_flamethrower: Vec<bool>,
     /// `ParticleEffectNames` particle system names indexed by `m_iParticleSystemIndex`.
     pub particle_effect_names: Vec<String>,
 }
@@ -109,7 +112,9 @@ impl StringTableStore {
                 } else if is_models {
                     if slot >= self.model_precache.len() {
                         self.model_precache.resize(slot + 1, String::new());
+                        self.model_is_flamethrower.resize(slot + 1, false);
                     }
+                    self.model_is_flamethrower[slot] = is_flamethrower_model_path(&key);
                     self.model_precache[slot] = key.clone();
                 } else if is_particles {
                     if slot >= self.particle_effect_names.len() {
@@ -320,7 +325,9 @@ impl StringTableStore {
             } else if is_models && !entry_key.is_empty() {
                 if idx >= self.model_precache.len() {
                     self.model_precache.resize(idx + 1, String::new());
+                    self.model_is_flamethrower.resize(idx + 1, false);
                 }
+                self.model_is_flamethrower[idx] = is_flamethrower_model_path(&entry_key);
                 self.model_precache[idx] = entry_key;
             } else if is_particles && !entry_key.is_empty() {
                 if idx >= self.particle_effect_names.len() {
@@ -338,6 +345,36 @@ impl StringTableStore {
             self.players_by_entity.insert(info.entity_id, info);
         }
     }
+}
+
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle_lower: &[u8]) -> bool {
+    let hb = haystack.as_bytes();
+    let n = needle_lower.len();
+    if n == 0 || hb.len() < n {
+        return false;
+    }
+    let first = needle_lower[0];
+    for i in 0..=hb.len() - n {
+        if hb[i].to_ascii_lowercase() == first
+            && hb[i + 1..i + n]
+                .iter()
+                .zip(&needle_lower[1..])
+                .all(|(&a, &b)| a.to_ascii_lowercase() == b)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn is_flamethrower_model_path(path: &str) -> bool {
+    contains_ascii_ci(path, b"flamethrower")
+        || contains_ascii_ci(path, b"degreaser")
+        || contains_ascii_ci(path, b"backburner")
+        || contains_ascii_ci(path, b"phlogistinator")
+        || contains_ascii_ci(path, b"rainblower")
 }
 
 /// Parse TF2's `player_info_t` (see `source-sdk-2013/src/public/cdll_int.h`).

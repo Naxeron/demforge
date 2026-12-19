@@ -1130,6 +1130,10 @@ pub struct CompiledClass {
     pub kind: ClassKind,
     pub muzzle_style: MuzzleFlashStyle,
     pub tracer_style: BulletTracerStyle,
+    /// Precomputed projectile classification flags (avoids repeated string compares per tick).
+    pub is_straight_proj: bool,
+    pub is_fireball_proj: bool,
+    pub is_no_model_proj: bool,
     /// Hot 4-byte-per-prop skip/dispatch table (L1d-friendly).
     pub fast_props: Vec<FastProp>,
     /// Compact `Copy` L1d-hot decoders for tracked properties only (indexed by `K_TRACKED` payload).
@@ -1144,15 +1148,7 @@ impl CompiledClass {
     /// whose velocity remains constant along a straight line until deflected or detonated.
     #[inline]
     pub fn is_straight_projectile(&self) -> bool {
-        matches!(
-            self.class_name.as_str(),
-            "CTFProjectile_Rocket"
-                | "CTFProjectile_SentryRocket"
-                | "CTFProjectile_EnergyBall"
-                | "CTFProjectile_EnergyRing"
-                | "CTFProjectile_BallOfFire"
-                | "CTFProjectile_MechanicalArmOrb"
-        )
+        self.is_straight_proj
     }
 
     /// Build compact L1-friendly `(fast_props, tracked_props)` tables from flattened `CompiledProp`s.
@@ -1296,6 +1292,9 @@ impl DataTables {
                 kind: ClassKind::Other,
                 muzzle_style: MuzzleFlashStyle::None,
                 tracer_style: BulletTracerStyle::None,
+                is_straight_proj: false,
+                is_fireball_proj: false,
+                is_no_model_proj: false,
                 fast_props: Vec::new(),
                 tracked_props: Vec::new(),
                 props: Vec::new(),
@@ -1318,6 +1317,18 @@ impl DataTables {
             let flat = flatten_send_table(&raw_tables, &info.dt_name, kind, track_scene)?;
             let tracked_class = kind != ClassKind::Other;
             let (fast_props, tracked_props) = CompiledClass::build_fast_tables(&flat, tracked_class);
+            let is_straight_proj = matches!(
+                info.class_name.as_str(),
+                "CTFProjectile_Rocket"
+                    | "CTFProjectile_SentryRocket"
+                    | "CTFProjectile_EnergyBall"
+                    | "CTFProjectile_EnergyRing"
+                    | "CTFProjectile_BallOfFire"
+                    | "CTFProjectile_MechanicalArmOrb"
+            );
+            let is_fireball_proj = info.class_name == "CTFProjectile_BallOfFire";
+            let is_no_model_proj =
+                is_fireball_proj || info.class_name == "CTFProjectile_EnergyRing";
             classes[info.class_id as usize] = CompiledClass {
                 class_id: info.class_id,
                 class_name: info.class_name,
@@ -1325,6 +1336,9 @@ impl DataTables {
                 kind,
                 muzzle_style,
                 tracer_style,
+                is_straight_proj,
+                is_fireball_proj,
+                is_no_model_proj,
                 fast_props,
                 tracked_props,
                 props: flat,

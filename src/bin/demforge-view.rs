@@ -1,14 +1,16 @@
 use demforge::analyzer::{analyze_file, AnalyzerConfig, HighlightKind, ScanMode};
 use demforge::anim::{
-    bonemerge_onto_skeleton, bonemerge_onto_skeleton_ex, classify_weapon_stance,
-    eval_bonemerged_attachment, mat3x4_to_col_major_mat4, mul_mat3x4, ActionGestureKind, AirMode,
-    BoneMergeResult, JumpGestureKind, PlayerAnimState, PlayerGestureInput, WeaponStance,
+    bonemerge_onto_skeleton, bonemerge_onto_skeleton_with_att, eval_bonemerged_attachment,
+    mat3x4_to_col_major_mat4, mul_mat3x4, ActionGestureKind, AirMode, BoneMergeResult,
+    JumpGestureKind, PlayerAnimState, PlayerGestureInput, WeaponStance,
 };
 use demforge::browser::{
     auto_detect_tf_dir, default_demo_dir, locate_map_bsp, scan_demo_dir, sort_demos, DemoSort,
     FolderScan, SequenceClip,
 };
-use demforge::bsp::{angle_matrix, load_bsp_streaming_full, BspTree, BspWorld, ReadyLightmap};
+use demforge::bsp::{
+    angle_matrix, load_bsp_streaming_full, BspEnvironment, BspTree, BspWorld, ReadyLightmap,
+};
 use demforge::datatable::{BulletTracerStyle, MuzzleFlashStyle};
 use demforge::demo::peek_header_file;
 use demforge::export::{render_json, render_sequence_json, render_sequence_vdm, render_vdm};
@@ -588,7 +590,8 @@ struct ViewerApp {
     pov_barrel_last_tick_f: f64,
     pov_barrel_eid: u8,
     player_muzzle_cp0: [Option<ControlPoint0>; 128],
-    player_burn_hitboxes: Vec<Option<ModelHitboxSet>>,
+    player_burn_hitboxes: Vec<ModelHitboxSet>,
+    player_burn_mask: u128,
     player_burn_yaws: [f32; 128],
     fx_verts: Vec<FxVertex>,
     vm_fx_verts: Vec<FxVertex>,
@@ -604,6 +607,100 @@ struct ViewerApp {
     bench_start: Option<Instant>,
     bench_count: u64,
     bench_frame_ms: Vec<f64>,
+    bench_total_ms: Vec<f64>,
+    bench_last_end: Option<Instant>,
+    bench_prof: BenchFrameProf,
+
+    // Per-entity position-keyed lighting + cubemap cache (invalidated via generation bump on map change)
+    light_cache_gen: u32,
+    player_light_cache: [EntityLightCache; 128],
+    vm_light_cache: EntityLightCache,
+    proj_light_cache: Vec<EntityLightCache>,
+    prop_light_cache: Vec<EntityLightCache>,
+
+    // Sub-tick cached egui tessellation (rebuilt immediately on any input, tick change, active
+    // floating 3D damage numbers, state change, or at >=125 Hz for smooth timeline playhead!)
+    cached_egui_prims: Vec<egui::ClippedPrimitive>,
+    cached_egui_screen: [f32; 2],
+    cached_egui_ppp: f32,
+    egui_gen: u64,
+    egui_dirty: bool,
+    egui_last_tick: i32,
+    egui_last_run: Instant,
+}
+
+#[derive(Clone, Copy)]
+struct EntityLightCache {
+    epoch: u32,
+    pos: [f32; 3],
+    amb_top: [f32; 3],
+    amb_bot: [f32; 3],
+    sun_vis: f32,
+    cubemap_id: u32,
+}
+
+impl Default for EntityLightCache {
+    fn default() -> Self {
+        Self {
+            epoch: 0,
+            pos: [f32::NAN; 3],
+            amb_top: [0.0; 3],
+            amb_bot: [0.0; 3],
+            sun_vis: 0.0,
+            cubemap_id: 0,
+        }
+    }
+}
+
+#[inline]
+fn sample_cached_lighting(
+    slot: &mut EntityLightCache,
+    epoch: u32,
+    pos: [f32; 3],
+    max_move_sq: f32,
+    bsp_tree: &BspTree,
+    bsp_env: &BspEnvironment,
+) -> ([f32; 3], [f32; 3], f32, u32) {
+    if slot.epoch == epoch {
+        let dx = pos[0] - slot.pos[0];
+        let dy = pos[1] - slot.pos[1];
+        let dz = pos[2] - slot.pos[2];
+        if dx * dx + dy * dy + dz * dz <= max_move_sq {
+            return (slot.amb_top, slot.amb_bot, slot.sun_vis, slot.cubemap_id);
+        }
+    }
+    let (amb_top, amb_bot, sun_vis) = bsp_tree.sample_entity_lighting(pos, bsp_env);
+    let cubemap_id = bsp_tree.nearest_cubemap(pos);
+    *slot = EntityLightCache {
+        epoch,
+        pos,
+        amb_top,
+        amb_bot,
+        sun_vis,
+        cubemap_id,
+    };
+    (amb_top, amb_bot, sun_vis, cubemap_id)
+}
+
+#[derive(Default)]
+struct BenchFrameProf {
+    sample_ns: u64,
+    egui_ns: u64,
+    players_light_ns: u64,
+    players_anim_ns: u64,
+    viewmodel_ns: u64,
+    projectiles_ns: u64,
+    dyn_props_light_ns: u64,
+    dyn_props_other_ns: u64,
+    combat_fx_ns: u64,
+    draw_ns: u64,
+    event_gap_ns: u64,
+    players_lit: u64,
+    props_lit: u64,
+    model_draws: u64,
+    bone_mats: u64,
+    fx_verts: u64,
+    egui_prims: u64,
 }
 
 impl ViewerApp {
@@ -687,6 +784,10 @@ impl ViewerApp {
             toast_age_secs: 0.0,
             fps: 0.0,
             frame_ms: 0.0,
+            has_active_damage_numbers: false,
+            damage_los_cache: Vec::new(),
+            damage_los_tl_ptr: 0,
+            tf_demos_dir_cache: None,
         };
 
         let mut app = Self {
@@ -743,7 +844,8 @@ impl ViewerApp {
             pov_barrel_last_tick_f: -1e9,
             pov_barrel_eid: 0,
             player_muzzle_cp0: [None; 128],
-            player_burn_hitboxes: vec![None; 128],
+            player_burn_hitboxes: (0..128).map(|_| ModelHitboxSet::default()).collect(),
+            player_burn_mask: 0,
             player_burn_yaws: [0.0; 128],
             fx_verts: Vec::with_capacity(4096),
             vm_fx_verts: Vec::with_capacity(512),
@@ -757,6 +859,21 @@ impl ViewerApp {
             bench_start: None,
             bench_count: 0,
             bench_frame_ms: Vec::with_capacity(opts.bench_frames.unwrap_or(0) as usize),
+            bench_total_ms: Vec::with_capacity(opts.bench_frames.unwrap_or(0) as usize),
+            bench_last_end: None,
+            bench_prof: BenchFrameProf::default(),
+            light_cache_gen: 1,
+            player_light_cache: [EntityLightCache::default(); 128],
+            vm_light_cache: EntityLightCache::default(),
+            proj_light_cache: vec![EntityLightCache::default(); 2048],
+            prop_light_cache: vec![EntityLightCache::default(); 2048],
+            cached_egui_prims: Vec::new(),
+            cached_egui_screen: [1600.0, 920.0],
+            cached_egui_ppp: 1.0,
+            egui_gen: 0,
+            egui_dirty: true,
+            egui_last_tick: i32::MIN,
+            egui_last_run: Instant::now(),
         };
 
         // Only preload standalone base 9 classes when launching directly into the empty Media Pool;
@@ -871,6 +988,7 @@ impl ViewerApp {
         }
         if let Some(scan) = self.browser_scan_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.browser_scan_rx = None;
+            self.egui_dirty = true;
             self.gui.browser_dir = scan.dir;
             self.gui.browser_dir_input = self.gui.browser_dir.to_string_lossy().into_owned();
             self.gui.subdirs = scan.subdirs;
@@ -888,6 +1006,7 @@ impl ViewerApp {
         if let Some(res) = load_done {
             self.load_rx = None;
             self.gui.loading_message = None;
+            self.egui_dirty = true;
             match res.timeline {
                 Ok(tl) => {
                     let map_name = tl.header.map_name.clone();
@@ -916,6 +1035,7 @@ impl ViewerApp {
                                         self.loaded_map_name = new_map;
                                         self.loaded_map_pak = res.pak.clone();
                                         self.gui.map_stats = stats;
+                                        self.light_cache_gen = self.light_cache_gen.wrapping_add(1).max(1);
                                     }
                                 }
                                 if let Some(pack) = pack_taken {
@@ -929,6 +1049,7 @@ impl ViewerApp {
                                 }
                                 self.loaded_map_name.clear();
                                 self.loaded_map_pak = None;
+                                self.light_cache_gen = self.light_cache_gen.wrapping_add(1).max(1);
                                 self.gui.map_stats = LoadedMapStats {
                                     map_name: new_map,
                                     has_bsp: false,
@@ -1288,6 +1409,12 @@ impl ViewerApp {
 
     fn update_and_render(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
+        let prof_frame = demforge::prof::enabled() && self.bench_frames.is_some() && self.bench_start.is_some();
+        let gap_ns = if let Some(prev_end) = self.bench_last_end {
+            now.duration_since(prev_end).as_nanos() as u64
+        } else {
+            0
+        };
         let dt = now.duration_since(self.last_frame).as_secs_f64().min(0.1);
         self.last_frame = now;
 
@@ -1296,6 +1423,7 @@ impl ViewerApp {
             self.gui.toast_age_secs += dt as f32;
             if self.gui.toast_age_secs > 4.5 {
                 self.gui.status_toast = None;
+                self.egui_dirty = true;
             }
         }
 
@@ -1333,9 +1461,11 @@ impl ViewerApp {
             }
         }
 
+        let t_samp = if prof_frame { Some(Instant::now()) } else { None };
         if let Some(tl) = &self.timeline {
             tl.sample_into(self.cur_tick, &mut self.sampled);
         }
+        let sample_ns = t_samp.map_or(0, |t| t.elapsed().as_nanos() as u64);
 
         // Free-Cam flight (only when a demo is open & not typing into an egui text box)
         if self.timeline.is_some()
@@ -1377,8 +1507,22 @@ impl ViewerApp {
             }
         }
 
-        // Run egui NLE layout pass
-        let (egui_primitives, egui_textures_delta, screen_points, ppp, actions) = {
+        // Run egui NLE layout pass (reuses cached primitives across sub-tick high-FPS frames
+        // whenever there is no input, no active 3D floating damage numbers, same demo tick, and <8ms elapsed!)
+        let t_egui = if prof_frame { Some(Instant::now()) } else { None };
+        let need_egui = self.egui_dirty
+            || self.egui_gen == 0
+            || self.gui.has_active_damage_numbers
+            || self.gui.loading_message.is_some()
+            || self.timeline.is_none()
+            || self.screenshot.is_some()
+            || self.sampled.tick != self.egui_last_tick
+            || now.duration_since(self.egui_last_run).as_micros() >= 8_000;
+
+        let (egui_textures_delta, actions) = if need_egui {
+            self.egui_dirty = false;
+            self.egui_last_tick = self.sampled.tick;
+            self.egui_last_run = now;
             let win = self.window.as_ref().unwrap();
             let egui_state = self.egui_state.as_mut().unwrap();
             let raw_input = egui_state.take_egui_input(win);
@@ -1408,25 +1552,29 @@ impl ViewerApp {
             });
             egui_state.handle_platform_output(win, full_output.platform_output);
             let ppp = full_output.pixels_per_point;
-            let prims = self.egui_ctx.tessellate(full_output.shapes, ppp);
+            self.cached_egui_prims = self.egui_ctx.tessellate(full_output.shapes, ppp);
             let (fb_w, fb_h) = self
                 .renderer
                 .as_ref()
                 .map(|r| r.extent())
                 .unwrap_or((1600, 900));
-            (
-                prims,
-                full_output.textures_delta,
-                [fb_w as f32 / ppp, fb_h as f32 / ppp],
-                ppp,
-                ui_actions.unwrap_or_default(),
-            )
+            self.cached_egui_screen = [fb_w as f32 / ppp, fb_h as f32 / ppp];
+            self.cached_egui_ppp = ppp;
+            self.egui_gen = self.egui_gen.wrapping_add(1).max(1);
+            let act = ui_actions.unwrap_or_default();
+            self.last_viewport_rect = act.viewport_rect_points;
+            (Some(full_output.textures_delta), act)
+        } else {
+            let mut act = demforge::gui::GuiActions::default();
+            act.viewport_rect_points = self.last_viewport_rect;
+            (None, act)
         };
-
-        self.last_viewport_rect = actions.viewport_rect_points;
+        let screen_points = self.cached_egui_screen;
+        let ppp = self.cached_egui_ppp;
 
         // Apply UI actions immediately
         if let Some(t) = actions.seek_tick {
+            self.egui_dirty = true;
             self.cur_tick = t;
             self.gui.playing_sequence = false;
             if let Some(tl) = &self.timeline {
@@ -1617,9 +1765,12 @@ impl ViewerApp {
         let Some(renderer) = self.renderer.as_mut() else {
             return;
         };
-        if let Err(e) = renderer.update_egui_textures(&egui_textures_delta) {
-            eprintln!("egui texture upload error: {e}");
+        if let Some(ref delta) = egui_textures_delta {
+            if let Err(e) = renderer.update_egui_textures(delta) {
+                eprintln!("egui texture upload error: {e}");
+            }
         }
+        let egui_ns = t_egui.map_or(0, |t| t.elapsed().as_nanos() as u64);
 
         let (fb_w, fb_h) = renderer.extent();
         let render_scene = self.timeline.is_some();
@@ -1715,9 +1866,7 @@ impl ViewerApp {
         self.fx_verts.clear();
         self.vm_fx_verts.clear();
         self.player_muzzle_cp0.fill(None);
-        for slot in &mut self.player_burn_hitboxes {
-            *slot = None;
-        }
+        self.player_burn_mask = 0;
         self.dlights.clear();
         self.instances.clear();
 
@@ -1728,6 +1877,16 @@ impl ViewerApp {
             .unwrap_or(0.015);
         let time_secs = (self.cur_tick * tick_interval as f64) as f32;
         let mut vm_view_proj: Option<Mat4> = None;
+
+        let mut players_light_ns = 0u64;
+        let mut players_anim_ns = 0u64;
+        let mut viewmodel_ns = 0u64;
+        let mut projectiles_ns = 0u64;
+        let mut dyn_props_light_ns = 0u64;
+        let mut dyn_props_other_ns = 0u64;
+        let mut combat_fx_ns = 0u64;
+        let mut players_lit = 0u64;
+        let mut props_lit = 0u64;
 
         if render_scene {
             let bsp_tree = renderer.bsp_tree();
@@ -1813,6 +1972,21 @@ impl ViewerApp {
                 }
             }
 
+            // Bucket `sampled.wearables` by `owner_entity` in O(W) stack arrays so each player
+            // visits only its own 0..3 wearables instead of scanning all wearables O(P * W).
+            let mut wearable_head = [u16::MAX; 128];
+            let mut wearable_next = [u16::MAX; 256];
+            let wearable_bucketed = self.gui.show_wearables && self.sampled.wearables.len() <= 256;
+            if wearable_bucketed {
+                for (wi, wr) in self.sampled.wearables.iter().enumerate().rev() {
+                    let oe = wr.owner_entity as usize;
+                    if oe < 128 {
+                        wearable_next[wi] = wearable_head[oe];
+                        wearable_head[oe] = wi as u16;
+                    }
+                }
+            }
+
             for p in &self.sampled.players {
                 if !p.is_alive() || (p.team != 2 && p.team != 3) {
                     continue;
@@ -1851,10 +2025,21 @@ impl ViewerApp {
                 } else {
                     0.0
                 };
-                let (amb_top, amb_bot, sun_vis) = bsp_tree.sample_entity_lighting(
+                let t_pl = if prof_frame { Some(Instant::now()) } else { None };
+                let eid_slot = (p.entity_id as usize).min(127);
+                let (amb_top, amb_bot, sun_vis, p_cubemap_id) = sample_cached_lighting(
+                    &mut self.player_light_cache[eid_slot],
+                    self.light_cache_gen,
                     [p.origin[0], p.origin[1], p.origin[2] + 44.0],
+                    2.25,
+                    bsp_tree,
                     &bsp_env,
                 );
+                if let Some(t) = t_pl {
+                    players_light_ns += t.elapsed().as_nanos() as u64;
+                    players_lit += 1;
+                }
+                let t_pa = if prof_frame { Some(Instant::now()) } else { None };
 
                 // Emit grounded contact shadow disc beneath living players so feet feel planted!
                 if !airborne {
@@ -1898,7 +2083,7 @@ impl ViewerApp {
                         .get(&p.weapon_model_index)
                         .or_else(|| self.model_pack.class_default_weapons[cid].as_ref());
                     let stance = weap_opt
-                        .map(|wm| classify_weapon_stance(cid, &wm.path_lower))
+                        .map(|wm| wm.stance_by_class[cid])
                         .unwrap_or(WeaponStance::Primary);
 
                     // Helper closure: emit player body using live `m_nBody` bodygroup variants
@@ -1925,6 +2110,7 @@ impl ViewerApp {
                                         sun_vis,
                                         amb_bot,
                                         bone_offset: boff,
+                                        cubemap_id: p_cubemap_id,
                                     });
                                 }
                             }
@@ -1940,6 +2126,7 @@ impl ViewerApp {
                                 sun_vis,
                                 amb_bot,
                                 bone_offset: boff,
+                                cubemap_id: p_cubemap_id,
                             });
                         }
                     };
@@ -1952,9 +2139,7 @@ impl ViewerApp {
                             // Heavy spun-up Minigun & scoped Sniper use `TF_COND_AIMING`.
                             let is_deployed = if cid == 3 {
                                 false
-                            } else if cid == 2
-                                && weap_opt.is_some_and(|wm| wm.path_lower.contains("tfc_sniper"))
-                            {
+                            } else if cid == 2 && weap_opt.is_some_and(|wm| wm.is_tfc_sniper) {
                                 p.is_zoomed()
                             } else {
                                 p.is_aiming()
@@ -2083,22 +2268,22 @@ impl ViewerApp {
                             // (`Position on Model Random` + `Movement Lock to Bone` + floor glow!)
                             if p.is_burning() && self.gui.show_combat_fx {
                                 let hbs = &self.model_pack.class_hitboxes[cid];
-                                let mut world_boxes = Vec::with_capacity(hbs.len());
+                                let slot = &mut self.player_burn_hitboxes[eid];
+                                slot.boxes.clear();
+                                slot.boxes.reserve(hbs.len());
                                 for hb in hbs {
                                     if let Some(&bm) = self.player_globals.get(hb.bone_idx) {
-                                        world_boxes.push(HitboxWorldPose {
+                                        slot.boxes.push(HitboxWorldPose {
                                             bone_world: mul_mat3x4(world_p_3x4, bm),
                                             bbmin: hb.bbmin,
                                             bbmax: hb.bbmax,
                                         });
                                     }
                                 }
+                                slot.grounded_floor_z =
+                                    if !airborne { Some(p.origin[2]) } else { None };
                                 self.player_burn_yaws[eid] = anim_st.feet_yaw;
-                                self.player_burn_hitboxes[eid] = Some(ModelHitboxSet {
-                                    boxes: world_boxes,
-                                    prev_boxes: Vec::new(),
-                                    grounded_floor_z: if !airborne { Some(p.origin[2]) } else { None },
-                                });
+                                self.player_burn_mask |= 1u128 << eid;
                             }
 
                             // Bone-merge the player's active TF2 weapon (or stock primary) into their animated hand!
@@ -2115,13 +2300,15 @@ impl ViewerApp {
                                     } else {
                                         0.0
                                     };
-                                    if let Some(bm) = bonemerge_onto_skeleton_ex(
+                                    let mut att_done = false;
+                                    if let Some((bm, att_local)) = bonemerge_onto_skeleton_with_att(
                                         &self.player_globals,
                                         &anim.bone_name_to_idx,
                                         fb_hand,
                                         &wm.bones,
                                         MAX_BONE_MATRICES,
                                         barrel_angle,
+                                        wm.muzzle_attachment.as_ref(),
                                         &mut self.bone_mats,
                                     ) {
                                         let (m4, boff) = match bm {
@@ -2146,8 +2333,21 @@ impl ViewerApp {
                                                 sun_vis,
                                                 amb_bot,
                                                 bone_offset: boff,
+                                                cubemap_id: p_cubemap_id,
                                             });
                                         });
+                                        if let Some(m_local) = att_local {
+                                            let idx = p.entity_id as usize;
+                                            if idx < self.player_muzzle_cp0.len() {
+                                                self.player_muzzle_cp0[idx] = Some(
+                                                    ControlPoint0::from_matrix3x4(mul_mat3x4(
+                                                        world_p_3x4,
+                                                        m_local,
+                                                    )),
+                                                );
+                                            }
+                                            att_done = true;
+                                        }
                                     } else {
                                         let hand_m = if wm.use_left_hand {
                                             weap_l.or(weap_r)
@@ -2170,23 +2370,26 @@ impl ViewerApp {
                                                     sun_vis,
                                                     amb_bot,
                                                     bone_offset: u32::MAX,
+                                                    cubemap_id: p_cubemap_id,
                                                 });
                                             });
                                         }
                                     }
-                                    if let Some(att) = wm.muzzle_attachment.as_ref() {
-                                        if let Some(m) = eval_bonemerged_attachment(
-                                            world_p_3x4,
-                                            &self.player_globals,
-                                            &anim.bone_name_to_idx,
-                                            fb_hand,
-                                            &wm.bones,
-                                            att,
-                                        ) {
-                                            let idx = p.entity_id as usize;
-                                            if idx < self.player_muzzle_cp0.len() {
-                                                self.player_muzzle_cp0[idx] =
-                                                    Some(ControlPoint0::from_matrix3x4(m));
+                                    if !att_done {
+                                        if let Some(att) = wm.muzzle_attachment.as_ref() {
+                                            if let Some(m) = eval_bonemerged_attachment(
+                                                world_p_3x4,
+                                                &self.player_globals,
+                                                &anim.bone_name_to_idx,
+                                                fb_hand,
+                                                &wm.bones,
+                                                att,
+                                            ) {
+                                                let idx = p.entity_id as usize;
+                                                if idx < self.player_muzzle_cp0.len() {
+                                                    self.player_muzzle_cp0[idx] =
+                                                        Some(ControlPoint0::from_matrix3x4(m));
+                                                }
                                             }
                                         }
                                     }
@@ -2195,14 +2398,11 @@ impl ViewerApp {
 
                             // True Valve multi-bone Bone-Merge for all equipped player cosmetics & hats (`CTFWearable`)!
                             if self.gui.show_wearables {
-                                for wr in &self.sampled.wearables {
-                                    if wr.owner_entity != p.entity_id {
-                                        continue;
-                                    }
+                                let mut emit_wearable = |wr: &demforge::timeline::WearableSnapshot| {
                                     let Some(wmesh) =
                                         self.model_pack.precache_wearables.get(&wr.model_index)
                                     else {
-                                        continue;
+                                        return;
                                     };
                                     let wr_slot = if wr.skin == 0 || wr.skin == 1 {
                                         wr.skin as usize
@@ -2211,7 +2411,7 @@ impl ViewerApp {
                                     };
                                     let wr_slice = wmesh.skins[wr_slot];
                                     if wr_slice.is_empty() {
-                                        continue;
+                                        return;
                                     }
                                     if let Some(bm) = bonemerge_onto_skeleton(
                                         &self.player_globals,
@@ -2246,8 +2446,22 @@ impl ViewerApp {
                                                 sun_vis,
                                                 amb_bot,
                                                 bone_offset: boff,
+                                                cubemap_id: p_cubemap_id,
                                             });
                                         });
+                                    }
+                                };
+                                if wearable_bucketed && (p.entity_id as usize) < 128 {
+                                    let mut wi = wearable_head[p.entity_id as usize];
+                                    while wi != u16::MAX {
+                                        emit_wearable(&self.sampled.wearables[wi as usize]);
+                                        wi = wearable_next[wi as usize];
+                                    }
+                                } else {
+                                    for wr in &self.sampled.wearables {
+                                        if wr.owner_entity == p.entity_id {
+                                            emit_wearable(wr);
+                                        }
                                     }
                                 }
                             }
@@ -2321,7 +2535,12 @@ impl ViewerApp {
                         color: [1.0, 0.96, 0.85, 0.7],
                     });
                 }
+                if let Some(t) = t_pa {
+                    players_anim_ns += t.elapsed().as_nanos() as u64;
+                }
             }
+
+            let t_vm = if prof_frame { Some(Instant::now()) } else { None };
 
             // First-person POV Viewmodel (`c_<class>_arms.mdl` + bone-merged active `c_model` weapon!)
             // Hidden while Sniper is scoped in (`pov_zoomed`), matching live TF2!
@@ -2393,8 +2612,15 @@ impl ViewerApp {
 
                         let world_vm_3x4 = transform_3x4(vm_origin, vm_angles, 1.0);
                         let world_vm_mat4 = mat3x4_to_col_major_mat4(world_vm_3x4);
-                        let (vm_amb_top, vm_amb_bot, vm_sun_vis) =
-                            bsp_tree.sample_entity_lighting(cam_pos, &bsp_env);
+                        let (vm_amb_top, vm_amb_bot, vm_sun_vis, vm_cubemap_id) =
+                            sample_cached_lighting(
+                                &mut self.vm_light_cache,
+                                self.light_cache_gen,
+                                cam_pos,
+                                2.25,
+                                bsp_tree,
+                                &bsp_env,
+                            );
                         let vm_skin_slot = if vm.skin == 0 || vm.skin == 1 {
                             vm.skin as usize
                         } else {
@@ -2413,6 +2639,7 @@ impl ViewerApp {
                                 sun_vis: vm_sun_vis,
                                 amb_bot: vm_amb_bot,
                                 bone_offset: arm_boff,
+                                cubemap_id: vm_cubemap_id,
                             });
                         }
 
@@ -2430,8 +2657,7 @@ impl ViewerApp {
                         let pov_eid = pov_player.map(|p| p.entity_id).unwrap_or(0);
                         let pov_is_minigun = pov_cid == 6
                             && weap_opt.is_some_and(|wm| {
-                                classify_weapon_stance(pov_cid, &wm.path_lower)
-                                    == WeaponStance::Primary
+                                wm.stance_by_class[pov_cid] == WeaponStance::Primary
                             });
                         let pov_spin_active =
                             pov_is_minigun && pov_player.is_some_and(|p| p.is_aiming());
@@ -2474,14 +2700,16 @@ impl ViewerApp {
                             } else {
                                 arms.anim.weapon_bone_idx.or(arms.anim.weapon_bone_l_idx)
                             };
+                            let mut pov_att_done = false;
                             if !weap_slice.is_empty() {
-                                if let Some(bm) = bonemerge_onto_skeleton_ex(
+                                if let Some((bm, att_local)) = bonemerge_onto_skeleton_with_att(
                                     &self.vm_globals,
                                     &arms.anim.bone_name_to_idx,
                                     fb_hand,
                                     &wm.bones,
                                     MAX_BONE_MATRICES,
                                     pov_barrel_angle,
+                                    wm.muzzle_attachment.as_ref(),
                                     &mut self.bone_mats,
                                 ) {
                                     let (m4, boff) = match bm {
@@ -2506,20 +2734,29 @@ impl ViewerApp {
                                             sun_vis: vm_sun_vis,
                                             amb_bot: vm_amb_bot,
                                             bone_offset: boff,
+                                            cubemap_id: vm_cubemap_id,
                                         });
                                     });
+                                    if let Some(m_local) = att_local {
+                                        pov_muzzle_cp0 = Some(ControlPoint0::from_matrix3x4(
+                                            mul_mat3x4(world_vm_3x4, m_local),
+                                        ));
+                                        pov_att_done = true;
+                                    }
                                 }
                             }
-                            if let Some(att) = wm.muzzle_attachment.as_ref() {
-                                if let Some(m) = eval_bonemerged_attachment(
-                                    world_vm_3x4,
-                                    &self.vm_globals,
-                                    &arms.anim.bone_name_to_idx,
-                                    fb_hand,
-                                    &wm.bones,
-                                    att,
-                                ) {
-                                    pov_muzzle_cp0 = Some(ControlPoint0::from_matrix3x4(m));
+                            if !pov_att_done {
+                                if let Some(att) = wm.muzzle_attachment.as_ref() {
+                                    if let Some(m) = eval_bonemerged_attachment(
+                                        world_vm_3x4,
+                                        &self.vm_globals,
+                                        &arms.anim.bone_name_to_idx,
+                                        fb_hand,
+                                        &wm.bones,
+                                        att,
+                                    ) {
+                                        pov_muzzle_cp0 = Some(ControlPoint0::from_matrix3x4(m));
+                                    }
                                 }
                             }
                         }
@@ -2690,13 +2927,15 @@ impl ViewerApp {
                                             vm_dt,
                                             None,
                                         );
-                                        let quads = self.vm_particle_mgr.collect_sorted_quads(
+                                        let vm_out = &mut self.vm_fx_verts;
+                                        self.vm_particle_mgr.for_each_sorted_quad(
                                             &self.particle_bank,
                                             cam_pos,
+                                            Some(cam_fwd),
                                             cam_right,
                                             cam_up,
+                                            |q| emit_particle_quad(q, vm_out),
                                         );
-                                        emit_particle_quads(&quads, &mut self.vm_fx_verts);
                                     }
                                 }
                             }
@@ -2707,8 +2946,12 @@ impl ViewerApp {
             if !vm_fx_active {
                 self.vm_particle_mgr.clear();
             }
+            if let Some(t) = t_vm {
+                viewmodel_ns += t.elapsed().as_nanos() as u64;
+            }
 
             // Live TF2 projectiles (rockets, pipes, stickies, arrows, flares, syringes!)
+            let t_proj = if prof_frame { Some(Instant::now()) } else { None };
             let fallback_rocket = if self.gui.show_class_models {
                 renderer.rocket_mesh()
             } else {
@@ -2741,8 +2984,15 @@ impl ViewerApp {
                 };
 
                 if !slices.is_empty() {
-                    let (amb_top, amb_bot, sun_vis) =
-                        bsp_tree.sample_entity_lighting(pr.origin, &bsp_env);
+                    let peid = (pr.entity_id as usize).min(self.proj_light_cache.len() - 1);
+                    let (amb_top, amb_bot, sun_vis, pr_cubemap_id) = sample_cached_lighting(
+                        &mut self.proj_light_cache[peid],
+                        self.light_cache_gen,
+                        pr.origin,
+                        9.0,
+                        bsp_tree,
+                        &bsp_env,
+                    );
                     let tint = if pr.critical {
                         [1.45, 1.25, 0.45]
                     } else if pr.team == 2 {
@@ -2774,6 +3024,7 @@ impl ViewerApp {
                             sun_vis,
                             amb_bot,
                             bone_offset: u32::MAX,
+                            cubemap_id: pr_cubemap_id,
                         });
                     });
                 } else {
@@ -2794,9 +3045,14 @@ impl ViewerApp {
                 }
             }
 
+            if let Some(t) = t_proj {
+                projectiles_ns += t.elapsed().as_nanos() as u64;
+            }
+
             // Live dynamic map & gameplay entities: Payload Cart, Sentries, Dispensers, Teleporters,
             // moving spawn doors (`*N`), health/ammo kits, resupply cabinets, & map `prop_dynamic`s!
             if let Some(tl) = &self.timeline {
+                let t_dp_all = if prof_frame { Some(Instant::now()) } else { None };
                 for dp in &self.sampled.dynamic_props {
                     let Some(mpath) = tl.model_precache.get(dp.model_index as usize) else {
                         continue;
@@ -2819,10 +3075,22 @@ impl ViewerApp {
                             .or_else(|| self.model_pack.precache_props.get(&(dp.model_index, 0)));
                         if let Some(de) = entry {
                             if de.has_any_geometry() {
-                                let (amb_top, amb_bot, sun_vis) = bsp_tree.sample_entity_lighting(
-                                    [dp.origin[0], dp.origin[1], dp.origin[2] + 24.0],
-                                    &bsp_env,
-                                );
+                                let t_dpl = if prof_frame { Some(Instant::now()) } else { None };
+                                let dpeid =
+                                    (dp.entity_id as usize).min(self.prop_light_cache.len() - 1);
+                                let (amb_top, amb_bot, sun_vis, dp_cubemap_id) =
+                                    sample_cached_lighting(
+                                        &mut self.prop_light_cache[dpeid],
+                                        self.light_cache_gen,
+                                        [dp.origin[0], dp.origin[1], dp.origin[2] + 24.0],
+                                        0.25,
+                                        bsp_tree,
+                                        &bsp_env,
+                                    );
+                                if let Some(t) = t_dpl {
+                                    dyn_props_light_ns += t.elapsed().as_nanos() as u64;
+                                    props_lit += 1;
+                                }
                                 let m4 = mat3x4_to_col_major_mat4(transform_3x4(
                                     dp.origin, dp.angles, dp.scale,
                                 ));
@@ -2850,6 +3118,7 @@ impl ViewerApp {
                                             sun_vis,
                                             amb_bot,
                                             bone_offset,
+                                            cubemap_id: dp_cubemap_id,
                                         });
                                     });
                                 };
@@ -2878,9 +3147,14 @@ impl ViewerApp {
                     }
                 }
 
+                if let Some(t) = t_dp_all {
+                    dyn_props_other_ns = (t.elapsed().as_nanos() as u64).saturating_sub(dyn_props_light_ns);
+                }
+
                 // Real-time TF2 Combat FX: Medigun healing beams, authentic `.pcf` SpriteCard fire,
                 // flamethrowers, burning players, wall/midair explosions, rocket trails, airblasts,
                 // overhead crit/minicrit text, tracers, & dynamic lights!
+                let t_fx = if prof_frame { Some(Instant::now()) } else { None };
                 if self.gui.show_combat_fx {
                     emit_combat_fx(
                         tl,
@@ -2900,6 +3174,7 @@ impl ViewerApp {
                         bsp_tree,
                         &self.player_muzzle_cp0,
                         &self.player_burn_hitboxes,
+                        self.player_burn_mask,
                         &self.player_burn_yaws,
                         &self.particle_bank,
                         &mut self.particle_mgr,
@@ -2908,6 +3183,9 @@ impl ViewerApp {
                         &mut self.vm_fx_verts,
                         &mut self.dlights,
                     );
+                }
+                if let Some(t) = t_fx {
+                    combat_fx_ns += t.elapsed().as_nanos() as u64;
                 }
             }
 
@@ -2928,11 +3206,12 @@ impl ViewerApp {
 
         let bloom_strength = if self.gui.show_bloom { 0.22 } else { 0.0 };
 
-        let egui_draw = if !egui_primitives.is_empty() {
+        let egui_draw = if !self.cached_egui_prims.is_empty() {
             Some(EguiDrawData {
-                primitives: &egui_primitives,
+                primitives: &self.cached_egui_prims,
                 screen_size_points: screen_points,
                 pixels_per_point: ppp,
+                generation: self.egui_gen,
             })
         } else {
             None
@@ -3001,25 +3280,55 @@ impl ViewerApp {
             event_loop.exit();
             return;
         }
-        let draw_ms = draw_t0.elapsed().as_secs_f64() * 1e3;
+        let draw_ns = draw_t0.elapsed().as_nanos() as u64;
+        let draw_ms = draw_ns as f64 * 1e-6;
+        let frame_end = Instant::now();
 
         // Benchmark exit mode
         if let Some(target_frames) = self.bench_frames {
             if self.bench_start.is_none() {
-                self.bench_start = Some(Instant::now());
+                self.bench_start = Some(frame_end);
+                self.bench_last_end = Some(frame_end);
             } else {
+                let total_frame_ms = self
+                    .bench_last_end
+                    .map_or(0.0, |prev| frame_end.duration_since(prev).as_secs_f64() * 1e3);
+                self.bench_last_end = Some(frame_end);
                 self.bench_count += 1;
                 self.bench_frame_ms.push(draw_ms);
+                self.bench_total_ms.push(total_frame_ms);
+                if prof_frame {
+                    self.bench_prof.sample_ns += sample_ns;
+                    self.bench_prof.egui_ns += egui_ns;
+                    self.bench_prof.players_light_ns += players_light_ns;
+                    self.bench_prof.players_anim_ns += players_anim_ns;
+                    self.bench_prof.viewmodel_ns += viewmodel_ns;
+                    self.bench_prof.projectiles_ns += projectiles_ns;
+                    self.bench_prof.dyn_props_light_ns += dyn_props_light_ns;
+                    self.bench_prof.dyn_props_other_ns += dyn_props_other_ns;
+                    self.bench_prof.combat_fx_ns += combat_fx_ns;
+                    self.bench_prof.draw_ns += draw_ns;
+                    self.bench_prof.event_gap_ns += gap_ns;
+                    self.bench_prof.players_lit += players_lit;
+                    self.bench_prof.props_lit += props_lit;
+                    self.bench_prof.model_draws += self.model_draws.len() as u64;
+                    self.bench_prof.bone_mats += self.bone_mats.len() as u64;
+                    self.bench_prof.fx_verts += self.fx_verts.len() as u64;
+                    self.bench_prof.egui_prims += self.cached_egui_prims.len() as u64;
+                }
                 if self.bench_count >= target_frames {
                     let total_s = self.bench_start.unwrap().elapsed().as_secs_f64();
                     let fps = self.bench_count as f64 / total_s;
                     self.bench_frame_ms.sort_by(|a, b| a.total_cmp(b));
+                    self.bench_total_ms.sort_by(|a, b| a.total_cmp(b));
                     let p50 = self.bench_frame_ms[self.bench_frame_ms.len() / 2];
                     let p99 = self.bench_frame_ms[(self.bench_frame_ms.len() * 99) / 100];
+                    let tot_p50 = self.bench_total_ms[self.bench_total_ms.len() / 2];
+                    let tot_p99 = self.bench_total_ms[(self.bench_total_ms.len() * 99) / 100];
                     self.gui.fps = fps;
-                    self.gui.frame_ms = p50;
+                    self.gui.frame_ms = tot_p50;
                     println!(
-                        "VULKAN BENCH [{} | {fb_w}x{fb_h} | gui={} | vsync={}]: {} frames in {:.2} ms -> {:.1} FPS (p50={p50:.3} ms, p99={p99:.3} ms)",
+                        "VULKAN BENCH [{} | {fb_w}x{fb_h} | gui={} | vsync={}]: {} frames in {:.2} ms -> {:.1} FPS (frame p50={tot_p50:.3} ms, p99={tot_p99:.3} ms | draw p50={p50:.3} ms, p99={p99:.3} ms)",
                         renderer.gpu_name(),
                         self.gui.visible,
                         renderer.vsync(),
@@ -3027,6 +3336,30 @@ impl ViewerApp {
                         total_s * 1e3,
                         fps
                     );
+                    if demforge::prof::enabled() {
+                        let n = self.bench_count.max(1) as f64;
+                        let bp = &self.bench_prof;
+                        eprintln!(
+                            "[FRAME PROF avg us/frame] sample={:.1} egui={:.1} p_light={:.1}({:.1}/f) p_anim={:.1} vm={:.1} proj={:.1} dp_light={:.1}({:.1}/f) dp_other={:.1} fx={:.1} draw={:.1} gap={:.1} | draws={:.0} bones={:.0} fx_v={:.0} egui_p={:.0}",
+                            bp.sample_ns as f64 / n / 1e3,
+                            bp.egui_ns as f64 / n / 1e3,
+                            bp.players_light_ns as f64 / n / 1e3,
+                            bp.players_lit as f64 / n,
+                            bp.players_anim_ns as f64 / n / 1e3,
+                            bp.viewmodel_ns as f64 / n / 1e3,
+                            bp.projectiles_ns as f64 / n / 1e3,
+                            bp.dyn_props_light_ns as f64 / n / 1e3,
+                            bp.props_lit as f64 / n,
+                            bp.dyn_props_other_ns as f64 / n / 1e3,
+                            bp.combat_fx_ns as f64 / n / 1e3,
+                            bp.draw_ns as f64 / n / 1e3,
+                            bp.event_gap_ns as f64 / n / 1e3,
+                            bp.model_draws as f64 / n,
+                            bp.bone_mats as f64 / n,
+                            bp.fx_verts as f64 / n,
+                            bp.egui_prims as f64 / n,
+                        );
+                    }
                     if let Some(shot_path) = self.screenshot.take() {
                         if let Ok((sw, sh, rgba)) = renderer.draw_and_capture(
                             view_proj,
@@ -3066,6 +3399,7 @@ impl ViewerApp {
         if fps_dt >= refresh_window {
             self.gui.fps = self.fps_frames as f64 / fps_dt;
             self.gui.frame_ms = (fps_dt / self.fps_frames as f64) * 1e3;
+            self.egui_dirty = true;
             if let Some(win) = &self.window {
                 let title = if let Some(tl) = &self.timeline {
                     format!(
@@ -3378,6 +3712,9 @@ impl ApplicationHandler for ViewerApp {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        if !matches!(event, WindowEvent::RedrawRequested) {
+            self.egui_dirty = true;
+        }
         // Track cursor position in egui points for viewport-scoped mouse look
         if let WindowEvent::CursorMoved { position, .. } = &event {
             let scale = self
@@ -3764,7 +4101,8 @@ fn emit_combat_fx(
     vm_fov_deg: f32,
     bsp_tree: &BspTree,
     player_muzzle_cp0: &[Option<ControlPoint0>; 128],
-    player_burn_hitboxes: &[Option<ModelHitboxSet>],
+    player_burn_hitboxes: &[ModelHitboxSet],
+    player_burn_mask: u128,
     player_burn_yaws: &[f32; 128],
     pbank: &ParticleBank,
     pmgr: &mut ParticleWorldManager,
@@ -4029,24 +4367,27 @@ fn emit_combat_fx(
                     "burningplayer_red"
                 };
                 let eid = (p.entity_id as usize).min(127);
-                let yaw = if player_burn_hitboxes[eid].is_some() {
+                let has_hb = (player_burn_mask & (1u128 << eid)) != 0;
+                let yaw = if has_hb {
                     player_burn_yaws[eid]
                 } else {
                     p.yaw
                 };
                 let cp0 = ControlPoint0::from_angles(p.origin, 0.0, yaw);
-                let hb = player_burn_hitboxes[eid].clone().unwrap_or_else(|| ModelHitboxSet {
-                    boxes: Vec::new(),
-                    prev_boxes: Vec::new(),
-                    grounded_floor_z: if !p.is_airborne() { Some(p.origin[2]) } else { None },
-                });
+                let (boxes, grounded_floor_z): (&[HitboxWorldPose], Option<f32>) = if has_hb {
+                    let s = &player_burn_hitboxes[eid];
+                    (&s.boxes, s.grounded_floor_z)
+                } else {
+                    (&[], if !p.is_airborne() { Some(p.origin[2]) } else { None })
+                };
                 pmgr.update_continuous_on_model(
                     pbank,
                     EffectKey::BurningPlayer(p.entity_id),
                     sys,
                     cp0,
                     p.vel,
-                    hb,
+                    boxes,
+                    grounded_floor_z,
                     sim_dt,
                     0xB001_u64.wrapping_add(p.entity_id as u64 * 131),
                     1.0,
@@ -4285,12 +4626,17 @@ fn emit_combat_fx(
                 color: [1.15 * flicker, 0.56 * flicker, 0.16 * flicker],
             });
             if has_pcf {
-                tl.sample_projectile_trail(pr.entity_id, pr.serial, tail, cur_tick, 22, trail_pts);
-                trail_pts.reverse(); // oldest -> newest for trajectory warm-sim
+                let trail_key = EffectKey::RocketTrail(pr.entity_id, pr.serial);
+                if !pmgr.has_effect(trail_key) {
+                    tl.sample_projectile_trail(pr.entity_id, pr.serial, tail, cur_tick, 22, trail_pts);
+                    trail_pts.reverse(); // oldest -> newest for trajectory warm-sim
+                } else {
+                    trail_pts.clear();
+                }
                 let cp0 = ControlPoint0::from_normal(tail, [-pr.dir[0], -pr.dir[1], -pr.dir[2]]);
                 pmgr.update_continuous_along_trail(
                     pbank,
-                    EffectKey::RocketTrail(pr.entity_id, pr.serial),
+                    trail_key,
                     "rockettrail",
                     cp0,
                     trail_pts,
@@ -4752,7 +5098,7 @@ fn emit_combat_fx(
         let min_mf_tick = (cur_tick.floor() as i32) - lookback;
         let max_mf_tick = cur_tick.ceil() as i32;
         let start = tl.muzzle_flashes.partition_point(|e| e.tick < min_mf_tick);
-        let mut minigun_cp0: [Option<ControlPoint0>; 128] = [None; 128];
+        let mut minigun_mask = 0u128;
 
         let resolve_cp0 = |eid: u8| -> Option<ControlPoint0> {
             let idx = eid as usize;
@@ -4794,8 +5140,8 @@ fn emit_combat_fx(
             if ev.style == MuzzleFlashStyle::Minigun {
                 if age_secs <= 0.14 {
                     let idx = ev.entity_id as usize;
-                    if idx < minigun_cp0.len() && minigun_cp0[idx].is_none() {
-                        minigun_cp0[idx] = resolve_cp0(ev.entity_id);
+                    if idx < 128 {
+                        minigun_mask |= 1u128 << idx;
                     }
                 }
                 continue;
@@ -4851,8 +5197,11 @@ fn emit_combat_fx(
             }
         }
 
-        for (eid, cp_opt) in minigun_cp0.iter().enumerate() {
-            let Some(cp0) = *cp_opt else {
+        let mut m = minigun_mask;
+        while m != 0 {
+            let eid = m.trailing_zeros() as usize;
+            m &= m - 1;
+            let Some(cp0) = resolve_cp0(eid as u8) else {
                 continue;
             };
             let seed =
@@ -4898,8 +5247,9 @@ fn emit_combat_fx(
     // 7. Finalize PCF particle stepping & emit back-to-front depth-sorted `SpriteCard` quads!
     if has_pcf {
         pmgr.finish_step(pbank, sim_dt, bsp_opt);
-        let quads = pmgr.collect_sorted_quads(pbank, cam_pos, cam_right, cam_up);
-        emit_particle_quads(&quads, out);
+        pmgr.for_each_sorted_quad(pbank, cam_pos, Some(cam_fwd), cam_right, cam_up, |q| {
+            emit_particle_quad(q, out);
+        });
     }
 }
 
@@ -5041,15 +5391,12 @@ fn trace_bullet_endpoint(
 }
 
 #[inline]
-fn emit_particle_quads(quads: &[EmittedSpriteQuad], out: &mut Vec<FxVertex>) {
-    out.reserve(quads.len() * 6);
-    for q in quads {
-        let v0 = FxVertex::sprite_card(q.corners[0], q.uv0[0], q.uv1[0], q.color, q.params, q.tex_id);
-        let v1 = FxVertex::sprite_card(q.corners[1], q.uv0[1], q.uv1[1], q.color, q.params, q.tex_id);
-        let v2 = FxVertex::sprite_card(q.corners[2], q.uv0[2], q.uv1[2], q.color, q.params, q.tex_id);
-        let v3 = FxVertex::sprite_card(q.corners[3], q.uv0[3], q.uv1[3], q.color, q.params, q.tex_id);
-        out.extend_from_slice(&[v0, v1, v2, v0, v2, v3]);
-    }
+fn emit_particle_quad(q: &EmittedSpriteQuad, out: &mut Vec<FxVertex>) {
+    let v0 = FxVertex::sprite_card(q.corners[0], q.uv0[0], q.uv1[0], q.color, q.params, q.tex_id);
+    let v1 = FxVertex::sprite_card(q.corners[1], q.uv0[1], q.uv1[1], q.color, q.params, q.tex_id);
+    let v2 = FxVertex::sprite_card(q.corners[2], q.uv0[2], q.uv1[2], q.color, q.params, q.tex_id);
+    let v3 = FxVertex::sprite_card(q.corners[3], q.uv0[3], q.uv1[3], q.color, q.params, q.tex_id);
+    out.extend_from_slice(&[v0, v1, v2, v0, v2, v3]);
 }
 
 #[inline]

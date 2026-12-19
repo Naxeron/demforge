@@ -165,6 +165,24 @@ pub struct StageRanges {
     pub sky_geom: IndexRange,
 }
 
+/// Spatial chunk of contiguous indices inside `BspWorld::indices` with exact tight AABB
+/// and conservative BSP PVS cluster list for runtime frustum + PVS + front-to-back culling.
+#[derive(Debug, Clone)]
+pub struct WorldChunk {
+    pub range: IndexRange,
+    pub mins: [f32; 3],
+    pub maxs: [f32; 3],
+    /// Non-negative BSP clusters intersecting this chunk's padded AABB; empty => always PVS-visible.
+    pub clusters: Vec<u16>,
+}
+
+/// Per-stage spatial chunks partitioning `StageRanges::opaque` and `StageRanges::nocull`.
+#[derive(Debug, Clone, Default)]
+pub struct StageChunks {
+    pub opaque: Vec<WorldChunk>,
+    pub nocull: Vec<WorldChunk>,
+}
+
 /// Local-space draw slices for a dynamic BSP brush submodel (`*1`, `*2`, ...).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SubmodelRanges {
@@ -229,11 +247,179 @@ pub struct WorldLight {
     pub quad_attn: f32,
 }
 
-/// One VRAD leaf ambient sample (`mleafambientlighting_t`: 6-sided HDR cube + packed 0..255 position inside leaf AABB).
+/// One VRAD leaf ambient sample (`mleafambientlighting_t`: raw 6-sided RGBExp32 cube + packed 0..255
+/// position inside leaf AABB). Stored compactly as 28 bytes (matching the BSP lump 1:1) and decoded
+/// on demand via exact IEEE-754 exponent shifts so load time is O(1) memcpy and cache footprint is 2.7x smaller.
 #[derive(Debug, Clone, Copy)]
 struct LeafAmbientSample {
-    cube: AmbientCube,
+    raw_faces: [[u8; 4]; 6],
     pos_u8: [u8; 3],
+    _pad: u8,
+}
+
+impl LeafAmbientSample {
+    #[inline]
+    fn decode_cube(&self) -> AmbientCube {
+        let mut faces = [[0.0f32; 3]; 6];
+        for f in 0..6 {
+            faces[f] = decode_rgbexp32_cube(&self.raw_faces[f]);
+        }
+        AmbientCube { faces }
+    }
+}
+
+/// Compact 2D XY spatial hash grid accelerating `BspTree::eval_world_lights_hemi` from O(N_lights)
+/// to O(local_lights) with 100% mathematically identical results.
+#[derive(Debug, Clone, Default)]
+struct WorldLightGrid {
+    min_x: f32,
+    min_y: f32,
+    inv_cell: f32,
+    nx: usize,
+    ny: usize,
+    /// Per-cell `(start, count)` slice into `indices`.
+    cells: Vec<(u32, u16)>,
+    /// Indices into `BspTree::world_lights`.
+    indices: Vec<u16>,
+}
+
+impl WorldLightGrid {
+    fn build(lights: &[WorldLight]) -> Self {
+        if lights.is_empty() || lights.len() > u16::MAX as usize {
+            return Self::default();
+        }
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+
+        // Compute exact conservative influence radius per light (`lm_scale <= 4.0`, peak cutoff `0.011`).
+        let mut eff_radii: Vec<f32> = Vec::with_capacity(lights.len());
+        for wl in lights {
+            let max_r = if wl.radius > 1.0 { wl.radius } else { 1400.0 };
+            let max_c = wl.intensity[0].max(wl.intensity[1]).max(wl.intensity[2]);
+            let d_cut = match wl.ltype {
+                0 => (max_c * 365.0).sqrt(),
+                1 | 2 => {
+                    if wl.quad_attn > 1e-9 {
+                        ((max_c * 365.0) / wl.quad_attn).sqrt()
+                    } else if wl.lin_attn > 1e-9 {
+                        (max_c * 365.0) / wl.lin_attn
+                    } else {
+                        max_r
+                    }
+                }
+                _ => 0.0,
+            };
+            let r = max_r.min(d_cut + 2.0).max(0.0);
+            eff_radii.push(r);
+            if r > 0.0 {
+                min_x = min_x.min(wl.origin[0] - r);
+                min_y = min_y.min(wl.origin[1] - r);
+                max_x = max_x.max(wl.origin[0] + r);
+                max_y = max_y.max(wl.origin[1] + r);
+            }
+        }
+        if !min_x.is_finite() {
+            return Self::default();
+        }
+
+        const MAX_DIM: usize = 48;
+        let span_x = (max_x - min_x).max(1.0);
+        let span_y = (max_y - min_y).max(1.0);
+        let cell = (span_x.max(span_y) / MAX_DIM as f32).max(512.0);
+        let inv_cell = 1.0 / cell;
+        let nx = ((span_x * inv_cell).ceil() as usize).clamp(1, MAX_DIM);
+        let ny = ((span_y * inv_cell).ceil() as usize).clamp(1, MAX_DIM);
+        let n_cells = nx * ny;
+
+        // Pass 1: count entries per cell
+        let mut counts = vec![0u32; n_cells];
+        let mut total = 0usize;
+        for (i, wl) in lights.iter().enumerate() {
+            let r = eff_radii[i];
+            if r <= 0.0 {
+                continue;
+            }
+            let x0 = (((wl.origin[0] - r - min_x) * inv_cell).floor() as isize).clamp(0, nx as isize - 1) as usize;
+            let x1 = (((wl.origin[0] + r - min_x) * inv_cell).floor() as isize).clamp(0, nx as isize - 1) as usize;
+            let y0 = (((wl.origin[1] - r - min_y) * inv_cell).floor() as isize).clamp(0, ny as isize - 1) as usize;
+            let y1 = (((wl.origin[1] + r - min_y) * inv_cell).floor() as isize).clamp(0, ny as isize - 1) as usize;
+            for cy in y0..=y1 {
+                let row = cy * nx;
+                for cx in x0..=x1 {
+                    counts[row + cx] += 1;
+                    total += 1;
+                }
+            }
+        }
+
+        // Prefix sums -> CSR offsets
+        let mut cells = Vec::with_capacity(n_cells);
+        let mut offsets = vec![0u32; n_cells];
+        let mut cur = 0u32;
+        for c in 0..n_cells {
+            let cnt = counts[c].min(u16::MAX as u32) as u16;
+            cells.push((cur, cnt));
+            offsets[c] = cur;
+            cur += cnt as u32;
+        }
+        let mut indices = vec![0u16; total];
+
+        // Pass 2: scatter light indices
+        for (i, wl) in lights.iter().enumerate() {
+            let r = eff_radii[i];
+            if r <= 0.0 {
+                continue;
+            }
+            let x0 = (((wl.origin[0] - r - min_x) * inv_cell).floor() as isize).clamp(0, nx as isize - 1) as usize;
+            let x1 = (((wl.origin[0] + r - min_x) * inv_cell).floor() as isize).clamp(0, nx as isize - 1) as usize;
+            let y0 = (((wl.origin[1] - r - min_y) * inv_cell).floor() as isize).clamp(0, ny as isize - 1) as usize;
+            let y1 = (((wl.origin[1] + r - min_y) * inv_cell).floor() as isize).clamp(0, ny as isize - 1) as usize;
+            let idx_u16 = i as u16;
+            for cy in y0..=y1 {
+                let row = cy * nx;
+                for cx in x0..=x1 {
+                    let ci = row + cx;
+                    let dst = offsets[ci] as usize;
+                    if dst < indices.len() {
+                        indices[dst] = idx_u16;
+                        offsets[ci] += 1;
+                    }
+                }
+            }
+        }
+
+        Self {
+            min_x,
+            min_y,
+            inv_cell,
+            nx,
+            ny,
+            cells,
+            indices,
+        }
+    }
+
+    #[inline]
+    fn cell_slice(&self, pos: [f32; 3]) -> Option<&[u16]> {
+        if self.cells.is_empty() {
+            return None;
+        }
+        let fx = (pos[0] - self.min_x) * self.inv_cell;
+        let fy = (pos[1] - self.min_y) * self.inv_cell;
+        if fx < 0.0 || fy < 0.0 {
+            return Some(&[]);
+        }
+        let cx = fx as usize;
+        let cy = fy as usize;
+        if cx >= self.nx || cy >= self.ny {
+            return Some(&[]);
+        }
+        let (start, count) = self.cells[cy * self.nx + cx];
+        let s = start as usize;
+        Some(&self.indices[s..s + count as usize])
+    }
 }
 
 struct ParsedLeafAmbient {
@@ -253,6 +439,9 @@ struct ParsedWorldLights {
 pub struct BspTree {
     nodes: Vec<BspNode>,
     leaf_stage: Vec<i16>, // >=0 = playable stage idx, -2 = 3D skybox, -1 = solid/void
+    leaf_cluster: Vec<i16>,
+    num_clusters: usize,
+    vis_raw: Vec<u8>,
     leaf_flags: Vec<u8>,  // dleaf_t::flags (`LEAF_FLAGS_SKY`, `LEAF_FLAGS_SKY2D`, ...)
     leaf_bounds: Vec<([f32; 3], [f32; 3])>, // (mins, maxs) per leaf for exact Mod_LeafAmbientColorAtPos
     leaf_ambient_idx: Vec<(u16, u16)>,
@@ -266,6 +455,7 @@ pub struct BspTree {
     pub lm_scale: f32,
     pub cubemap_probes: Vec<CubemapProbe>,
     pub world_lights: Vec<WorldLight>,
+    wl_grid: WorldLightGrid,
 }
 
 impl BspTree {
@@ -306,6 +496,150 @@ impl BspTree {
         } else {
             None
         }
+    }
+
+    /// Return the BSP PVS cluster index containing `pos`, or `-1` if solid/void/no vis data.
+    #[inline]
+    pub fn cluster_for_pos(&self, pos: [f32; 3]) -> i32 {
+        if self.num_clusters == 0 || self.vis_raw.is_empty() {
+            return -1;
+        }
+        let Some(leaf) = self.point_leaf(pos) else {
+            return -1;
+        };
+        let cl = self.leaf_cluster.get(leaf).copied().unwrap_or(-1) as i32;
+        if cl >= 0 && (cl as usize) < self.num_clusters {
+            cl
+        } else {
+            -1
+        }
+    }
+
+    /// Decompress the RLE-encoded `LUMP_VISIBILITY` PVS bitset for `cluster` into `out_bits`.
+    /// Returns `true` if `out_bits` is valid; `false` if vis data is unavailable.
+    pub fn decompress_pvs_into(&self, cluster: usize, out_bits: &mut Vec<u64>) -> bool {
+        if self.num_clusters == 0
+            || cluster >= self.num_clusters
+            || self.vis_raw.len() < 4 + self.num_clusters * 8
+        {
+            return false;
+        }
+        let ofs = i32_le(&self.vis_raw, 4 + cluster * 8);
+        if ofs < 0 || (ofs as usize) >= self.vis_raw.len() {
+            return false;
+        }
+        let words = (self.num_clusters + 63) / 64;
+        out_bits.clear();
+        out_bits.resize(words, 0u64);
+        let mut i = ofs as usize;
+        let mut c = 0usize;
+        while c < self.num_clusters && i < self.vis_raw.len() {
+            let b = self.vis_raw[i];
+            i += 1;
+            if b == 0 {
+                if i >= self.vis_raw.len() {
+                    break;
+                }
+                c += (self.vis_raw[i] as usize) * 8;
+                i += 1;
+            } else {
+                let word = c >> 6;
+                let shift = c & 63;
+                if word < out_bits.len() {
+                    out_bits[word] |= (b as u64) << shift;
+                }
+                c += 8;
+            }
+        }
+        // Always include the camera's own cluster
+        let cw = cluster >> 6;
+        if cw < out_bits.len() {
+            out_bits[cw] |= 1u64 << (cluster & 63);
+        }
+        true
+    }
+
+    /// Collect all non-negative BSP PVS clusters intersecting `[mins, maxs]` (conservative BoxOnPlaneSide).
+    pub fn clusters_for_aabb(&self, mins: [f32; 3], maxs: [f32; 3], out: &mut Vec<u16>) {
+        out.clear();
+        if self.nodes.is_empty() || self.num_clusters == 0 || self.vis_raw.is_empty() {
+            return;
+        }
+        let words = (self.num_clusters + 63) / 64;
+        let mut seen = vec![0u64; words];
+        self.clusters_for_aabb_node(0, mins, maxs, &mut seen, out);
+        // If chunk spans >50% of all clusters, leave empty ("always PVS-visible") to skip per-frame test
+        if out.len() * 2 >= self.num_clusters {
+            out.clear();
+        }
+    }
+
+    fn clusters_for_aabb_node(
+        &self,
+        node_idx: i32,
+        mins: [f32; 3],
+        maxs: [f32; 3],
+        seen: &mut [u64],
+        out: &mut Vec<u16>,
+    ) {
+        if node_idx < 0 {
+            let leaf = (-1 - node_idx) as usize;
+            if let Some(&cl) = self.leaf_cluster.get(leaf) {
+                if cl >= 0 && (cl as usize) < self.num_clusters {
+                    let c = cl as usize;
+                    let w = c >> 6;
+                    let m = 1u64 << (c & 63);
+                    if w < seen.len() && (seen[w] & m) == 0 {
+                        seen[w] |= m;
+                        out.push(cl as u16);
+                    }
+                }
+            }
+            return;
+        }
+        let Some(n) = self.nodes.get(node_idx as usize) else {
+            return;
+        };
+        let mut d_min = -n.plane_dist;
+        let mut d_max = -n.plane_dist;
+        for k in 0..3 {
+            let a = n.plane_normal[k] * mins[k];
+            let b = n.plane_normal[k] * maxs[k];
+            if a < b {
+                d_min += a;
+                d_max += b;
+            } else {
+                d_min += b;
+                d_max += a;
+            }
+        }
+        if d_max >= 0.0 {
+            self.clusters_for_aabb_node(n.children[0], mins, maxs, seen, out);
+        }
+        if d_min <= 0.0 {
+            self.clusters_for_aabb_node(n.children[1], mins, maxs, seen, out);
+        }
+    }
+
+    /// Compute XY bounds of all leaves belonging to stage `stage_idx`.
+    fn stage_xy_bounds(&self, stage_idx: usize) -> Option<([f32; 2], [f32; 2])> {
+        let target = stage_idx as i16;
+        let mut mn = [f32::MAX; 2];
+        let mut mx = [f32::MIN; 2];
+        let mut any = false;
+        for (li, &st) in self.leaf_stage.iter().enumerate() {
+            if st != target {
+                continue;
+            }
+            if let Some(&(lmin, lmax)) = self.leaf_bounds.get(li) {
+                mn[0] = mn[0].min(lmin[0]);
+                mn[1] = mn[1].min(lmin[1]);
+                mx[0] = mx[0].max(lmax[0]);
+                mx[1] = mx[1].max(lmax[1]);
+                any = true;
+            }
+        }
+        if any { Some((mn, mx)) } else { None }
     }
 
     /// Exact recursive BSP brush line-of-sight test between `a` and `b`
@@ -449,22 +783,98 @@ impl BspTree {
 
     /// Fast 5-step BSP leaf solid-space visibility check between `a` and `b` so indoor/wall-occluded
     /// point/spot lamps do not bleed through solid architecture onto players or static props.
+    /// Tests the midpoint first so wall-occluded lights reject in 1–2 tree walks.
     #[inline]
     pub fn has_los(&self, a: [f32; 3], b: [f32; 3]) -> bool {
         if self.nodes.is_empty() {
             return true;
         }
-        for t in [0.16f32, 0.34, 0.52, 0.70, 0.88] {
-            let p = [
-                a[0] + (b[0] - a[0]) * t,
-                a[1] + (b[1] - a[1]) * t,
-                a[2] + (b[2] - a[2]) * t,
-            ];
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let dz = b[2] - a[2];
+        for t in [0.52f32, 0.34, 0.70, 0.16, 0.88] {
+            let p = [a[0] + dx * t, a[1] + dy * t, a[2] + dz * t];
             if self.raw_stage_for_pos(p) == STAGE_INVALID {
                 return false;
             }
         }
         true
+    }
+
+    /// Build the 2D XY spatial acceleration grid over `self.world_lights`.
+    pub fn rebuild_world_light_grid(&mut self) {
+        self.wl_grid = WorldLightGrid::build(&self.world_lights);
+    }
+
+    #[inline]
+    fn accum_world_light_hemi(
+        &self,
+        wl: &WorldLight,
+        pos: [f32; 3],
+        lm_scale: f32,
+        top: &mut [f32; 3],
+        bot: &mut [f32; 3],
+    ) {
+        let dx = wl.origin[0] - pos[0];
+        let dy = wl.origin[1] - pos[1];
+        let dz = wl.origin[2] - pos[2];
+        let d2 = dx * dx + dy * dy + dz * dz;
+        let max_r = if wl.radius > 1.0 { wl.radius } else { 1400.0 };
+        if d2 > max_r * max_r || d2 < 1e-4 {
+            return;
+        }
+        let dist = d2.sqrt();
+        let inv_d = 1.0 / dist;
+        let dir = [dx * inv_d, dy * inv_d, dz * inv_d];
+        let falloff = match wl.ltype {
+            0 => {
+                // emit_surface
+                let dot2 = -(dir[0] * wl.normal[0] + dir[1] * wl.normal[1] + dir[2] * wl.normal[2]);
+                if dot2 <= 0.01 {
+                    return;
+                }
+                dot2 / d2.max(1.0)
+            }
+            1 => {
+                // emit_point
+                let denom = (wl.const_attn + wl.lin_attn * dist + wl.quad_attn * d2).max(1.0);
+                1.0 / denom
+            }
+            2 => {
+                // emit_spotlight
+                let dot2 = -(dir[0] * wl.normal[0] + dir[1] * wl.normal[1] + dir[2] * wl.normal[2]);
+                if dot2 <= wl.stopdot2 {
+                    return;
+                }
+                let cone = if dot2 >= wl.stopdot {
+                    1.0
+                } else {
+                    ((dot2 - wl.stopdot2) / (wl.stopdot - wl.stopdot2).max(1e-4))
+                        .clamp(0.0, 1.0)
+                        .powf(wl.exponent.max(1.0))
+                };
+                let denom = (wl.const_attn + wl.lin_attn * dist + wl.quad_attn * d2).max(1.0);
+                cone / denom
+            }
+            _ => return,
+        };
+        let max_c = wl.intensity[0].max(wl.intensity[1]).max(wl.intensity[2]);
+        let peak = max_c * falloff * lm_scale;
+        if peak < 0.015 {
+            return;
+        }
+        if !self.has_los(pos, wl.origin) {
+            return;
+        }
+        let sc = falloff * lm_scale;
+        // Weight upper/lower hemisphere softly so overhead streetlamps light top & sides smoothly
+        let w_top = (dir[2] * 0.45 + 0.55).clamp(0.18, 0.95);
+        let w_bot = (1.0 - w_top * 0.72).clamp(0.18, 0.85);
+        for k in 0..3 {
+            let rad = (wl.intensity[k] * sc).min(3.0);
+            top[k] += rad * w_top;
+            bot[k] += rad * w_bot;
+        }
     }
 
     /// Evaluate nearby visible `LUMP_WORLDLIGHTS_HDR` point/spot/surface lamps into upper/lower
@@ -475,66 +885,13 @@ impl BspTree {
         }
         let mut top = [0.0f32; 3];
         let mut bot = [0.0f32; 3];
-        for wl in &self.world_lights {
-            let dx = wl.origin[0] - pos[0];
-            let dy = wl.origin[1] - pos[1];
-            let dz = wl.origin[2] - pos[2];
-            let d2 = dx * dx + dy * dy + dz * dz;
-            let max_r = if wl.radius > 1.0 { wl.radius } else { 1400.0 };
-            if d2 > max_r * max_r || d2 < 1e-4 {
-                continue;
+        if let Some(cell) = self.wl_grid.cell_slice(pos) {
+            for &li in cell {
+                self.accum_world_light_hemi(&self.world_lights[li as usize], pos, lm_scale, &mut top, &mut bot);
             }
-            let dist = d2.sqrt();
-            let inv_d = 1.0 / dist;
-            let dir = [dx * inv_d, dy * inv_d, dz * inv_d];
-            let falloff = match wl.ltype {
-                0 => {
-                    // emit_surface
-                    let dot2 = -(dir[0] * wl.normal[0] + dir[1] * wl.normal[1] + dir[2] * wl.normal[2]);
-                    if dot2 <= 0.01 {
-                        continue;
-                    }
-                    dot2 / d2.max(1.0)
-                }
-                1 => {
-                    // emit_point
-                    let denom = (wl.const_attn + wl.lin_attn * dist + wl.quad_attn * d2).max(1.0);
-                    1.0 / denom
-                }
-                2 => {
-                    // emit_spotlight
-                    let dot2 = -(dir[0] * wl.normal[0] + dir[1] * wl.normal[1] + dir[2] * wl.normal[2]);
-                    if dot2 <= wl.stopdot2 {
-                        continue;
-                    }
-                    let cone = if dot2 >= wl.stopdot {
-                        1.0
-                    } else {
-                        ((dot2 - wl.stopdot2) / (wl.stopdot - wl.stopdot2).max(1e-4))
-                            .clamp(0.0, 1.0)
-                            .powf(wl.exponent.max(1.0))
-                    };
-                    let denom = (wl.const_attn + wl.lin_attn * dist + wl.quad_attn * d2).max(1.0);
-                    cone / denom
-                }
-                _ => continue,
-            };
-            let max_c = wl.intensity[0].max(wl.intensity[1]).max(wl.intensity[2]);
-            let peak = max_c * falloff * lm_scale;
-            if peak < 0.015 {
-                continue;
-            }
-            if !self.has_los(pos, wl.origin) {
-                continue;
-            }
-            let sc = falloff * lm_scale;
-            // Weight upper/lower hemisphere softly so overhead streetlamps light top & sides smoothly
-            let w_top = (dir[2] * 0.45 + 0.55).clamp(0.18, 0.95);
-            let w_bot = (1.0 - w_top * 0.72).clamp(0.18, 0.85);
-            for k in 0..3 {
-                let rad = (wl.intensity[k] * sc).min(3.0);
-                top[k] += rad * w_top;
-                bot[k] += rad * w_bot;
+        } else {
+            for wl in &self.world_lights {
+                self.accum_world_light_hemi(wl, pos, lm_scale, &mut top, &mut bot);
             }
         }
         (
@@ -735,29 +1092,37 @@ impl BspTree {
         let end = (start + n).min(self.leaf_ambient_samples.len());
         let slice = &self.leaf_ambient_samples[start..end];
         if slice.len() == 1 {
-            return Some(slice[0].cube);
+            return Some(slice[0].decode_cube());
         }
 
-        let bounds = self.leaf_bounds.get(leaf_idx).copied();
+        let bounds = self.leaf_bounds.get(leaf_idx).copied().map(|(mn, mx)| {
+            (
+                mn,
+                [
+                    (mx[0] - mn[0]) * (1.0 / 255.0),
+                    (mx[1] - mn[1]) * (1.0 / 255.0),
+                    (mx[2] - mn[2]) * (1.0 / 255.0),
+                ],
+            )
+        });
         let mut accum = [[0.0f32; 3]; 6];
         let mut total_w = 0.0f32;
         for s in slice {
-            let w = if let Some((mn, mx)) = bounds {
-                let sx = mn[0] + (s.pos_u8[0] as f32) * (mx[0] - mn[0]) * (1.0 / 255.0);
-                let sy = mn[1] + (s.pos_u8[1] as f32) * (mx[1] - mn[1]) * (1.0 / 255.0);
-                let sz = mn[2] + (s.pos_u8[2] as f32) * (mx[2] - mn[2]) * (1.0 / 255.0);
-                let dx = sx - pos[0];
-                let dy = sy - pos[1];
-                let dz = sz - pos[2];
+            let w = if let Some((mn, step)) = bounds {
+                let dx = mn[0] + (s.pos_u8[0] as f32) * step[0] - pos[0];
+                let dy = mn[1] + (s.pos_u8[1] as f32) * step[1] - pos[1];
+                let dz = mn[2] + (s.pos_u8[2] as f32) * step[2] - pos[2];
                 1.0 / (dx * dx + dy * dy + dz * dz + 1.0)
             } else {
                 1.0
             };
             total_w += w;
             for face in 0..6 {
-                for k in 0..3 {
-                    accum[face][k] += s.cube.faces[face][k] * w;
-                }
+                let b = &s.raw_faces[face];
+                let sc = exp_scale_u8(b[3]) * w;
+                accum[face][0] += (b[0] as f32) * sc;
+                accum[face][1] += (b[1] as f32) * sc;
+                accum[face][2] += (b[2] as f32) * sc;
             }
         }
         if total_w <= 0.0 {
@@ -786,7 +1151,21 @@ impl BspTree {
         ];
         let mut best_t = 1.0f32;
         let mut best_sky = false;
-        self.trace_sky_node(0, 0.0, 1.0, start, end, start, end, &mut best_t, &mut best_sky, 0);
+        // Direct-mapped 64-entry per-ray brush dedup cache (avoids re-testing multi-leaf brushes).
+        let mut seen_brushes = [u16::MAX; 64];
+        self.trace_sky_node(
+            0,
+            0.0,
+            1.0,
+            start,
+            end,
+            start,
+            end,
+            &mut best_t,
+            &mut best_sky,
+            &mut seen_brushes,
+            0,
+        );
         best_sky
     }
 
@@ -802,6 +1181,7 @@ impl BspTree {
         ray_b: [f32; 3],
         best_t: &mut f32,
         best_sky: &mut bool,
+        seen_brushes: &mut [u16; 64],
         depth: u32,
     ) {
         if t0 >= *best_t || depth > 128 {
@@ -814,23 +1194,31 @@ impl BspTree {
             };
             let lb_start = first_lb as usize;
             let lb_end = (lb_start + num_lb as usize).min(self.leaf_brushes.len());
+            let planes = &self.brush_planes;
+            let sides = &self.brush_sides;
+            let brushes = &self.brushes;
             for &bi in &self.leaf_brushes[lb_start..lb_end] {
-                let Some(&(first_side, num_sides)) = self.brushes.get(bi as usize) else {
+                let slot = (bi as usize) & 63;
+                if seen_brushes[slot] == bi {
+                    continue;
+                }
+                seen_brushes[slot] = bi;
+                let Some(&(first_side, num_sides)) = brushes.get(bi as usize) else {
                     continue;
                 };
                 if num_sides == 0 {
                     continue;
                 }
                 let s_start = first_side as usize;
-                let s_end = (s_start + num_sides as usize).min(self.brush_sides.len());
+                let s_end = (s_start + num_sides as usize).min(sides.len());
                 let mut enter_f = -1.0f32;
                 let mut leave_f = 1.0f32;
                 let mut starts_out = false;
                 let mut hit_sky = false;
                 let mut missed = false;
-                for &packed_side in &self.brush_sides[s_start..s_end] {
+                for &packed_side in &sides[s_start..s_end] {
                     let plane_idx = (packed_side & BRUSHSIDE_PLANE_MASK) as usize;
-                    let Some(&pl) = self.brush_planes.get(plane_idx) else {
+                    let Some(&pl) = planes.get(plane_idx) else {
                         continue;
                     };
                     let d1 = ray_a[0] * pl[0] + ray_a[1] * pl[1] + ray_a[2] * pl[2] - pl[3];
@@ -850,11 +1238,19 @@ impl BspTree {
                         if f > enter_f {
                             enter_f = f;
                             hit_sky = (packed_side & BRUSHSIDE_SKY_BIT) != 0;
+                            if enter_f >= leave_f || enter_f >= *best_t {
+                                missed = true;
+                                break;
+                            }
                         }
                     } else {
                         let f = ((d1 + 0.03125) / denom).min(1.0);
                         if f < leave_f {
                             leave_f = f;
+                            if enter_f >= leave_f {
+                                missed = true;
+                                break;
+                            }
                         }
                     }
                 }
@@ -873,11 +1269,35 @@ impl BspTree {
         let d1 = p1[0] * n.plane_normal[0] + p1[1] * n.plane_normal[1] + p1[2] * n.plane_normal[2]
             - n.plane_dist;
         if d0 >= 0.0 && d1 >= 0.0 {
-            self.trace_sky_node(n.children[0], t0, t1, p0, p1, ray_a, ray_b, best_t, best_sky, depth + 1);
+            self.trace_sky_node(
+                n.children[0],
+                t0,
+                t1,
+                p0,
+                p1,
+                ray_a,
+                ray_b,
+                best_t,
+                best_sky,
+                seen_brushes,
+                depth + 1,
+            );
             return;
         }
         if d0 < 0.0 && d1 < 0.0 {
-            self.trace_sky_node(n.children[1], t0, t1, p0, p1, ray_a, ray_b, best_t, best_sky, depth + 1);
+            self.trace_sky_node(
+                n.children[1],
+                t0,
+                t1,
+                p0,
+                p1,
+                ray_a,
+                ray_b,
+                best_t,
+                best_sky,
+                seen_brushes,
+                depth + 1,
+            );
             return;
         }
         let denom = d0 - d1;
@@ -903,6 +1323,7 @@ impl BspTree {
             ray_b,
             best_t,
             best_sky,
+            seen_brushes,
             depth + 1,
         );
         if t_mid < *best_t {
@@ -916,6 +1337,7 @@ impl BspTree {
                 ray_b,
                 best_t,
                 best_sky,
+                seen_brushes,
                 depth + 1,
             );
         }
@@ -926,16 +1348,30 @@ impl BspTree {
     /// 1. Fast PVS sky-flag reject (`LEAF_FLAGS_SKY | LEAF_FLAGS_SKY2D`) for deep indoor leaves.
     /// 2. 5-point box raycast against `MASK_OPAQUE` BSP brushes for smooth doorway/overhang penumbra.
     pub fn sample_sun_visibility(&self, pos: [f32; 3], env: &BspEnvironment) -> f32 {
+        let leaf0 = self.point_leaf(pos);
+        self.sample_sun_visibility_with_leaf(pos, leaf0, env)
+    }
+
+    fn sample_sun_visibility_with_leaf(
+        &self,
+        pos: [f32; 3],
+        leaf0: Option<usize>,
+        env: &BspEnvironment,
+    ) -> f32 {
         if !self.brushes.is_empty() && !self.brush_planes.is_empty() {
             if !self.leaf_flags.is_empty() {
                 let sky_mask = LEAF_FLAGS_SKY | LEAF_FLAGS_SKY2D;
-                let has_sky_pvs = |p: [f32; 3]| -> bool {
-                    self.point_leaf(p)
+                let leaf0_sky = leaf0
+                    .and_then(|l| self.leaf_flags.get(l).copied())
+                    .map_or(true, |fl| (fl & sky_mask) != 0);
+                if !leaf0_sky {
+                    let up_sky = self
+                        .point_leaf([pos[0], pos[1], pos[2] + 24.0])
                         .and_then(|l| self.leaf_flags.get(l).copied())
-                        .map_or(true, |fl| (fl & sky_mask) != 0)
-                };
-                if !has_sky_pvs(pos) && !has_sky_pvs([pos[0], pos[1], pos[2] + 24.0]) {
-                    return 0.0;
+                        .map_or(true, |fl| (fl & sky_mask) != 0);
+                    if !up_sky {
+                        return 0.0;
+                    }
                 }
             }
             const OFFSETS: [[f32; 3]; 5] = [
@@ -965,9 +1401,7 @@ impl BspTree {
         }
 
         // Fallback when BSP brush collision data is unavailable
-        let cube = self
-            .point_leaf(pos)
-            .and_then(|l| self.eval_leaf_ambient_at_leaf(l, pos));
+        let cube = leaf0.and_then(|l| self.eval_leaf_ambient_at_leaf(l, pos));
         if let Some(c) = cube {
             let sun_sample = c.eval(env.sun_dir);
             let sun_luma =
@@ -987,8 +1421,8 @@ impl BspTree {
         env: &BspEnvironment,
     ) -> ([f32; 3], [f32; 3], f32) {
         let lm_scale = self.effective_lm_scale();
-        let cube = self
-            .point_leaf(pos)
+        let leaf0 = self.point_leaf(pos);
+        let cube = leaf0
             .and_then(|l| self.eval_leaf_ambient_at_leaf(l, pos))
             .or_else(|| {
                 let p_up = [pos[0], pos[1], pos[2] + 32.0];
@@ -997,7 +1431,7 @@ impl BspTree {
             });
         let (wl_top, wl_bot) =
             self.eval_world_lights_hemi([pos[0], pos[1], pos[2] + 18.0], lm_scale);
-        let sun_vis = self.sample_sun_visibility(pos, env);
+        let sun_vis = self.sample_sun_visibility_with_leaf(pos, leaf0, env);
         if let Some(c) = cube {
             // VRAD linear HDR ambient cube calibrated for `model.frag` (`1.36x` on HDR maps,
             // `2.38x` on SDR maps) so shaded characters match world shadows without clipping skin/wraps
@@ -1056,10 +1490,57 @@ impl BspTree {
         best_slot
     }
 
+    /// Fill up to 16 nearest baked cubemap probes to `cam_pos` into `out` (zero heap allocations!).
+    /// Returns the number of probes written (0..=16) as `[x, y, z, f32::from_bits(slot)]`.
+    pub fn nearest_cubemap_probes_into(&self, cam_pos: [f32; 3], out: &mut [[f32; 4]; 16]) -> usize {
+        let n = self.cubemap_probes.len();
+        if n == 0 {
+            return 0;
+        }
+        if n <= 16 {
+            for (i, p) in self.cubemap_probes.iter().enumerate() {
+                out[i] = [p.pos[0], p.pos[1], p.pos[2], f32::from_bits(p.slot)];
+            }
+            return n;
+        }
+        // Maintain top-16 smallest squared distances in stack arrays (O(N) worst-case, zero allocs!)
+        let mut best_d2 = [f32::INFINITY; 16];
+        let mut best_idx = [0usize; 16];
+        let mut worst_slot = 0usize;
+        let mut worst_d2 = f32::INFINITY;
+        for (i, p) in self.cubemap_probes.iter().enumerate() {
+            let d2 = dist3_sq(cam_pos, p.pos);
+            if d2 < worst_d2 {
+                best_d2[worst_slot] = d2;
+                best_idx[worst_slot] = i;
+                let mut w_i = 0usize;
+                let mut w_v = best_d2[0];
+                for k in 1..16 {
+                    if best_d2[k] > w_v {
+                        w_v = best_d2[k];
+                        w_i = k;
+                    }
+                }
+                worst_slot = w_i;
+                worst_d2 = w_v;
+            }
+        }
+        for k in 0..16 {
+            let p = self.cubemap_probes[best_idx[k]];
+            out[k] = [p.pos[0], p.pos[1], p.pos[2], f32::from_bits(p.slot)];
+        }
+        16
+    }
+
     /// Fill up to `max_out` nearest baked cubemap probes to `cam_pos` as `[x, y, z, f32::from_bits(slot)]`.
     pub fn nearest_cubemap_probes(&self, cam_pos: [f32; 3], max_out: usize) -> Vec<[f32; 4]> {
         if self.cubemap_probes.is_empty() || max_out == 0 {
             return Vec::new();
+        }
+        if max_out == 16 {
+            let mut buf = [[0.0f32; 4]; 16];
+            let cnt = self.nearest_cubemap_probes_into(cam_pos, &mut buf);
+            return buf[..cnt].to_vec();
         }
         let mut scored: Vec<(f32, CubemapProbe)> = self
             .cubemap_probes
@@ -1141,6 +1622,7 @@ pub struct BspWorld {
     pub sky_vertices: Vec<[f32; 3]>,
     pub sky_indices: Vec<u32>,
     pub stages: Vec<StageRanges>,
+    pub stage_chunks: Vec<StageChunks>,
     pub sky3d: StageRanges,
     pub sky_camera: Option<SkyCameraInfo>,
     pub submodels: Vec<SubmodelRanges>,
@@ -1176,6 +1658,7 @@ impl BspWorld {
             sky_vertices: Vec::new(),
             sky_indices: Vec::new(),
             stages: vec![StageRanges::default()],
+            stage_chunks: vec![StageChunks::default()],
             sky3d: StageRanges::default(),
             sky_camera: None,
             submodels: Vec::new(),
@@ -2672,6 +3155,7 @@ where
         pvs_out.into_inner().unwrap().unwrap();
     let parsed_wl = wl_out.into_inner().unwrap();
     bsp_tree.world_lights = parsed_wl.local;
+    bsp_tree.rebuild_world_light_grid();
     if let Some((sun_int, shine_n)) = parsed_wl.skylight {
         // Exact VRAD-baked `emit_skylight` direction & linear HDR radiance from `LUMP_WORLDLIGHTS(_HDR)`!
         parsed_ents.env.sun_dir = norm3([-shine_n[0], -shine_n[1], (-shine_n[2]).max(0.08)]);
@@ -3347,7 +3831,7 @@ where
             || vmt.decal_modulate
         {
             BucketKind::Translucent
-        } else if vmt.nocull {
+        } else if vmt.nocull || vmt.alphatest {
             BucketKind::NoCull
         } else {
             BucketKind::Opaque
@@ -3431,7 +3915,7 @@ where
                 }
                 let bucket = if vmt.translucent || vmt.additive {
                     BucketKind::Translucent
-                } else if vmt.nocull {
+                } else if vmt.nocull || vmt.alphatest {
                     BucketKind::NoCull
                 } else {
                     BucketKind::Opaque
@@ -4352,6 +4836,38 @@ where
 
     // Attach baked cubemap probes to `bsp_tree` for runtime entity/viewmodel reflections!
     bsp_tree.cubemap_probes = cubemap_probes;
+
+    // Partition each stage's `opaque` and `nocull` index slices into 8×8 XY spatial chunks with
+    // exact tight AABBs & conservative BSP PVS cluster sets (in-place parallel scatter, ~2 ms!).
+    let t_chunks = std::time::Instant::now();
+    let stage_chunks: Vec<StageChunks> = stages
+        .iter()
+        .enumerate()
+        .map(|(si, st)| {
+            let xy_b = bsp_tree
+                .stage_xy_bounds(si)
+                .unwrap_or(([bounds_min[0], bounds_min[1]], [bounds_max[0], bounds_max[1]]));
+            StageChunks {
+                opaque: partition_range_into_chunks(
+                    &vertices,
+                    &mut indices,
+                    st.opaque,
+                    xy_b,
+                    &bsp_tree,
+                    merge_threads,
+                ),
+                nocull: partition_range_into_chunks(
+                    &vertices,
+                    &mut indices,
+                    st.nocull,
+                    xy_b,
+                    &bsp_tree,
+                    merge_threads,
+                ),
+            }
+        })
+        .collect();
+    crate::prof::mark("bsp.spatial_chunks", t_chunks);
     crate::prof::mark("bsp.brushes_disps_overlays_pack", t_geom);
 
     // =========================================================================
@@ -4378,6 +4894,7 @@ where
             sky_vertices,
             sky_indices,
             stages,
+            stage_chunks,
             sky3d,
             sky_camera: primary_sky_camera,
             submodels,
@@ -4409,6 +4926,7 @@ where
         sky_vertices,
         sky_indices,
         stages,
+        stage_chunks,
         sky3d,
         sky_camera: primary_sky_camera,
         submodels,
@@ -4607,6 +5125,9 @@ fn build_pvs_stages(
         let tree = BspTree {
             nodes,
             leaf_stage: vec![0; num_leaves],
+            leaf_cluster,
+            num_clusters: 0,
+            vis_raw: Vec::new(),
             leaf_flags,
             leaf_bounds,
             leaf_ambient_idx: Vec::new(),
@@ -4619,6 +5140,7 @@ fn build_pvs_stages(
             lm_scale: 2.0,
             cubemap_probes: Vec::new(),
             world_lights: Vec::new(),
+            wl_grid: WorldLightGrid::default(),
         };
         let primary_sky = sky_cameras.first().map(|(_, s)| *s);
         return (tree, 1, vec![0; num_faces], primary_sky);
@@ -4751,6 +5273,9 @@ fn build_pvs_stages(
     let bsp_tree = BspTree {
         nodes: tmp_tree.nodes,
         leaf_stage,
+        leaf_cluster,
+        num_clusters,
+        vis_raw: vis_raw.to_vec(),
         leaf_flags,
         leaf_bounds,
         leaf_ambient_idx: Vec::new(),
@@ -4763,9 +5288,249 @@ fn build_pvs_stages(
         lm_scale: 2.0,
         cubemap_probes: Vec::new(),
         world_lights: Vec::new(),
+        wl_grid: WorldLightGrid::default(),
     };
 
     (bsp_tree, num_stages, face_stage, primary_sky)
+}
+
+/// Partition `indices[range]` in-place into an 8×8 XY spatial grid of contiguous `WorldChunk`s
+/// with exact tight vertex AABBs and conservative BSP PVS cluster sets (parallelized over workers).
+fn partition_range_into_chunks(
+    vertices: &[WorldVertex],
+    indices: &mut [u32],
+    range: IndexRange,
+    xy_bounds: ([f32; 2], [f32; 2]),
+    bsp_tree: &BspTree,
+    n_threads: usize,
+) -> Vec<WorldChunk> {
+    const GRID_N: usize = 8;
+    const CELLS: usize = GRID_N * GRID_N;
+    let first = range.first_index as usize;
+    let count = (range.index_count as usize / 3) * 3;
+    if count == 0 || first + count > indices.len() {
+        return Vec::new();
+    }
+    let slice = &mut indices[first..first + count];
+    let n_tris = count / 3;
+
+    // Tiny ranges: keep as a single unpartitioned chunk with exact AABB
+    if n_tris < 4096 {
+        let mut mn = [f32::MAX; 3];
+        let mut mx = [f32::MIN; 3];
+        for &vi in slice.iter() {
+            let p = vertices[vi as usize].pos;
+            for k in 0..3 {
+                mn[k] = mn[k].min(p[k]);
+                mx[k] = mx[k].max(p[k]);
+            }
+        }
+        let mut clusters = Vec::new();
+        bsp_tree.clusters_for_aabb(
+            [mn[0] - 8.0, mn[1] - 8.0, mn[2] - 8.0],
+            [mx[0] + 8.0, mx[1] + 8.0, mx[2] + 8.0],
+            &mut clusters,
+        );
+        return vec![WorldChunk {
+            range: IndexRange {
+                first_index: range.first_index,
+                index_count: count as u32,
+            },
+            mins: mn,
+            maxs: mx,
+            clusters,
+        }];
+    }
+
+    let min_x = xy_bounds.0[0];
+    let min_y = xy_bounds.0[1];
+    let inv_dx = (GRID_N as f32) / (xy_bounds.1[0] - min_x).max(64.0);
+    let inv_dy = (GRID_N as f32) / (xy_bounds.1[1] - min_y).max(64.0);
+    let max_bin = (GRID_N - 1) as f32;
+
+    let workers = if n_tris >= 32_768 && n_threads >= 2 {
+        n_threads.min(8)
+    } else {
+        1
+    };
+    let tris_per_w = (n_tris + workers - 1) / workers;
+    let mut tri_cell = vec![0u8; n_tris];
+
+    // Pass 1: assign each triangle to its XY cell and accumulate per-worker counts & exact tight AABBs
+    let mut w_counts = vec![[0usize; CELLS]; workers];
+    let mut w_mins = vec![[[f32::MAX; 3]; CELLS]; workers];
+    let mut w_maxs = vec![[[f32::MIN; 3]; CELLS]; workers];
+
+    let pass1_worker = |src: &[u32],
+                        out_cell: &mut [u8],
+                        counts: &mut [usize; CELLS],
+                        mins: &mut [[f32; 3]; CELLS],
+                        maxs: &mut [[f32; 3]; CELLS]| {
+        for (ti, tri) in src.chunks_exact(3).enumerate() {
+            let p0 = vertices[tri[0] as usize].pos;
+            let p1 = vertices[tri[1] as usize].pos;
+            let p2 = vertices[tri[2] as usize].pos;
+            let cx = (p0[0] + p1[0] + p2[0]) * (1.0 / 3.0);
+            let cy = (p0[1] + p1[1] + p2[1]) * (1.0 / 3.0);
+            let bx = ((cx - min_x) * inv_dx).clamp(0.0, max_bin) as usize;
+            let by = ((cy - min_y) * inv_dy).clamp(0.0, max_bin) as usize;
+            let cell = by * GRID_N + bx;
+            out_cell[ti] = cell as u8;
+            counts[cell] += 3;
+            let mn = &mut mins[cell];
+            let mx = &mut maxs[cell];
+            for k in 0..3 {
+                let lo = p0[k].min(p1[k]).min(p2[k]);
+                let hi = p0[k].max(p1[k]).max(p2[k]);
+                if lo < mn[k] {
+                    mn[k] = lo;
+                }
+                if hi > mx[k] {
+                    mx[k] = hi;
+                }
+            }
+        }
+    };
+
+    if workers <= 1 {
+        pass1_worker(
+            slice,
+            &mut tri_cell,
+            &mut w_counts[0],
+            &mut w_mins[0],
+            &mut w_maxs[0],
+        );
+    } else {
+        std::thread::scope(|s| {
+            let mut rem_cells = tri_cell.as_mut_slice();
+            let mut rem_counts = w_counts.as_mut_slice();
+            let mut rem_mins = w_mins.as_mut_slice();
+            let mut rem_maxs = w_maxs.as_mut_slice();
+            let mut t_off = 0usize;
+            for _ in 0..workers {
+                let t_len = (n_tris - t_off).min(tris_per_w);
+                let src = &slice[t_off * 3..(t_off + t_len) * 3];
+                let (c_head, c_tail) = rem_cells.split_at_mut(t_len);
+                rem_cells = c_tail;
+                let (cnt_head, cnt_tail) = rem_counts.split_at_mut(1);
+                rem_counts = cnt_tail;
+                let (mn_head, mn_tail) = rem_mins.split_at_mut(1);
+                rem_mins = mn_tail;
+                let (mx_head, mx_tail) = rem_maxs.split_at_mut(1);
+                rem_maxs = mx_tail;
+                t_off += t_len;
+                s.spawn(move || {
+                    let _g = crate::sched::restrict_worker_live();
+                    pass1_worker(src, c_head, &mut cnt_head[0], &mut mn_head[0], &mut mx_head[0]);
+                });
+            }
+        });
+    }
+
+    // Prefix sums per cell & merged tight AABBs
+    let mut cell_starts = [0usize; CELLS];
+    let mut cell_totals = [0usize; CELLS];
+    let mut cell_mins = [[f32::MAX; 3]; CELLS];
+    let mut cell_maxs = [[f32::MIN; 3]; CELLS];
+    let mut cursor = 0usize;
+    for c in 0..CELLS {
+        cell_starts[c] = cursor;
+        let mut tot = 0usize;
+        for w in 0..workers {
+            let n = w_counts[w][c];
+            if n > 0 {
+                tot += n;
+                for k in 0..3 {
+                    cell_mins[c][k] = cell_mins[c][k].min(w_mins[w][c][k]);
+                    cell_maxs[c][k] = cell_maxs[c][k].max(w_maxs[w][c][k]);
+                }
+            }
+        }
+        cell_totals[c] = tot;
+        cursor += tot;
+    }
+    debug_assert_eq!(cursor, count);
+
+    // Pass 2: scatter into contiguous scratch buffer (disjoint per-(cell, worker) slices, zero locks!)
+    let mut scratch: Vec<u32> = Vec::with_capacity(count);
+    {
+        let mut worker_slices: Vec<[&mut [std::mem::MaybeUninit<u32>]; CELLS]> =
+            (0..workers)
+                .map(|_| std::array::from_fn(|_| &mut [][..]))
+                .collect();
+        let mut rem = &mut scratch.spare_capacity_mut()[..count];
+        for c in 0..CELLS {
+            for w in 0..workers {
+                let n = w_counts[w][c];
+                if n > 0 {
+                    let (head, tail) = rem.split_at_mut(n);
+                    worker_slices[w][c] = head;
+                    rem = tail;
+                }
+            }
+        }
+        let scatter_worker = |src: &[u32],
+                              cells: &[u8],
+                              dests: &mut [&mut [std::mem::MaybeUninit<u32>]; CELLS]| {
+            let mut pos = [0usize; CELLS];
+            for (ti, tri) in src.chunks_exact(3).enumerate() {
+                let c = cells[ti] as usize;
+                let p = pos[c];
+                dests[c][p].write(tri[0]);
+                dests[c][p + 1].write(tri[1]);
+                dests[c][p + 2].write(tri[2]);
+                pos[c] = p + 3;
+            }
+        };
+        if workers <= 1 {
+            scatter_worker(slice, &tri_cell, &mut worker_slices[0]);
+        } else {
+            std::thread::scope(|s| {
+                let mut t_off = 0usize;
+                for dests in worker_slices.iter_mut() {
+                    let t_len = (n_tris - t_off).min(tris_per_w);
+                    let src = &slice[t_off * 3..(t_off + t_len) * 3];
+                    let c_sl = &tri_cell[t_off..t_off + t_len];
+                    t_off += t_len;
+                    s.spawn(move || {
+                        let _g = crate::sched::restrict_worker_live();
+                        scatter_worker(src, c_sl, dests);
+                    });
+                }
+            });
+        }
+    }
+    // SAFETY: Every element `0..count` in `scratch` was written exactly once above.
+    unsafe {
+        scratch.set_len(count);
+    }
+    slice.copy_from_slice(&scratch);
+
+    // Build final non-empty chunks with conservative PVS cluster sets
+    let mut chunks = Vec::with_capacity(CELLS);
+    for c in 0..CELLS {
+        if cell_totals[c] == 0 {
+            continue;
+        }
+        let mn = cell_mins[c];
+        let mx = cell_maxs[c];
+        let mut clusters = Vec::new();
+        bsp_tree.clusters_for_aabb(
+            [mn[0] - 8.0, mn[1] - 8.0, mn[2] - 8.0],
+            [mx[0] + 8.0, mx[1] + 8.0, mx[2] + 8.0],
+            &mut clusters,
+        );
+        chunks.push(WorldChunk {
+            range: IndexRange {
+                first_index: range.first_index + cell_starts[c] as u32,
+                index_count: cell_totals[c] as u32,
+            },
+            mins: mn,
+            maxs: mx,
+            clusters,
+        });
+    }
+    chunks
 }
 
 // =============================================================================
@@ -5206,29 +5971,18 @@ fn bake_static_props_chunks(
                             remap_val.resize(v_cnt, 0);
                         }
 
-                        // Pick PVS stage AND baked VRAD leaf ambient cube from the prop's BSP leaves
-                        let mut cube: Option<AmbientCube> = inst.lighting_origin.and_then(|lo| {
-                            let l_idx = bsp_tree.point_leaf(lo)?;
-                            bsp_tree.eval_leaf_ambient_at_leaf(l_idx, lo)
-                        });
+                        // Pick PVS stage from the prop's BSP leaves; defer `eval_leaf_ambient_at_leaf`
+                        // lazily until a vertex actually misses `.vhv` (skips ~90%+ of HDR static props!).
+                        let mut cube: Option<AmbientCube> = None;
                         let mut prop_stage = STAGE_INVALID;
                         for li in 0..inst.p_leaf_cnt.min(16) {
                             if let Some(&leaf_id) = sprp.prop_leaves.get(inst.first_leaf + li) {
                                 let l_idx = leaf_id as usize;
-                                if prop_stage == STAGE_INVALID {
-                                    if let Some(&st) = bsp_tree.leaf_stage.get(l_idx) {
-                                        if st != STAGE_INVALID {
-                                            prop_stage = st;
-                                        }
+                                if let Some(&st) = bsp_tree.leaf_stage.get(l_idx) {
+                                    if st != STAGE_INVALID {
+                                        prop_stage = st;
+                                        break;
                                     }
-                                }
-                                if cube.is_none() {
-                                    if let Some(c) = bsp_tree.eval_leaf_ambient_at_leaf(l_idx, inst.origin) {
-                                        cube = Some(c);
-                                    }
-                                }
-                                if prop_stage != STAGE_INVALID && cube.is_some() {
-                                    break;
                                 }
                             }
                         }
@@ -5328,6 +6082,27 @@ fn bake_static_props_chunks(
                                         } else {
                                             if !nearby_ready {
                                                 nearby_ready = true;
+                                                cube = inst.lighting_origin.and_then(|lo| {
+                                                    let l_idx = bsp_tree.point_leaf(lo)?;
+                                                    bsp_tree.eval_leaf_ambient_at_leaf(l_idx, lo)
+                                                });
+                                                if cube.is_none() {
+                                                    for li in 0..inst.p_leaf_cnt.min(16) {
+                                                        if let Some(&leaf_id) =
+                                                            sprp.prop_leaves.get(inst.first_leaf + li)
+                                                        {
+                                                            if let Some(c) = bsp_tree
+                                                                .eval_leaf_ambient_at_leaf(
+                                                                    leaf_id as usize,
+                                                                    inst.origin,
+                                                                )
+                                                            {
+                                                                cube = Some(c);
+                                                                break;
+                                                            }
+                                                        }
+                                                    }
+                                                }
                                                 nearby_scored.clear();
                                                 nearby_lights.clear();
                                                 let probe = inst.lighting_origin.unwrap_or(world_center);
@@ -5699,13 +6474,17 @@ fn parse_leaf_ambient_raw(idx_raw: &[u8], lit_raw: &[u8]) -> ParsedLeafAmbient {
 
     let mut samples = Vec::with_capacity(lit_raw.len() / 28);
     for c in lit_raw.chunks_exact(28) {
-        let mut faces = [[0.0f32; 3]; 6];
-        for face in 0..6 {
-            faces[face] = decode_rgbexp32_cube(&c[face * 4..face * 4 + 4]);
-        }
         samples.push(LeafAmbientSample {
-            cube: AmbientCube { faces },
+            raw_faces: [
+                [c[0], c[1], c[2], c[3]],
+                [c[4], c[5], c[6], c[7]],
+                [c[8], c[9], c[10], c[11]],
+                [c[12], c[13], c[14], c[15]],
+                [c[16], c[17], c[18], c[19]],
+                [c[20], c[21], c[22], c[23]],
+            ],
             pos_u8: [c[24], c[25], c[26]],
+            _pad: 0,
         });
     }
 
@@ -6136,10 +6915,23 @@ fn mul_mat3(m: [[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
     ]
 }
 
+/// Exact bit-for-bit `2.0f32.powi(e_byte as i8 as i32)` via IEEE-754 exponent construction.
+#[inline(always)]
+fn exp_scale_u8(e_byte: u8) -> f32 {
+    let e = e_byte as i8 as i32;
+    if e >= -126 {
+        f32::from_bits(((e + 127) as u32) << 23)
+    } else if e == -127 {
+        f32::from_bits(1u32 << 22)
+    } else {
+        f32::from_bits(1u32 << 21)
+    }
+}
+
 /// Exact Valve `ColorRGBExp32ToVector` (`mathlib/color_conversion.cpp:454`) used for `LUMP_LEAF_AMBIENT_LIGHTING*`.
-#[inline]
+#[inline(always)]
 fn decode_rgbexp32_cube(b: &[u8]) -> [f32; 3] {
-    let scale = 2.0f32.powi(b[3] as i8 as i32);
+    let scale = exp_scale_u8(b[3]);
     [b[0] as f32 * scale, b[1] as f32 * scale, b[2] as f32 * scale]
 }
 
@@ -6305,24 +7097,21 @@ mod tests {
 
     #[test]
     fn leaf_ambient_interpolates_spatial_samples_and_follows_solid_leaf_redirect() {
-        let dark_cube = AmbientCube {
-            faces: [[0.1; 3]; 6],
-        };
-        let bright_cube = AmbientCube {
-            faces: [[1.0; 3]; 6],
-        };
-        // Leaf 0 has 6 samples (>4): 5 dark samples near x=0 and 1 bright sample near x=100.
-        // Leaf 1 is a solid leaf that borrows samples from leaf 0 (`count=0, first=0` -> note: Valve uses first>0; test leaf 0 solid -> leaf 1!).
+        // RGBExp32 encoding: dark ~0.10156 (26 * 2^-8), bright 1.0 (128 * 2^-7)
+        let dark_raw = [[26u8, 26, 26, (-8i8) as u8]; 6];
+        let bright_raw = [[128u8, 128, 128, (-7i8) as u8]; 6];
         let mut samples = vec![
             LeafAmbientSample {
-                cube: dark_cube,
+                raw_faces: dark_raw,
                 pos_u8: [0, 128, 128],
+                _pad: 0,
             };
             5
         ];
         samples.push(LeafAmbientSample {
-            cube: bright_cube,
+            raw_faces: bright_raw,
             pos_u8: [255, 128, 128],
+            _pad: 0,
         });
         let tree = BspTree {
             leaf_bounds: vec![
@@ -6391,5 +7180,109 @@ mod tests {
         assert!((tree.sample_sun_visibility([50.0, 0.0, 20.0], &env) - 1.0).abs() < 1e-4);
         assert!(!tree.trace_hits_sky([-50.0, 0.0, 20.0], env.sun_dir));
         assert!(tree.sample_sun_visibility([-50.0, 0.0, 20.0], &env) < 1e-4);
+    }
+
+    #[test]
+    fn world_light_grid_matches_linear_scan() {
+        let lights = vec![
+            WorldLight {
+                origin: [100.0, 100.0, 80.0],
+                intensity: [50000.0, 30000.0, 10000.0],
+                normal: [0.0, 0.0, -1.0],
+                ltype: 1,
+                stopdot: 0.0,
+                stopdot2: 0.0,
+                exponent: 1.0,
+                radius: 600.0,
+                const_attn: 0.0,
+                lin_attn: 0.0,
+                quad_attn: 1.0,
+            },
+            WorldLight {
+                origin: [2400.0, -1800.0, 120.0],
+                intensity: [10000.0, 40000.0, 80000.0],
+                normal: [0.0, 0.0, -1.0],
+                ltype: 1,
+                stopdot: 0.0,
+                stopdot2: 0.0,
+                exponent: 1.0,
+                radius: 800.0,
+                const_attn: 0.0,
+                lin_attn: 0.0,
+                quad_attn: 1.0,
+            },
+        ];
+        let mut tree_grid = BspTree {
+            world_lights: lights.clone(),
+            lm_scale: 2.0,
+            ..BspTree::default()
+        };
+        tree_grid.rebuild_world_light_grid();
+        let tree_linear = BspTree {
+            world_lights: lights,
+            lm_scale: 2.0,
+            ..BspTree::default()
+        };
+        for pos in [
+            [120.0, 110.0, 20.0],
+            [2350.0, -1750.0, 30.0],
+            [1200.0, -900.0, 50.0],
+            [-5000.0, 5000.0, 0.0],
+        ] {
+            let (t0, b0) = tree_grid.eval_world_lights_hemi(pos, 2.0);
+            let (t1, b1) = tree_linear.eval_world_lights_hemi(pos, 2.0);
+            for c in 0..3 {
+                assert!((t0[c] - t1[c]).abs() < 1e-5, "top mismatch at {pos:?}");
+                assert!((b0[c] - b1[c]).abs() < 1e-5, "bot mismatch at {pos:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn pvs_decompress_and_aabb_clusters_work() {
+        // 4 clusters, split by x = 0 (leaf 0 -> cluster 0, leaf 1 -> cluster 2)
+        // PVS raw header: num_clusters=4, then 4 pairs of (pvs_ofs, pas_ofs) = 4 + 32 = 36 bytes
+        let mut vis = Vec::new();
+        vis.extend_from_slice(&4i32.to_le_bytes());
+        let pvs0_ofs = 36i32;
+        let pvs2_ofs = 37i32;
+        // cluster 0..3 offsets
+        vis.extend_from_slice(&pvs0_ofs.to_le_bytes());
+        vis.extend_from_slice(&0i32.to_le_bytes());
+        vis.extend_from_slice(&pvs0_ofs.to_le_bytes());
+        vis.extend_from_slice(&0i32.to_le_bytes());
+        vis.extend_from_slice(&pvs2_ofs.to_le_bytes());
+        vis.extend_from_slice(&0i32.to_le_bytes());
+        vis.extend_from_slice(&pvs2_ofs.to_le_bytes());
+        vis.extend_from_slice(&0i32.to_le_bytes());
+        vis.push(0b0011); // cluster 0 sees clusters 0 & 1 (not 2)
+        vis.push(0b1100); // cluster 2 sees clusters 2 & 3 (not 0)
+
+        let tree = BspTree {
+            nodes: vec![BspNode {
+                plane_normal: [1.0, 0.0, 0.0],
+                plane_dist: 0.0,
+                children: [-1, -2],
+            }],
+            leaf_stage: vec![0, 0],
+            leaf_cluster: vec![0, 2],
+            num_clusters: 4,
+            vis_raw: vis,
+            ..BspTree::default()
+        };
+        assert_eq!(tree.cluster_for_pos([10.0, 0.0, 0.0]), 0);
+        assert_eq!(tree.cluster_for_pos([-10.0, 0.0, 0.0]), 2);
+
+        let mut bits = Vec::new();
+        assert!(tree.decompress_pvs_into(0, &mut bits));
+        assert_ne!(bits[0] & (1 << 0), 0);
+        assert_ne!(bits[0] & (1 << 1), 0);
+        assert_eq!(bits[0] & (1 << 2), 0);
+
+        let mut cl = Vec::new();
+        tree.clusters_for_aabb([5.0, -5.0, -5.0], [20.0, 5.0, 5.0], &mut cl);
+        assert_eq!(cl, vec![0]);
+        tree.clusters_for_aabb([-20.0, -5.0, -5.0], [-5.0, 5.0, 5.0], &mut cl);
+        assert_eq!(cl, vec![2]);
     }
 }

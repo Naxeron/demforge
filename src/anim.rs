@@ -4,6 +4,7 @@
 //! Valve RLE/compressed track formats (`Quaternion48`, `Quaternion64`, `Vector48`,
 //! `mstudioanimvalue_t`) from `source-sdk-2013/src/public/{studio.h,bone_setup.cpp,compressed_vector.h}`.
 
+use crate::fxhash::FxHashMap;
 use crate::mdl::{parse_mdl_bones, MdlAttachment, MdlBone};
 use crate::vpk::AssetStore;
 use std::collections::{HashMap, HashSet};
@@ -336,6 +337,8 @@ pub struct AimMatrix {
     pub yaw_keys: Vec<f32>,
     pub pitch_keys: Vec<f32>,
     pub bone_weights: Vec<f32>,
+    /// Compact list of `(bone_idx, weight)` for bones with `weight > 1e-5` (skips ~70% zero-weight bones!).
+    pub active_bones: Vec<(u16, f32)>,
     /// Row-major `[row * cols + col]` cells.
     pub cells: Vec<AimPose>,
 }
@@ -377,18 +380,37 @@ impl AimMatrix {
             .min(self.bone_weights.len())
             .min(cell00.pos.len());
 
-        for i in 0..nb {
-            let w = self.bone_weights[i] * layer_w;
-            if w <= 1e-5 {
-                continue;
-            }
-            let dp0 = lerp3(cell00.pos[i], cell10.pos[i], sx);
-            let dp1 = lerp3(cell01.pos[i], cell11.pos[i], sx);
-            let dp = lerp3(dp0, dp1, sy);
+        let x_lo = sx <= 1e-5;
+        let x_hi = sx >= 1.0 - 1e-5;
+        let y_lo = sy <= 1e-5;
+        let y_hi = sy >= 1.0 - 1e-5;
 
-            let dq0 = nlerp_quat(cell00.quat[i], cell10.quat[i], sx);
-            let dq1 = nlerp_quat(cell01.quat[i], cell11.quat[i], sx);
-            let dq = nlerp_quat(dq0, dq1, sy);
+        let apply_one = |i: usize, bw: f32, pos: &mut [[f32; 3]], quat: &mut [[f32; 4]]| {
+            let w = bw * layer_w;
+            if w <= 1e-5 {
+                return;
+            }
+            let (dp, dq) = if (x_lo || x_hi) && (y_lo || y_hi) {
+                let c = match (x_hi, y_hi) {
+                    (false, false) => cell00,
+                    (true, false) => cell10,
+                    (false, true) => cell01,
+                    (true, true) => cell11,
+                };
+                (c.pos[i], c.quat[i])
+            } else if x_lo || x_hi {
+                let (ca, cb) = if x_hi { (cell10, cell11) } else { (cell00, cell01) };
+                (lerp3(ca.pos[i], cb.pos[i], sy), nlerp_quat(ca.quat[i], cb.quat[i], sy))
+            } else if y_lo || y_hi {
+                let (ca, cb) = if y_hi { (cell01, cell11) } else { (cell00, cell10) };
+                (lerp3(ca.pos[i], cb.pos[i], sx), nlerp_quat(ca.quat[i], cb.quat[i], sx))
+            } else {
+                let dp0 = lerp3(cell00.pos[i], cell10.pos[i], sx);
+                let dp1 = lerp3(cell01.pos[i], cell11.pos[i], sx);
+                let dq0 = nlerp_quat(cell00.quat[i], cell10.quat[i], sx);
+                let dq1 = nlerp_quat(cell01.quat[i], cell11.quat[i], sx);
+                (lerp3(dp0, dp1, sy), nlerp_quat(dq0, dq1, sy))
+            };
 
             if self.is_delta {
                 pos[i][0] += dp[0] * w;
@@ -402,6 +424,22 @@ impl AimMatrix {
             } else {
                 pos[i] = lerp3(pos[i], dp, w);
                 quat[i] = nlerp_quat(quat[i], dq, w);
+            }
+        };
+
+        if !self.active_bones.is_empty() {
+            for &(bi, bw) in &self.active_bones {
+                let i = bi as usize;
+                if i < nb {
+                    apply_one(i, bw, pos, quat);
+                }
+            }
+        } else {
+            for i in 0..nb {
+                let bw = self.bone_weights[i];
+                if bw > 1e-5 {
+                    apply_one(i, bw, pos, quat);
+                }
             }
         }
     }
@@ -495,6 +533,107 @@ impl OverlaySeq {
 
         let nb = pos.len().min(quat.len());
         if let Some(clip) = &self.clip {
+            let has_wl = self.bone_weights.len() >= nb;
+            // Fast sparse path: single-clip overlay with no nested aim autolayers samples ONLY
+            // bones with non-zero weight (skips ~65-75% of lower-body bones on upper-body gestures!).
+            if has_wl && (self.is_delta || self.aim_autolayers.is_empty()) {
+                if let LocomotionClip::Single(c) = clip {
+                    let c_nb = c.num_bones.min(nb);
+                    if c.num_frames <= 1 {
+                        for i in 0..c_nb {
+                            let s2 = w_clamped * self.bone_weights[i];
+                            if s2 <= 1e-5 {
+                                continue;
+                            }
+                            let tp = c.pos[i];
+                            let tq = c.quat[i];
+                            if self.is_delta {
+                                pos[i][0] += tp[0] * s2;
+                                pos[i][1] += tp[1] * s2;
+                                pos[i][2] += tp[2] * s2;
+                                quat[i] = if self.is_post {
+                                    quat_ma(quat[i], s2, tq)
+                                } else {
+                                    quat_sm(s2, tq, quat[i])
+                                };
+                            } else {
+                                pos[i] = lerp3(pos[i], tp, s2);
+                                quat[i] = nlerp_quat(quat[i], tq, s2);
+                            }
+                        }
+                    } else {
+                        let span = (c.num_frames - 1) as f32;
+                        let cyc = if self.is_looping || self.is_realtime {
+                            eval_cycle.rem_euclid(1.0)
+                        } else {
+                            eval_cycle.clamp(0.0, 1.0)
+                        };
+                        let f = cyc * span;
+                        let f0 = (f.floor() as usize).min(c.num_frames - 2);
+                        let f1 = f0 + 1;
+                        let frac = (f - f0 as f32).clamp(0.0, 1.0);
+                        let base0 = f0 * c.num_bones;
+                        let base1 = f1 * c.num_bones;
+                        for i in 0..c_nb {
+                            let s2 = w_clamped * self.bone_weights[i];
+                            if s2 <= 1e-5 {
+                                continue;
+                            }
+                            let p0 = c.pos[base0 + i];
+                            let p1 = c.pos[base1 + i];
+                            let tp = [
+                                p0[0] + (p1[0] - p0[0]) * frac,
+                                p0[1] + (p1[1] - p0[1]) * frac,
+                                p0[2] + (p1[2] - p0[2]) * frac,
+                            ];
+                            let tq = nlerp_quat(c.quat[base0 + i], c.quat[base1 + i], frac);
+                            if self.is_delta {
+                                pos[i][0] += tp[0] * s2;
+                                pos[i][1] += tp[1] * s2;
+                                pos[i][2] += tp[2] * s2;
+                                quat[i] = if self.is_post {
+                                    quat_ma(quat[i], s2, tq)
+                                } else {
+                                    quat_sm(s2, tq, quat[i])
+                                };
+                            } else {
+                                pos[i] = lerp3(pos[i], tp, s2);
+                                quat[i] = nlerp_quat(quat[i], tq, s2);
+                            }
+                        }
+                    }
+                    // Fall through to autolayers below without allocating/zeroing `tmp_p_s`!
+                    apply_autolayers(
+                        &self.autolayers,
+                        eval_cycle,
+                        w_clamped,
+                        time_secs,
+                        move_x,
+                        move_y,
+                        aim_yaw_deg,
+                        aim_pitch_deg,
+                        aim_matrices,
+                        pos,
+                        quat,
+                    );
+                    if self.is_delta && !self.aim_autolayers.is_empty() {
+                        apply_aim_autolayers(
+                            &self.aim_autolayers,
+                            aim_matrices,
+                            eval_cycle,
+                            w_clamped,
+                            move_x,
+                            move_y,
+                            aim_yaw_deg,
+                            aim_pitch_deg,
+                            pos,
+                            quat,
+                        );
+                    }
+                    return;
+                }
+            }
+
             let mut tmp_p_s = [[0.0f32; 3]; MAX_STACK_BONES];
             let mut tmp_q_s = [[0.0f32, 0.0, 0.0, 1.0]; MAX_STACK_BONES];
             let mut tmp_p_h = Vec::new();
@@ -533,7 +672,6 @@ impl OverlaySeq {
                 );
             }
 
-            let has_wl = self.bone_weights.len() >= nb;
             for i in 0..nb {
                 let bw = if has_wl { self.bone_weights[i] } else { 1.0 };
                 let s2 = w_clamped * bw;
@@ -1368,7 +1506,7 @@ impl StanceClips {
 #[derive(Debug, Clone)]
 pub struct ClassAnimSet {
     pub mesh_bones: Vec<MdlBone>,
-    pub bone_name_to_idx: HashMap<String, usize>,
+    pub bone_name_to_idx: FxHashMap<String, usize>,
     pub head_bone_idx: Option<usize>,
     pub weapon_bone_idx: Option<usize>,
     pub weapon_bone_l_idx: Option<usize>,
@@ -1394,7 +1532,7 @@ pub enum BoneMergeResult {
 #[derive(Debug, Clone)]
 pub struct ViewModelAnimSet {
     pub mesh_bones: Vec<MdlBone>,
-    pub bone_name_to_idx: HashMap<String, usize>,
+    pub bone_name_to_idx: FxHashMap<String, usize>,
     pub weapon_bone_idx: Option<usize>,
     pub weapon_bone_l_idx: Option<usize>,
     /// Decoded clips indexed by Valve virtual sequence ID (`CTFViewModel::m_nSequence`).
@@ -1885,7 +2023,8 @@ impl ClassAnimSet {
             .and_then(|si| decode_ctx.get_or_load_overlay(si));
         let aim_matrices = decode_ctx.aim_matrices;
 
-        let mut bone_name_to_idx: HashMap<String, usize> = HashMap::with_capacity(mesh_bones.len());
+        let mut bone_name_to_idx: FxHashMap<String, usize> =
+            FxHashMap::with_capacity_and_hasher(mesh_bones.len(), Default::default());
         for (i, b) in mesh_bones.iter().enumerate() {
             bone_name_to_idx.insert(b.name.to_ascii_lowercase(), i);
         }
@@ -1991,18 +2130,6 @@ impl ClassAnimSet {
         };
 
         let eval_ground_normal = |p: &mut [[f32; 3]], q: &mut [[f32; 4]], applied: &mut bool| {
-            let mut tmp_p_s = [[0.0f32; 3]; MAX_STACK_BONES];
-            let mut tmp_q_s = [[0.0f32, 0.0, 0.0, 1.0]; MAX_STACK_BONES];
-            let mut tmp_p_h = Vec::new();
-            let mut tmp_q_h = Vec::new();
-            let (tmp_p, tmp_q): (&mut [[f32; 3]], &mut [[f32; 4]]) = if nb <= MAX_STACK_BONES {
-                (&mut tmp_p_s[..nb], &mut tmp_q_s[..nb])
-            } else {
-                tmp_p_h.resize(nb, [0.0f32; 3]);
-                tmp_q_h.resize(nb, [0.0f32, 0.0, 0.0, 1.0]);
-                (&mut tmp_p_h, &mut tmp_q_h)
-            };
-
             // Upright pose: smooth crossfade from idle breathing `stand` -> 9-way `run` grid
             let eval_upright = |up_p: &mut [[f32; 3]], up_q: &mut [[f32; 4]], app: &mut bool| {
                 if move_mag < 0.02 {
@@ -2070,6 +2197,17 @@ impl ClassAnimSet {
             } else if st.crouch_blend >= 0.999 {
                 eval_crouch(p, q, applied);
             } else {
+                let mut tmp_p_s = [[0.0f32; 3]; MAX_STACK_BONES];
+                let mut tmp_q_s = [[0.0f32, 0.0, 0.0, 1.0]; MAX_STACK_BONES];
+                let mut tmp_p_h = Vec::new();
+                let mut tmp_q_h = Vec::new();
+                let (tmp_p, tmp_q): (&mut [[f32; 3]], &mut [[f32; 4]]) = if nb <= MAX_STACK_BONES {
+                    (&mut tmp_p_s[..nb], &mut tmp_q_s[..nb])
+                } else {
+                    tmp_p_h.resize(nb, [0.0f32; 3]);
+                    tmp_q_h.resize(nb, [0.0f32, 0.0, 0.0, 1.0]);
+                    (&mut tmp_p_h, &mut tmp_q_h)
+                };
                 eval_upright(p, q, applied);
                 eval_crouch(tmp_p, tmp_q, applied);
                 blend_pose_in_place(p, q, tmp_p, tmp_q, st.crouch_blend);
@@ -2080,18 +2218,6 @@ impl ClassAnimSet {
         // (`ACT_MP_DEPLOYED_IDLE`, `ACT_MP_DEPLOYED_PRIMARY`, `ACT_MP_CROUCH_DEPLOYED_IDLE`,
         // `ACT_MP_CROUCHWALK_DEPLOYED` for Sniper; Heavy omits crouch-walk deployed per SDK:1372).
         let eval_ground_deployed = |p: &mut [[f32; 3]], q: &mut [[f32; 4]], applied: &mut bool| {
-            let mut tmp_p_s = [[0.0f32; 3]; MAX_STACK_BONES];
-            let mut tmp_q_s = [[0.0f32, 0.0, 0.0, 1.0]; MAX_STACK_BONES];
-            let mut tmp_p_h = Vec::new();
-            let mut tmp_q_h = Vec::new();
-            let (tmp_p, tmp_q): (&mut [[f32; 3]], &mut [[f32; 4]]) = if nb <= MAX_STACK_BONES {
-                (&mut tmp_p_s[..nb], &mut tmp_q_s[..nb])
-            } else {
-                tmp_p_h.resize(nb, [0.0f32; 3]);
-                tmp_q_h.resize(nb, [0.0f32, 0.0, 0.0, 1.0]);
-                (&mut tmp_p_h, &mut tmp_q_h)
-            };
-
             let dep_stand = sc.deployed_stand.as_ref().unwrap_or(&sc.stand);
             let aim_ds = if sc.aim_deployed_stand.is_empty() {
                 &sc.aim_stand
@@ -2188,6 +2314,17 @@ impl ClassAnimSet {
             } else if st.crouch_blend >= 0.999 {
                 eval_crouch_dep(p, q, applied);
             } else {
+                let mut tmp_p_s = [[0.0f32; 3]; MAX_STACK_BONES];
+                let mut tmp_q_s = [[0.0f32, 0.0, 0.0, 1.0]; MAX_STACK_BONES];
+                let mut tmp_p_h = Vec::new();
+                let mut tmp_q_h = Vec::new();
+                let (tmp_p, tmp_q): (&mut [[f32; 3]], &mut [[f32; 4]]) = if nb <= MAX_STACK_BONES {
+                    (&mut tmp_p_s[..nb], &mut tmp_q_s[..nb])
+                } else {
+                    tmp_p_h.resize(nb, [0.0f32; 3]);
+                    tmp_q_h.resize(nb, [0.0f32, 0.0, 0.0, 1.0]);
+                    (&mut tmp_p_h, &mut tmp_q_h)
+                };
                 eval_upright_dep(p, q, applied);
                 eval_crouch_dep(tmp_p, tmp_q, applied);
                 blend_pose_in_place(p, q, tmp_p, tmp_q, st.crouch_blend);
@@ -2579,17 +2716,18 @@ impl ClassAnimSet {
             }
         }
 
-        // Build global Z-up bone transforms `G[i]`
+        // Build global Z-up bone transforms `G[i]` (parent is strictly `< i`, so push avoids zero-fill)
         out_globals.clear();
-        out_globals.resize(nb, IDENTITY_3X4);
+        out_globals.reserve(nb);
         for i in 0..nb {
             let local_m = quat_pos_to_mat3x4(local_quat[i], local_pos[i]);
             let par = self.mesh_bones[i].parent;
-            out_globals[i] = if par >= 0 && (par as usize) < i {
+            let g = if par >= 0 && (par as usize) < i {
                 mul_mat3x4(out_globals[par as usize], local_m)
             } else {
                 local_m
             };
+            out_globals.push(g);
         }
 
         // Fallback spine pitch only if a custom model lacked any `*_aimmatrix_*` layer
@@ -2625,6 +2763,15 @@ impl ClassAnimSet {
     }
 }
 
+#[inline]
+fn lookup_bone_idx(parent_name_to_idx: &FxHashMap<String, usize>, name: &str) -> Option<usize> {
+    if name.bytes().all(|b| !b.is_ascii_uppercase()) {
+        parent_name_to_idx.get(name).copied()
+    } else {
+        parent_name_to_idx.get(&name.to_ascii_lowercase()).copied()
+    }
+}
+
 /// True Valve `EF_BONEMERGE` solver (`C_BaseAnimating::BuildTransformations`) for hats,
 /// multi-bone coats/capes/shields, third-person weapons, and first-person POV viewmodel weapons!
 ///
@@ -2632,34 +2779,63 @@ impl ClassAnimSet {
 /// (e.g. hat jigglebones or extra weapon parts) inherit smoothly from their local parent bone!
 pub fn bonemerge_onto_skeleton(
     parent_globals: &[[[f32; 4]; 3]],
-    parent_name_to_idx: &HashMap<String, usize>,
+    parent_name_to_idx: &FxHashMap<String, usize>,
     fallback_parent_bone: Option<usize>,
     child_bones: &[MdlBone],
     max_bone_mats: usize,
     out_gpu_mats: &mut Vec<[[f32; 4]; 4]>,
 ) -> Option<BoneMergeResult> {
-    bonemerge_onto_skeleton_ex(
+    bonemerge_onto_skeleton_with_att(
         parent_globals,
         parent_name_to_idx,
         fallback_parent_bone,
         child_bones,
         max_bone_mats,
         0.0,
+        None,
         out_gpu_mats,
     )
+    .map(|(r, _)| r)
 }
 
 /// Valve `EF_BONEMERGE` solver with optional procedural Minigun `"barrel"` Z-axis spin
 /// (`CTFMinigun::StandardBlendingRules` & `ViewModelAttachmentBlending`, `tf_weapon_minigun.cpp:1089,1356`).
 pub fn bonemerge_onto_skeleton_ex(
     parent_globals: &[[[f32; 4]; 3]],
-    parent_name_to_idx: &HashMap<String, usize>,
+    parent_name_to_idx: &FxHashMap<String, usize>,
     fallback_parent_bone: Option<usize>,
     child_bones: &[MdlBone],
     max_bone_mats: usize,
     barrel_angle_rad: f32,
     out_gpu_mats: &mut Vec<[[f32; 4]; 4]>,
 ) -> Option<BoneMergeResult> {
+    bonemerge_onto_skeleton_with_att(
+        parent_globals,
+        parent_name_to_idx,
+        fallback_parent_bone,
+        child_bones,
+        max_bone_mats,
+        barrel_angle_rad,
+        None,
+        out_gpu_mats,
+    )
+    .map(|(r, _)| r)
+}
+
+/// Same as `bonemerge_onto_skeleton_ex`, and optionally evaluates a StudioMDL attachment
+/// (e.g. `"muzzle"`) in parent-local space directly from the already-computed `c_globals`
+/// (zero heap allocations, zero redundant skeleton walks or hash lookups!).
+#[allow(clippy::too_many_arguments)]
+pub fn bonemerge_onto_skeleton_with_att(
+    parent_globals: &[[[f32; 4]; 3]],
+    parent_name_to_idx: &FxHashMap<String, usize>,
+    fallback_parent_bone: Option<usize>,
+    child_bones: &[MdlBone],
+    max_bone_mats: usize,
+    barrel_angle_rad: f32,
+    attachment: Option<&MdlAttachment>,
+    out_gpu_mats: &mut Vec<[[f32; 4]; 4]>,
+) -> Option<(BoneMergeResult, Option<[[f32; 4]; 3]>)> {
     if child_bones.is_empty() || parent_globals.is_empty() {
         return None;
     }
@@ -2667,13 +2843,11 @@ pub fn bonemerge_onto_skeleton_ex(
     // Fast path: 1-bone cosmetic or weapon (most hats & weapons!) uses 0 GPU SSBO bone slots!
     if child_bones.len() == 1 {
         let cb = &child_bones[0];
-        let p_idx = parent_name_to_idx
-            .get(&cb.name.to_ascii_lowercase())
-            .copied()
-            .or(fallback_parent_bone)?;
+        let p_idx = lookup_bone_idx(parent_name_to_idx, &cb.name).or(fallback_parent_bone)?;
         let pg = *parent_globals.get(p_idx)?;
         let local_m = mul_mat3x4(pg, cb.pose_to_bone);
-        return Some(BoneMergeResult::Rigid(local_m));
+        let att_m = attachment.map(|att| mul_mat3x4(pg, att.local));
+        return Some((BoneMergeResult::Rigid(local_m), att_m));
     }
 
     // Multi-bone wearable or multi-bone weapon (coats, capes, shields, spinning minigun barrel)
@@ -2681,12 +2855,25 @@ pub fn bonemerge_onto_skeleton_ex(
     if out_gpu_mats.len() + nb > max_bone_mats {
         return None;
     }
-    let mut c_globals = vec![IDENTITY_3X4; nb];
+    let mut cg_stack = [IDENTITY_3X4; MAX_STACK_BONES];
+    let mut cg_heap = Vec::new();
+    let c_globals: &mut [[[f32; 4]; 3]] = if nb <= MAX_STACK_BONES {
+        &mut cg_stack[..nb]
+    } else {
+        cg_heap.resize(nb, IDENTITY_3X4);
+        &mut cg_heap
+    };
     let mut matched_any = false;
     let spin_barrel = barrel_angle_rad.abs() > 1e-5;
+    let barrel_q_rot = if spin_barrel {
+        let (s, c) = (barrel_angle_rad * 0.5).sin_cos();
+        [0.0, 0.0, s, c]
+    } else {
+        [0.0, 0.0, 0.0, 1.0]
+    };
+    let fb_mat = fallback_parent_bone.and_then(|idx| parent_globals.get(idx).copied());
     for (i, cb) in child_bones.iter().enumerate() {
-        let lname = cb.name.to_ascii_lowercase();
-        if let Some(&pi) = parent_name_to_idx.get(&lname) {
+        if let Some(pi) = lookup_bone_idx(parent_name_to_idx, &cb.name) {
             if let Some(&pg) = parent_globals.get(pi) {
                 c_globals[i] = pg;
                 matched_any = true;
@@ -2694,29 +2881,32 @@ pub fn bonemerge_onto_skeleton_ex(
             }
         }
         if cb.parent >= 0 && (cb.parent as usize) < i {
-            let local_q = if spin_barrel && lname == "barrel" {
-                let (s, c) = (barrel_angle_rad * 0.5).sin_cos();
-                quat_mult(cb.quat, [0.0, 0.0, s, c])
+            let local_q = if spin_barrel && cb.name.eq_ignore_ascii_case("barrel") {
+                quat_mult(cb.quat, barrel_q_rot)
             } else {
                 cb.quat
             };
             let local_bind = quat_pos_to_mat3x4(local_q, cb.pos);
             c_globals[i] = mul_mat3x4(c_globals[cb.parent as usize], local_bind);
-        } else if let Some(fb) = fallback_parent_bone.and_then(|idx| parent_globals.get(idx)) {
-            c_globals[i] = *fb;
+        } else if let Some(fb) = fb_mat {
+            c_globals[i] = fb;
             matched_any = true;
         }
     }
     if !matched_any {
         return None;
     }
+    let att_m = attachment.map(|att| {
+        let bi = att.bone_idx.min(nb - 1);
+        mul_mat3x4(c_globals[bi], att.local)
+    });
     let bone_offset = out_gpu_mats.len() as u32;
     out_gpu_mats.reserve(nb);
     for (i, cb) in child_bones.iter().enumerate() {
         let skin = mul_mat3x4(c_globals[i], cb.pose_to_bone);
         out_gpu_mats.push(mat3x4_to_col_major_mat4(skin));
     }
-    Some(BoneMergeResult::Skinned(bone_offset))
+    Some((BoneMergeResult::Skinned(bone_offset), att_m))
 }
 
 /// Evaluate the exact world-space 3×4 transform of a StudioMDL attachment (e.g., `"muzzle"`)
@@ -2725,7 +2915,7 @@ pub fn bonemerge_onto_skeleton_ex(
 pub fn eval_bonemerged_attachment(
     world_parent_3x4: [[f32; 4]; 3],
     parent_globals: &[[[f32; 4]; 3]],
-    parent_name_to_idx: &HashMap<String, usize>,
+    parent_name_to_idx: &FxHashMap<String, usize>,
     fallback_parent_bone: Option<usize>,
     child_bones: &[MdlBone],
     att: &MdlAttachment,
@@ -2741,7 +2931,7 @@ pub fn eval_bonemerged_attachment(
 
     for _ in 0..chain.len() {
         let cb = &child_bones[cur];
-        if let Some(&pi) = parent_name_to_idx.get(&cb.name.to_ascii_lowercase()) {
+        if let Some(pi) = lookup_bone_idx(parent_name_to_idx, &cb.name) {
             if let Some(&pg) = parent_globals.get(pi) {
                 base_mat = Some(pg);
                 break;
@@ -2949,7 +3139,8 @@ impl ViewModelAnimSet {
             }
         }
 
-        let mut bone_name_to_idx: HashMap<String, usize> = HashMap::with_capacity(mesh_bones.len());
+        let mut bone_name_to_idx: FxHashMap<String, usize> =
+            FxHashMap::with_capacity_and_hasher(mesh_bones.len(), Default::default());
         for (i, b) in mesh_bones.iter().enumerate() {
             bone_name_to_idx.insert(b.name.to_ascii_lowercase(), i);
         }
@@ -3041,7 +3232,7 @@ impl ViewModelAnimSet {
         let base1 = f1 * nb;
 
         out_globals.clear();
-        out_globals.resize(nb, IDENTITY_3X4);
+        out_globals.reserve(nb);
         for i in 0..nb {
             let p0 = clip.pos[base0 + i];
             let p1 = clip.pos[base1 + i];
@@ -3055,11 +3246,12 @@ impl ViewModelAnimSet {
             let lq = nlerp_quat(q0, q1, frac);
             let local_m = quat_pos_to_mat3x4(lq, lp);
             let par = self.mesh_bones[i].parent;
-            out_globals[i] = if par >= 0 && (par as usize) < i {
+            let g = if par >= 0 && (par as usize) < i {
                 mul_mat3x4(out_globals[par as usize], local_m)
             } else {
                 local_m
             };
+            out_globals.push(g);
         }
 
         out_gpu_mats.reserve(nb);
@@ -3161,6 +3353,26 @@ impl PropIdleAnim {
         let span = (self.clip.num_frames.saturating_sub(1)).max(1) as f32;
         let cycle = (time_secs.max(0.0) * self.clip.fps / span).rem_euclid(1.0);
 
+        const SMALL_PROP_BONES: usize = 16;
+        if nb <= SMALL_PROP_BONES {
+            let mut lpos = [[0.0f32; 3]; SMALL_PROP_BONES];
+            let mut lquat = [[0.0f32, 0.0, 0.0, 1.0]; SMALL_PROP_BONES];
+            let mut globals = [IDENTITY_3X4; SMALL_PROP_BONES];
+            self.clip.sample_cycle(cycle, &mut lpos[..nb], &mut lquat[..nb]);
+            out_gpu_mats.reserve(nb);
+            for i in 0..nb {
+                let local_m = quat_pos_to_mat3x4(lquat[i], lpos[i]);
+                let par = self.mesh_bones[i].parent;
+                globals[i] = if par >= 0 && (par as usize) < i {
+                    mul_mat3x4(globals[par as usize], local_m)
+                } else {
+                    local_m
+                };
+                let skin = mul_mat3x4(globals[i], self.mesh_bones[i].pose_to_bone);
+                out_gpu_mats.push(mat3x4_to_col_major_mat4(skin));
+            }
+            return bone_offset;
+        }
         let mut pos_stack = [[0.0f32; 3]; MAX_STACK_BONES];
         let mut quat_stack = [[0.0f32, 0.0, 0.0, 1.0]; MAX_STACK_BONES];
         let mut glob_stack = [IDENTITY_3X4; MAX_STACK_BONES];
@@ -3790,6 +4002,12 @@ fn decode_aim_matrix(
         }
     }
 
+    let active_bones: Vec<(u16, f32)> = bone_weights
+        .iter()
+        .enumerate()
+        .filter(|&(_, &w)| w > 1e-5)
+        .map(|(i, &w)| (i as u16, w))
+        .collect();
     Some(AimMatrix {
         cols,
         rows,
@@ -3798,6 +4016,7 @@ fn decode_aim_matrix(
         yaw_keys,
         pitch_keys,
         bone_weights,
+        active_bones,
         cells,
     })
 }
@@ -4275,10 +4494,12 @@ fn eval_pose_key(keys: &[f32], value: f32) -> (usize, f32) {
 }
 
 #[inline]
+#[allow(dead_code)]
 fn normalize_quat(q: [f32; 4]) -> [f32; 4] {
     let len = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
     if len > 1e-6 {
-        [q[0] / len, q[1] / len, q[2] / len, q[3] / len]
+        let inv = 1.0 / len;
+        [q[0] * inv, q[1] * inv, q[2] * inv, q[3] * inv]
     } else {
         [0.0, 0.0, 0.0, 1.0]
     }
@@ -4320,18 +4541,19 @@ fn quat_mult(p: [f32; 4], mut q: [f32; 4]) -> [f32; 4] {
     ]
 }
 
-/// Exact Valve `QuaternionMA`: `normalize(p * scale(q, s))` (`bone_setup.cpp:1192`, `STUDIO_POST`).
+/// Exact Valve `QuaternionMA`: `p * scale(q, s)` (`bone_setup.cpp:1192`, `STUDIO_POST`).
+/// Both `p` and `quat_scale(q, s)` are unit length so their product is already unit length.
 #[inline]
 fn quat_ma(p: [f32; 4], s: f32, q: [f32; 4]) -> [f32; 4] {
     let qs = quat_scale(q, s);
-    normalize_quat(quat_mult(p, qs))
+    quat_mult(p, qs)
 }
 
-/// Exact Valve `QuaternionSM`: `normalize(scale(p, s) * q)` (`bone_setup.cpp:1165`).
+/// Exact Valve `QuaternionSM`: `scale(p, s) * q` (`bone_setup.cpp:1165`).
 #[inline]
 fn quat_sm(s: f32, p: [f32; 4], q: [f32; 4]) -> [f32; 4] {
     let ps = quat_scale(p, s);
-    normalize_quat(quat_mult(ps, q))
+    quat_mult(ps, q)
 }
 
 #[inline]
@@ -4355,6 +4577,7 @@ fn move_toward(cur: f32, target: f32, max_delta: f32) -> f32 {
     }
 }
 
+#[inline]
 fn nlerp_quat(a: [f32; 4], mut b: [f32; 4], t: f32) -> [f32; 4] {
     let dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
     if dot < 0.0 {
@@ -4368,7 +4591,8 @@ fn nlerp_quat(a: [f32; 4], mut b: [f32; 4], t: f32) -> [f32; 4] {
     ];
     let len = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
     if len > 1e-6 {
-        [q[0] / len, q[1] / len, q[2] / len, q[3] / len]
+        let inv = 1.0 / len;
+        [q[0] * inv, q[1] * inv, q[2] * inv, q[3] * inv]
     } else {
         [0.0, 0.0, 0.0, 1.0]
     }
@@ -5076,6 +5300,7 @@ mod tests {
             yaw_keys: vec![0.0],
             pitch_keys: vec![0.0],
             bone_weights: vec![1.0, 1.0],
+            active_bones: vec![(0, 1.0), (1, 1.0)],
             cells: vec![AimPose {
                 pos: vec![[0.0, 0.0, dz], [0.0, 0.0, dz]],
                 quat: vec![ident, ident],
@@ -5148,7 +5373,7 @@ mod tests {
     fn bonemerge_onto_skeleton_ex_spins_only_barrel_around_local_z() {
         let ident = [0.0f32, 0.0, 0.0, 1.0];
         let parent_globals = [IDENTITY_3X4];
-        let mut parent_map = HashMap::new();
+        let mut parent_map = FxHashMap::default();
         parent_map.insert("weapon_bone".to_string(), 0usize);
 
         let child_bones = [
@@ -5249,7 +5474,7 @@ mod tests {
         seq_clips.insert(22u16, mk_clip(false)); // one-shot `m_spool_up`
         let vm = ViewModelAnimSet {
             mesh_bones: vec![bone],
-            bone_name_to_idx: HashMap::from([("weapon_bone".into(), 0)]),
+            bone_name_to_idx: FxHashMap::from_iter([("weapon_bone".into(), 0)]),
             weapon_bone_idx: Some(0),
             weapon_bone_l_idx: None,
             seq_clips,

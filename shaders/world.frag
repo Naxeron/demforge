@@ -108,14 +108,18 @@ vec3 perturb_normal_from_uv(vec3 N, vec3 world_pos, vec2 uv, vec3 ts_n, float st
     if (abs(det) < 1e-8) {
         return N;
     }
-    float inv_det = 1.0 / det;
-    vec3 T = (dp1 * duv2.y - dp2 * duv1.y) * inv_det;
-    vec3 B = (dp2 * duv1.x - dp1 * duv2.x) * inv_det;
-    if (length(T) < 1e-5 || length(B) < 1e-5) {
+    float s = (det >= 0.0) ? 1.0 : -1.0;
+    vec3 T = (dp1 * duv2.y - dp2 * duv1.y) * s;
+    vec3 B = (dp2 * duv1.x - dp1 * duv2.x) * s;
+    T -= N * dot(N, T);
+    B -= N * dot(N, B);
+    float t2 = dot(T, T);
+    float b2 = dot(B, B);
+    if (t2 < 1e-12 || b2 < 1e-12) {
         return N;
     }
-    T = normalize(T - N * dot(N, T));
-    B = normalize(B - N * dot(N, B));
+    T *= inversesqrt(t2);
+    B *= inversesqrt(b2);
     return normalize(T * (ts_n.x * strength) + B * (ts_n.y * strength) + N * max(ts_n.z, 0.15));
 }
 
@@ -128,12 +132,13 @@ vec3 eval_dlights(vec3 world_pos, vec3 n) {
     for (uint i = 0u; i < count; ++i) {
         vec3 to_l = u_scene.dlight_pos_rad[i].xyz - world_pos;
         float inv_r = u_scene.dlight_pos_rad[i].w;
-        float dist = length(to_l);
-        float norm_d = dist * inv_r;
-        if (norm_d < 1.0) {
-            float atten = 1.0 - norm_d;
+        float d2 = dot(to_l, to_l);
+        if (d2 * (inv_r * inv_r) < 1.0) {
+            float inv_d = inversesqrt(max(d2, 1e-6));
+            float dist = d2 * inv_d;
+            float atten = 1.0 - dist * inv_r;
             atten = atten * atten;
-            vec3 ldir = to_l / max(dist, 0.001);
+            vec3 ldir = to_l * inv_d;
             float ndl = clamp(dot(n, ldir) * 0.65 + 0.35, 0.12, 1.0);
             acc += u_scene.dlight_col[i].rgb * (atten * ndl);
         }
@@ -142,15 +147,24 @@ vec3 eval_dlights(vec3 world_pos, vec3 n) {
 }
 
 void main() {
+#ifdef OPAQUE_ONLY
+    const bool is_alphatest   = false;
+    const bool is_nocull      = false;
+    const bool is_water       = false;
+    const bool is_translucent = false;
+    const bool is_overlay     = false;
+    const bool is_additive    = false;
+#else
     bool is_alphatest   = (v_flags &     1u) != 0u;
-    bool is_prop        = (v_flags &     2u) != 0u;
     bool is_nocull      = (v_flags &     4u) != 0u;
-    bool is_selfillum   = (v_flags &     8u) != 0u;
-    bool is_unlit       = (v_flags &    16u) != 0u;
     bool is_water       = (v_flags &    32u) != 0u;
     bool is_translucent = (v_flags &    64u) != 0u;
     bool is_overlay     = (v_flags &   128u) != 0u;
     bool is_additive    = (v_flags &   256u) != 0u;
+#endif
+    bool is_prop        = (v_flags &     2u) != 0u;
+    bool is_selfillum   = (v_flags &     8u) != 0u;
+    bool is_unlit       = (v_flags &    16u) != 0u;
     bool is_ssbump      = (v_flags &   512u) != 0u;
     bool has_phong      = (v_flags &  1024u) != 0u;
     bool has_envmap     = (v_flags &  2048u) != 0u;
@@ -208,15 +222,19 @@ void main() {
         }
     }
 
+#ifndef OPAQUE_ONLY
     // Strict alpha-test discard ONLY when VMT sets $alphatest
     if (is_alphatest && !is_translucent && albedo.a < 0.35) {
         discard;
     }
+#endif
 
     vec3 geo_n = normalize(v_normal);
+#ifndef OPAQUE_ONLY
     if ((is_nocull || is_translucent) && !gl_FrontFacing) {
         geo_n = -geo_n;
     }
+#endif
 
     // Real VMT $bumpmap / $ssbump normal perturbation + specular mask!
     vec3 n = geo_n;
@@ -240,11 +258,15 @@ void main() {
         }
     }
 
-    vec3 sun_dir = normalize(u_scene.sun_dir_has_sky.xyz);
+    vec3 sun_dir = u_scene.sun_dir_has_sky.xyz;
     vec3 sun_col = u_scene.sun_color_fog_start.rgb;
     vec3 amb_col = u_scene.ambient_fog_end.rgb;
-    vec3 view_dir = normalize(u_scene.cam_pos_pad.xyz - v_world_pos);
-    vec3 half_v = normalize(sun_dir + view_dir);
+    vec3 to_cam = u_scene.cam_pos_pad.xyz - v_world_pos;
+    float cam_d2 = dot(to_cam, to_cam);
+    float inv_cam_d = inversesqrt(max(cam_d2, 1e-8));
+    float dist = cam_d2 * inv_cam_d;
+    vec3 view_dir = to_cam * inv_cam_d;
+    float inv_exp = u_scene.sky_vscale_1.w;
 
     float mat_alpha = (albedo2_id == 0u) ? v_blend : 1.0;
     float out_alpha = 1.0;
@@ -252,6 +274,7 @@ void main() {
     vec3 dlight = is_unlit ? vec3(0.0) : eval_dlights(v_world_pos, n);
 
     if (is_water) {
+#ifndef OPAQUE_ONLY
         // Stylized TF2 water: animated dual-frequency ripples + baked local cubemap / skybox reflection!
         float w1 = sin(v_world_pos.x * 0.042 + v_world_pos.y * 0.028 + t_sec * 1.65) * 0.042;
         float w2 = cos(v_world_pos.y * 0.056 - v_world_pos.x * 0.031 - t_sec * 1.35) * 0.034;
@@ -261,20 +284,23 @@ void main() {
         vec3 refl_dir = reflect(-view_dir, wn);
         refl_dir.z = max(refl_dir.z, 0.04);
         vec3 env_refl = sample_local_env(v_world_pos, refl_dir, 0.5);
+        vec3 half_v = normalize(sun_dir + view_dir);
         float spec = pow(max(dot(wn, half_v), 0.0), 64.0);
         vec3 deep = v_color * (amb_col * 0.65 + sun_col * 0.35 + dlight * 0.6);
         lit = mix(deep, env_refl, clamp(0.18 + fresnel * 0.72, 0.0, 0.88))
             + sun_col * (spec * 1.15) + dlight * 0.25;
         out_alpha = clamp(0.72 + fresnel * 0.24, 0.60, 0.94);
+#endif
     } else if (is_unlit) {
-        float inv_exp = 1.0 / clamp(u_scene.shadow_col_exposure.w, 0.55, 1.25);
         lit = albedo.rgb * v_color * (has_scroll ? 0.82 : 0.96) * mix(1.0, inv_exp, 0.5);
+#ifndef OPAQUE_ONLY
         if (is_translucent) {
             out_alpha = clamp(albedo.a * mat_alpha, 0.0, 1.0);
             if (out_alpha < 0.02) {
                 discard;
             }
         }
+#endif
     } else if (is_prop || is_overlay) {
         // Static prop or map overlay: `v_color` carries true linear HDR VRAD 6-sided ambient cube * VMT tint!
         float hl = dot(n, sun_dir) * 0.5 + 0.5;
@@ -284,7 +310,10 @@ void main() {
 
         // Crisp Phong / baked local `env_cubemap` reflections on metallic or glossy TF2 props
         if ((has_phong || has_envmap) && !is_overlay) {
-            float fresnel = pow(1.0 - max(dot(n, view_dir), 0.0), 4.0);
+            vec3 half_v = normalize(sun_dir + view_dir);
+            float f1 = 1.0 - max(dot(n, view_dir), 0.0);
+            float f2 = f1 * f1;
+            float fresnel = f2 * f2;
             float ndl_pos = max(dot(n, sun_dir), 0.0);
             float spec = pow(max(dot(n, half_v), 0.0), has_phong ? 24.0 : 32.0) * ndl_pos;
             float lum_gate = clamp(dot(v_color, vec3(0.3, 0.6, 0.1)), 0.05, 1.6);
@@ -299,12 +328,14 @@ void main() {
             float glow = clamp(albedo.a, 0.15, 1.0);
             lit = mix(lit, albedo.rgb * 2.1, glow);
         }
+#ifndef OPAQUE_ONLY
         if (is_translucent || is_overlay) {
             out_alpha = clamp(albedo.a * mat_alpha, 0.0, 1.0);
             if (out_alpha < 0.02) {
                 discard;
             }
         }
+#endif
     } else {
         // Brush & displacement surfaces: TRUE `R16G16B16A16_SFLOAT` linear HDR VRAD lightmap!
         vec3 lm = texture(u_lightmap, v_lm_uv).rgb;
@@ -314,8 +345,11 @@ void main() {
 
         // Baked local `env_cubemap` + Phong sheen on metal walls, glass windows, & wet stone
         if (has_phong || has_envmap) {
+            vec3 half_v = normalize(sun_dir + view_dir);
             float lm_gate = clamp(dot(lm, vec3(0.3, 0.6, 0.1)), 0.05, 1.6);
-            float fresnel = pow(1.0 - max(dot(n, view_dir), 0.0), 4.0);
+            float f1 = 1.0 - max(dot(n, view_dir), 0.0);
+            float f2 = f1 * f1;
+            float fresnel = f2 * f2;
             float ndl_pos = max(dot(n, sun_dir), 0.0);
             float spec = pow(max(dot(n, half_v), 0.0), 28.0) * ndl_pos;
             lit += sun_col * (spec * max(spec_mask, 0.18) * 0.35 * lm_gate);
@@ -330,26 +364,27 @@ void main() {
             float glow = clamp(albedo.a, 0.25, 1.0);
             lit = mix(lit, albedo.rgb * 2.15, glow);
         }
+#ifndef OPAQUE_ONLY
         if (is_translucent) {
             out_alpha = (albedo_id == 0u) ? mat_alpha : clamp(albedo.a * mat_alpha, 0.0, 1.0);
             if (out_alpha < 0.02) {
                 discard;
             }
         }
+#endif
     }
 
+#ifndef OPAQUE_ONLY
     if (is_additive) {
         float lum = max(lit.r, max(lit.g, lit.b));
         out_alpha = clamp(lum * mat_alpha, 0.0, 0.85);
     }
+#endif
 
     // Map-authentic atmospheric fog from `env_fog_controller` (in true linear HDR space!)
-    float dist = length(v_world_pos - u_scene.cam_pos_pad.xyz);
     float fog_start = u_scene.sun_color_fog_start.w;
-    float fog_end = max(u_scene.ambient_fog_end.w, fog_start + 500.0);
     float fog_max = u_scene.fog_color_density.w;
-    float fog = clamp((dist - fog_start) / (fog_end - fog_start), 0.0, 1.0) * fog_max;
-    float inv_exp = 1.0 / clamp(u_scene.shadow_col_exposure.w, 0.55, 1.25);
+    float fog = clamp((dist - fog_start) * u_scene.ambient_fog_end.w, 0.0, 1.0) * fog_max;
     vec3 fog_hdr = u_scene.fog_color_density.rgb * mix(1.0, inv_exp, 0.72);
     out_color = vec4(mix(lit, fog_hdr, fog), out_alpha);
 }

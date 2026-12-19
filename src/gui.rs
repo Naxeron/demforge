@@ -206,6 +206,12 @@ pub struct GuiState {
     pub toast_age_secs: f32,
     pub fps: f64,
     pub frame_ms: f64,
+
+    // Per-frame fast-path caches (managed internally by `gui.rs`)
+    pub has_active_damage_numbers: bool,
+    pub damage_los_cache: Vec<u8>,
+    pub damage_los_tl_ptr: usize,
+    pub tf_demos_dir_cache: Option<(PathBuf, Option<PathBuf>)>,
 }
 
 impl GuiState {
@@ -287,6 +293,7 @@ pub fn build_ui(
     vsync: bool,
 ) -> GuiActions {
     let mut actions = GuiActions::default();
+    gui.has_active_damage_numbers = false;
 
     // Fullscreen monitor mode (`H` / `F1` hides chrome completely)
     if !gui.visible {
@@ -699,24 +706,26 @@ pub fn build_ui(
                         TEXT_SECONDARY,
                     );
 
-                    // Bottom-right status toast
+                    // Bottom-right status toast (reuse single shaped galley!)
                     if let Some(toast) = &gui.status_toast {
-                        let galley = ui.painter().layout_no_wrap(
+                        let p = ui.painter();
+                        let galley = p.layout_no_wrap(
                             toast.clone(),
-                            FontId::proportional(12.0),
+                            FontId::proportional(11.5),
                             ACCENT_EMERALD,
                         );
-                        let tw = galley.size().x + 18.0;
-                        paint_badge_pill(
-                            ui,
-                            Pos2::new(
-                                (monitor_rect.right() - tw - 10.0).max(monitor_rect.left() + 10.0),
-                                monitor_rect.bottom() - 28.0,
-                            ),
-                            toast,
+                        let sz = galley.size();
+                        let tw = sz.x + 14.0;
+                        let pos = Pos2::new(
+                            (monitor_rect.right() - tw - 10.0).max(monitor_rect.left() + 10.0),
+                            monitor_rect.bottom() - 28.0,
+                        );
+                        p.rect_filled(
+                            Rect::from_min_size(pos, sz + Vec2::new(14.0, 6.0)),
+                            CornerRadius::same(4),
                             Color32::from_rgba_unmultiplied(14, 28, 22, 220),
-                            ACCENT_EMERALD,
                         );
+                        p.galley(pos + Vec2::new(7.0, 3.0), galley, ACCENT_EMERALD);
                     }
                 }
             } else {
@@ -763,21 +772,45 @@ pub fn build_ui(
 // MEDIA POOL (DEMO BROWSER)
 // =============================================================================
 
+fn cached_home_dir() -> Option<&'static PathBuf> {
+    static HOME: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    HOME.get_or_init(|| std::env::var_os("HOME").map(PathBuf::from))
+        .as_ref()
+}
+
 fn draw_media_pool(ui: &mut egui::Ui, gui: &mut GuiState, actions: &mut GuiActions) {
-    // Quick bookmark chips
+    // Quick bookmark chips (cached fs/env lookups — zero syscalls per frame!)
+    let tf_demos_sub: Option<PathBuf> = if let Some(tf) = &gui.tf_dir {
+        let hit = gui
+            .tf_demos_dir_cache
+            .as_ref()
+            .is_some_and(|(cached_tf, _)| cached_tf == tf);
+        if !hit {
+            let sub = tf.join("demos");
+            let found = if sub.is_dir() { Some(sub) } else { None };
+            gui.tf_demos_dir_cache = Some((tf.clone(), found));
+        }
+        gui.tf_demos_dir_cache
+            .as_ref()
+            .and_then(|(_, d)| d.clone())
+    } else {
+        None
+    };
+
     ui.horizontal_wrapped(|ui| {
         if let Some(tf) = &gui.tf_dir {
-            let demos_sub = tf.join("demos");
-            if demos_sub.is_dir() && ui.small_button("TF2 Demos").clicked() {
-                actions.navigate_dir = Some(demos_sub);
+            if let Some(demos_sub) = tf_demos_sub {
+                if ui.small_button("TF2 Demos").clicked() {
+                    actions.navigate_dir = Some(demos_sub);
+                }
             }
             if ui.small_button("TF2").clicked() {
                 actions.navigate_dir = Some(tf.clone());
             }
         }
-        if let Ok(home) = std::env::var("HOME") {
+        if let Some(home) = cached_home_dir() {
             if ui.small_button("Home").clicked() {
-                actions.navigate_dir = Some(PathBuf::from(home));
+                actions.navigate_dir = Some(home.clone());
             }
         }
         if let Some(parent) = gui.browser_dir.parent() {
@@ -1075,21 +1108,23 @@ fn draw_highlights_tab(
 
     ui.add_space(4.0);
 
+    if tl.highlights.is_empty() {
+        ui.label(
+            egui::RichText::new(
+                "No highlights matched current filter.\nUncheck 'POV only' to inspect all players.",
+            )
+            .small()
+            .color(TEXT_MUTED),
+        );
+        return;
+    }
+
+    // Virtualized scroll area: lays out & shapes only visible highlight cards (~6-10 instead of 30-200+)!
     egui::ScrollArea::vertical()
         .id_salt("highlights_scroll")
-        .show(ui, |ui| {
-            if tl.highlights.is_empty() {
-                ui.label(
-                    egui::RichText::new(
-                        "No highlights matched current filter.\nUncheck 'POV only' to inspect all players.",
-                    )
-                    .small()
-                    .color(TEXT_MUTED),
-                );
-                return;
-            }
-
-            for (idx, hl) in tl.highlights.iter().enumerate() {
+        .show_rows(ui, 72.0, tl.highlights.len(), |ui, row_range| {
+            for idx in row_range {
+                let hl = &tl.highlights[idx];
                 let col = highlight_color(hl.kind);
                 let secs = (hl.peak_tick - tl.min_tick()).max(0) as f64 * tl.tick_interval as f64;
 
@@ -2073,16 +2108,31 @@ fn draw_nle_timeline(
         }
     }
 
-    // Track E1: Kills (red notches) + Highlight Pins (color-coded diamonds/bars)
-    for k in tl.kills.iter().take(2500) {
-        let kt = k.tick as f64;
-        if kt < vis_start_t || kt > vis_end_t {
+    // Track E1: Kills (red notches, binary-searched & deduplicated by pixel X column!)
+    // + Highlight Pins (color-coded sharp bars)
+    let kill_start_t = vis_start_t.floor() as i32;
+    let kill_end_t = vis_end_t.ceil() as i32;
+    let k_idx0 = tl.kills.partition_point(|k| k.tick < kill_start_t);
+    let kill_col = Color32::from_rgba_unmultiplied(232, 82, 72, 120);
+    let mut last_k_px = i32::MIN;
+    for k in &tl.kills[k_idx0..] {
+        if k.tick > kill_end_t {
+            break;
+        }
+        let kx = tick_to_x(k.tick as f64);
+        let k_px = kx.round() as i32;
+        if k_px == last_k_px {
             continue;
         }
-        let kx = tick_to_x(kt);
-        painter.line_segment(
-            [Pos2::new(kx, y_e1 + 7.0), Pos2::new(kx, full_rect.bottom() - 4.0)],
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(232, 82, 72, 120)),
+        last_k_px = k_px;
+        let x0 = k_px as f32;
+        painter.rect_filled(
+            Rect::from_min_max(
+                Pos2::new(x0, y_e1 + 7.0),
+                Pos2::new(x0 + 1.0, full_rect.bottom() - 4.0),
+            ),
+            CornerRadius::ZERO,
+            kill_col,
         );
     }
     for hl in &tl.highlights {
@@ -2097,7 +2147,7 @@ fn draw_nle_timeline(
                 Pos2::new(hx - 2.5, y_e1 + 3.0),
                 Pos2::new(hx + 2.5, full_rect.bottom() - 3.0),
             ),
-            CornerRadius::same(1),
+            CornerRadius::ZERO,
             col,
         );
     }
@@ -2154,9 +2204,11 @@ fn draw_nle_timeline(
                 .iter()
                 .min_by_key(|h| (h.peak_tick - h_tick).abs())
                 .filter(|h| (h.peak_tick - h_tick).abs() <= tol);
-            let near_kill = tl
-                .kills
-                .iter()
+            let k_pos = tl.kills.partition_point(|k| k.tick < h_tick);
+            let near_kill = [k_pos.checked_sub(1), Some(k_pos)]
+                .into_iter()
+                .flatten()
+                .filter_map(|i| tl.kills.get(i))
                 .min_by_key(|k| (k.tick - h_tick).abs())
                 .filter(|k| (k.tick - h_tick).abs() <= tol);
 
@@ -2503,18 +2555,21 @@ fn class_base_hp(class_id: u8) -> i16 {
 
 #[inline]
 fn tf2_main_font(assets: &Tf2HudAssets, size: f32) -> FontId {
+    static FAM_TF2: std::sync::OnceLock<FontFamily> = std::sync::OnceLock::new();
+    static FAM_BUILD: std::sync::OnceLock<FontFamily> = std::sync::OnceLock::new();
     if assets.has_tf2_font {
-        FontId::new(size, FontFamily::Name("tf2".into()))
+        FontId::new(size, FAM_TF2.get_or_init(|| FontFamily::Name("tf2".into())).clone())
     } else if assets.has_tf2_build_font {
-        FontId::new(size, FontFamily::Name("tf2build".into()))
+        FontId::new(size, FAM_BUILD.get_or_init(|| FontFamily::Name("tf2build".into())).clone())
     } else {
         FontId::proportional(size)
     }
 }
 
 fn tf2_build_font(assets: &Tf2HudAssets, size: f32) -> FontId {
+    static FAM_BUILD: std::sync::OnceLock<FontFamily> = std::sync::OnceLock::new();
     if assets.has_tf2_build_font {
-        FontId::new(size, FontFamily::Name("tf2build".into()))
+        FontId::new(size, FAM_BUILD.get_or_init(|| FontFamily::Name("tf2build".into())).clone())
     } else {
         FontId::proportional(size)
     }
@@ -2522,8 +2577,9 @@ fn tf2_build_font(assets: &Tf2HudAssets, size: f32) -> FontId {
 
 #[inline]
 fn tf2_secondary_font(assets: &Tf2HudAssets, size: f32) -> FontId {
+    static FAM_SEC: std::sync::OnceLock<FontFamily> = std::sync::OnceLock::new();
     if assets.has_tf2_secondary_font {
-        FontId::new(size, FontFamily::Name("tf2secondary".into()))
+        FontId::new(size, FAM_SEC.get_or_init(|| FontFamily::Name("tf2secondary".into())).clone())
     } else {
         FontId::proportional(size)
     }
@@ -2546,7 +2602,7 @@ fn paint_world_damage_numbers(
     cam_mode: CameraMode,
     follow_entity: u8,
     free_pose: CameraPoseInput,
-    gui: &GuiState,
+    gui: &mut GuiState,
     bsp_tree: Option<&BspTree>,
 ) {
     if tl.damage_numbers.is_empty() || monitor.width() <= 1.0 || monitor.height() <= 1.0 {
@@ -2559,6 +2615,24 @@ fn paint_world_damage_numbers(
 
     let tick_dt = tl.tick_interval.max(0.001) as f64;
     let cur_time = cur_tick * tick_dt;
+
+    // Fast window check BEFORE camera matrix math: skips ~90% of frames with zero active hits!
+    let batch_window = if gui.batch_damage_numbers {
+        gui.damage_batch_window.clamp(0.1, 2.0)
+    } else {
+        0.0
+    };
+    let lookback_secs = if batch_window > 0.0 {
+        DELTA_LIFETIME as f64 + 4.0
+    } else {
+        DELTA_LIFETIME as f64 + 0.05
+    };
+    let min_t = (cur_tick - lookback_secs / tick_dt).floor() as i32;
+    let max_t = cur_tick.floor() as i32;
+    let start = tl.damage_numbers.partition_point(|e| e.tick < min_t);
+    if start >= tl.damage_numbers.len() || tl.damage_numbers[start].tick > max_t {
+        return;
+    }
 
     let pov_player = sampled.players.iter().find(|p| p.is_pov()).copied();
 
@@ -2637,20 +2711,13 @@ fn paint_world_damage_numbers(
     let proj = Mat4::perspective_reverse_z_vk(active_fov, aspect, 4.0);
     let view_proj = proj.mul(view);
 
-    // Look back far enough to support Valve rolling-window batching chains when batching is on
-    let batch_window = if gui.batch_damage_numbers {
-        gui.damage_batch_window.clamp(0.1, 2.0)
-    } else {
-        0.0
-    };
-    let lookback_secs = if batch_window > 0.0 {
-        DELTA_LIFETIME as f64 + 4.0
-    } else {
-        DELTA_LIFETIME as f64 + 0.05
-    };
-    let min_t = (cur_tick - lookback_secs / tick_dt).floor() as i32;
-    let max_t = cur_tick.floor() as i32;
-    let start = tl.damage_numbers.partition_point(|e| e.tick < min_t);
+    // Prepare hit-time POV LOS cache (immutable per event for a given DemoTimeline!)
+    let tl_ptr = (tl as *const DemoTimeline) as usize;
+    if gui.damage_los_tl_ptr != tl_ptr || gui.damage_los_cache.len() != tl.damage_numbers.len() {
+        gui.damage_los_tl_ptr = tl_ptr;
+        gui.damage_los_cache.clear();
+        gui.damage_los_cache.resize(tl.damage_numbers.len(), 0);
+    }
 
     #[derive(Clone, Copy)]
     struct ActiveCombatItem {
@@ -2665,7 +2732,7 @@ fn paint_world_damage_numbers(
 
     let mut items: Vec<ActiveCombatItem> = Vec::with_capacity(16);
 
-    for ev in &tl.damage_numbers[start..] {
+    for (rel_i, ev) in tl.damage_numbers[start..].iter().enumerate() {
         if ev.tick > max_t {
             break;
         }
@@ -2690,17 +2757,26 @@ fn paint_world_damage_numbers(
         // Exact TF2 `MASK_SOLID_BRUSHONLY` LOS check at hit time (`tf_hud_account.cpp:623-625`)
         if is_dmg {
             if let Some(tree) = bsp_tree {
-                let eye_at_hit = if cam_mode == CameraMode::Pov && !tl.ticks.is_empty() {
-                    let ti = tl.ticks.partition_point(|t| t.tick < ev.tick);
-                    let t_rec = tl.ticks.get(ti).or_else(|| tl.ticks.last());
-                    match t_rec {
-                        Some(rec) if rec.pov_origin != [0.0; 3] => rec.pov_origin,
-                        _ => cam_pos,
+                let visible = if cam_mode == CameraMode::Pov && !tl.ticks.is_empty() {
+                    let abs_idx = start + rel_i;
+                    let cached = gui.damage_los_cache[abs_idx];
+                    if cached != 0 {
+                        cached == 1
+                    } else {
+                        let ti = tl.ticks.partition_point(|t| t.tick < ev.tick);
+                        let t_rec = tl.ticks.get(ti).or_else(|| tl.ticks.last());
+                        let eye_at_hit = match t_rec {
+                            Some(rec) if rec.pov_origin != [0.0; 3] => rec.pov_origin,
+                            _ => cam_pos,
+                        };
+                        let vis = tree.trace_brush_los(ev.victim_center, eye_at_hit);
+                        gui.damage_los_cache[abs_idx] = if vis { 1 } else { 2 };
+                        vis
                     }
                 } else {
-                    cam_pos
+                    tree.trace_brush_los(ev.victim_center, cam_pos)
                 };
-                if !tree.trace_brush_los(ev.victim_center, eye_at_hit) {
+                if !visible {
                     continue;
                 }
             }
@@ -2759,8 +2835,7 @@ fn paint_world_damage_numbers(
     if items.is_empty() {
         return;
     }
-
-    // High-count early expiry (`NUM_ACCOUNT_DELTA_ITEMS = 10`, `tf_hud_account.cpp:1077-1080`)
+    gui.has_active_damage_numbers = true;
     let time_mod = if items.len() > NUM_ACCOUNT_DELTA_ITEMS {
         let t = ((items.len() as f32 - 10.0) / 5.0).clamp(0.0, 1.0);
         0.5 + t * 1.0
@@ -2848,16 +2923,17 @@ fn paint_world_damage_numbers(
         };
 
         let pos = Pos2::new(sx.round(), sy.round());
-        // Crisp 1px readability shadow + authentic TF2 color text centered directly above victim head
+        // Crisp 1px readability shadow + authentic TF2 color text centered directly above victim head.
+        // Shape ONCE with `Color32::PLACEHOLDER` and reuse the galley for both shadow and foreground!
         let shadow_a = ((alpha as f32) * 0.55).round() as u8;
-        painter.text(
-            pos + Vec2::new(1.0, 1.0),
-            egui::Align2::CENTER_TOP,
-            &txt,
-            font.clone(),
+        let galley = painter.layout_no_wrap(txt, font, Color32::PLACEHOLDER);
+        let top_left = Pos2::new(pos.x - galley.size().x * 0.5, pos.y);
+        painter.galley(
+            top_left + Vec2::new(1.0, 1.0),
+            galley.clone(),
             Color32::from_rgba_unmultiplied(0, 0, 0, shadow_a),
         );
-        painter.text(pos, egui::Align2::CENTER_TOP, txt, font, col);
+        painter.galley(top_left, galley, col);
     }
 }
 
@@ -3315,8 +3391,8 @@ fn paint_killfeed_overlay(
 
         // Paint attacker, TF2 weapon icon (or fallback [weapon]), and victim as 3 separate elements
         // so RTL-script Steam names can NEVER reverse the weapon icon or opponent name!
-        let g_atk = painter.layout_no_wrap(atk, font.clone(), atk_col);
-        let g_vic = painter.layout_no_wrap(vic, font.clone(), vic_col);
+        let g_atk = painter.layout_no_wrap(atk.into_owned(), font.clone(), atk_col);
+        let g_vic = painter.layout_no_wrap(vic.into_owned(), font.clone(), vic_col);
         let fallback_weap = if icon_opt.is_none() {
             Some(painter.layout_no_wrap(format!("[{}]", k.weapon), font.clone(), weap_col))
         } else {
@@ -3401,16 +3477,32 @@ fn panel_toggle_pill(ui: &mut egui::Ui, flag: &mut bool, label: &str, tip: &str)
 }
 
 /// Strip Unicode bidirectional override/isolate controls so troll Steam names
-/// cannot reverse killfeed weapon labels or UI text.
-fn sanitize_display_name(s: &str) -> String {
-    s.chars()
-        .filter(|&c| {
-            !matches!(
+/// cannot reverse killfeed weapon labels or UI text (zero-alloc ASCII fast path).
+fn sanitize_display_name(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.is_ascii()
+        || !s.chars().any(|c| {
+            matches!(
                 c,
                 '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{061C}'
             )
         })
-        .collect()
+    {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    std::borrow::Cow::Owned(
+        s.chars()
+            .filter(|&c| {
+                !matches!(
+                    c,
+                    '\u{200E}'
+                        | '\u{200F}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{061C}'
+                )
+            })
+            .collect(),
+    )
 }
 
 fn paint_badge_pill(ui: &egui::Ui, pos: Pos2, text: &str, bg: Color32, fg: Color32) {

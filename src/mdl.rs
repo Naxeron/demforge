@@ -576,7 +576,7 @@ pub fn parse_mdl_bones(mdl: &[u8]) -> Vec<MdlBone> {
             }
         }
         bones.push(MdlBone {
-            name,
+            name: name.to_ascii_lowercase(),
             parent,
             pos,
             quat,

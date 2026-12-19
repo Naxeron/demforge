@@ -67,4 +67,25 @@ fn main() {
             .expect("failed to execute glslangValidator (is glslang installed?)");
         assert!(status.success(), "glslangValidator failed on {src}");
     }
+
+    // Compile discard-free Early-Z opaque fragment variants for world & models!
+    for (src, out_name) in [
+        ("shaders/world.frag", "world_opaque.frag.spv"),
+        ("shaders/model.frag", "model_opaque.frag.spv"),
+    ] {
+        let spv_out = out_dir.join(out_name);
+        let status = Command::new("glslangValidator")
+            .args([
+                "-V",
+                "--target-env",
+                "vulkan1.3",
+                "-DOPAQUE_ONLY",
+                src,
+                "-o",
+                spv_out.to_str().unwrap(),
+            ])
+            .status()
+            .expect("failed to execute glslangValidator");
+        assert!(status.success(), "glslangValidator failed on {src} (-DOPAQUE_ONLY)");
+    }
 }

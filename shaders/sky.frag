@@ -35,7 +35,7 @@ void main() {
         vec3 zenith = max(u_scene.ambient_fog_end.rgb * 0.55, horizon * 0.35);
         float t = clamp(d.z * 0.85 + 0.15, 0.0, 1.0);
         vec3 col = mix(horizon, zenith, pow(t, 0.7));
-        vec3 sun_dir = normalize(u_scene.sun_dir_has_sky.xyz);
+        vec3 sun_dir = u_scene.sun_dir_has_sky.xyz;
         float sun_glow = pow(max(dot(d, sun_dir), 0.0), 28.0);
         col += u_scene.sun_color_fog_start.rgb * sun_glow * 0.65;
         out_color = vec4(col / max(u_scene.shadow_col_exposure.w, 0.55), 1.0);
@@ -94,7 +94,7 @@ void main() {
     vec3 sky = textureLod(sampler2D(u_textures[nonuniformEXT(tex_id)], u_clamp_sampler), uv, 0.0).rgb;
     if (u_scene.sun_dir_has_sky.w < 1.5) {
         // SDR DXT1 skybox: compensate for map exposure so sky brightness matches vanilla TF2 `sky_dx9`
-        float inv_exp = 1.0 / clamp(u_scene.shadow_col_exposure.w, 0.55, 1.25);
+        float inv_exp = u_scene.sky_vscale_1.w;
         sky *= mix(1.0, inv_exp, 0.85);
     }
     out_color = vec4(sky, 1.0);

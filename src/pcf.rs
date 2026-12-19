@@ -13,37 +13,81 @@ use crate::fxhash::FxHashMap;
 use crate::math::{cross3, dot3, len3, source_angles_forward};
 use crate::vpk::AssetStore;
 use crate::vtf::{decode_vtf, decode_vtf_animated_atlas, parse_vtf_sheet, DecodedVtf, VtfSheet};
-use std::collections::HashMap;
+use std::borrow::Cow;
 use std::path::Path;
+use std::sync::{Arc, OnceLock};
 
 // =============================================================================
 // 1. DMX BINARY (v0 / v1 / v2) PARSER FOR VALVE `.pcf` FILES
 // =============================================================================
 
 #[derive(Debug, Clone)]
-enum DmxVal {
+enum DmxVal<'a> {
     Elem(i32),
     Int(i32),
     Float(f32),
     Bool(bool),
-    Str(String),
+    Str(Cow<'a, str>),
     Color([u8; 4]),
     Vec2,
     Vec3([f32; 3]),
-    ElemArray(Vec<i32>),
+    ElemArray(u32, u32), // (start, len) inside `DmxDoc::elem_arrays`
     Other,
 }
 
-#[derive(Debug, Clone)]
-struct DmxElem {
-    ty: String,
-    name: String,
-    attrs: HashMap<String, DmxVal>,
+struct DmxElemRaw<'a> {
+    ty: Cow<'a, str>,
+    name: Cow<'a, str>,
+    attr_start: u32,
+    attr_len: u32,
 }
 
-impl DmxElem {
+struct DmxDoc<'a> {
+    elems: Vec<DmxElemRaw<'a>>,
+    attrs: Vec<(Cow<'a, str>, DmxVal<'a>)>,
+    elem_arrays: Vec<i32>,
+}
+
+#[derive(Clone, Copy)]
+struct DmxElemRef<'a, 'b> {
+    name: &'b str,
+    attrs: &'b [(Cow<'a, str>, DmxVal<'a>)],
+    elem_arrays: &'b [i32],
+}
+
+impl<'a> DmxDoc<'a> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.elems.len()
+    }
+
+    #[inline]
+    fn get(&self, idx: usize) -> Option<DmxElemRef<'a, '_>> {
+        let e = self.elems.get(idx)?;
+        let s = e.attr_start as usize;
+        let l = e.attr_len as usize;
+        Some(DmxElemRef {
+            name: e.name.as_ref(),
+            attrs: &self.attrs[s..s + l],
+            elem_arrays: &self.elem_arrays,
+        })
+    }
+}
+
+impl<'a, 'b> DmxElemRef<'a, 'b> {
+    #[inline]
+    fn find(&self, k: &str) -> Option<&'b DmxVal<'a>> {
+        // Reverse search preserves last-write-wins semantics identical to HashMap::insert
+        for (an, av) in self.attrs.iter().rev() {
+            if an.as_ref() == k {
+                return Some(av);
+            }
+        }
+        None
+    }
+
     fn get_f32(&self, k: &str, default: f32) -> f32 {
-        match self.attrs.get(k) {
+        match self.find(k) {
             Some(DmxVal::Float(v)) => *v,
             Some(DmxVal::Int(v)) => *v as f32,
             _ => default,
@@ -51,7 +95,7 @@ impl DmxElem {
     }
 
     fn get_i32(&self, k: &str, default: i32) -> i32 {
-        match self.attrs.get(k) {
+        match self.find(k) {
             Some(DmxVal::Int(v)) => *v,
             Some(DmxVal::Float(v)) => *v as i32,
             Some(DmxVal::Bool(b)) => *b as i32,
@@ -60,44 +104,48 @@ impl DmxElem {
     }
 
     fn get_bool(&self, k: &str, default: bool) -> bool {
-        match self.attrs.get(k) {
+        match self.find(k) {
             Some(DmxVal::Bool(b)) => *b,
             Some(DmxVal::Int(v)) => *v != 0,
             _ => default,
         }
     }
 
-    fn get_str(&self, k: &str) -> Option<&str> {
-        match self.attrs.get(k) {
-            Some(DmxVal::Str(s)) => Some(s.as_str()),
+    fn get_str(&self, k: &str) -> Option<&'b str> {
+        match self.find(k) {
+            Some(DmxVal::Str(s)) => Some(s.as_ref()),
             _ => None,
         }
     }
 
     fn get_vec3(&self, k: &str, default: [f32; 3]) -> [f32; 3] {
-        match self.attrs.get(k) {
+        match self.find(k) {
             Some(DmxVal::Vec3(v)) => *v,
             _ => default,
         }
     }
 
     fn get_color(&self, k: &str, default: [u8; 4]) -> [u8; 4] {
-        match self.attrs.get(k) {
+        match self.find(k) {
             Some(DmxVal::Color(c)) => *c,
             _ => default,
         }
     }
 
     fn get_elem(&self, k: &str) -> Option<usize> {
-        match self.attrs.get(k) {
+        match self.find(k) {
             Some(DmxVal::Elem(i)) if *i >= 0 => Some(*i as usize),
             _ => None,
         }
     }
 
-    fn get_elem_array(&self, k: &str) -> &[i32] {
-        match self.attrs.get(k) {
-            Some(DmxVal::ElemArray(v)) => v.as_slice(),
+    fn get_elem_array(&self, k: &str) -> &'b [i32] {
+        match self.find(k) {
+            Some(DmxVal::ElemArray(start, len)) => {
+                let s = *start as usize;
+                let l = *len as usize;
+                &self.elem_arrays[s..s + l]
+            }
             _ => &[],
         }
     }
@@ -158,21 +206,48 @@ impl<'a> Cursor<'a> {
         Some(())
     }
 
-    fn read_cstring(&mut self) -> Option<String> {
+    #[inline]
+    fn read_cstr_cow(&mut self) -> Option<Cow<'a, str>> {
         let start = self.pos;
         let rel_end = self.data[start..].iter().position(|&b| b == 0)?;
-        let s = String::from_utf8_lossy(&self.data[start..start + rel_end]).into_owned();
+        let slice = &self.data[start..start + rel_end];
         self.pos = start + rel_end + 1;
-        Some(s)
+        Some(match std::str::from_utf8(slice) {
+            Ok(s) => Cow::Borrowed(s),
+            Err(_) => String::from_utf8_lossy(slice),
+        })
     }
 
-    fn read_dmx_scalar(&mut self, at: u8) -> Option<DmxVal> {
+    #[inline]
+    fn skip_dmx_scalar(&mut self, at: u8) -> Option<()> {
+        match at {
+            1 | 2 | 3 | 7 | 8 => self.skip(4),
+            4 => self.skip(1),
+            5 => {
+                let start = self.pos;
+                let rel_end = self.data[start..].iter().position(|&b| b == 0)?;
+                self.pos = start + rel_end + 1;
+                Some(())
+            }
+            6 => {
+                let len = self.read_u32()? as usize;
+                self.skip(len)
+            }
+            9 => self.skip(8),
+            10 | 12 => self.skip(12),
+            11 | 13 => self.skip(16),
+            14 => self.skip(64),
+            _ => None,
+        }
+    }
+
+    fn read_dmx_scalar(&mut self, at: u8) -> Option<DmxVal<'a>> {
         Some(match at {
             1 => DmxVal::Elem(self.read_i32()?),
             2 => DmxVal::Int(self.read_i32()?),
             3 => DmxVal::Float(self.read_f32()?),
             4 => DmxVal::Bool(self.read_u8()? != 0),
-            5 => DmxVal::Str(self.read_cstring()?),
+            5 => DmxVal::Str(self.read_cstr_cow()?),
             6 => {
                 let len = self.read_u32()? as usize;
                 self.skip(len)?;
@@ -208,16 +283,16 @@ impl<'a> Cursor<'a> {
     }
 }
 
-fn parse_dmx_pcf(bytes: &[u8]) -> Option<Vec<DmxElem>> {
+fn parse_dmx_pcf(bytes: &[u8]) -> Option<DmxDoc<'_>> {
     let mut cur = Cursor::new(bytes);
-    let header = cur.read_cstring()?;
+    let header = cur.read_cstr_cow()?;
     let has_string_table = header.contains("binary 2") || header.contains("binary_v2");
 
-    let strings: Vec<String> = if has_string_table {
+    let strings: Vec<Cow<'_, str>> = if has_string_table {
         let count = cur.read_u16()? as usize;
         let mut s = Vec::with_capacity(count);
         for _ in 0..count {
-            s.push(cur.read_cstring()?);
+            s.push(cur.read_cstr_cow()?);
         }
         s
     } else {
@@ -235,28 +310,34 @@ fn parse_dmx_pcf(bytes: &[u8]) -> Option<Vec<DmxElem>> {
             let idx = cur.read_u16()? as usize;
             strings.get(idx)?.clone()
         } else {
-            cur.read_cstring()?
+            cur.read_cstr_cow()?
         };
-        let name = cur.read_cstring()?;
+        let name = cur.read_cstr_cow()?;
         cur.skip(16)?; // DmObjectId_t GUID
-        elems.push(DmxElem {
+        elems.push(DmxElemRaw {
             ty,
             name,
-            attrs: HashMap::new(),
+            attr_start: 0,
+            attr_len: 0,
         });
     }
+
+    let mut attrs = Vec::with_capacity(elem_count.saturating_mul(6));
+    let mut elem_arrays = Vec::with_capacity(elem_count);
 
     for elem in &mut elems {
         let attr_count = cur.read_u32()? as usize;
         if attr_count > 1024 {
             return None;
         }
+        elem.attr_start = attrs.len() as u32;
+        elem.attr_len = attr_count as u32;
         for _ in 0..attr_count {
             let aname = if has_string_table {
                 let idx = cur.read_u16()? as usize;
                 strings.get(idx)?.clone()
             } else {
-                cur.read_cstring()?
+                cur.read_cstr_cow()?
             };
             let at = cur.read_u8()?;
             let val = if at >= 15 {
@@ -266,25 +347,30 @@ fn parse_dmx_pcf(bytes: &[u8]) -> Option<Vec<DmxElem>> {
                     return None;
                 }
                 if elem_at == 1 {
-                    let mut arr = Vec::with_capacity(cnt);
+                    let start = elem_arrays.len() as u32;
+                    elem_arrays.reserve(cnt);
                     for _ in 0..cnt {
-                        arr.push(cur.read_i32()?);
+                        elem_arrays.push(cur.read_i32()?);
                     }
-                    DmxVal::ElemArray(arr)
+                    DmxVal::ElemArray(start, cnt as u32)
                 } else {
                     for _ in 0..cnt {
-                        cur.read_dmx_scalar(elem_at)?;
+                        cur.skip_dmx_scalar(elem_at)?;
                     }
                     DmxVal::Other
                 }
             } else {
                 cur.read_dmx_scalar(at)?
             };
-            elem.attrs.insert(aname, val);
+            attrs.push((aname, val));
         }
     }
 
-    Some(elems)
+    Some(DmxDoc {
+        elems,
+        attrs,
+        elem_arrays,
+    })
 }
 
 // =============================================================================
@@ -295,7 +381,7 @@ fn parse_dmx_pcf(bytes: &[u8]) -> Option<Vec<DmxElem>> {
 #[derive(Debug, Clone)]
 pub struct ParticleMaterial {
     pub tex_id: u32,
-    pub sheet: VtfSheet,
+    pub sheet: Arc<VtfSheet>,
     pub is_unlit_generic: bool,
     pub additive: bool,
     pub addself: f32,
@@ -310,9 +396,10 @@ pub struct ParticleMaterial {
 
 impl Default for ParticleMaterial {
     fn default() -> Self {
+        static SINGLE_CARD: OnceLock<Arc<VtfSheet>> = OnceLock::new();
         Self {
             tex_id: 0,
-            sheet: VtfSheet::single_card(),
+            sheet: Arc::clone(SINGLE_CARD.get_or_init(|| Arc::new(VtfSheet::single_card()))),
             is_unlit_generic: false,
             additive: false,
             addself: 0.0,
@@ -897,7 +984,7 @@ pub struct ParticleBank {
     pub burn_screen_mask_tex_id: u32,
     pub materials: Vec<ParticleMaterial>,
     pub systems: Vec<ParticleSystemDef>,
-    pub by_name: HashMap<String, usize>,
+    pub by_name: FxHashMap<String, usize>,
 }
 
 impl ParticleBank {
@@ -911,7 +998,7 @@ impl ParticleBank {
             burn_screen_mask_tex_id: 0,
             materials: vec![ParticleMaterial::default()],
             systems: Vec::new(),
-            by_name: HashMap::new(),
+            by_name: FxHashMap::default(),
         }
     }
 
@@ -933,25 +1020,28 @@ impl ParticleBank {
                 (id, meta)
             })
             .unwrap_or((0, 0));
-        let mut tex_by_path: FxHashMap<String, (u32, VtfSheet)> = FxHashMap::default();
+        let single_card_sheet = Arc::new(VtfSheet::single_card());
+        let mut tex_by_path: FxHashMap<String, (u32, Arc<VtfSheet>)> = FxHashMap::default();
         let mut materials = vec![ParticleMaterial::default()];
         let mut mat_by_vmt: FxHashMap<String, usize> = FxHashMap::default();
 
-        let mut load_vtf_and_sheet = |vtf_path: &str| -> (u32, VtfSheet) {
+        let mut load_vtf_and_sheet = |vtf_path: &str| -> (u32, Arc<VtfSheet>) {
             let key = vtf_path.replace('\\', "/").to_ascii_lowercase();
-            if let Some(hit) = tex_by_path.get(&key) {
-                return hit.clone();
+            if let Some((id, sheet)) = tex_by_path.get(&key) {
+                return (*id, Arc::clone(sheet));
             }
             if let Some(raw) = assets.read_file(&key) {
                 if let Some(decoded) = decode_vtf(&raw) {
-                    let sheet = parse_vtf_sheet(&raw).unwrap_or_else(VtfSheet::single_card);
+                    let sheet = parse_vtf_sheet(&raw)
+                        .map(Arc::new)
+                        .unwrap_or_else(|| Arc::clone(&single_card_sheet));
                     let id = textures.len() as u32;
                     textures.push(decoded);
-                    tex_by_path.insert(key, (id, sheet.clone()));
+                    tex_by_path.insert(key, (id, Arc::clone(&sheet)));
                     return (id, sheet);
                 }
             }
-            (0, VtfSheet::single_card())
+            (0, Arc::clone(&single_card_sheet))
         };
 
         // 1. Pre-load the 6 legacy FX textures so beams/tracers/shadows share `fx_desc_set` seamlessly!
@@ -1020,7 +1110,7 @@ impl ParticleBank {
                 .basetexture
                 .as_deref()
                 .map(&mut load_vtf_and_sheet)
-                .unwrap_or((0, VtfSheet::single_card()));
+                .unwrap_or_else(|| (0, Arc::clone(&single_card_sheet)));
             let mat = ParticleMaterial {
                 tex_id,
                 sheet,
@@ -1042,7 +1132,7 @@ impl ParticleBank {
         };
 
         let mut systems: Vec<ParticleSystemDef> = Vec::new();
-        let mut by_name: HashMap<String, usize> = HashMap::new();
+        let mut by_name: FxHashMap<String, usize> = FxHashMap::default();
 
         // Order matters: load `*_high.pcf` FIRST so Valve's untouched full-detail explosions &
         // flamethrower definitions win even when an FPS config stripped base `explosion.pcf`!
@@ -1126,16 +1216,49 @@ impl ParticleBank {
             "medicgun_beam_attrib_overheal_blue",
         ];
 
+        const EXPLOSION_ROOTS: &[&str] = &[
+            "explosioncore_midair",
+            "explosioncore_wall",
+            "explosioncore_midair_flare",
+            "explosioncore_buildings",
+            "explosioncore_sapperdestroyed",
+            "explosioncore_midair_jumper",
+            "explosioncore_wall_jumper",
+            "explosion_shockwave_01",
+        ];
+        const FLAME_ROOTS: &[&str] = &[
+            "flamethrower",
+            "flamethrower_blue",
+            "flamethrower_crit_red",
+            "flamethrower_crit_blue",
+            "new_flame",
+            "new_flame_crit_red",
+            "new_flame_crit_blue",
+            "pyro_blast",
+            "projectile_fireball",
+        ];
+
         for &pcf_path in PCF_FILES {
+            // Skip redundant base `.pcf` when its `*_high.pcf` counterpart already satisfied all roots.
+            if pcf_path == "particles/explosion.pcf"
+                && EXPLOSION_ROOTS.iter().all(|r| by_name.contains_key(*r))
+            {
+                continue;
+            }
+            if pcf_path == "particles/flamethrower.pcf"
+                && FLAME_ROOTS.iter().all(|r| by_name.contains_key(*r))
+            {
+                continue;
+            }
             let Some(bytes) = assets.read_file(pcf_path) else {
                 continue;
             };
-            let Some(elems) = parse_dmx_pcf(&bytes) else {
+            let Some(doc) = parse_dmx_pcf(&bytes) else {
                 continue;
             };
-            let mut local_by_name: HashMap<String, usize> = HashMap::new();
-            for (i, e) in elems.iter().enumerate() {
-                if e.ty == "DmeParticleSystemDefinition" {
+            let mut local_by_name: FxHashMap<String, usize> = FxHashMap::default();
+            for (i, e) in doc.elems.iter().enumerate() {
+                if e.ty.as_ref() == "DmeParticleSystemDefinition" {
                     local_by_name.insert(e.name.to_ascii_lowercase(), i);
                 }
             }
@@ -1145,7 +1268,7 @@ impl ParticleBank {
                 }
                 if let Some(&elem_idx) = local_by_name.get(root_name) {
                     compile_system_recursive(
-                        &elems,
+                        &doc,
                         elem_idx,
                         &mut resolve_vmt,
                         &mut systems,
@@ -1187,13 +1310,13 @@ impl ParticleBank {
 }
 
 fn compile_system_recursive<F: FnMut(&str) -> usize>(
-    elems: &[DmxElem],
+    elems: &DmxDoc<'_>,
     elem_idx: usize,
     resolve_vmt: &mut F,
     out_systems: &mut Vec<ParticleSystemDef>,
-    by_name: &mut HashMap<String, usize>,
+    by_name: &mut FxHashMap<String, usize>,
 ) -> usize {
-    let e = &elems[elem_idx];
+    let e = elems.get(elem_idx).unwrap();
     let key = e.name.to_ascii_lowercase();
     if let Some(&existing) = by_name.get(&key) {
         return existing;
@@ -1672,7 +1795,7 @@ fn compile_system_recursive<F: FnMut(&str) -> usize>(
     }
 
     out_systems.push(ParticleSystemDef {
-        name: e.name.clone(),
+        name: e.name.to_owned(),
         mat_idx,
         max_particles,
         default_radius,
@@ -1726,7 +1849,7 @@ fn compile_system_recursive<F: FnMut(&str) -> usize>(
 ///   + `burningplayer_glow_blue` (vivid blue horizontal ground glow pool, `effects/sc_softglow.vmt`, `orient=2`)
 fn ensure_vanilla_burning_player<F: FnMut(&str) -> usize>(
     systems: &mut Vec<ParticleSystemDef>,
-    by_name: &mut HashMap<String, usize>,
+    by_name: &mut FxHashMap<String, usize>,
     resolve_vmt: &mut F,
 ) {
     let needs_any = ["burningplayer_red", "burningplayer_blue"].iter().any(|&nm| {
@@ -2350,7 +2473,7 @@ fn ensure_vanilla_burning_player<F: FnMut(&str) -> usize>(
 /// Restore full vanilla TF2 `rockettrail` billowing smoke + exhaust fire if stripped by an FPS pack.
 fn ensure_vanilla_rocket_trail<F: FnMut(&str) -> usize>(
     systems: &mut Vec<ParticleSystemDef>,
-    by_name: &mut HashMap<String, usize>,
+    by_name: &mut FxHashMap<String, usize>,
     resolve_vmt: &mut F,
 ) {
     let needs_restore = match by_name.get("rockettrail") {
@@ -2523,7 +2646,7 @@ fn ensure_vanilla_rocket_trail<F: FnMut(&str) -> usize>(
 
 fn ensure_vanilla_pyro_blast<F: FnMut(&str) -> usize>(
     systems: &mut Vec<ParticleSystemDef>,
-    by_name: &mut HashMap<String, usize>,
+    by_name: &mut FxHashMap<String, usize>,
     resolve_vmt: &mut F,
 ) {
     let needs_restore = match by_name.get("pyro_blast") {
@@ -2631,10 +2754,10 @@ fn ensure_vanilla_pyro_blast<F: FnMut(&str) -> usize>(
 /// missing systems or `max_particles <= 2` / zero emitters & children). Uses TF2's real VMTs/VTFs!
 fn ensure_vanilla_muzzle_flashes<F: FnMut(&str) -> usize>(
     systems: &mut Vec<ParticleSystemDef>,
-    by_name: &mut HashMap<String, usize>,
+    by_name: &mut FxHashMap<String, usize>,
     resolve_vmt: &mut F,
 ) {
-    let needs_restore = |name: &str, systems: &[ParticleSystemDef], by_name: &HashMap<String, usize>| {
+    let needs_restore = |name: &str, systems: &[ParticleSystemDef], by_name: &FxHashMap<String, usize>| {
         by_name
             .get(name)
             .and_then(|&i| systems.get(i))
@@ -2656,7 +2779,7 @@ fn ensure_vanilla_muzzle_flashes<F: FnMut(&str) -> usize>(
     let smokelit_mat = resolve_vmt("effects/smoke/smokelit.vmt");
 
     let put_sys = |systems: &mut Vec<ParticleSystemDef>,
-                   by_name: &mut HashMap<String, usize>,
+                   by_name: &mut FxHashMap<String, usize>,
                    name: &str,
                    def: ParticleSystemDef|
      -> usize {
@@ -4345,10 +4468,10 @@ fn ensure_vanilla_muzzle_flashes<F: FnMut(&str) -> usize>(
 /// `effects/brightglow_y_nomodel.vmt`.
 fn ensure_vanilla_bullet_tracers<F: FnMut(&str) -> usize>(
     systems: &mut Vec<ParticleSystemDef>,
-    by_name: &mut HashMap<String, usize>,
+    by_name: &mut FxHashMap<String, usize>,
     resolve_vmt: &mut F,
 ) {
-    let needs_restore = |name: &str, systems: &[ParticleSystemDef], by_name: &HashMap<String, usize>| {
+    let needs_restore = |name: &str, systems: &[ParticleSystemDef], by_name: &FxHashMap<String, usize>| {
         by_name
             .get(name)
             .and_then(|&i| systems.get(i))
@@ -4366,7 +4489,7 @@ fn ensure_vanilla_bullet_tracers<F: FnMut(&str) -> usize>(
     let glow_mat = resolve_vmt("effects/brightglow_y_nomodel.vmt");
 
     let put_sys = |systems: &mut Vec<ParticleSystemDef>,
-                   by_name: &mut HashMap<String, usize>,
+                   by_name: &mut FxHashMap<String, usize>,
                    name: &str,
                    def: ParticleSystemDef|
      -> usize {
@@ -4723,7 +4846,7 @@ fn ensure_vanilla_bullet_tracers<F: FnMut(&str) -> usize>(
 /// `effects/sc_softglow.vmt` (`$maxsize .35`), `effects/sc_electric1.vmt`, and `effects/glowdrip.vmt`.
 fn ensure_vanilla_medicgun_beam<F: FnMut(&str) -> usize>(
     systems: &mut Vec<ParticleSystemDef>,
-    by_name: &mut HashMap<String, usize>,
+    by_name: &mut FxHashMap<String, usize>,
     resolve_vmt: &mut F,
 ) {
     let beam_stripped = by_name
@@ -4748,7 +4871,7 @@ fn ensure_vanilla_medicgun_beam<F: FnMut(&str) -> usize>(
     }
 
     let put_sys = |systems: &mut Vec<ParticleSystemDef>,
-                   by_name: &mut HashMap<String, usize>,
+                   by_name: &mut FxHashMap<String, usize>,
                    key: &str,
                    def: ParticleSystemDef|
      -> usize {
@@ -5940,20 +6063,61 @@ impl Rng {
 }
 
 #[inline]
+fn srgb_lut_22() -> &'static [f32; 257] {
+    static LUT: OnceLock<[f32; 257]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut t = [0.0f32; 257];
+        for i in 0..=256 {
+            t[i] = (i as f32 / 256.0).powf(2.2);
+        }
+        t
+    })
+}
+
+#[inline]
+fn srgb_to_linear_lut(lut: &[f32; 257], c: f32) -> f32 {
+    if c <= 0.0 {
+        return 0.0;
+    }
+    if c >= 1.0 {
+        return 1.0;
+    }
+    let x = c * 256.0;
+    let i = x as usize; // guaranteed 0..=255 since c < 1.0
+    let frac = x - i as f32;
+    let a = lut[i];
+    a + (lut[i + 1] - a) * frac
+}
+
+#[inline]
+#[allow(dead_code)]
 fn srgb_to_linear_ch(c: f32) -> f32 {
-    c.clamp(0.0, 1.0).powf(2.2)
+    srgb_to_linear_lut(srgb_lut_22(), c)
+}
+
+#[inline]
+fn bias_exponent(bias: f32) -> f32 {
+    if (bias - 0.5).abs() < 1e-4 {
+        1.0
+    } else {
+        bias.clamp(0.001, 0.999).ln() / 0.5f32.ln()
+    }
+}
+
+#[inline]
+fn source_bias_exp(x: f32, exp: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    if (exp - 1.0).abs() < 1e-5 || x <= 0.0 || x >= 1.0 {
+        return x;
+    }
+    x.powf(exp)
 }
 
 /// Source Engine `Bias(x, bias)` from `mathlib_base.cpp`.
 #[inline]
+#[allow(dead_code)]
 fn source_bias(x: f32, bias: f32) -> f32 {
-    let x = x.clamp(0.0, 1.0);
-    if (bias - 0.5).abs() < 1e-4 || x <= 0.0 || x >= 1.0 {
-        return x;
-    }
-    let b = bias.clamp(0.001, 0.999);
-    let exp = b.ln() / 0.5f32.ln();
-    x.powf(exp)
+    source_bias_exp(x, bias_exponent(bias))
 }
 
 #[inline]
@@ -6616,8 +6780,17 @@ impl SubSystemInstance {
             cp1.pos[2] - cp1.prev_pos[2],
         ];
         let prev_dt = self.prev_dt.max(1e-6);
+        if self.particles.is_empty() {
+            self.prev_dt = eff_dt;
+            return;
+        }
 
-        // Precompute per-frame path bezier triplets for any `ConstrainDistanceToPath` constraints
+        // Hoist step-invariant operator quantities out of the per-particle inner loop:
+        // - `op_f32[oi]`: `MovementBasic` damped Verlet `ratio`, `RadiusScale` `bias_exp`,
+        //   or `FloorTraceClamp` single floor-trace Z at CP0 (1 BSP trace/step instead of N!)
+        // - `cp0_has_rot` / `cp1_has_rot`: orientation change flags
+        // - `hb_delta_mats`: precomputed `(cur - prev)` hitbox 3×4 delta matrices for `MovementLockToBone`
+        let mut op_f32 = [0.0f32; 16];
         let mut path_constraints: [(
             [f32; 3],
             [f32; 3],
@@ -6631,8 +6804,56 @@ impl SubSystemInstance {
         let mut n_path_constraints = 0usize;
         let mut twist_forces: [(f32, [f32; 3]); 2] = [(0.0, [0.0, 0.0, 1.0]); 2];
         let mut n_twist_forces = 0usize;
-        for op in &def.ops {
+        let mut has_lock_to_bone = false;
+        let cp0_has_rot =
+            dot3(cp0.fwd, cp0.prev_fwd) < 0.99999 || dot3(cp0.up, cp0.prev_up) < 0.99999;
+        let cp1_has_rot =
+            dot3(cp1.fwd, cp1.prev_fwd) < 0.99999 || dot3(cp1.up, cp1.prev_up) < 0.99999;
+        let eff_dt_over_prev = eff_dt / prev_dt;
+        let eff_dt_x30 = eff_dt * 30.0;
+
+        for (oi, op) in def.ops.iter().enumerate() {
             match *op {
+                OpDef::MovementBasic { drag, .. } => {
+                    if oi < op_f32.len() {
+                        let d = drag.clamp(0.0, 0.99);
+                        let decay = if d <= 1e-6 {
+                            1.0
+                        } else {
+                            (1.0 - d).powf(eff_dt_x30)
+                        };
+                        op_f32[oi] = eff_dt_over_prev * decay;
+                    }
+                }
+                OpDef::RadiusScale { bias, .. } => {
+                    if oi < op_f32.len() {
+                        op_f32[oi] = bias_exponent(bias);
+                    }
+                }
+                OpDef::MovementLockToBone { .. } => {
+                    has_lock_to_bone = true;
+                }
+                OpDef::FloorTraceClamp { cp_offset_z } => {
+                    if oi < op_f32.len() {
+                        let grounded = hitboxes.and_then(|h| h.grounded_floor_z);
+                        let mut floor_z = grounded.unwrap_or(cp0.pos[2]);
+                        if let Some(tree) = bsp_tree {
+                            let ray_start = [cp0.pos[0], cp0.pos[1], cp0.pos[2] + cp_offset_z];
+                            let ray_end = [cp0.pos[0], cp0.pos[1], cp0.pos[2] - 512.0];
+                            if let Some((frac, _)) = tree.trace_brush_ray(ray_start, ray_end) {
+                                if frac > 0.0 && frac < 1.0 {
+                                    let hz = ray_start[2] + (ray_end[2] - ray_start[2]) * frac;
+                                    floor_z = match grounded {
+                                        Some(gz) if hz <= gz + 4.0 => hz.max(gz),
+                                        Some(gz) => gz,
+                                        None => hz,
+                                    };
+                                }
+                            }
+                        }
+                        op_f32[oi] = floor_z + 1.5;
+                    }
+                }
                 OpDef::TwistAroundAxis {
                     amount,
                     axis,
@@ -6687,6 +6908,33 @@ impl SubSystemInstance {
             }
         }
 
+        const MAX_HB_CACHE: usize = 32;
+        let mut hb_delta_mats = [[[0.0f32; 4]; 3]; MAX_HB_CACHE];
+        let mut hb_delta_count = 0usize;
+        let mut hb_any_moved = false;
+        if has_lock_to_bone {
+            if let Some(hb_set) = hitboxes {
+                let n_hb = hb_set.boxes.len().min(hb_set.prev_boxes.len()).min(MAX_HB_CACHE);
+                hb_delta_count = n_hb;
+                for hbi in 0..n_hb {
+                    let cm = &hb_set.boxes[hbi].bone_world;
+                    let pm = &hb_set.prev_boxes[hbi].bone_world;
+                    let mut dm = [[0.0f32; 4]; 3];
+                    for r in 0..3 {
+                        for c in 0..4 {
+                            let d = cm[r][c] - pm[r][c];
+                            dm[r][c] = d;
+                            if d.abs() > 1e-6 {
+                                hb_any_moved = true;
+                            }
+                        }
+                    }
+                    hb_delta_mats[hbi] = dm;
+                }
+            }
+        }
+
+        let dt2 = eff_dt * eff_dt;
         let mut i = 0;
         while i < self.particles.len() {
             let p = &mut self.particles[i];
@@ -6702,15 +6950,17 @@ impl SubSystemInstance {
             }
 
             if !dead {
-                for op in &def.ops {
+                for (oi, op) in def.ops.iter().enumerate() {
                     match *op {
                         OpDef::MovementBasic { gravity, drag } => {
                             // Exact Source damped Verlet integration (`builtin_particle_ops.cpp:115`)
                             // + per-particle force accumulators (`C_OP_TwistAroundAxis`) + post-step
                             // constraints (`C_OP_ConstrainDistanceToPath`, without modifying `prev_pos`!).
-                            let decay = (1.0 - drag.clamp(0.0, 0.99)).powf(eff_dt * 30.0);
-                            let ratio = (eff_dt / prev_dt) * decay;
-                            let dt2 = eff_dt * eff_dt;
+                            let ratio = if oi < op_f32.len() {
+                                op_f32[oi]
+                            } else {
+                                eff_dt_over_prev * (1.0 - drag.clamp(0.0, 0.99)).powf(eff_dt_x30)
+                            };
                             let old_pos = p.pos;
                             let mut acc = [
                                 gravity[0] * scale,
@@ -6850,7 +7100,12 @@ impl SubSystemInstance {
                             if ease_in_out {
                                 u = smoothstep01(u);
                             }
-                            u = source_bias(u, bias);
+                            let exp = if oi < op_f32.len() {
+                                op_f32[oi]
+                            } else {
+                                bias_exponent(bias)
+                            };
+                            u = source_bias_exp(u, exp);
                             p.radius = p.init_radius * (start_scale + (end_scale - start_scale) * u);
                         }
                         OpDef::ColorFade {
@@ -6997,9 +7252,7 @@ impl SubSystemInstance {
                             }
                         }
                         OpDef::MovementLockToCp { lock_rotation, .. } => {
-                            let has_rot = lock_rotation
-                                && (dot3(cp0.fwd, cp0.prev_fwd) < 0.99999
-                                    || dot3(cp0.up, cp0.prev_up) < 0.99999);
+                            let has_rot = lock_rotation && cp0_has_rot;
                             if !is_first_step && (cp_delta != [0.0; 3] || has_rot) {
                                 let lock = if t < p.lock_start {
                                     1.0
@@ -7044,9 +7297,7 @@ impl SubSystemInstance {
                             }
                         }
                         OpDef::MovementLockToCp1 { lock_rotation, .. } => {
-                            let has_rot = lock_rotation
-                                && (dot3(cp1.fwd, cp1.prev_fwd) < 0.99999
-                                    || dot3(cp1.up, cp1.prev_up) < 0.99999);
+                            let has_rot = lock_rotation && cp1_has_rot;
                             if !is_first_step && (cp1_delta != [0.0; 3] || has_rot) {
                                 let lock = if t < p.lock_start {
                                     1.0
@@ -7130,22 +7381,24 @@ impl SubSystemInstance {
                                                 next[2] += to_cp[2] * s;
                                             }
                                         }
-                                        if let Some(tree) = bsp_tree {
-                                            if let Some((frac, normal)) =
-                                                tree.trace_brush_ray(old_pos, next)
-                                            {
-                                                if frac > 0.0 && len3(normal) > 1e-4 {
-                                                    next = [
-                                                        old_pos[0]
-                                                            + (next[0] - old_pos[0]) * frac
-                                                            + normal[0] * 4.0,
-                                                        old_pos[1]
-                                                            + (next[1] - old_pos[1]) * frac
-                                                            + normal[1] * 4.0,
-                                                        old_pos[2]
-                                                            + (next[2] - old_pos[2]) * frac
-                                                            + normal[2] * 4.0,
-                                                    ];
+                                        if pt.hit_wall > 0 {
+                                            if let Some(tree) = bsp_tree {
+                                                if let Some((frac, normal)) =
+                                                    tree.trace_brush_ray(old_pos, next)
+                                                {
+                                                    if frac > 0.0 && len3(normal) > 1e-4 {
+                                                        next = [
+                                                            old_pos[0]
+                                                                + (next[0] - old_pos[0]) * frac
+                                                                + normal[0] * 4.0,
+                                                            old_pos[1]
+                                                                + (next[1] - old_pos[1]) * frac
+                                                                + normal[1] * 4.0,
+                                                            old_pos[2]
+                                                                + (next[2] - old_pos[2]) * frac
+                                                                + normal[2] * 4.0,
+                                                        ];
+                                                    }
                                                 }
                                             }
                                         }
@@ -7254,57 +7507,71 @@ impl SubSystemInstance {
                             // `flAge` is absolute seconds (`m_flCurTime - creationTime`), and
                             // `fade_end <= 0.0` means infinite 100% lock (`flAgeThreshold = 1e20`, `flIScale = 0`)!
                             let age_threshold = if fade_end <= 0.0 { 1.0e20 } else { fade_end };
-                            if !is_first_step && p.age < age_threshold && p.hitbox_idx >= 0 {
+                            if !is_first_step && hb_any_moved && p.age < age_threshold && p.hitbox_idx >= 0 {
                                 if let Some(hb_set) = hitboxes {
                                     let idx = p.hitbox_idx as usize;
-                                    if let (Some(cur_hb), Some(prev_hb)) =
+                                    let mut delta = if idx < hb_delta_count {
+                                        let hb = &hb_set.boxes[idx];
+                                        let lx = hb.bbmin[0] + (hb.bbmax[0] - hb.bbmin[0]) * p.hitbox_uvw[0];
+                                        let ly = hb.bbmin[1] + (hb.bbmax[1] - hb.bbmin[1]) * p.hitbox_uvw[1];
+                                        let lz = hb.bbmin[2] + (hb.bbmax[2] - hb.bbmin[2]) * p.hitbox_uvw[2];
+                                        let dm = &hb_delta_mats[idx];
+                                        [
+                                            dm[0][0] * lx + dm[0][1] * ly + dm[0][2] * lz + dm[0][3],
+                                            dm[1][0] * lx + dm[1][1] * ly + dm[1][2] * lz + dm[1][3],
+                                            dm[2][0] * lx + dm[2][1] * ly + dm[2][2] * lz + dm[2][3],
+                                        ]
+                                    } else if let (Some(cur_hb), Some(prev_hb)) =
                                         (hb_set.boxes.get(idx), hb_set.prev_boxes.get(idx))
                                     {
                                         let cur_w = cur_hb.eval_uvw(p.hitbox_uvw);
                                         let prev_w = prev_hb.eval_uvw(p.hitbox_uvw);
-                                        let mut delta = [
+                                        [
                                             cur_w[0] - prev_w[0],
                                             cur_w[1] - prev_w[1],
                                             cur_w[2] - prev_w[2],
-                                        ];
-                                        if p.age > fade_start && fade_end > fade_start {
-                                            let iscale = 1.0 / (fade_end - fade_start);
-                                            let w = (1.0 - (p.age - fade_start) * iscale)
-                                                .clamp(0.0, 1.0);
-                                            delta[0] *= w;
-                                            delta[1] *= w;
-                                            delta[2] *= w;
-                                        }
-                                        for k in 0..3 {
-                                            p.pos[k] += delta[k];
-                                            p.prev_pos[k] += delta[k];
-                                        }
+                                        ]
+                                    } else {
+                                        [0.0; 3]
+                                    };
+                                    if p.age > fade_start && fade_end > fade_start {
+                                        let iscale = 1.0 / (fade_end - fade_start);
+                                        let w = (1.0 - (p.age - fade_start) * iscale)
+                                            .clamp(0.0, 1.0);
+                                        delta[0] *= w;
+                                        delta[1] *= w;
+                                        delta[2] *= w;
+                                    }
+                                    for k in 0..3 {
+                                        p.pos[k] += delta[k];
+                                        p.prev_pos[k] += delta[k];
                                     }
                                 }
                             }
                         }
                         OpDef::FloorTraceClamp { cp_offset_z } => {
-                            // Exact Valve `C_OP_WorldTraceConstraint` floor projection for
-                            // `burningplayer_glow` / `burningplayer_glow_blue` (`gravity = -55000`,
-                            // `collision mode = 1`, `cp_offset = (0, 0, 120)`): pins horizontal
-                            // ground glow cleanly onto the brush OR displacement floor under CP0!
-                            let grounded = hitboxes.and_then(|h| h.grounded_floor_z);
-                            let mut floor_z = grounded.unwrap_or(cp0.pos[2]);
-                            if let Some(tree) = bsp_tree {
-                                let ray_start = [p.pos[0], p.pos[1], cp0.pos[2] + cp_offset_z];
-                                let ray_end = [p.pos[0], p.pos[1], cp0.pos[2] - 512.0];
-                                if let Some((frac, _)) = tree.trace_brush_ray(ray_start, ray_end) {
-                                    if frac > 0.0 && frac < 1.0 {
-                                        let hz = ray_start[2] + (ray_end[2] - ray_start[2]) * frac;
-                                        floor_z = match grounded {
-                                            Some(gz) if hz <= gz + 4.0 => hz.max(gz),
-                                            Some(gz) => gz,
-                                            None => hz,
-                                        };
+                            // Floor height already traced once per step at CP0 in `op_f32[oi]`.
+                            let z = if oi < op_f32.len() {
+                                op_f32[oi]
+                            } else {
+                                let grounded = hitboxes.and_then(|h| h.grounded_floor_z);
+                                let mut floor_z = grounded.unwrap_or(cp0.pos[2]);
+                                if let Some(tree) = bsp_tree {
+                                    let ray_start = [cp0.pos[0], cp0.pos[1], cp0.pos[2] + cp_offset_z];
+                                    let ray_end = [cp0.pos[0], cp0.pos[1], cp0.pos[2] - 512.0];
+                                    if let Some((frac, _)) = tree.trace_brush_ray(ray_start, ray_end) {
+                                        if frac > 0.0 && frac < 1.0 {
+                                            let hz = ray_start[2] + (ray_end[2] - ray_start[2]) * frac;
+                                            floor_z = match grounded {
+                                                Some(gz) if hz <= gz + 4.0 => hz.max(gz),
+                                                Some(gz) => gz,
+                                                None => hz,
+                                            };
+                                        }
                                     }
                                 }
-                            }
-                            let z = floor_z + 1.5;
+                                floor_z + 1.5
+                            };
                             p.pos[2] = z;
                             p.prev_pos[2] = z;
                         }
@@ -8066,10 +8333,12 @@ pub struct EmittedSpriteQuad {
 /// Persistent deterministic particle manager supporting smooth 360Hz forward playback,
 /// frozen pause, AND instant forward/backward timeline scrubbing with zero particle popping.
 pub struct ParticleWorldManager {
-    effects: HashMap<EffectKey, ActiveEffect>,
+    effects: FxHashMap<EffectKey, ActiveEffect>,
     last_time: f64,
     frame_seq: u64,
     quad_scratch: Vec<EmittedSpriteQuad>,
+    quad_sorted: Vec<EmittedSpriteQuad>,
+    sort_keys: Vec<u64>,
 }
 
 impl Default for ParticleWorldManager {
@@ -8081,10 +8350,12 @@ impl Default for ParticleWorldManager {
 impl ParticleWorldManager {
     pub fn new() -> Self {
         Self {
-            effects: HashMap::with_capacity(64),
+            effects: FxHashMap::with_capacity_and_hasher(64, Default::default()),
             last_time: f64::NAN,
             frame_seq: 0,
             quad_scratch: Vec::with_capacity(2048),
+            quad_sorted: Vec::with_capacity(2048),
+            sort_keys: Vec::with_capacity(2048),
         }
     }
 
@@ -8141,7 +8412,7 @@ impl ParticleWorldManager {
         if let Some(eff) = self.effects.get_mut(&key) {
             eff.touched_frame = frame_seq;
             eff.cp0.update_transform(cp0);
-            if dt > 0.0 {
+            if dt > 0.0 && !eff.is_dead(bank) {
                 eff.step(bank, dt, bsp_tree);
             }
             return;
@@ -8159,6 +8430,9 @@ impl ParticleWorldManager {
             let s = rem.min(step);
             eff.step(bank, s, bsp_tree);
             rem -= s;
+            if eff.is_dead(bank) {
+                break;
+            }
         }
         self.effects.insert(key, eff);
     }
@@ -8186,7 +8460,7 @@ impl ParticleWorldManager {
         let frame_seq = self.frame_seq;
         if let Some(eff) = self.effects.get_mut(&key) {
             eff.touched_frame = frame_seq;
-            if dt > 0.0 {
+            if dt > 0.0 && !eff.is_dead(bank) {
                 eff.step(bank, dt, None);
             }
             return;
@@ -8207,6 +8481,9 @@ impl ParticleWorldManager {
             let s = rem.min(step);
             eff.step(bank, s, None);
             rem -= s;
+            if eff.is_dead(bank) {
+                break;
+            }
         }
         self.effects.insert(key, eff);
     }
@@ -8311,7 +8588,8 @@ impl ParticleWorldManager {
         sys_name: &str,
         cp0: ControlPoint0,
         vel: [f32; 3],
-        hitboxes: ModelHitboxSet,
+        boxes: &[HitboxWorldPose],
+        grounded_floor_z: Option<f32>,
         dt: f32,
         seed: u64,
         scale: f32,
@@ -8324,17 +8602,23 @@ impl ParticleWorldManager {
             eff.emitting = true;
             eff.cp0.update_transform(cp0);
             if let Some(ref mut hb) = eff.hitboxes {
-                if hb.boxes.len() == hitboxes.boxes.len() {
-                    hb.prev_boxes.clone_from(&hb.boxes);
+                if hb.boxes.len() == boxes.len() {
+                    std::mem::swap(&mut hb.prev_boxes, &mut hb.boxes);
+                    hb.boxes.clear();
+                    hb.boxes.extend_from_slice(boxes);
                 } else {
-                    hb.prev_boxes = hitboxes.boxes.clone();
+                    hb.prev_boxes.clear();
+                    hb.prev_boxes.extend_from_slice(boxes);
+                    hb.boxes.clear();
+                    hb.boxes.extend_from_slice(boxes);
                 }
-                hb.boxes = hitboxes.boxes;
-                hb.grounded_floor_z = hitboxes.grounded_floor_z;
+                hb.grounded_floor_z = grounded_floor_z;
             } else {
-                let mut hb = hitboxes;
-                hb.prev_boxes = hb.boxes.clone();
-                eff.hitboxes = Some(hb);
+                eff.hitboxes = Some(ModelHitboxSet {
+                    boxes: boxes.to_vec(),
+                    prev_boxes: boxes.to_vec(),
+                    grounded_floor_z,
+                });
             }
             if dt > 0.0 {
                 eff.step(bank, dt, bsp_tree);
@@ -8363,9 +8647,13 @@ impl ParticleWorldManager {
             start_cp.pos[k] += back[k];
             start_cp.prev_pos[k] = start_cp.pos[k];
         }
-        let mut start_hb = hitboxes;
+        let mut start_hb = ModelHitboxSet {
+            boxes: boxes.to_vec(),
+            prev_boxes: Vec::with_capacity(boxes.len()),
+            grounded_floor_z,
+        };
         start_hb.translate(back);
-        start_hb.prev_boxes = start_hb.boxes.clone();
+        start_hb.prev_boxes.extend_from_slice(&start_hb.boxes);
 
         let mut eff = ActiveEffect::spawn(bank, def_idx, start_cp, seed, scale, None);
         eff.hitboxes = Some(start_hb);
@@ -8587,16 +8875,19 @@ impl ParticleWorldManager {
         });
     }
 
-    /// Collect all active particles as camera-aligned / velocity-stretched `SpriteCard` quads,
-    /// sorted strictly back-to-front by squared camera distance!
-    pub fn collect_sorted_quads(
+    /// Internal helper: collect visible `SpriteCard` quads into `quad_scratch` and sort compact
+    /// 8-byte `( !dist_sq_bits << 32 | idx )` keys strictly back-to-front in L1 cache.
+    fn gather_and_sort_keys(
         &mut self,
         bank: &ParticleBank,
         cam_pos: [f32; 3],
+        cam_fwd: Option<[f32; 3]>,
         cam_right: [f32; 3],
         cam_up: [f32; 3],
-    ) -> &[EmittedSpriteQuad] {
+    ) {
         self.quad_scratch.clear();
+        self.sort_keys.clear();
+        let srgb_lut = srgb_lut_22();
 
         for eff in self.effects.values() {
             for sub in &eff.subs {
@@ -8609,6 +8900,7 @@ impl ParticleWorldManager {
                     continue;
                 }
                 let prev_dt = sub.prev_dt.max(1e-6);
+                let is_additive_f = if mat.additive { 1.0 } else { 0.0 };
 
                 for rend in &def.renderers {
                     match *rend {
@@ -8631,6 +8923,16 @@ impl ParticleWorldManager {
                                 let dy = p.pos[1] - cam_pos[1];
                                 let dz = p.pos[2] - cam_pos[2];
                                 let dist_sq = dx * dx + dy * dy + dz * dz;
+                                if !dist_sq.is_finite() {
+                                    continue;
+                                }
+                                // Early behind-camera cull when no `min_size` inflation can pull it forward
+                                if let Some(fwd) = cam_fwd {
+                                    let fwd_dot = dx * fwd[0] + dy * fwd[1] + dz * fwd[2];
+                                    if mat.min_size == 0.0 && fwd_dot < -p.radius * 1.42 {
+                                        continue;
+                                    }
+                                }
                                 let dist = dist_sq.sqrt().max(1.0);
 
                                 // Exact Valve `spritecard_vsxx.fxc:199-229` screen-size fade & clamp!
@@ -8659,17 +8961,30 @@ impl ParticleWorldManager {
                                 if orient == 2 {
                                     rad = p.radius;
                                 }
+                                if let Some(fwd) = cam_fwd {
+                                    if mat.min_size > 0.0 {
+                                        let fwd_dot = dx * fwd[0] + dy * fwd[1] + dz * fwd[2];
+                                        if fwd_dot < -rad * 1.42 {
+                                            continue;
+                                        }
+                                    }
+                                }
 
-                                // Sheet animation phase (`builtin_particle_render_ops.cpp:316, 962`)
-                                let phase = if fit_lifetime {
-                                    (p.age / p.lifetime.max(1e-4)).clamp(0.0, 0.9999)
-                                } else if use_fps {
-                                    let span = mat.sheet.seq_frame_span(p.seq as usize);
-                                    (p.age * anim_rate) / span
+                                // Single sheet sequence lookup + O(1) uniform-duration sampling
+                                let (r0, r1, raw_blend) = if let Some(seq) =
+                                    mat.sheet.get_seq(p.seq as usize)
+                                {
+                                    let phase = if fit_lifetime {
+                                        (p.age / p.lifetime.max(1e-4)).clamp(0.0, 0.9999)
+                                    } else if use_fps {
+                                        (p.age * anim_rate) / seq.total_time.max(1.0)
+                                    } else {
+                                        p.age * anim_rate
+                                    };
+                                    VtfSheet::sample_seq(seq, phase)
                                 } else {
-                                    p.age * anim_rate
+                                    ([0.0, 0.0, 1.0, 1.0], [0.0, 0.0, 1.0, 1.0], 0.0)
                                 };
-                                let (r0, r1, raw_blend) = mat.sheet.sample(p.seq as usize, phase);
                                 let frame_blend = if mat.blend_frames { raw_blend } else { 0.0 };
 
                                 // Compute oriented quad basis with per-particle roll `rotation_rad`
@@ -8679,22 +8994,32 @@ impl ParticleWorldManager {
                                         let up = [0.0, 0.0, 1.0];
                                         let mut rt = cross3(up, [dx, dy, dz]);
                                         let rl = len3(rt).max(1e-5);
-                                        rt = [rt[0] / rl, rt[1] / rl, rt[2] / rl];
+                                        let inv_rl = 1.0 / rl;
+                                        rt = [rt[0] * inv_rl, rt[1] * inv_rl, rt[2] * inv_rl];
                                         (rt, up)
                                     }
                                     _ => (cam_right, cam_up),
                                 };
-                                let (sr, cr) = p.rotation_rad.sin_cos();
-                                let rx = [
-                                    (bx[0] * cr - by[0] * sr) * rad,
-                                    (bx[1] * cr - by[1] * sr) * rad,
-                                    (bx[2] * cr - by[2] * sr) * rad,
-                                ];
-                                let uy = [
-                                    (bx[0] * sr + by[0] * cr) * rad,
-                                    (bx[1] * sr + by[1] * cr) * rad,
-                                    (bx[2] * sr + by[2] * cr) * rad,
-                                ];
+                                let (rx, uy) = if p.rotation_rad == 0.0 {
+                                    (
+                                        [bx[0] * rad, bx[1] * rad, bx[2] * rad],
+                                        [by[0] * rad, by[1] * rad, by[2] * rad],
+                                    )
+                                } else {
+                                    let (sr, cr) = p.rotation_rad.sin_cos();
+                                    (
+                                        [
+                                            (bx[0] * cr - by[0] * sr) * rad,
+                                            (bx[1] * cr - by[1] * sr) * rad,
+                                            (bx[2] * cr - by[2] * sr) * rad,
+                                        ],
+                                        [
+                                            (bx[0] * sr + by[0] * cr) * rad,
+                                            (bx[1] * sr + by[1] * cr) * rad,
+                                            (bx[2] * sr + by[2] * cr) * rad,
+                                        ],
+                                    )
+                                };
 
                                 let corners = [
                                     [p.pos[0] - rx[0] - uy[0], p.pos[1] - rx[1] - uy[1], p.pos[2] - rx[2] - uy[2]],
@@ -8721,13 +9046,14 @@ impl ParticleWorldManager {
                                     ]
                                 } else {
                                     [
-                                        srgb_to_linear_ch(p.color[0]),
-                                        srgb_to_linear_ch(p.color[1]),
-                                        srgb_to_linear_ch(p.color[2]),
+                                        srgb_to_linear_lut(srgb_lut, p.color[0]),
+                                        srgb_to_linear_lut(srgb_lut, p.color[1]),
+                                        srgb_to_linear_lut(srgb_lut, p.color[2]),
                                         (p.alpha * size_fade).clamp(0.0, 1.0),
                                     ]
                                 };
 
+                                let q_idx = self.quad_scratch.len() as u32;
                                 self.quad_scratch.push(EmittedSpriteQuad {
                                     dist_sq,
                                     corners,
@@ -8738,10 +9064,12 @@ impl ParticleWorldManager {
                                         frame_blend,
                                         mat.overbright,
                                         mat.addself,
-                                        if mat.additive { 1.0 } else { 0.0 },
+                                        is_additive_f,
                                     ],
                                     tex_id: mat.tex_id,
                                 });
+                                self.sort_keys
+                                    .push(((!dist_sq.to_bits() as u64) << 32) | (q_idx as u64));
                             }
                         }
                         RenderDef::SpriteTrail {
@@ -8781,6 +9109,18 @@ impl ParticleWorldManager {
                                     head[1] + dir[1] * trail_len,
                                     head[2] + dir[2] * trail_len,
                                 ];
+                                let hw = (p.radius * 0.5).min(trail_len * 0.5).max(0.5);
+                                if let Some(fwd) = cam_fwd {
+                                    let hd = (head[0] - cam_pos[0]) * fwd[0]
+                                        + (head[1] - cam_pos[1]) * fwd[1]
+                                        + (head[2] - cam_pos[2]) * fwd[2];
+                                    let td = (tail[0] - cam_pos[0]) * fwd[0]
+                                        + (tail[1] - cam_pos[1]) * fwd[1]
+                                        + (tail[2] - cam_pos[2]) * fwd[2];
+                                    if hd < -hw && td < -hw {
+                                        continue;
+                                    }
+                                }
 
                                 let mid = [
                                     (head[0] + tail[0]) * 0.5,
@@ -8793,6 +9133,9 @@ impl ParticleWorldManager {
                                     cam_pos[2] - mid[2],
                                 ];
                                 let dist_sq = dot3(to_cam_mid, to_cam_mid);
+                                if !dist_sq.is_finite() {
+                                    continue;
+                                }
                                 // Exact Valve `builtin_particle_render_ops.cpp:1506-1507`:
                                 // `vDirToBeam = head - cam_pos`, `vTangentY = cross(vDirToBeam, tail - head)`
                                 let dir_to_beam = [
@@ -8805,12 +9148,12 @@ impl ParticleWorldManager {
                                 if sl < 1e-4 {
                                     side = cam_right;
                                 } else {
-                                    side = [side[0] / sl, side[1] / sl, side[2] / sl];
+                                    let inv_sl = 1.0 / sl;
+                                    side = [side[0] * inv_sl, side[1] * inv_sl, side[2] * inv_sl];
                                 }
                                 // Exact Source `builtin_particle_render_ops.cpp:1512-1536`:
                                 // half-width = `rad * 0.5` (clamped by half trail length),
                                 // head gets `Bottom_V0` (`r0[3]`), tail gets `Top_V0` (`r0[1]`).
-                                let hw = (p.radius * 0.5).min(trail_len * 0.5).max(0.5);
                                 let corners = [
                                     [head[0] - side[0] * hw, head[1] - side[1] * hw, head[2] - side[2] * hw],
                                     [head[0] + side[0] * hw, head[1] + side[1] * hw, head[2] + side[2] * hw],
@@ -8830,12 +9173,13 @@ impl ParticleWorldManager {
                                     ]
                                 } else {
                                     [
-                                        srgb_to_linear_ch(p.color[0]),
-                                        srgb_to_linear_ch(p.color[1]),
-                                        srgb_to_linear_ch(p.color[2]),
+                                        srgb_to_linear_lut(srgb_lut, p.color[0]),
+                                        srgb_to_linear_lut(srgb_lut, p.color[1]),
+                                        srgb_to_linear_lut(srgb_lut, p.color[2]),
                                         p.alpha.clamp(0.0, 1.0),
                                     ]
                                 };
+                                let q_idx = self.quad_scratch.len() as u32;
                                 self.quad_scratch.push(EmittedSpriteQuad {
                                     dist_sq,
                                     corners,
@@ -8846,10 +9190,12 @@ impl ParticleWorldManager {
                                         0.0,
                                         mat.overbright,
                                         mat.addself,
-                                        if mat.additive { 1.0 } else { 0.0 },
+                                        is_additive_f,
                                     ],
                                     tex_id: mat.tex_id,
                                 });
+                                self.sort_keys
+                                    .push(((!dist_sq.to_bits() as u64) << 32) | (q_idx as u64));
                             }
                         }
                     }
@@ -8857,10 +9203,46 @@ impl ParticleWorldManager {
             }
         }
 
-        // Strict back-to-front painter's sort by squared camera distance (`particle_sort.cpp`)
-        self.quad_scratch
-            .sort_unstable_by(|a, b| b.dist_sq.total_cmp(&a.dist_sq));
-        &self.quad_scratch
+        // Strict back-to-front painter's sort via compact 8-byte integer keys (L1-resident!)
+        self.sort_keys.sort_unstable();
+    }
+
+    /// Visit all visible active particle quads in strict back-to-front order (zero quad copy!).
+    #[inline]
+    pub fn for_each_sorted_quad<F: FnMut(&EmittedSpriteQuad)>(
+        &mut self,
+        bank: &ParticleBank,
+        cam_pos: [f32; 3],
+        cam_fwd: Option<[f32; 3]>,
+        cam_right: [f32; 3],
+        cam_up: [f32; 3],
+        mut f: F,
+    ) -> usize {
+        self.gather_and_sort_keys(bank, cam_pos, cam_fwd, cam_right, cam_up);
+        for &key in &self.sort_keys {
+            let idx = (key & 0xFFFF_FFFF) as usize;
+            f(&self.quad_scratch[idx]);
+        }
+        self.sort_keys.len()
+    }
+
+    /// Collect all active particles as camera-aligned / velocity-stretched `SpriteCard` quads,
+    /// sorted strictly back-to-front by squared camera distance!
+    pub fn collect_sorted_quads(
+        &mut self,
+        bank: &ParticleBank,
+        cam_pos: [f32; 3],
+        cam_right: [f32; 3],
+        cam_up: [f32; 3],
+    ) -> &[EmittedSpriteQuad] {
+        self.gather_and_sort_keys(bank, cam_pos, None, cam_right, cam_up);
+        self.quad_sorted.clear();
+        self.quad_sorted.reserve(self.sort_keys.len());
+        for &key in &self.sort_keys {
+            let idx = (key & 0xFFFF_FFFF) as usize;
+            self.quad_sorted.push(self.quad_scratch[idx]);
+        }
+        &self.quad_sorted
     }
 }
 
@@ -9008,7 +9390,7 @@ mod tests {
     #[test]
     fn vanilla_muzzle_scattergun_builds_tapered_forward_cone() {
         let mut systems = Vec::new();
-        let mut by_name = HashMap::new();
+        let mut by_name = FxHashMap::default();
         let mut resolve_vmt = |_vmt: &str| 0usize;
         ensure_vanilla_muzzle_flashes(&mut systems, &mut by_name, &mut resolve_vmt);
 
@@ -9071,7 +9453,7 @@ mod tests {
     #[test]
     fn bullet_tracer_flies_at_exact_speed_and_spawns_cp1_impact_sparks() {
         let mut systems = Vec::new();
-        let mut by_name = HashMap::new();
+        let mut by_name = FxHashMap::default();
         let mut resolve_vmt = |_vmt: &str| 0usize;
         ensure_vanilla_bullet_tracers(&mut systems, &mut by_name, &mut resolve_vmt);
 
@@ -9180,7 +9562,7 @@ mod tests {
     #[test]
     fn vanilla_burning_player_uses_hitboxes_bone_lock_blueglow_and_floor_clamp() {
         let mut systems = Vec::new();
-        let mut by_name = HashMap::new();
+        let mut by_name = FxHashMap::default();
         let mut resolve_vmt = |_vmt: &str| 0usize;
         ensure_vanilla_burning_player(&mut systems, &mut by_name, &mut resolve_vmt);
 
@@ -9306,6 +9688,7 @@ mod tests {
                 seq_num: sid,
                 clamp: true,
                 total_time: span,
+                uniform_dur: span,
                 frames: vec![crate::vtf::VtfSheetFrame {
                     duration: span,
                     uv0: [0.0, 0.0, 1.0, 1.0],
@@ -9313,10 +9696,10 @@ mod tests {
             }));
         }
         let mut fire_mat = ParticleMaterial::default();
-        fire_mat.sheet = VtfSheet {
+        fire_mat.sheet = Arc::new(VtfSheet {
             sequences: seqs,
             first_seq: 0,
-        };
+        });
         let mut r_sub = SubSystemInstance::new(red_idx, 0.0, 99, 280);
         for _ in 0..8 {
             r_sub.step(
@@ -9394,7 +9777,7 @@ mod tests {
     #[test]
     fn vanilla_medicgun_beam_simulates_curls_invun_glow_and_fullcharge() {
         let mut systems = Vec::new();
-        let mut by_name = HashMap::new();
+        let mut by_name = FxHashMap::default();
         let mut resolve_vmt = |_vmt: &str| 0usize;
         ensure_vanilla_medicgun_beam(&mut systems, &mut by_name, &mut resolve_vmt);
 

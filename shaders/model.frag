@@ -47,9 +47,9 @@ layout(location = 1) in vec3 v_normal;
 layout(location = 2) in vec2 v_uv;
 layout(location = 3) in flat uint v_tex_id;
 layout(location = 4) in flat uint v_flags;
-layout(location = 5) in vec4 v_tint_uber;
-layout(location = 6) in vec4 v_amb_top_sun;
-layout(location = 7) in vec4 v_amb_bot_burn;
+layout(location = 5) in flat vec4 v_tint_uber;
+layout(location = 6) in flat vec4 v_amb_top_sun;
+layout(location = 7) in flat vec4 v_amb_bot_burn;
 layout(location = 8) in flat uint v_cubemap_id;
 layout(location = 9) in flat uvec2 v_burn_info;
 
@@ -64,14 +64,18 @@ vec3 perturb_normal_from_uv(vec3 N, vec3 world_pos, vec2 uv, vec3 ts_n, float st
     if (abs(det) < 1e-8) {
         return N;
     }
-    float inv_det = 1.0 / det;
-    vec3 T = (dp1 * duv2.y - dp2 * duv1.y) * inv_det;
-    vec3 B = (dp2 * duv1.x - dp1 * duv2.x) * inv_det;
-    if (length(T) < 1e-5 || length(B) < 1e-5) {
+    float s = (det >= 0.0) ? 1.0 : -1.0;
+    vec3 T = (dp1 * duv2.y - dp2 * duv1.y) * s;
+    vec3 B = (dp2 * duv1.x - dp1 * duv2.x) * s;
+    T -= N * dot(N, T);
+    B -= N * dot(N, B);
+    float t2 = dot(T, T);
+    float b2 = dot(B, B);
+    if (t2 < 1e-12 || b2 < 1e-12) {
         return N;
     }
-    T = normalize(T - N * dot(N, T));
-    B = normalize(B - N * dot(N, B));
+    T *= inversesqrt(t2);
+    B *= inversesqrt(b2);
     return normalize(T * (ts_n.x * strength) + B * (ts_n.y * strength) + N * max(ts_n.z, 0.15));
 }
 
@@ -116,7 +120,7 @@ vec3 sample_skybox_fallback(vec3 dir) {
 
 vec3 sample_entity_env(vec3 refl_dir, float lod) {
     if (u_scene.dlight_info.z != 0u) {
-        vec3 c = textureLod(samplerCube(u_cubemaps[nonuniformEXT(v_cubemap_id)], u_clamp_sampler), refl_dir, lod).rgb;
+        vec3 c = textureLod(samplerCube(u_cubemaps[v_cubemap_id], u_clamp_sampler), refl_dir, lod).rgb;
         return min(c, vec3(6.0));
     }
     return sample_skybox_fallback(refl_dir);
@@ -138,12 +142,13 @@ vec3 eval_dlights(vec3 world_pos, vec3 n) {
     for (uint i = 0u; i < count; ++i) {
         vec3 to_l = u_scene.dlight_pos_rad[i].xyz - world_pos;
         float inv_r = u_scene.dlight_pos_rad[i].w;
-        float dist = length(to_l);
-        float norm_d = dist * inv_r;
-        if (norm_d < 1.0) {
-            float atten = 1.0 - norm_d;
+        float d2 = dot(to_l, to_l);
+        if (d2 * (inv_r * inv_r) < 1.0) {
+            float inv_d = inversesqrt(max(d2, 1e-6));
+            float dist = d2 * inv_d;
+            float atten = 1.0 - dist * inv_r;
             atten = atten * atten;
-            vec3 ldir = to_l / max(dist, 0.001);
+            vec3 ldir = to_l * inv_d;
             float ndl = clamp(dot(n, ldir) * 0.65 + 0.35, 0.15, 1.0);
             acc += u_scene.dlight_col[i].rgb * (atten * ndl);
         }
@@ -162,9 +167,22 @@ void main() {
     uint phong_exp_id = mat.tex_slots.y;
     uint extra_flags  = mat.tex_slots.z;
 
+#ifdef OPAQUE_ONLY
+    const bool is_alphatest        = false;
+    const bool is_nocull           = false;
+    const bool is_additive         = false;
+    const bool is_translucent      = false;
+    const bool is_modulate         = false;
+    const bool is_mod2x            = false;
+#else
     bool is_alphatest        = (flags &   1u) != 0u;
-    bool is_selfillum        = (flags &   2u) != 0u;
     bool is_nocull           = (flags &   4u) != 0u;
+    bool is_additive         = (extra_flags &  128u) != 0u;
+    bool is_translucent      = (extra_flags &  256u) != 0u;
+    bool is_modulate         = (extra_flags &  512u) != 0u;
+    bool is_mod2x            = (extra_flags & 1024u) != 0u;
+#endif
+    bool is_selfillum        = (flags &   2u) != 0u;
     bool has_phong           = (flags &   8u) != 0u;
     bool basemap_phong       = (flags &  16u) != 0u;
     bool has_rimlight        = (flags &  32u) != 0u;
@@ -178,18 +196,16 @@ void main() {
     bool has_burn_detail     = (extra_flags &   16u) != 0u;
     bool is_unlit            = (extra_flags &   32u) != 0u;
     bool is_two_texture      = (extra_flags &   64u) != 0u;
-    bool is_additive         = (extra_flags &  128u) != 0u;
-    bool is_translucent      = (extra_flags &  256u) != 0u;
-    bool is_modulate         = (extra_flags &  512u) != 0u;
-    bool is_mod2x            = (extra_flags & 1024u) != 0u;
     bool sine_color          = (extra_flags & 2048u) != 0u;
     bool sine_alpha          = (extra_flags & 4096u) != 0u;
 
+#ifndef OPAQUE_ONLY
     // Exact Source Engine backface culling on blended passes (`$nocull 0` culls inward faces
     // so additive/mod2x holograms & glass never double-draw their backfaces!).
     if ((is_translucent || is_additive || is_modulate) && !is_nocull && !gl_FrontFacing) {
         discard;
     }
+#endif
 
     float cur_time = max(u_scene.cam_pos_pad.w, 0.0);
     vec2 uv1 = v_uv + mat.scroll_vel.xy * cur_time;
@@ -212,13 +228,17 @@ void main() {
         mat_alpha = clamp(sine_val, 0.0, 1.0);
     }
 
-    // Distance fog matching the map in linear HDR space
-    float dist = length(v_world_pos - u_scene.cam_pos_pad.xyz);
+    // Distance fog matching the map in linear HDR space (single inversesqrt shared with view_dir!)
+    vec3 to_cam = u_scene.cam_pos_pad.xyz - v_world_pos;
+    float cam_d2 = dot(to_cam, to_cam);
+    float inv_cam_d = inversesqrt(max(cam_d2, 1e-8));
+    float dist = cam_d2 * inv_cam_d;
+    vec3 view_dir = to_cam * inv_cam_d;
     float fog_start = u_scene.sun_color_fog_start.w;
-    float fog_end = max(u_scene.ambient_fog_end.w, fog_start + 500.0);
-    float fog = clamp((dist - fog_start) / (fog_end - fog_start), 0.0, 1.0) * (u_scene.fog_color_density.w * 0.85);
-    float inv_exp = 1.0 / clamp(u_scene.shadow_col_exposure.w, 0.55, 1.25);
+    float fog = clamp((dist - fog_start) * u_scene.ambient_fog_end.w, 0.0, 1.0) * (u_scene.fog_color_density.w * 0.85);
+    float inv_exp = u_scene.sky_vscale_1.w;
 
+#ifndef OPAQUE_ONLY
     // Exact Valve `Modulate` shader (`modulate_dx9.cpp` + `modulate_ps2x.fxc`):
     // Hardware blend is `(DST_COLOR, SRC_COLOR)` => `FB = 2 * out_rgb * FB` (`0.5` = identity).
     // Texture is loaded UNORM (non-sRGB) matching Valve's `LoadTexture(BASETEXTURE)`!
@@ -232,6 +252,7 @@ void main() {
         out_color = vec4(mix(out_rgb, vec3(0.5), fog), 1.0);
         return;
     }
+#endif
 
     // Exact Valve `UnlitGeneric` / `UnLitTwoTexture` shader (`unlittwotexture_dx9.cpp` + `unlittwotexture_ps2x.fxc`)!
     if (is_unlit) {
@@ -249,6 +270,10 @@ void main() {
         }
         // Compensate map tonemap exposure (`TONEMAP_SCALE_LINEAR` parity with `fx.frag`!)
         rgb *= inv_exp;
+#ifdef OPAQUE_ONLY
+        vec3 fog_hdr = u_scene.fog_color_density.rgb * mix(1.0, inv_exp, 0.45);
+        out_color = vec4(mix(rgb, fog_hdr, fog), 1.0);
+#else
         if (is_additive) {
             // Exact Valve `DefaultFog()`: additive fogs to BLACK `(0, 0, 0)`!
             rgb *= clamp(a, 0.0, 1.0) * (1.0 - fog);
@@ -267,19 +292,24 @@ void main() {
             vec3 fog_hdr = u_scene.fog_color_density.rgb * mix(1.0, inv_exp, 0.45);
             out_color = vec4(mix(rgb, fog_hdr, fog), out_a);
         }
+#endif
         return;
     }
 
     vec4 albedo = texture(sampler2D(u_char_textures[nonuniformEXT(albedo_id)], u_world_sampler), uv1);
 
+#ifndef OPAQUE_ONLY
     if (is_alphatest && !blend_tint_a && albedo.a < 0.35) {
         discard;
     }
+#endif
 
     vec3 geo_n = normalize(v_normal);
+#ifndef OPAQUE_ONLY
     if (is_nocull && !gl_FrontFacing) {
         geo_n = -geo_n;
     }
+#endif
 
     // Real VMT $bumpmap tangent-space normal perturbation + Phong/Envmap mask!
     vec3 n = geo_n;
@@ -298,8 +328,7 @@ void main() {
         ? mix(albedo.rgb, albedo.rgb * v_tint_uber.rgb, albedo.a)
         : (albedo.rgb * v_tint_uber.rgb);
 
-    vec3 sun_dir = normalize(u_scene.sun_dir_has_sky.xyz);
-    vec3 view_dir = normalize(u_scene.cam_pos_pad.xyz - v_world_pos);
+    vec3 sun_dir = u_scene.sun_dir_has_sky.xyz;
     float ndotv = max(dot(n, view_dir), 0.0);
     float ndotl_raw = dot(n, sun_dir);
     float ndotl_pos = max(ndotl_raw, 0.0);
@@ -410,13 +439,13 @@ void main() {
         uint fi = uint(mod(floor(max(u_scene.cam_pos_pad.w, 0.0) * 30.0), float(n_frames)));
         uint col = fi % cols;
         uint row = fi / cols;
-        vec2 tex_sz = vec2(textureSize(sampler2D(u_char_textures[nonuniformEXT(burn_tex)], u_clamp_sampler), 0));
+        vec2 tex_sz = vec2(textureSize(sampler2D(u_char_textures[burn_tex], u_clamp_sampler), 0));
         vec2 cell_px = tex_sz / vec2(float(cols), float(rows));
         vec2 tile_px = max(cell_px - vec2(4.0), vec2(1.0));
         float detail_scale = max(float(mat.tex_slots.w >> 24u) / 16.0, 0.25);
         vec2 tile_uv = fract(v_uv * detail_scale);
         vec2 atlas_uv = (vec2(float(col), float(row)) * cell_px + vec2(2.0) + tile_uv * tile_px) / tex_sz;
-        vec3 detail_col = textureLod(sampler2D(u_char_textures[nonuniformEXT(burn_tex)], u_clamp_sampler), atlas_uv, 0.0).rgb;
+        vec3 detail_col = textureLod(sampler2D(u_char_textures[burn_tex], u_clamp_sampler), atlas_uv, 0.0).rgb;
         float f = burn_level - 0.5;
         float f_mult = (f >= 0.0) ? (1.0 / max(burn_level, 0.001)) : (4.0 * burn_level);
         float f_add = (f >= 0.0) ? (1.0 - f_mult) : (-0.5 * f_mult);
@@ -442,6 +471,9 @@ void main() {
 
     vec3 fog_hdr = u_scene.fog_color_density.rgb * mix(1.0, inv_exp, 0.45);
 
+#ifdef OPAQUE_ONLY
+    out_color = vec4(mix(lit, fog_hdr, fog), 1.0);
+#else
     if (is_additive) {
         vec3 add_rgb = lit * clamp(albedo.a * mat_alpha, 0.0, 1.0) * (1.0 - fog);
         if (max(add_rgb.r, max(add_rgb.g, add_rgb.b)) < 0.001) {
@@ -457,4 +489,5 @@ void main() {
     } else {
         out_color = vec4(mix(lit, fog_hdr, fog), 1.0);
     }
+#endif
 }
