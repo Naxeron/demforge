@@ -151,6 +151,11 @@ pub struct DynamicPropSnapshot {
     pub skin: i8,
     pub body: u16,
     pub team: u8,
+    pub sequence: u16,
+    pub seq_start_tick: i32,
+    pub playback_rate: f32,
+    pub cycle: f32,
+    pub client_side_anim: bool,
     pub scale: f32,
     pub origin: [f32; 3],
     pub angles: [f32; 3],
@@ -1782,9 +1787,11 @@ impl DemoTimeline {
                                         return;
                                     }
                                 }
+                                const RENDER_MODE_NONE: u8 = 10; // Source Engine `kRenderNone` ("Don't Render")
                                 let new_state = if !dp.active
                                     || dp.model_index == 0
                                     || (dp.effects & (EF_NODRAW | EF_BONEMERGE)) != 0
+                                    || dp.render_mode == RENDER_MODE_NONE
                                 {
                                     None
                                 } else if let Some((w_orig, w_ang, _)) =
@@ -1799,6 +1806,11 @@ impl DemoTimeline {
                                             skin: dp.skin,
                                             body: dp.body,
                                             team: dp.team,
+                                            sequence: dp.sequence,
+                                            seq_start_tick: dp.seq_start_tick,
+                                            playback_rate: dp.playback_rate,
+                                            cycle: dp.cycle,
+                                            client_side_anim: dp.client_side_anim,
                                             scale: dp.scale,
                                             origin: w_orig,
                                             angles: w_ang,
@@ -2719,6 +2731,16 @@ impl DemoTimeline {
                             lerp_angle(sa.angles[1], sb.angles[1], alpha),
                             lerp_angle(sa.angles[2], sb.angles[2], alpha),
                         ];
+                    }
+                    if !sa.client_side_anim && !sb.client_side_anim && sa.sequence == sb.sequence {
+                        let dc = sb.cycle - sa.cycle;
+                        snap.cycle = if dc < -0.5 {
+                            (sa.cycle + (dc + 1.0) * alpha).rem_euclid(1.0)
+                        } else if dc > 0.5 {
+                            (sa.cycle + (dc - 1.0) * alpha).rem_euclid(1.0)
+                        } else {
+                            (sa.cycle + dc * alpha).clamp(0.0, 1.0)
+                        };
                     }
                 }
             }
@@ -4365,6 +4387,11 @@ mod tests {
             skin: 0,
             body: 0,
             team: 2,
+            sequence: 0,
+            seq_start_tick: 0,
+            playback_rate: 1.0,
+            cycle: 0.0,
+            client_side_anim: true,
             scale: 1.0,
             origin: [x, 0.0, 0.0],
             angles: [0.0, yaw, 0.0],

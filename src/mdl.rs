@@ -31,6 +31,10 @@ const VTX_VERTEX_SIZE: usize = 9;
 
 const STRIP_IS_TRISTRIP: u8 = 0x02;
 
+/// Valve `STUDIOHDR_FLAGS_STATIC_PROP` (`studio.h`): vertices are already baked into final
+/// Source Z-up orientation by `studiomdl` (`$staticprop`) with a single identity `static_prop` bone.
+pub const STUDIOHDR_FLAGS_STATIC_PROP: u32 = 0x0000_0010;
+
 #[derive(Debug, Clone, Copy)]
 pub struct MdlVertex {
     pub pos: [f32; 3],
@@ -90,6 +94,7 @@ pub struct MdlBodyPart {
 #[derive(Debug, Clone)]
 pub struct ParsedMdl {
     pub checksum: u32,
+    pub flags: u32,
     pub vertices: Vec<MdlVertex>,
     pub submeshes: Vec<MdlSubmesh>,
     pub bodyparts: Vec<MdlBodyPart>,
@@ -184,6 +189,47 @@ impl ParsedMdl {
             v.normal = [v.normal[2], -v.normal[0], v.normal[1]];
         }
     }
+
+    /// Pre-bake constant StudioMDL skinning matrices (`global[b] * pose_to_bone[b]`) directly
+    /// into LOD-0 vertices and normals for non-animated dynamic props whose single 1-frame
+    /// reference/idle sequence carries a non-identity `$upaxis` or root bone orientation.
+    pub fn bake_bone_skin(&mut self, skin_mats: &[[[f32; 4]; 3]]) {
+        if skin_mats.is_empty() {
+            return;
+        }
+        for v in &mut self.vertices {
+            let mut p = [0.0f32; 3];
+            let mut n = [0.0f32; 3];
+            let mut w_sum = 0.0f32;
+            for k in 0..3 {
+                let w = v.bone_weights[k];
+                if w <= 0.0 {
+                    continue;
+                }
+                let bi = (v.bone_ids[k] as usize).min(skin_mats.len() - 1);
+                let m = skin_mats[bi];
+                p[0] += w * (m[0][0] * v.pos[0] + m[0][1] * v.pos[1] + m[0][2] * v.pos[2] + m[0][3]);
+                p[1] += w * (m[1][0] * v.pos[0] + m[1][1] * v.pos[1] + m[1][2] * v.pos[2] + m[1][3]);
+                p[2] += w * (m[2][0] * v.pos[0] + m[2][1] * v.pos[1] + m[2][2] * v.pos[2] + m[2][3]);
+                n[0] += w * (m[0][0] * v.normal[0] + m[0][1] * v.normal[1] + m[0][2] * v.normal[2]);
+                n[1] += w * (m[1][0] * v.normal[0] + m[1][1] * v.normal[1] + m[1][2] * v.normal[2]);
+                n[2] += w * (m[2][0] * v.normal[0] + m[2][1] * v.normal[1] + m[2][2] * v.normal[2]);
+                w_sum += w;
+            }
+            if w_sum > 0.0 {
+                let inv_w = if (w_sum - 1.0).abs() > 1e-4 {
+                    1.0 / w_sum
+                } else {
+                    1.0
+                };
+                v.pos = [p[0] * inv_w, p[1] * inv_w, p[2] * inv_w];
+                let nlen = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+                if nlen > 1e-6 {
+                    v.normal = [n[0] / nlen, n[1] / nlen, n[2] / nlen];
+                }
+            }
+        }
+    }
 }
 
 /// Load a `.mdl` + `.vvd` + `.dx90.vtx` model from `AssetStore`.
@@ -215,6 +261,7 @@ pub fn parse_mdl_buffers(mdl: &[u8], vvd: &[u8], vtx: &[u8]) -> Option<ParsedMdl
         return None;
     }
     let checksum = i32_le(mdl, 8) as u32;
+    let flags = i32_le(mdl, 152) as u32;
 
     let num_textures = i32_le(mdl, 204).max(0) as usize;
     let texture_index = i32_le(mdl, 208).max(0) as usize;
@@ -512,6 +559,7 @@ pub fn parse_mdl_buffers(mdl: &[u8], vvd: &[u8], vtx: &[u8]) -> Option<ParsedMdl
 
     Some(ParsedMdl {
         checksum,
+        flags,
         vertices: vvd_verts,
         submeshes,
         bodyparts,
@@ -853,5 +901,41 @@ mod tests {
         assert_eq!(atts[0].name, "muzzle");
         assert_eq!(atts[0].bone_idx, 3);
         assert_eq!(atts[0].local, mat);
+    }
+
+    #[test]
+    fn bake_bone_skin_rotates_positions_and_renormalizes_normals() {
+        // +90 deg yaw rotation matrix (matches `resupply_locker.mdl` root skin0)
+        let skin = [[[0.0, -1.0, 0.0, 5.0], [1.0, 0.0, 0.0, -2.0], [0.0, 0.0, 1.0, 1.0]]];
+        let mut mdl = super::ParsedMdl {
+            checksum: 0,
+            flags: 0,
+            vertices: vec![super::MdlVertex {
+                pos: [10.0, 20.0, 30.0],
+                normal: [0.0, -1.0, 0.0],
+                uv: [0.0, 0.0],
+                bone_ids: [0, 0, 0, 0],
+                bone_weights: [1.0, 0.0, 0.0, 0.0],
+            }],
+            submeshes: Vec::new(),
+            bodyparts: Vec::new(),
+            lod0_sg_vvd_indices: Vec::new(),
+            bones: Vec::new(),
+            attachments: Vec::new(),
+            hitboxes: Vec::new(),
+            texture_names: Vec::new(),
+            cd_textures: Vec::new(),
+            skin_table: Vec::new(),
+            num_skinref: 0,
+            num_skinfamilies: 0,
+        };
+        mdl.bake_bone_skin(&skin);
+        let v = mdl.vertices[0];
+        assert!((v.pos[0] - (-15.0)).abs() < 1e-4);
+        assert!((v.pos[1] - 8.0).abs() < 1e-4);
+        assert!((v.pos[2] - 31.0).abs() < 1e-4);
+        assert!((v.normal[0] - 1.0).abs() < 1e-4);
+        assert!(v.normal[1].abs() < 1e-4);
+        assert!(v.normal[2].abs() < 1e-4);
     }
 }

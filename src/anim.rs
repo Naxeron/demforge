@@ -5,7 +5,7 @@
 //! `mstudioanimvalue_t`) from `source-sdk-2013/src/public/{studio.h,bone_setup.cpp,compressed_vector.h}`.
 
 use crate::fxhash::FxHashMap;
-use crate::mdl::{parse_mdl_bones, MdlAttachment, MdlBone};
+use crate::mdl::{parse_mdl_bones, MdlAttachment, MdlBone, STUDIOHDR_FLAGS_STATIC_PROP};
 use crate::vpk::AssetStore;
 use std::collections::{HashMap, HashSet};
 
@@ -3264,63 +3264,110 @@ impl ViewModelAnimSet {
     }
 }
 
-/// Looping client-side `idle` animation evaluator for animated dynamic map props
-/// (e.g., TF2 `models/effects/cappoint_hologram.mdl` spinning its `spinner` bone at 4 FPS).
+/// One decoded StudioMDL sequence clip for a dynamic map/gameplay prop (`CDynamicProp`,
+/// `CBaseAnimating`, `CObject*`, `CItem`, etc.).
 #[derive(Debug, Clone)]
-pub struct PropIdleAnim {
-    pub mesh_bones: Vec<MdlBone>,
+pub struct PropSeqClip {
     pub clip: AnimClip,
+    /// Precomputed GPU skinning matrices for 1-frame poses (e.g. `idle` on spawn doors &
+    /// resupply lockers): evaluating a 1-frame sequence is a single slice copy!
+    pub static_gpu_mats: Option<Vec<[[f32; 4]; 4]>>,
 }
 
-impl PropIdleAnim {
-    /// Decode the looping `idle` (or first looping multi-frame) sequence embedded in `mdl_path`.
-    pub fn load_idle(
-        assets: &AssetStore,
-        mdl_path: &str,
-        mesh_bones: Vec<MdlBone>,
-    ) -> Option<Self> {
+/// Complete StudioMDL sequence table for an animated dynamic prop (`door_slide_large_dynamic`,
+/// `resupply_locker`, `cappoint_hologram`, `ammopack_*`, `medkit_*`, Engineer buildings, etc.).
+#[derive(Debug, Clone)]
+pub struct PropAnimSet {
+    pub mesh_bones: Vec<MdlBone>,
+    /// Sequences indexed by Valve `m_nSequence` (`None` for overlay/delta sequences).
+    pub sequences: Vec<Option<PropSeqClip>>,
+    /// Default fallback non-delta sequence index (typically `0`, e.g. `idle` / `ref`).
+    pub default_seq: usize,
+}
+
+/// Load-time pose classification for a dynamic prop `.mdl`:
+/// - `Identity`: `$staticprop` or single 1-frame identity pose (zero runtime skinning).
+/// - `StaticBake`: single 1-frame non-identity pose -> pre-bake into vertices at load time.
+/// - `Animated`: multi-sequence or multi-frame prop -> runtime GPU skinning via `PropAnimSet`.
+#[derive(Debug, Clone)]
+pub enum PropPose {
+    Identity,
+    StaticBake(Vec<[[f32; 4]; 3]>),
+    Animated(PropAnimSet),
+}
+
+fn compute_frame0_skins(mesh_bones: &[MdlBone], clip: &AnimClip) -> Vec<[[f32; 4]; 3]> {
+    let nb = mesh_bones.len();
+    let mut globals = vec![IDENTITY_3X4; nb];
+    let mut skins = vec![IDENTITY_3X4; nb];
+    for i in 0..nb {
+        let lpos = clip.pos.get(i).copied().unwrap_or(mesh_bones[i].pos);
+        let lquat = clip.quat.get(i).copied().unwrap_or(mesh_bones[i].quat);
+        let local_m = quat_pos_to_mat3x4(lquat, lpos);
+        let par = mesh_bones[i].parent;
+        globals[i] = if par >= 0 && (par as usize) < i {
+            mul_mat3x4(globals[par as usize], local_m)
+        } else {
+            local_m
+        };
+        skins[i] = mul_mat3x4(globals[i], mesh_bones[i].pose_to_bone);
+    }
+    skins
+}
+
+fn is_identity_skin(skins: &[[[f32; 4]; 3]]) -> bool {
+    for m in skins {
+        for r in 0..3 {
+            for c in 0..4 {
+                let target = if r == c { 1.0 } else { 0.0 };
+                if (m[r][c] - target).abs() > 1e-3 {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+impl PropAnimSet {
+    /// Load and classify the StudioMDL pose/sequence table for a dynamic prop `.mdl`.
+    ///
+    /// In Source Engine (`C_BaseAnimating::SetupBones`), EVERY non-`$staticprop` model evaluates
+    /// its active sequence (`m_nSequence`, defaulting to `0`) through `global[b] * pose_to_bone[b]`.
+    /// Even 1-frame `idle` sequences frequently carry Maya Y-up -> Source Z-up or +90 deg yaw
+    /// root transforms (`door_slide_large_dynamic.mdl`, `resupply_locker.mdl`, buildables, etc.).
+    pub fn load_pose(assets: &AssetStore, mdl_path: &str, mesh_bones: Vec<MdlBone>) -> PropPose {
         if mesh_bones.is_empty() {
-            return None;
+            return PropPose::Identity;
         }
         let norm = mdl_path
             .replace('\\', "/")
             .trim_start_matches('/')
             .to_ascii_lowercase();
-        let mdl = assets.read_file(&norm)?;
+        let Some(mdl) = assets.read_file(&norm) else {
+            return PropPose::Identity;
+        };
         if mdl.len() < 244 || &mdl[0..4] != b"IDST" {
-            return None;
+            return PropPose::Identity;
         }
+        let hdr_flags = i32_le(&mdl, 152) as u32;
         let num_seq = i32_le(&mdl, 188).max(0) as usize;
         let seq_idx = i32_le(&mdl, 192).max(0) as usize;
-        if num_seq == 0 {
-            return None;
+        let num_inc = if mdl.len() >= 344 {
+            i32_le(&mdl, 336).max(0).min(16) as usize
+        } else {
+            0
+        };
+        if (hdr_flags & STUDIOHDR_FLAGS_STATIC_PROP) != 0
+            && num_seq <= 1
+            && num_inc == 0
+            && mesh_bones.len() <= 1
+        {
+            return PropPose::Identity;
         }
-
-        let mut chosen_anim: Option<(usize, bool)> = None;
-        for j in 0..num_seq {
-            let so = seq_idx + j * MSTUDIO_SEQDESC_SIZE;
-            if so + MSTUDIO_SEQDESC_SIZE > mdl.len() {
-                break;
-            }
-            let lbl_off = i32_le(&mdl, so + 4);
-            let lbl = read_cstr_rel(&mdl, so, lbl_off).unwrap_or_default();
-            let flags = i32_le(&mdl, so + 12);
-            let looping = (flags & STUDIO_LOOPING) != 0;
-            let anim_idx_off = i32_le(&mdl, so + 60);
-            let Some(aid) = checked_rel(so, anim_idx_off, mdl.len(), 2)
-                .map(|o| i16_le(&mdl, o).max(0) as usize)
-            else {
-                continue;
-            };
-            if lbl.eq_ignore_ascii_case("idle") {
-                chosen_anim = Some((aid, looping));
-                break;
-            }
-            if chosen_anim.is_none() && looping {
-                chosen_anim = Some((aid, true));
-            }
+        if num_seq == 0 && num_inc == 0 {
+            return PropPose::Identity;
         }
-        let (anim_id, seq_looping) = chosen_anim?;
 
         let abones = parse_mdl_bones(&mdl);
         let mut by_name: HashMap<String, usize> = HashMap::with_capacity(abones.len());
@@ -3332,33 +3379,150 @@ impl PropIdleAnim {
             .map(|b| by_name.get(&b.name.to_ascii_lowercase()).copied())
             .collect();
 
-        let mut clip = decode_anim_clip(&mdl, &abones, &mesh_bones, &m2a, anim_id)?;
-        if seq_looping {
-            clip.looping = true;
+        let cap = num_seq.min(64);
+        let mut sequences: Vec<Option<PropSeqClip>> = Vec::with_capacity(cap);
+        let mut non_empty_count = 0usize;
+        let mut any_multiframe = false;
+        let mut default_seq: Option<usize> = None;
+
+        for j in 0..cap {
+            let so = seq_idx + j * MSTUDIO_SEQDESC_SIZE;
+            if so + MSTUDIO_SEQDESC_SIZE > mdl.len() {
+                break;
+            }
+            let sflags = i32_le(&mdl, so + 12);
+            if (sflags & (STUDIO_DELTA | STUDIO_OVERRIDE)) != 0 {
+                sequences.push(None);
+                continue;
+            }
+            let anim_idx_off = i32_le(&mdl, so + 60);
+            let Some(aid) = checked_rel(so, anim_idx_off, mdl.len(), 2)
+                .map(|o| i16_le(&mdl, o).max(0) as usize)
+            else {
+                sequences.push(None);
+                continue;
+            };
+            let Some(mut clip) = decode_anim_clip(&mdl, &abones, &mesh_bones, &m2a, aid) else {
+                sequences.push(None);
+                continue;
+            };
+            if (sflags & STUDIO_LOOPING) != 0 {
+                clip.looping = true;
+            }
+            let static_gpu_mats = if clip.num_frames <= 1 {
+                let skins = compute_frame0_skins(&mesh_bones, &clip);
+                Some(skins.into_iter().map(mat3x4_to_col_major_mat4).collect())
+            } else {
+                any_multiframe = true;
+                None
+            };
+            if default_seq.is_none() {
+                default_seq = Some(j);
+            }
+            non_empty_count += 1;
+            sequences.push(Some(PropSeqClip {
+                clip,
+                static_gpu_mats,
+            }));
         }
-        if clip.num_frames <= 1 || !clip.looping {
-            return None;
+
+        let Some(def_idx) = default_seq else {
+            return PropPose::Identity;
+        };
+
+        // Single constant 1-frame pose -> bake directly into vertices at load time (0 per-frame cost)!
+        if non_empty_count == 1 && !any_multiframe {
+            if let Some(Some(sc)) = sequences.get(def_idx) {
+                let skins = compute_frame0_skins(&mesh_bones, &sc.clip);
+                return if is_identity_skin(&skins) {
+                    PropPose::Identity
+                } else {
+                    PropPose::StaticBake(skins)
+                };
+            }
         }
-        Some(Self { mesh_bones, clip })
+
+        PropPose::Animated(Self {
+            mesh_bones,
+            sequences,
+            default_seq: def_idx,
+        })
     }
 
-    /// Evaluate looping GPU skinning matrices at `time_secs` into `out_gpu_mats`.
+    /// Evaluate GPU skinning matrices for a live `DynamicPropSnapshot` into `out_gpu_mats`.
     /// Returns the starting `bone_offset` inside `out_gpu_mats`.
-    pub fn evaluate(&self, time_secs: f32, out_gpu_mats: &mut Vec<[[f32; 4]; 4]>) -> u32 {
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate(
+        &self,
+        sequence: u16,
+        seq_start_tick: i32,
+        playback_rate: f32,
+        server_cycle: f32,
+        client_side_anim: bool,
+        cur_tick_f: f64,
+        tick_interval: f64,
+        time_secs: f32,
+        out_gpu_mats: &mut Vec<[[f32; 4]; 4]>,
+    ) -> u32 {
         let nb = self.mesh_bones.len();
-        let bone_offset = out_gpu_mats.len() as u32;
         if nb == 0 {
             return u32::MAX;
         }
-        let span = (self.clip.num_frames.saturating_sub(1)).max(1) as f32;
-        let cycle = (time_secs.max(0.0) * self.clip.fps / span).rem_euclid(1.0);
+        let sc = self
+            .sequences
+            .get(sequence as usize)
+            .and_then(|s| s.as_ref())
+            .or_else(|| self.sequences.get(self.default_seq).and_then(|s| s.as_ref()));
+        let Some(sc) = sc else {
+            return u32::MAX;
+        };
+
+        // O(1) memcpy fast path for 1-frame poses (closed doors, idle resupply lockers, etc.)!
+        if let Some(ref mats) = sc.static_gpu_mats {
+            let bone_offset = out_gpu_mats.len() as u32;
+            out_gpu_mats.extend_from_slice(mats);
+            return bone_offset;
+        }
+
+        let bone_offset = out_gpu_mats.len() as u32;
+        let clip = &sc.clip;
+        let span = (clip.num_frames.saturating_sub(1)).max(1) as f32;
+        let (cycle, wrap) = if client_side_anim {
+            if clip.looping {
+                if playback_rate.abs() < 1e-4 {
+                    (server_cycle.rem_euclid(1.0), true)
+                } else {
+                    let base_t = if seq_start_tick > 0 {
+                        ((cur_tick_f - seq_start_tick as f64) * tick_interval) as f32
+                    } else {
+                        time_secs
+                    };
+                    ((base_t * playback_rate * clip.fps / span).rem_euclid(1.0), true)
+                }
+            } else if playback_rate.abs() < 1e-4 {
+                (server_cycle.clamp(0.0, 1.0), false)
+            } else {
+                let elapsed =
+                    ((cur_tick_f - seq_start_tick as f64) * tick_interval).max(0.0) as f32;
+                let c = if playback_rate > 0.0 {
+                    (elapsed * playback_rate * clip.fps / span).clamp(0.0, 1.0)
+                } else {
+                    (1.0 + elapsed * playback_rate * clip.fps / span).clamp(0.0, 1.0)
+                };
+                (c, false)
+            }
+        } else if clip.looping {
+            (server_cycle.rem_euclid(1.0), true)
+        } else {
+            (server_cycle.clamp(0.0, 1.0), false)
+        };
 
         const SMALL_PROP_BONES: usize = 16;
         if nb <= SMALL_PROP_BONES {
             let mut lpos = [[0.0f32; 3]; SMALL_PROP_BONES];
             let mut lquat = [[0.0f32, 0.0, 0.0, 1.0]; SMALL_PROP_BONES];
             let mut globals = [IDENTITY_3X4; SMALL_PROP_BONES];
-            self.clip.sample_cycle(cycle, &mut lpos[..nb], &mut lquat[..nb]);
+            clip.sample_inner(cycle, wrap, &mut lpos[..nb], &mut lquat[..nb]);
             out_gpu_mats.reserve(nb);
             for i in 0..nb {
                 let local_m = quat_pos_to_mat3x4(lquat[i], lpos[i]);
@@ -3389,7 +3553,7 @@ impl PropIdleAnim {
                 (&mut pos_heap, &mut quat_heap, &mut glob_heap)
             };
 
-        self.clip.sample_cycle(cycle, lpos, lquat);
+        clip.sample_inner(cycle, wrap, lpos, lquat);
         for i in 0..nb {
             let local_m = quat_pos_to_mat3x4(lquat[i], lpos[i]);
             let par = self.mesh_bones[i].parent;
@@ -4159,7 +4323,7 @@ fn decode_anim_clip_ex(
     let looping = (anim_flags & STUDIO_LOOPING) != 0;
     let is_delta = seq_is_delta || (anim_flags & STUDIO_DELTA) != 0;
     let all_zeros = (anim_flags & STUDIO_ALLZEROS) != 0;
-    let num_frames = (i32_le(mdl, ao + 16).max(1) as usize).min(240);
+    let num_frames = (i32_le(mdl, ao + 16).max(1) as usize).min(360);
     let anim_block = i32_le(mdl, ao + 52);
     let anim_data_rel = i32_le(mdl, ao + 56);
     let sec_idx_rel = i32_le(mdl, ao + 80);
@@ -5153,26 +5317,30 @@ mod tests {
             pos.push([0.0, 192.0, 0.0]);
             quat.push([0.0, s, 0.0, c]);
         }
-        let anim = PropIdleAnim {
+        let anim = PropAnimSet {
             mesh_bones: vec![base_bone, spinner_bone],
-            clip: AnimClip {
-                fps: 4.0,
-                num_frames: 5,
-                num_bones: 2,
-                looping: true,
-                pos,
-                quat,
-            },
+            sequences: vec![Some(PropSeqClip {
+                clip: AnimClip {
+                    fps: 4.0,
+                    num_frames: 5,
+                    num_bones: 2,
+                    looping: true,
+                    pos,
+                    quat,
+                },
+                static_gpu_mats: None,
+            })],
+            default_seq: 0,
         };
 
         let mut mats = Vec::new();
         // t = 0.0 s -> identity skin matrix on spinner
-        let off0 = anim.evaluate(0.0, &mut mats) as usize;
+        let off0 = anim.evaluate(0, 0, 1.0, 0.0, true, 0.0, 0.015, 0.0, &mut mats) as usize;
         let m0 = mats[off0 + 1];
         assert!((m0[0][0] - 1.0).abs() < 1e-4 && m0[3][2].abs() < 1e-4);
 
         // t = 0.5 s -> 180 deg rotation around Z: (10, 20, 150) -> (-10, -20, 150)
-        let off_half = anim.evaluate(0.5, &mut mats) as usize;
+        let off_half = anim.evaluate(0, 0, 1.0, 0.0, true, 0.0, 0.015, 0.5, &mut mats) as usize;
         let mh = mats[off_half + 1];
         let vx = mh[0][0] * 10.0 + mh[1][0] * 20.0 + mh[2][0] * 150.0 + mh[3][0];
         let vy = mh[0][1] * 10.0 + mh[1][1] * 20.0 + mh[2][1] * 150.0 + mh[3][1];
@@ -5182,9 +5350,85 @@ mod tests {
         assert!((vz - 150.0).abs() < 1e-3);
 
         // t = 1.0 s -> wraps seamlessly back to identity
-        let off1 = anim.evaluate(1.0, &mut mats) as usize;
+        let off1 = anim.evaluate(0, 0, 1.0, 0.0, true, 0.0, 0.015, 1.0, &mut mats) as usize;
         let m1 = mats[off1 + 1];
         assert!((m1[0][0] - 1.0).abs() < 1e-4 && (m1[1][1] - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn prop_anim_set_clamps_non_looping_door_open_and_rotates_root_pose() {
+        // Mirror `door_slide_large_dynamic.mdl`: root bone rotated by q=(0.5,0.5,0.5,0.5)
+        // mapping Maya Y-up VVD (x, y, z) -> Source Z-up (z, x, y), plus non-looping `open`
+        // sequence sliding child slat up along local +Y (= world +Z) and holding at frame N-1.
+        let root_bone = MdlBone {
+            name: "root".into(),
+            parent: -1,
+            pos: [0.0; 3],
+            quat: [0.0, 0.0, 0.0, 1.0],
+            rot: [0.0; 3],
+            pos_scale: [1.0; 3],
+            rot_scale: [1.0; 3],
+            pose_to_bone: IDENTITY_3X4,
+        };
+        let slat_bone = MdlBone {
+            name: "slat".into(),
+            parent: 0,
+            pos: [0.0, 0.0, 0.0],
+            quat: [0.0, 0.0, 0.0, 1.0],
+            rot: [0.0; 3],
+            pos_scale: [1.0; 3],
+            rot_scale: [1.0; 3],
+            pose_to_bone: IDENTITY_3X4,
+        };
+        let q_root = [0.5, 0.5, 0.5, 0.5];
+        let idle_clip = AnimClip {
+            fps: 30.0,
+            num_frames: 1,
+            num_bones: 2,
+            looping: false,
+            pos: vec![[0.0; 3], [0.0; 3]],
+            quat: vec![q_root, [0.0, 0.0, 0.0, 1.0]],
+        };
+        let idle_mats: Vec<[[f32; 4]; 4]> = compute_frame0_skins(&[root_bone.clone(), slat_bone.clone()], &idle_clip)
+            .into_iter()
+            .map(mat3x4_to_col_major_mat4)
+            .collect();
+        let open_clip = AnimClip {
+            fps: 10.0,
+            num_frames: 2,
+            num_bones: 2,
+            looping: false,
+            pos: vec![[0.0; 3], [0.0, 0.0, 0.0], [0.0; 3], [0.0, 60.0, 0.0]],
+            quat: vec![q_root, [0.0, 0.0, 0.0, 1.0], q_root, [0.0, 0.0, 0.0, 1.0]],
+        };
+        let anim = PropAnimSet {
+            mesh_bones: vec![root_bone, slat_bone],
+            sequences: vec![
+                Some(PropSeqClip {
+                    clip: idle_clip,
+                    static_gpu_mats: Some(idle_mats),
+                }),
+                Some(PropSeqClip {
+                    clip: open_clip,
+                    static_gpu_mats: None,
+                }),
+            ],
+            default_seq: 0,
+        };
+
+        let mut mats = Vec::new();
+        // seq 0 (idle): VVD point (10, 20, 96) -> Source (96, 10, 20)
+        let off_idle = anim.evaluate(0, 0, 0.0, 0.0, true, 0.0, 0.015, 0.0, &mut mats) as usize;
+        let mi = mats[off_idle];
+        let ix = mi[0][0] * 10.0 + mi[1][0] * 20.0 + mi[2][0] * 96.0 + mi[3][0];
+        let iy = mi[0][1] * 10.0 + mi[1][1] * 20.0 + mi[2][1] * 96.0 + mi[3][1];
+        let iz = mi[0][2] * 10.0 + mi[1][2] * 20.0 + mi[2][2] * 96.0 + mi[3][2];
+        assert!((ix - 96.0).abs() < 1e-3 && (iy - 10.0).abs() < 1e-3 && (iz - 20.0).abs() < 1e-3);
+
+        // seq 1 (open) started at tick 100; at tick 200 (1.5 s > 0.1 s duration), must stay clamped at Z = +60!
+        let off_open = anim.evaluate(1, 100, 1.0, 0.0, true, 200.0, 0.015, 3.0, &mut mats) as usize;
+        let ms = mats[off_open + 1];
+        assert!((ms[3][2] - 60.0).abs() < 1e-3, "open door must stay held at +60, got {}", ms[3][2]);
     }
 
     #[test]

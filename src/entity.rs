@@ -305,9 +305,16 @@ pub struct DynamicPropState {
     pub skin: i8,
     pub body: u16,
     pub scale: f32,
+    pub render_mode: u8,
     pub effects: u16,
     pub move_parent: u16, // 0 = none, else 1..2047
     pub team: u8,
+    pub sequence: u16,
+    pub new_seq_parity: u8,
+    pub client_side_anim: bool,
+    pub playback_rate: f32,
+    pub cycle: f32,
+    pub seq_start_tick: i32,
 }
 
 impl Default for DynamicPropState {
@@ -320,9 +327,16 @@ impl Default for DynamicPropState {
             skin: 0,
             body: 0,
             scale: 1.0,
+            render_mode: 0,
             effects: 0,
             move_parent: 0,
             team: 0,
+            sequence: 0,
+            new_seq_parity: 0,
+            client_side_anim: true,
+            playback_rate: 1.0,
+            cycle: 0.0,
+            seq_start_tick: 0,
         }
     }
 }
@@ -993,6 +1007,16 @@ impl EntityWorld {
                     } else {
                         None
                     };
+                    let prev_dp_anim = if class.kind == ClassKind::DynamicProp
+                        && prev_slot.active
+                        && prev_slot.class_id == class_id
+                        && prev_slot.serial == serial
+                    {
+                        let dp = self.dynamic_props[eid];
+                        Some((dp.sequence, dp.new_seq_parity, dp.seq_start_tick))
+                    } else {
+                        None
+                    };
 
                     if prev_slot.active && prev_slot.kind != class.kind {
                         self.clear_kind_state(eid, prev_slot.kind);
@@ -1051,7 +1075,17 @@ impl EntityWorld {
                             p.peak_z = p.origin[2];
                         }
                     } else if class.kind == ClassKind::DynamicProp {
-                        if self.dynamic_props[eid].move_parent != 0 {
+                        let dp = &mut self.dynamic_props[eid];
+                        if let Some((prev_seq, prev_nsp, prev_start)) = prev_dp_anim {
+                            if dp.sequence == prev_seq && dp.new_seq_parity == prev_nsp {
+                                dp.seq_start_tick = prev_start;
+                            } else {
+                                dp.seq_start_tick = tick;
+                            }
+                        } else {
+                            dp.seq_start_tick = tick;
+                        }
+                        if dp.move_parent != 0 {
                             self.parented_props.insert(eid);
                         } else {
                             self.parented_props.remove(eid);
@@ -2005,6 +2039,13 @@ impl EntityWorld {
                         changed = true;
                     }
                 }
+                TrackSlot::RenderMode => {
+                    let v = hp.decoder.decode_i32(&mut br, cold)?.clamp(0, 255) as u8;
+                    if dp.render_mode != v {
+                        dp.render_mode = v;
+                        changed = true;
+                    }
+                }
                 TrackSlot::Effects => {
                     let v = (hp.decoder.decode_i32(&mut br, cold)? as u32 & 0xFFFF) as u16;
                     if dp.effects != v {
@@ -2030,6 +2071,46 @@ impl EntityWorld {
                     if dp.team != v {
                         dp.team = v;
                         changed = true;
+                    }
+                }
+                TrackSlot::Sequence => {
+                    let v = hp.decoder.decode_i32(&mut br, cold)?.clamp(0, 65535) as u16;
+                    if dp.sequence != v {
+                        dp.sequence = v;
+                        dp.seq_start_tick = tick;
+                        changed = true;
+                    }
+                }
+                TrackSlot::NewSeqParity => {
+                    let v = (hp.decoder.decode_i32(&mut br, cold)? as u32 & 0xFF) as u8;
+                    if dp.new_seq_parity != v {
+                        dp.new_seq_parity = v;
+                        dp.seq_start_tick = tick;
+                        changed = true;
+                    }
+                }
+                TrackSlot::PlaybackRate => {
+                    let r = hp.decoder.decode_f32(&mut br, cold)?;
+                    if r.is_finite() && r.abs() <= 16.0 && dp.playback_rate != r {
+                        dp.playback_rate = r;
+                        changed = true;
+                    }
+                }
+                TrackSlot::ClientSideAnim => {
+                    let v = hp.decoder.decode_i32(&mut br, cold)? != 0;
+                    if dp.client_side_anim != v {
+                        dp.client_side_anim = v;
+                        changed = true;
+                    }
+                }
+                TrackSlot::ServerCycle => {
+                    let c = hp.decoder.decode_f32(&mut br, cold)?;
+                    if c.is_finite() {
+                        let c = c.clamp(0.0, 1.0);
+                        if (dp.cycle - c).abs() > 1e-4 {
+                            dp.cycle = c;
+                            changed = true;
+                        }
                     }
                 }
                 _ => {
@@ -2512,6 +2593,13 @@ impl EntityWorld {
                             changed = true;
                         }
                     }
+                    (TrackSlot::RenderMode, DecodedValue::Int(rm)) => {
+                        let v = rm.clamp(0, 255) as u8;
+                        if dp.render_mode != v {
+                            dp.render_mode = v;
+                            changed = true;
+                        }
+                    }
                     (TrackSlot::Effects, DecodedValue::Int(ef)) => {
                         let v = (ef as u32 & 0xFFFF) as u16;
                         if dp.effects != v {
@@ -2536,6 +2624,44 @@ impl EntityWorld {
                         if dp.team != v {
                             dp.team = v;
                             changed = true;
+                        }
+                    }
+                    (TrackSlot::Sequence, DecodedValue::Int(seq)) => {
+                        let v = seq.clamp(0, 65535) as u16;
+                        if dp.sequence != v {
+                            dp.sequence = v;
+                            dp.seq_start_tick = tick;
+                            changed = true;
+                        }
+                    }
+                    (TrackSlot::NewSeqParity, DecodedValue::Int(p)) => {
+                        let v = (p as u32 & 0xFF) as u8;
+                        if dp.new_seq_parity != v {
+                            dp.new_seq_parity = v;
+                            dp.seq_start_tick = tick;
+                            changed = true;
+                        }
+                    }
+                    (TrackSlot::PlaybackRate, DecodedValue::Float(r)) => {
+                        if r.is_finite() && r.abs() <= 16.0 && dp.playback_rate != r {
+                            dp.playback_rate = r;
+                            changed = true;
+                        }
+                    }
+                    (TrackSlot::ClientSideAnim, DecodedValue::Int(b)) => {
+                        let v = b != 0;
+                        if dp.client_side_anim != v {
+                            dp.client_side_anim = v;
+                            changed = true;
+                        }
+                    }
+                    (TrackSlot::ServerCycle, DecodedValue::Float(c)) => {
+                        if c.is_finite() {
+                            let c = c.clamp(0.0, 1.0);
+                            if (dp.cycle - c).abs() > 1e-4 {
+                                dp.cycle = c;
+                                changed = true;
+                            }
                         }
                     }
                     _ => {}

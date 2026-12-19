@@ -3078,11 +3078,14 @@ impl ViewerApp {
                                 let t_dpl = if prof_frame { Some(Instant::now()) } else { None };
                                 let dpeid =
                                     (dp.entity_id as usize).min(self.prop_light_cache.len() - 1);
+                                let light_pos = bsp_tree
+                                    .resolve_prop_lighting_origin(dp.origin)
+                                    .unwrap_or([dp.origin[0], dp.origin[1], dp.origin[2] + 24.0]);
                                 let (amb_top, amb_bot, sun_vis, dp_cubemap_id) =
                                     sample_cached_lighting(
                                         &mut self.prop_light_cache[dpeid],
                                         self.light_cache_gen,
-                                        [dp.origin[0], dp.origin[1], dp.origin[2] + 24.0],
+                                        light_pos,
                                         0.25,
                                         bsp_tree,
                                         &bsp_env,
@@ -3094,11 +3097,21 @@ impl ViewerApp {
                                 let m4 = mat3x4_to_col_major_mat4(transform_3x4(
                                     dp.origin, dp.angles, dp.scale,
                                 ));
-                                let bone_offset = if let Some(ref idle_anim) = de.idle_anim {
-                                    if self.bone_mats.len() + idle_anim.mesh_bones.len()
+                                let bone_offset = if let Some(ref prop_anim) = de.prop_anim {
+                                    if self.bone_mats.len() + prop_anim.mesh_bones.len()
                                         <= MAX_BONE_MATRICES
                                     {
-                                        idle_anim.evaluate(time_secs, &mut self.bone_mats)
+                                        prop_anim.evaluate(
+                                            dp.sequence,
+                                            dp.seq_start_tick,
+                                            dp.playback_rate,
+                                            dp.cycle,
+                                            dp.client_side_anim,
+                                            self.cur_tick,
+                                            tl.tick_interval as f64,
+                                            time_secs,
+                                            &mut self.bone_mats,
+                                        )
                                     } else {
                                         u32::MAX
                                     }

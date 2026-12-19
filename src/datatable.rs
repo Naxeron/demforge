@@ -373,6 +373,8 @@ pub enum TrackSlot {
     PlaybackRate,     // m_flPlaybackRate
     NewSeqParity,     // m_nNewSequenceParity
     AnimParity,       // m_nAnimationParity
+    ClientSideAnim,   // DT_BaseAnimating::m_bClientSideAnimation
+    ServerCycle,      // DT_ServerAnimationData::m_flCycle
     MuzzleFlashParity,// m_nMuzzleFlashParity (DT_BaseAnimating / DT_BaseViewModel)
     ViewModelIndex,   // m_nViewModelIndex
     ViewModelWeapon,  // m_hWeapon
@@ -1526,18 +1528,24 @@ fn classify_track_slot(
             ("m_iTeamNum", _) => TrackSlot::TeamNum,
             _ => TrackSlot::None,
         },
-        ClassKind::DynamicProp => match (prop, ty) {
-            ("m_vecOrigin", SendPropType::Vector) => TrackSlot::OriginVec3,
-            ("m_vecOrigin", SendPropType::VectorXy) => TrackSlot::OriginXY,
-            ("m_vecOrigin[2]", SendPropType::Float) => TrackSlot::OriginZ,
-            ("m_angRotation", SendPropType::Vector) => TrackSlot::Angles,
-            ("m_nModelIndex", _) => TrackSlot::ModelIndex,
-            ("m_nSkin", _) => TrackSlot::Skin,
-            ("m_nBody", _) => TrackSlot::Body,
-            ("m_flModelScale", _) => TrackSlot::ModelScale,
-            ("m_fEffects", _) => TrackSlot::Effects,
-            ("moveparent", _) => TrackSlot::MoveParent,
-            ("m_iTeamNum", _) => TrackSlot::TeamNum,
+        ClassKind::DynamicProp => match (table, prop, ty) {
+            (_, "m_vecOrigin", SendPropType::Vector) => TrackSlot::OriginVec3,
+            (_, "m_vecOrigin", SendPropType::VectorXy) => TrackSlot::OriginXY,
+            (_, "m_vecOrigin[2]", SendPropType::Float) => TrackSlot::OriginZ,
+            (_, "m_angRotation", SendPropType::Vector) => TrackSlot::Angles,
+            (_, "m_nModelIndex", _) => TrackSlot::ModelIndex,
+            (_, "m_nSkin", _) => TrackSlot::Skin,
+            (_, "m_nBody", _) => TrackSlot::Body,
+            (_, "m_flModelScale", _) => TrackSlot::ModelScale,
+            (_, "m_nRenderMode", _) => TrackSlot::RenderMode,
+            (_, "m_fEffects", _) => TrackSlot::Effects,
+            (_, "moveparent", _) => TrackSlot::MoveParent,
+            (_, "m_iTeamNum", _) => TrackSlot::TeamNum,
+            ("DT_BaseAnimating", "m_nSequence", _) => TrackSlot::Sequence,
+            ("DT_BaseAnimating", "m_flPlaybackRate", _) => TrackSlot::PlaybackRate,
+            ("DT_BaseAnimating", "m_bClientSideAnimation", _) => TrackSlot::ClientSideAnim,
+            ("DT_BaseAnimating", "m_nNewSequenceParity", _) => TrackSlot::NewSeqParity,
+            ("DT_ServerAnimationData", "m_flCycle", _) => TrackSlot::ServerCycle,
             _ => TrackSlot::None,
         },
         ClassKind::Wearable => match prop {

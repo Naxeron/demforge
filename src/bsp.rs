@@ -457,10 +457,27 @@ pub struct BspTree {
     pub lm_scale: f32,
     pub cubemap_probes: Vec<CubemapProbe>,
     pub world_lights: Vec<WorldLight>,
+    /// `(prop_origin, light_origin)` pairs resolved from BSP `LightingOrigin` keyvalues
+    /// (`info_lighting` / `info_target`), so doorway & embedded `prop_dynamic`s sample lighting
+    /// from the map author's intended room instead of solid walls or outdoor thresholds.
+    pub prop_lighting_origins: Vec<([f32; 3], [f32; 3])>,
     wl_grid: WorldLightGrid,
 }
 
 impl BspTree {
+    /// Resolve a BSP `LightingOrigin` override for a dynamic prop at `origin` (within 2 HU).
+    #[inline]
+    pub fn resolve_prop_lighting_origin(&self, origin: [f32; 3]) -> Option<[f32; 3]> {
+        for &(prop_pos, light_pos) in &self.prop_lighting_origins {
+            let dx = origin[0] - prop_pos[0];
+            let dy = origin[1] - prop_pos[1];
+            let dz = origin[2] - prop_pos[2];
+            if dx * dx + dy * dy + dz * dz <= 4.0 {
+                return Some(light_pos);
+            }
+        }
+        None
+    }
     #[inline]
     pub fn point_leaf(&self, pos: [f32; 3]) -> Option<usize> {
         if self.nodes.is_empty() {
@@ -1909,6 +1926,7 @@ struct ParsedEntities {
     sky_cameras: Vec<(String, SkyCameraInfo)>,
     brush_entities: Vec<BrushEntityInstance>,
     color_lut_file: Option<(String, f32)>,
+    prop_lighting_origins: Vec<([f32; 3], [f32; 3])>,
 }
 
 /// 6-sided VRAD ambient light cube decoded to linear HDR RGB (`+X, -X, +Y, -Y, +Z, -Z`).
@@ -4068,6 +4086,7 @@ where
     let lm_scale = if is_hdr_lighting { 2.0 } else { 3.5 };
     parsed_ents.env.lm_scale = lm_scale;
     bsp_tree.lm_scale = lm_scale;
+    bsp_tree.prop_lighting_origins = parsed_ents.prop_lighting_origins;
 
     // Join async `LUMP_LEAF_AMBIENT_LIGHTING_HDR` (launched at t=0, already done by now!)
     // and attach directly onto `bsp_tree` for both static props/overlays and runtime entity lighting.
@@ -5254,6 +5273,7 @@ fn build_pvs_stages(
             lm_scale: 2.0,
             cubemap_probes: Vec::new(),
             world_lights: Vec::new(),
+            prop_lighting_origins: Vec::new(),
             wl_grid: WorldLightGrid::default(),
         };
         let primary_sky = sky_cameras.first().map(|(_, s)| *s);
@@ -5474,6 +5494,7 @@ fn build_pvs_stages(
         lm_scale: 2.0,
         cubemap_probes: Vec::new(),
         world_lights: Vec::new(),
+        prop_lighting_origins: Vec::new(),
         wl_grid: WorldLightGrid::default(),
     };
 
@@ -6696,6 +6717,8 @@ fn parse_entities(raw: &[u8]) -> ParsedEntities {
     let mut env = BspEnvironment::default();
     let mut sky_cameras = Vec::new();
     let mut brush_entities = Vec::new();
+    let mut target_origins: FxHashMap<String, [f32; 3]> = FxHashMap::default();
+    let mut pending_lighting_origins: Vec<([f32; 3], String)> = Vec::new();
     let mut got_light_env = false;
     let mut got_fog = false;
     let mut got_shadow_ctrl = false;
@@ -6712,6 +6735,14 @@ fn parse_entities(raw: &[u8]) -> ParsedEntities {
             cur.clear();
             on_map_spawn.clear();
         } else if s == "}" {
+            if let Some(orig) = cur.get("origin").and_then(|v| parse_vec3(v)) {
+                if let Some(tn) = cur.get("targetname").filter(|t| !t.is_empty()) {
+                    target_origins.entry(tn.to_ascii_lowercase()).or_insert(orig);
+                }
+                if let Some(lo) = cur.get("lightingorigin").filter(|t| !t.is_empty()) {
+                    pending_lighting_origins.push((orig, lo.to_ascii_lowercase()));
+                }
+            }
             let cn = cur.get("classname").map(|x| x.as_str()).unwrap_or("");
             match cn {
                 "worldspawn" => {
@@ -6951,12 +6982,20 @@ fn parse_entities(raw: &[u8]) -> ParsedEntities {
         env.tonemap_bloom_scale = bs;
     }
 
+    let mut prop_lighting_origins = Vec::with_capacity(pending_lighting_origins.len());
+    for (prop_orig, target_lower) in pending_lighting_origins {
+        if let Some(&light_orig) = target_origins.get(&target_lower) {
+            prop_lighting_origins.push((prop_orig, light_orig));
+        }
+    }
+
     ParsedEntities {
         skyname,
         env,
         sky_cameras,
         brush_entities,
         color_lut_file,
+        prop_lighting_origins,
     }
 }
 
@@ -7550,5 +7589,32 @@ mod tests {
         assert!(is_skip_tool_tex("tools/toolsskybox"));
         assert!(is_skip_tool_tex("tools/toolsinvisibledisplacement"));
         assert!(!is_skip_tool_tex("custom/patagonia/rockwall014_rocky_blendtograss"));
+    }
+
+    #[test]
+    fn parse_entities_resolves_prop_lighting_origins() {
+        let ents = br#"
+{
+"classname" "prop_dynamic"
+"origin" "1872 6406 -6352"
+"LightingOrigin" "stage1_redspawn01_doors_lighting"
+}
+{
+"classname" "info_target"
+"targetname" "stage1_redspawn01_doors_lighting"
+"origin" "1912 6488 -6344"
+}
+"#;
+        let parsed = parse_entities(ents);
+        assert_eq!(parsed.prop_lighting_origins.len(), 1);
+        let tree = BspTree {
+            prop_lighting_origins: parsed.prop_lighting_origins,
+            ..BspTree::default()
+        };
+        assert_eq!(
+            tree.resolve_prop_lighting_origin([1872.0, 6406.0, -6352.0]),
+            Some([1912.0, 6488.0, -6344.0])
+        );
+        assert_eq!(tree.resolve_prop_lighting_origin([0.0, 0.0, 0.0]), None);
     }
 }

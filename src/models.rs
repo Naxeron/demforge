@@ -4,7 +4,7 @@
 //! loaded directly from TF2's VPKs & BSP pakfiles via `src/mdl.rs` + `src/anim.rs`.
 
 use crate::anim::{
-    classify_weapon_stance, ClassAnimSet, PropIdleAnim, ViewModelAnimSet, WeaponStance,
+    classify_weapon_stance, ClassAnimSet, PropAnimSet, PropPose, ViewModelAnimSet, WeaponStance,
     IDENTITY_3X4,
 };
 use crate::fxhash::{FxHashMap, FxHashSet};
@@ -244,8 +244,9 @@ pub struct DynamicModelEntry {
     pub slices: ModelSlices,
     /// Non-empty when the MDL defines multi-variant `m_nBody` bodyparts.
     pub bodyparts: Vec<DynamicBodyPart>,
-    /// Optional looping client-side idle animation (e.g., spinning `cappoint_hologram.mdl`).
-    pub idle_anim: Option<Arc<PropIdleAnim>>,
+    /// Full StudioMDL sequence evaluator for animated / multi-sequence dynamic props
+    /// (spawn doors, resupply lockers, control point holograms, pickups, buildings, etc.).
+    pub prop_anim: Option<Arc<PropAnimSet>>,
     pub is_y_aligned_proj: bool,
     pub has_geometry: bool,
 }
@@ -1031,7 +1032,6 @@ impl ClassModelPack {
             mi: u16,
             path: String,
             is_proj: bool,
-            is_buildable: bool,
             proj_skins: Vec<i32>,
             prop_skins: Vec<i32>,
         }
@@ -1056,7 +1056,6 @@ impl ClassModelPack {
                     mi,
                     path: path.clone(),
                     is_proj: true,
-                    is_buildable: false,
                     proj_skins: vec![skin],
                     prop_skins: Vec::new(),
                 });
@@ -1085,7 +1084,6 @@ impl ClassModelPack {
                     mi,
                     path: path.clone(),
                     is_proj: false,
-                    is_buildable: lower.contains("/buildables/"),
                     proj_skins: Vec::new(),
                     prop_skins: vec![skin],
                 });
@@ -1096,7 +1094,6 @@ impl ClassModelPack {
                 mi: sp.mi,
                 path: sp.path,
                 is_proj: sp.is_proj,
-                is_buildable: sp.is_buildable,
                 proj_skins: sp.proj_skins,
                 prop_skins: sp.prop_skins,
             });
@@ -1269,7 +1266,6 @@ impl ClassModelPack {
                         mi,
                         path: path.clone(),
                         is_proj: true,
-                        is_buildable: false,
                         proj_skins: vec![skin],
                         prop_skins: Vec::new(),
                     });
@@ -1308,7 +1304,6 @@ impl ClassModelPack {
                         mi,
                         path: path.clone(),
                         is_proj: already_proj,
-                        is_buildable: !already_proj && lower.contains("/buildables/"),
                         proj_skins: Vec::new(),
                         prop_skins: vec![skin],
                     });
@@ -1570,7 +1565,6 @@ enum DemoModelJob {
         mi: u16,
         path: String,
         is_proj: bool,
-        is_buildable: bool,
         proj_skins: Vec<i32>,
         prop_skins: Vec<i32>,
     },
@@ -1608,7 +1602,7 @@ enum LoadedDemoModel {
         mi: u16,
         parsed: Arc<ParsedMdl>,
         y_aligned: bool,
-        idle_anim: Option<Arc<PropIdleAnim>>,
+        prop_anim: Option<Arc<PropAnimSet>>,
         /// `(skin, is_proj_entry, resolved_submesh_mats, optional_bp_mats[bp][var][sub])`
         skin_entries: Vec<(i32, bool, Vec<Option<String>>, Option<Vec<Vec<Vec<Option<String>>>>>)>,
     },
@@ -1708,31 +1702,30 @@ fn stage_a_load_demo_models(
                         mi,
                         path,
                         is_proj,
-                        is_buildable,
                         proj_skins,
                         prop_skins,
                     } => stock_cache.load_mdl_cached(assets, path).map(|parsed_arc| {
-                        let (parsed, y_aligned) = if *is_proj {
+                        let (parsed, y_aligned, prop_anim) = if *is_proj {
                             let ya = is_longer_along_y(&parsed_arc);
                             if ya {
                                 let mut cloned = (*parsed_arc).clone();
                                 rotate_y_forward_to_x(&mut cloned);
-                                (Arc::new(cloned), true)
+                                (Arc::new(cloned), true, None)
                             } else {
-                                (parsed_arc, false)
+                                (parsed_arc, false, None)
                             }
-                        } else if *is_buildable {
-                            let mut cloned = (*parsed_arc).clone();
-                            cloned.convert_maya_yup_to_source_zup();
-                            (Arc::new(cloned), false)
                         } else {
-                            (parsed_arc, false)
-                        };
-                        let lower_path = path.to_ascii_lowercase();
-                        let idle_anim = if !*is_proj && lower_path.contains("hologram") {
-                            PropIdleAnim::load_idle(assets, path, parsed.bones.clone()).map(Arc::new)
-                        } else {
-                            None
+                            match PropAnimSet::load_pose(assets, path, parsed_arc.bones.clone()) {
+                                PropPose::Identity => (parsed_arc, false, None),
+                                PropPose::StaticBake(skins) => {
+                                    let mut cloned = (*parsed_arc).clone();
+                                    cloned.bake_bone_skin(&skins);
+                                    (Arc::new(cloned), false, None)
+                                }
+                                PropPose::Animated(anim_set) => {
+                                    (parsed_arc, false, Some(Arc::new(anim_set)))
+                                }
+                            }
                         };
                         let has_multi_bp =
                             !*is_proj && parsed.bodyparts.iter().any(|bp| bp.variants.len() > 1);
@@ -1767,7 +1760,7 @@ fn stage_a_load_demo_models(
                             mi: *mi,
                             parsed,
                             y_aligned,
-                            idle_anim,
+                            prop_anim,
                             skin_entries,
                         }
                     }),
@@ -2055,7 +2048,7 @@ fn finish_demo_models_stage_bc(
                             mi,
                             parsed,
                             y_aligned,
-                            idle_anim,
+                            prop_anim,
                             skin_entries,
                         } => {
                             let mut entries = Vec::with_capacity(skin_entries.len());
@@ -2125,7 +2118,7 @@ fn finish_demo_models_stage_bc(
                                 let entry = DynamicModelEntry {
                                     slices,
                                     bodyparts,
-                                    idle_anim: idle_anim.clone(),
+                                    prop_anim: prop_anim.clone(),
                                     is_y_aligned_proj: if is_proj_entry {
                                         y_aligned
                                     } else {
@@ -2850,6 +2843,7 @@ mod tests {
         };
         let parsed = ParsedMdl {
             checksum: 0,
+            flags: 0,
             vertices: vec![v, v, v],
             submeshes: vec![
                 MdlSubmesh { material_slot: 0, indices: vec![0, 1, 2] },
