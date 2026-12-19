@@ -24,8 +24,8 @@ use demforge::pcf::{
     ModelHitboxSet, ParticleBank, ParticleWorldManager,
 };
 use demforge::timeline::{
-    CombatTextKind, DemoTimeline, ExplosionKind, ModelStreamBatch, PlayerAnimEventKind,
-    SampledFrame,
+    add_tf2_viewmodel_bob, CombatTextKind, DemoTimeline, ExplosionKind, ModelStreamBatch,
+    PlayerAnimEventKind, SampledFrame,
 };
 use demforge::vpk::ZipPak;
 use demforge::vtf::DecodedVtf;
@@ -2281,26 +2281,20 @@ impl ViewerApp {
                             &mut self.vm_globals,
                         );
 
-                        // Subtle authentic TF2 walk bob + optional competitive `tf_use_min_viewmodels` offset!
+                        // Exact Valve `CTFViewModel::CalcViewModelView` -> `AddViewModelBobHelper`
+                        // (`tf_viewmodel.cpp:204-224`, `tf_weaponbase.cpp:4720-4829`):
+                        // apply optional `tf_use_min_viewmodels` offset first, then 6-DOF walk bob
+                        // (continues smoothly in midair without snapping, matching Valve's NOTENOTE).
                         let mut vm_origin = cam_pos;
-                        if let Some(pp) = pov_player {
-                            if !pp.is_airborne() {
-                                let spd = (pp.vel[0] * pp.vel[0] + pp.vel[1] * pp.vel[1]).sqrt();
-                                let bob_amp = (spd / 320.0).clamp(0.0, 1.0) * 0.55;
-                                let bob_z = (time_secs * 10.5).sin().abs() * bob_amp;
-                                let bob_r = (time_secs * 5.25).sin() * bob_amp * 0.6;
-                                for k in 0..3 {
-                                    vm_origin[k] += cam_up[k] * (-bob_z) + cam_right[k] * bob_r;
-                                }
-                            }
-                        }
+                        let mut vm_angles = [cam_pitch, cam_yaw, 0.0];
                         if self.gui.min_viewmodels {
                             for k in 0..3 {
                                 vm_origin[k] -= cam_up[k] * 4.2;
                             }
                         }
+                        add_tf2_viewmodel_bob(&mut vm_origin, &mut vm_angles, self.sampled.pov_bob);
 
-                        let world_vm_3x4 = transform_3x4(vm_origin, [cam_pitch, cam_yaw, 0.0], 1.0);
+                        let world_vm_3x4 = transform_3x4(vm_origin, vm_angles, 1.0);
                         let world_vm_mat4 = mat3x4_to_col_major_mat4(world_vm_3x4);
                         let (vm_amb_top, vm_amb_bot, vm_sun_vis) =
                             bsp_tree.sample_entity_lighting(cam_pos, &bsp_env);
@@ -2405,7 +2399,7 @@ impl ViewerApp {
                                             vm_origin[1] + cam_fwd[1] * 28.0 + cam_right[1] * 5.0 - cam_up[1] * 4.0,
                                             vm_origin[2] + cam_fwd[2] * 28.0 + cam_right[2] * 5.0 - cam_up[2] * 4.0,
                                         ];
-                                        ControlPoint0::from_angles(fallback_pos, cam_pitch, cam_yaw)
+                                        ControlPoint0::from_angles(fallback_pos, vm_angles[0], vm_angles[1])
                                     });
                                     let pov_idx = pp.entity_id as usize;
                                     if pov_idx < self.player_muzzle_cp0.len() {

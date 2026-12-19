@@ -191,6 +191,24 @@ pub struct PovViewModelSnapshot {
     pub playback_rate: f32,
 }
 
+/// Compact precomputed Valve `BobState_t` checkpoint at a demo tick (`tf_weaponbase.h:70-86`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PovBobKey {
+    /// Speed-integrated `m_flBobTime` wrapped into `[0, 2 * cl_bobcycle)` (`1.6s`) so phase
+    /// preserves full `f32` precision over arbitrarily long demos with zero drift.
+    pub bob_time: f32,
+    /// Slew-rate-limited horizontal speed `m_flLastSpeed` clamped to `[-320, 320]` HU/s.
+    pub last_speed: f32,
+}
+
+/// Evaluated Valve `CalcViewModelBobHelper` output at an arbitrary continuous demo tick
+/// (`game/shared/tf/tf_weaponbase.cpp:4720-4803`).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PovViewModelBob {
+    pub vertical: f32,
+    pub lateral: f32,
+}
+
 /// Classification of a TF2 explosion matching `tf_fx_explosions.cpp` & `tf_obj.cpp`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -379,6 +397,7 @@ pub struct SampledFrame {
     pub pov_origin: [f32; 3],
     pub pov_angles: [f32; 3],
     pub pov_viewmodel: PovViewModelSnapshot,
+    pub pov_bob: PovViewModelBob,
     pub players: Vec<PlayerSnapshot>,
     pub projectiles: Vec<ProjectileSnapshot>,
     pub dynamic_props: Vec<DynamicPropSnapshot>,
@@ -434,6 +453,7 @@ pub struct DemoTimeline {
     pub player_names: Vec<String>,   // indexed by entity_id (0..128)
     pub model_precache: Vec<String>, // indexed by m_nModelIndex
     pub ticks: Vec<TimelineTick>,
+    pub pov_bob_keys: Vec<PovBobKey>,
     pub player_tracks: Vec<PlayerTrack>,
     pub projectiles_flat: Vec<ProjectileSnapshot>,
     pub prop_tracks: Vec<DynamicPropTrack>,
@@ -2283,6 +2303,13 @@ impl DemoTimeline {
         drop(track_sim_ticks);
         crate::prof::mark("tl.smooth_and_jumps", t_smooth);
 
+        let pov_bob_keys = compute_pov_viewmodel_bob_track(
+            &ticks,
+            &player_tracks,
+            pov_entity_id,
+            tick_interval,
+        );
+
         explosions.sort_by_key(|e| e.tick);
         damage_numbers.sort_by_key(|e| e.tick);
         airblasts.sort_by_key(|e| e.tick);
@@ -2351,6 +2378,7 @@ impl DemoTimeline {
             player_names,
             model_precache: st.model_precache,
             ticks,
+            pov_bob_keys,
             player_tracks,
             projectiles_flat,
             prop_tracks,
@@ -2390,6 +2418,7 @@ impl DemoTimeline {
         out.wearables.clear();
         out.medibeams.clear();
         out.pov_viewmodel = PovViewModelSnapshot::default();
+        out.pov_bob = PovViewModelBob::default();
         if self.ticks.is_empty() {
             return;
         }
@@ -2425,6 +2454,8 @@ impl DemoTimeline {
             out.pov_angles = a.pov_angles;
         }
 
+        let mut pov_speed_a = 0.0f32;
+        let mut pov_speed_b = 0.0f32;
         for track in &self.player_tracks {
             if a.tick < track.min_tick || a.tick > track.max_tick {
                 continue;
@@ -2434,9 +2465,15 @@ impl DemoTimeline {
             };
             let sa = track.samples[ia];
             let mut snap = sa;
+            if sa.is_pov() && sa.is_alive() {
+                pov_speed_a = (sa.vel[0] * sa.vel[0] + sa.vel[1] * sa.vel[1]).sqrt();
+            }
             if alpha > 0.0 && b.tick > a.tick {
                 if track.ticks.get(ia + 1) == Some(&b.tick) {
                     let sb = track.samples[ia + 1];
+                    if sb.is_pov() && sb.is_alive() {
+                        pov_speed_b = (sb.vel[0] * sb.vel[0] + sb.vel[1] * sb.vel[1]).sqrt();
+                    }
                     if dist3_sq(sa.origin, sb.origin) < 192.0 * 192.0 {
                         snap.origin = lerp3(sa.origin, sb.origin, alpha);
                         snap.vel = lerp3(sa.vel, sb.vel, alpha);
@@ -2446,6 +2483,22 @@ impl DemoTimeline {
                 }
             }
             out.players.push(snap);
+        }
+
+        if let Some(&key_a) = self.pov_bob_keys.get(idx) {
+            let (bob_time, speed) = if alpha > 0.0 {
+                let dt_sub = ((clamped - a.tick as f64) as f32) * self.tick_interval;
+                let target_speed = pov_speed_a + (pov_speed_b - pov_speed_a) * alpha;
+                step_tf2_viewmodel_bob(
+                    key_a.bob_time as f64,
+                    key_a.last_speed,
+                    target_speed,
+                    dt_sub,
+                )
+            } else {
+                (key_a.bob_time as f64, key_a.last_speed)
+            };
+            out.pov_bob = eval_tf2_viewmodel_bob(bob_time, speed);
         }
 
         let pra = &self.projectiles_flat[a.proj_start as usize..a.proj_start as usize + a.proj_len as usize];
@@ -3924,6 +3977,7 @@ mod tests {
             player_names: Vec::new(),
             model_precache: Vec::new(),
             ticks: vec![mk_tick(10), mk_tick(11), mk_tick(12), mk_tick(13)],
+            pov_bob_keys: Vec::new(),
             player_tracks: vec![mk_track(
                 2,
                 vec![10, 11, 13],
@@ -4006,6 +4060,221 @@ mod tests {
         assert!((eval_tf2_burn_level(10.0) - 0.0).abs() < 1e-5);
         assert!((eval_tf2_burn_level(12.0) - 0.0).abs() < 1e-5);
     }
+
+    #[test]
+    fn eval_tf2_viewmodel_bob_matches_valve_cpp_waveform() {
+        // Literal transcription of Valve `CalcViewModelBobHelper` (`tf_weaponbase.cpp:4766-4800`)
+        let valve_ref = |bob_time: f32, speed: f32| -> (f32, f32) {
+            let fl_bobup = 0.5f32;
+            let fl_bobcycle = 0.8f32;
+            let pi = std::f32::consts::PI;
+
+            let mut cycle = bob_time - ((bob_time / fl_bobcycle) as i32) as f32 * fl_bobcycle;
+            cycle /= fl_bobcycle;
+            cycle = if cycle < fl_bobup {
+                pi * cycle / fl_bobup
+            } else {
+                pi + pi * (cycle - fl_bobup) / (1.0 - fl_bobup)
+            };
+            let mut vb = speed * 0.005;
+            vb = (vb * 0.3 + vb * 0.7 * cycle.sin()).clamp(-7.0, 4.0);
+
+            // Valve's literal C++ precedence: `(int)(bobTime / flBobCycle * 2) * flBobCycle * 2`
+            let mut lcycle =
+                bob_time - ((bob_time / fl_bobcycle * 2.0) as i32) as f32 * fl_bobcycle * 2.0;
+            lcycle /= fl_bobcycle * 2.0;
+            lcycle = if lcycle < fl_bobup {
+                pi * lcycle / fl_bobup
+            } else {
+                pi + pi * (lcycle - fl_bobup) / (1.0 - fl_bobup)
+            };
+            let mut lb = speed * 0.005;
+            lb = (lb * 0.3 + lb * 0.7 * lcycle.sin()).clamp(-7.0, 4.0);
+            (vb, lb)
+        };
+
+        for step in 0..=500 {
+            let t = step as f32 * 0.037;
+            let spd = 240.0f32;
+            let (rv, rl) = valve_ref(t, spd);
+            let got = eval_tf2_viewmodel_bob(t as f64, spd);
+            assert!(
+                (got.vertical - rv).abs() < 1e-4 && (got.lateral - rl).abs() < 1e-4,
+                "mismatch at t={t}: got={got:?}, ref=({rv}, {rl})"
+            );
+        }
+
+        // Exact key phase points at 320 HU/s (`base = 1.6`, range `[-0.64, +1.60]`)
+        let b0 = eval_tf2_viewmodel_bob(0.0, 320.0);
+        assert!((b0.vertical - 0.48).abs() < 1e-5);
+        assert!((b0.lateral - 0.48).abs() < 1e-5);
+        let b_vpeak = eval_tf2_viewmodel_bob(0.2, 320.0);
+        assert!((b_vpeak.vertical - 1.60).abs() < 1e-5);
+        let b_vtrough = eval_tf2_viewmodel_bob(0.6, 320.0);
+        assert!((b_vtrough.vertical - (-0.64)).abs() < 1e-5);
+        let b_lpeak = eval_tf2_viewmodel_bob(0.4, 320.0);
+        assert!((b_lpeak.lateral - 1.60).abs() < 1e-5);
+        let b_ltrough = eval_tf2_viewmodel_bob(1.2, 320.0);
+        assert!((b_ltrough.lateral - (-0.64)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn add_tf2_viewmodel_bob_applies_exact_6dof_origin_and_angles() {
+        let bob = PovViewModelBob {
+            vertical: 1.6,
+            lateral: -0.64,
+        };
+        // Looking along +X (pitch=0, yaw=0, roll=0): forward=[1,0,0], right=[0,-1,0]
+        let mut orig = [10.0, 20.0, 30.0];
+        let mut ang = [0.0, 0.0, 0.0];
+        add_tf2_viewmodel_bob(&mut orig, &mut ang, bob);
+        assert!((orig[0] - (10.0 + 1.6 * 0.4)).abs() < 1e-5);
+        assert!((orig[1] - (20.0 - (-0.64) * 0.2)).abs() < 1e-5);
+        assert!((orig[2] - (30.0 + 1.6 * 0.1)).abs() < 1e-5);
+        assert!((ang[0] - (-1.6 * 0.4)).abs() < 1e-5); // PITCH -= vertical * 0.4
+        assert!((ang[1] - (-(-0.64) * 0.3)).abs() < 1e-5); // YAW -= lateral * 0.3
+        assert!((ang[2] - (1.6 * 0.5)).abs() < 1e-5); // ROLL += vertical * 0.5
+
+        // Looking down 30 deg along +Y (pitch=30, yaw=90): forward=[0, cos30, -sin30], right=[1, 0, 0]
+        let mut orig2 = [0.0, 0.0, 0.0];
+        let mut ang2 = [30.0, 90.0, 0.0];
+        add_tf2_viewmodel_bob(&mut orig2, &mut ang2, bob);
+        let c30 = 30.0f32.to_radians().cos();
+        let s30 = 30.0f32.to_radians().sin();
+        assert!((orig2[0] - (-0.64 * 0.2)).abs() < 1e-5);
+        assert!((orig2[1] - (1.6 * 0.4 * c30)).abs() < 1e-5);
+        assert!((orig2[2] - (-1.6 * 0.4 * s30 + 1.6 * 0.1)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn pov_viewmodel_bob_track_ramps_smoothly_continues_airborne_and_is_subtick_continuous() {
+        let tick_interval = 0.015f32;
+        let mut ticks = Vec::new();
+        let mut p_ticks = Vec::new();
+        let mut p_snaps = Vec::new();
+
+        // 0..10: standing still
+        // 10..120: running at Scout speed 400 HU/s (clamped to 320); airborne during 70..100;
+        //          also skip tick 85 (span = 2) to test dropped demo packet ticks!
+        // 120..220: sudden hard stop to 0 HU/s (must decay smoothly over 1.0s at 320 HU/s^2)
+        for t in 0..=220 {
+            if t == 85 {
+                continue;
+            }
+            ticks.push(mk_tick(t));
+            let running = t >= 10 && t < 120;
+            let airborne = t >= 70 && t < 100;
+            let mut snap = mk_snap(
+                1,
+                [t as f32 * 4.0, 0.0, if airborne { 40.0 } else { 0.0 }],
+                if running {
+                    [400.0, 0.0, if airborne { 180.0 } else { 0.0 }]
+                } else {
+                    [0.0, 0.0, 0.0]
+                },
+                0.0,
+                0.0,
+            );
+            snap.flags |= 4; // is_pov
+            if airborne {
+                snap.flags |= 2; // is_airborne
+            }
+            p_ticks.push(t);
+            p_snaps.push(snap);
+        }
+
+        let player_tracks = vec![mk_track(1, p_ticks, p_snaps)];
+        let pov_bob_keys =
+            compute_pov_viewmodel_bob_track(&ticks, &player_tracks, Some(1), tick_interval);
+        assert_eq!(pov_bob_keys.len(), ticks.len());
+
+        let tl = DemoTimeline {
+            header: DemoHeader {
+                demo_protocol: 3,
+                network_protocol: 24,
+                server_name: String::new(),
+                client_name: String::new(),
+                map_name: String::new(),
+                game_directory: String::new(),
+                playback_time: 3.3,
+                playback_ticks: 220,
+                playback_frames: 220,
+                signon_length: 0,
+            },
+            tick_interval,
+            is_stv: false,
+            pov_entity_id: Some(1),
+            player_names: Vec::new(),
+            model_precache: Vec::new(),
+            ticks,
+            pov_bob_keys,
+            player_tracks,
+            projectiles_flat: Vec::new(),
+            prop_tracks: Vec::new(),
+            wearables_flat: Vec::new(),
+            medibeams_flat: Vec::new(),
+            explosions: Vec::new(),
+            damage_numbers: Vec::new(),
+            airblasts: Vec::new(),
+            muzzle_flashes: Vec::new(),
+            tracers: Vec::new(),
+            sniper_rails: Vec::new(),
+            kills: Vec::new(),
+            anim_events: Vec::new(),
+            highlights: Vec::new(),
+            clips: Vec::new(),
+            used_models: UsedDemoModels::default(),
+        };
+
+        let mut out = SampledFrame::default();
+        // Standing still: zero bob
+        tl.sample_into(5.0, &mut out);
+        assert_eq!(out.pov_bob, PovViewModelBob { vertical: 0.0, lateral: 0.0 });
+
+        // Still active and non-zero mid-air (NO snapping to zero on jump!)
+        tl.sample_into(80.0, &mut out);
+        assert!(
+            out.pov_bob.vertical.abs() > 0.05 || out.pov_bob.lateral.abs() > 0.05,
+            "bob must continue smoothly while airborne: {:?}",
+            out.pov_bob
+        );
+
+        // Decays smoothly to zero after hard stop at tick 120 (takes ~1.0s = 67 ticks)
+        tl.sample_into(125.0, &mut out);
+        assert!(
+            out.pov_bob.vertical.abs() > 0.1 || out.pov_bob.lateral.abs() > 0.1,
+            "bob must damp smoothly instead of snapping immediately on stop"
+        );
+        tl.sample_into(200.0, &mut out);
+        assert_eq!(out.pov_bob, PovViewModelBob { vertical: 0.0, lateral: 0.0 });
+
+        // High-refresh (360Hz-equivalent, 0.2-tick step) continuity across every tick boundary,
+        // airborne transition, skipped tick 85, and 1.6s bob_time wraparound!
+        let mut prev_bob: Option<PovViewModelBob> = None;
+        for step in 0..=1100 {
+            let tf = step as f64 * 0.2;
+            tl.sample_into(tf, &mut out);
+            if let Some(pb) = prev_bob {
+                let dv = (out.pov_bob.vertical - pb.vertical).abs();
+                let dl = (out.pov_bob.lateral - pb.lateral).abs();
+                // Max theoretical derivative at 320 HU/s: 1.6 * 0.7 * 2*pi / 0.8 = 8.80 / s ->
+                // per 0.2 tick (0.003s): <= 0.027; generous bound 0.04 catches any snap immediately.
+                assert!(
+                    dv < 0.04 && dl < 0.04,
+                    "discontinuity at tick {tf:.2}: prev={pb:?} cur={:?} (dv={dv:.4}, dl={dl:.4})",
+                    out.pov_bob
+                );
+            }
+            prev_bob = Some(out.pov_bob);
+        }
+
+        // Exact determinism when scrubbing backwards to an earlier fractional tick
+        tl.sample_into(84.6, &mut out);
+        let fwd = out.pov_bob;
+        tl.sample_into(150.0, &mut out);
+        tl.sample_into(84.6, &mut out);
+        assert_eq!(out.pov_bob, fwd);
+    }
 }
 
 /// Exact Valve `CProxyBurnLevel::OnBind` (`c_tf_player.cpp:1870-1884`):
@@ -4021,4 +4290,175 @@ pub fn eval_tf2_burn_level(elapsed_secs: f32) -> f32 {
     } else {
         (1.0 - (elapsed_secs - PEAK) / (LIFE - PEAK)).clamp(0.0, 1.0)
     }
+}
+
+/// Exact Valve TF2 viewmodel bob constants (`game/shared/tf/tf_weaponbase.cpp:4714-4800`).
+pub const TF2_CL_BOBCYCLE: f32 = 0.8;
+pub const TF2_CL_BOBUP: f32 = 0.5;
+const TF2_BOB_MAX_SPEED: f32 = 320.0;
+const TF2_BOB_SPEED_SCALE: f32 = 0.005;
+const TF2_BOB_MIN: f32 = -7.0;
+const TF2_BOB_MAX: f32 = 4.0;
+const TF2_BOB_PERIOD_LATERAL: f64 = (TF2_CL_BOBCYCLE as f64) * 2.0;
+
+/// Advance Valve `BobState_t` (`m_flBobTime`, `m_flLastSpeed`) by `dt` seconds toward
+/// `target_speed` (`player->GetLocalVelocity().Length2D()`, `tf_weaponbase.cpp:4748-4765`).
+#[inline]
+fn step_tf2_viewmodel_bob(
+    prev_bob_time: f64,
+    prev_speed: f32,
+    target_speed: f32,
+    dt: f32,
+) -> (f64, f32) {
+    if dt <= 0.0 {
+        return (prev_bob_time, prev_speed);
+    }
+    let max_speed_delta = (dt * TF2_BOB_MAX_SPEED).max(0.0);
+    let speed = target_speed
+        .clamp(prev_speed - max_speed_delta, prev_speed + max_speed_delta)
+        .clamp(-TF2_BOB_MAX_SPEED, TF2_BOB_MAX_SPEED);
+    // Continuous-time (high-FPS) limit of `m_flBobTime += dt * RemapVal(speed, 0, 320, 0, 1)`:
+    // identical to Valve's per-frame Euler step at constant speed, and C¹-continuous across tick
+    // boundaries during 320 HU/s² acceleration/deceleration ramps.
+    let avg_speed = 0.5 * (prev_speed + speed);
+    let bob_offset = avg_speed / TF2_BOB_MAX_SPEED;
+    let bob_time = prev_bob_time + (dt as f64) * (bob_offset as f64);
+    (bob_time, speed)
+}
+
+/// Precompute deterministic per-tick Valve `BobState_t` checkpoints for the recording POV player
+/// so playback, slow-mo, pause, reverse scrubbing, and instant seeks all reproduce exact TF2 bob.
+fn compute_pov_viewmodel_bob_track(
+    ticks: &[TimelineTick],
+    player_tracks: &[PlayerTrack],
+    pov_entity_id: Option<u16>,
+    tick_interval: f32,
+) -> Vec<PovBobKey> {
+    let Some(pov_eid) = pov_entity_id else {
+        return Vec::new();
+    };
+    if ticks.is_empty() || tick_interval <= 0.0 {
+        return Vec::new();
+    }
+    let Some(track) = player_tracks
+        .iter()
+        .find(|t| t.entity_id as u16 == pov_eid)
+    else {
+        return Vec::new();
+    };
+
+    let mut keys = Vec::with_capacity(ticks.len());
+    let mut pi = 0usize;
+    let mut bob_time = 0.0f64;
+    let mut last_speed = 0.0f32;
+    let mut prev_tick = ticks[0].tick;
+
+    for (i, rec) in ticks.iter().enumerate() {
+        let t = rec.tick;
+        while pi < track.ticks.len() && track.ticks[pi] < t {
+            pi += 1;
+        }
+        let target_speed = if pi < track.ticks.len() && track.ticks[pi] == t {
+            let s = track.samples[pi];
+            // Valve NOTENOTE (`tf_weaponbase.cpp:4740`): intentionally continues in midair
+            // using `GetLocalVelocity().Length2D()` so bob never snaps on jump/landing.
+            if s.is_alive() {
+                (s.vel[0] * s.vel[0] + s.vel[1] * s.vel[1]).sqrt()
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+
+        if i > 0 {
+            let dt_ticks = t - prev_tick;
+            if dt_ticks > 0 && dt_ticks <= 16 {
+                let dt = dt_ticks as f32 * tick_interval;
+                (bob_time, last_speed) =
+                    step_tf2_viewmodel_bob(bob_time, last_speed, target_speed, dt);
+                bob_time = bob_time.rem_euclid(TF2_BOB_PERIOD_LATERAL);
+            } else if dt_ticks > 16 {
+                // Multi-tick recording gap: settle speed toward current target without spinning phase.
+                let max_d = (dt_ticks as f32 * tick_interval).min(2.0) * TF2_BOB_MAX_SPEED;
+                last_speed = target_speed
+                    .clamp(last_speed - max_d, last_speed + max_d)
+                    .clamp(-TF2_BOB_MAX_SPEED, TF2_BOB_MAX_SPEED);
+            }
+        }
+        prev_tick = t;
+        keys.push(PovBobKey {
+            bob_time: bob_time as f32,
+            last_speed,
+        });
+    }
+    keys
+}
+
+/// Exact Valve `CalcViewModelBobHelper` waveform evaluation (`tf_weaponbase.cpp:4766-4800`).
+#[inline]
+pub fn eval_tf2_viewmodel_bob(bob_time: f64, speed: f32) -> PovViewModelBob {
+    let fl_bob_cycle = TF2_CL_BOBCYCLE as f64;
+    let fl_bob_up = TF2_CL_BOBUP as f64;
+    let phase_to_rad = |t: f64, period: f64| -> f64 {
+        let cycle = t.rem_euclid(period) / period;
+        if cycle < fl_bob_up {
+            std::f64::consts::PI * cycle / fl_bob_up
+        } else {
+            std::f64::consts::PI
+                + std::f64::consts::PI * (cycle - fl_bob_up) / (1.0 - fl_bob_up)
+        }
+    };
+
+    let base = speed * TF2_BOB_SPEED_SCALE;
+
+    // Vertical bob (period = cl_bobcycle = 0.8s at 320 HU/s)
+    let v_rad = phase_to_rad(bob_time, fl_bob_cycle);
+    let vertical = (base * 0.3 + base * 0.7 * (v_rad.sin() as f32)).clamp(TF2_BOB_MIN, TF2_BOB_MAX);
+
+    // Lateral bob (period = 2 * cl_bobcycle = 1.6s at 320 HU/s;
+    // matches Valve's `flBobCycle*2` waveform identically for `cl_bobup = 0.5`)
+    let l_rad = phase_to_rad(bob_time, TF2_BOB_PERIOD_LATERAL);
+    let lateral = (base * 0.3 + base * 0.7 * (l_rad.sin() as f32)).clamp(TF2_BOB_MIN, TF2_BOB_MAX);
+
+    PovViewModelBob { vertical, lateral }
+}
+
+/// Exact Valve `AddViewModelBobHelper` (`game/shared/tf/tf_weaponbase.cpp:4808-4829`).
+/// Modifies viewmodel `origin` and `angles_deg` (`[pitch, yaw, roll]`) in-place using exact
+/// Source Engine `AngleVectors` basis vectors (`mathlib_base.cpp:919-959`).
+#[inline]
+pub fn add_tf2_viewmodel_bob(
+    origin: &mut [f32; 3],
+    angles_deg: &mut [f32; 3],
+    bob: PovViewModelBob,
+) {
+    let (sp, cp) = angles_deg[0].to_radians().sin_cos();
+    let (sy, cy) = angles_deg[1].to_radians().sin_cos();
+    let (sr, cr) = angles_deg[2].to_radians().sin_cos();
+
+    let forward = [cp * cy, cp * sy, -sp];
+    let right = [
+        -sr * sp * cy + cr * sy,
+        -sr * sp * sy - cr * cy,
+        -sr * cp,
+    ];
+
+    // Apply vertical bob along forward (scaled to 40%)
+    origin[0] += forward[0] * (bob.vertical * 0.4);
+    origin[1] += forward[1] * (bob.vertical * 0.4);
+    origin[2] += forward[2] * (bob.vertical * 0.4);
+
+    // Subtle world-Z bob (`origin[2] += m_flVerticalBob * 0.1f`)
+    origin[2] += bob.vertical * 0.1;
+
+    // Rotational bob (`ROLL`, `PITCH`, `YAW` in degrees)
+    angles_deg[2] += bob.vertical * 0.5;
+    angles_deg[0] -= bob.vertical * 0.4;
+    angles_deg[1] -= bob.lateral * 0.3;
+
+    // Lateral translation along original `right`
+    origin[0] += right[0] * (bob.lateral * 0.2);
+    origin[1] += right[1] * (bob.lateral * 0.2);
+    origin[2] += right[2] * (bob.lateral * 0.2);
 }
