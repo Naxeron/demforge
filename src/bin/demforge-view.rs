@@ -1,8 +1,8 @@
 use demforge::analyzer::{analyze_file, AnalyzerConfig, HighlightKind, ScanMode};
 use demforge::anim::{
-    bonemerge_onto_skeleton, classify_weapon_stance, eval_bonemerged_attachment,
-    mat3x4_to_col_major_mat4, mul_mat3x4, ActionGestureKind, AirMode, BoneMergeResult,
-    JumpGestureKind, PlayerAnimState, PlayerGestureInput, WeaponStance,
+    bonemerge_onto_skeleton, bonemerge_onto_skeleton_ex, classify_weapon_stance,
+    eval_bonemerged_attachment, mat3x4_to_col_major_mat4, mul_mat3x4, ActionGestureKind, AirMode,
+    BoneMergeResult, JumpGestureKind, PlayerAnimState, PlayerGestureInput, WeaponStance,
 };
 use demforge::browser::{
     auto_detect_tf_dir, default_demo_dir, locate_map_bsp, scan_demo_dir, sort_demos, DemoSort,
@@ -583,6 +583,10 @@ struct ViewerApp {
     player_globals: Vec<[[f32; 4]; 3]>,
     vm_globals: Vec<[[f32; 4]; 3]>,
     player_anim_states: [PlayerAnimState; 128],
+    pov_barrel_vel: f32,
+    pov_barrel_angle: f32,
+    pov_barrel_last_tick_f: f64,
+    pov_barrel_eid: u8,
     player_muzzle_cp0: [Option<ControlPoint0>; 128],
     player_burn_hitboxes: Vec<Option<ModelHitboxSet>>,
     player_burn_yaws: [f32; 128],
@@ -734,6 +738,10 @@ impl ViewerApp {
             player_globals: Vec::with_capacity(128),
             vm_globals: Vec::with_capacity(96),
             player_anim_states: [PlayerAnimState::default(); 128],
+            pov_barrel_vel: 0.0,
+            pov_barrel_angle: 0.0,
+            pov_barrel_last_tick_f: -1e9,
+            pov_barrel_eid: 0,
             player_muzzle_cp0: [None; 128],
             player_burn_hitboxes: vec![None; 128],
             player_burn_yaws: [0.0; 128],
@@ -963,6 +971,10 @@ impl ViewerApp {
                     self.particle_mgr.clear();
                     self.vm_particle_mgr.clear();
                     self.player_anim_states = [PlayerAnimState::default(); 128];
+                    self.pov_barrel_vel = 0.0;
+                    self.pov_barrel_angle = 0.0;
+                    self.pov_barrel_last_tick_f = -1e9;
+                    self.pov_barrel_eid = 0;
                     self.cur_tick = start_tick;
                     self.highlight_cursor = -1;
                     self.gui.mark_in = None;
@@ -1737,9 +1749,9 @@ impl ViewerApp {
                     healing_mask |= 1u128 << h;
                 }
             }
+            let lookback_ticks = ((2.6 / tick_interval.max(0.005)).ceil() as i32).max(16);
+            let cur_tick_i = self.cur_tick.floor() as i32;
             if let Some(tl) = &self.timeline {
-                let lookback_ticks = ((2.6 / tick_interval.max(0.005)).ceil() as i32).max(16);
-                let cur_tick_i = self.cur_tick.floor() as i32;
                 for ev in tl.anim_events_in_range(cur_tick_i - lookback_ticks, cur_tick_i) {
                     let eid = ev.entity_id as usize;
                     if eid == 0 || eid >= 128 {
@@ -1935,7 +1947,23 @@ impl ViewerApp {
                     if let Some(anim) = &self.model_pack.class_anims[cid] {
                         if self.bone_mats.len() + anim.mesh_bones.len() <= MAX_BONE_MATRICES {
                             let eid = (p.entity_id as usize).min(127);
-                            let air_mode = if p.is_airwalk() {
+                            // Valve `CTFPlayerShared::IsAiming()` (`tf_player_shared.cpp:11431-11443`):
+                            // Soldier never uses deployed aim stance; Classic Sniper uses `TF_COND_ZOOMED`;
+                            // Heavy spun-up Minigun & scoped Sniper use `TF_COND_AIMING`.
+                            let is_deployed = if cid == 3 {
+                                false
+                            } else if cid == 2
+                                && weap_opt.is_some_and(|wm| wm.path_lower.contains("tfc_sniper"))
+                            {
+                                p.is_zoomed()
+                            } else {
+                                p.is_aiming()
+                            };
+                            // Valve `CTFPlayerAnimState::HandleJumping` (`tf_playeranimstate.cpp:1439`):
+                            // a spun-up Heavy never plays jump or airwalk animations (even midair jump-revving).
+                            let air_mode = if cid == 6 && is_deployed {
+                                AirMode::Ground
+                            } else if p.is_airwalk() {
                                 AirMode::Airwalk
                             } else if p.is_jumping() {
                                 if cid == 1 && p.is_air_dashing() && p.is_ducking() {
@@ -1949,26 +1977,73 @@ impl ViewerApp {
                             let mut gestures = player_gestures[eid];
                             gestures.is_healing_beam = (healing_mask & (1u128 << eid)) != 0;
                             // Heavy Minigun (`tf_playeranimstate.cpp:1008`): keep looping across
-                            // continuous 0.1s firing ticks rather than restarting frame 0 every tick!
+                            // continuous 0.1s firing ticks rather than restarting frame 0 every tick,
+                            // use crouch firing duration when crouched, and walk back past the 2.6s
+                            // event window on sustained bursts so phase never shifts mid-spray.
                             if cid == 6 && stance == WeaponStance::Primary {
-                                if let Some((ActionGestureKind::AttackPrimary, el, par)) =
+                                if let Some((ActionGestureKind::AttackPrimary, _el, par)) =
                                     gestures.action
                                 {
-                                    let dur = anim.stances[0]
-                                        .attack_stand
-                                        .as_ref()
+                                    let attack_clip = if p.is_ducking() {
+                                        anim.stances[0]
+                                            .attack_crouch
+                                            .as_ref()
+                                            .or(anim.stances[0].attack_stand.as_ref())
+                                    } else {
+                                        anim.stances[0].attack_stand.as_ref()
+                                    };
+                                    let dur = attack_clip
                                         .map(|o| o.duration_secs)
-                                        .unwrap_or(0.67);
-                                    if el < dur && atk1_burst_start[eid] > i32::MIN / 4
-                                        && last_atk1_tick[eid] > atk1_burst_start[eid]
-                                    {
-                                        let burst_el = (((self.cur_tick
-                                            - atk1_burst_start[eid] as f64)
+                                        .unwrap_or(0.67)
+                                        .max(0.1);
+                                    let mut burst_start = atk1_burst_start[eid];
+                                    if burst_start > i32::MIN / 4 {
+                                        let win_start = cur_tick_i - lookback_ticks;
+                                        if burst_start - win_start <= 20 {
+                                            if let Some(tl) = &self.timeline {
+                                                let mut idx = tl
+                                                    .anim_events
+                                                    .partition_point(|e| e.tick < burst_start);
+                                                while idx > 0 {
+                                                    idx -= 1;
+                                                    let ev = &tl.anim_events[idx];
+                                                    if burst_start - ev.tick > 20 {
+                                                        break;
+                                                    }
+                                                    if ev.entity_id as usize != eid {
+                                                        continue;
+                                                    }
+                                                    match ev.kind {
+                                                        PlayerAnimEventKind::AttackPrimary
+                                                        | PlayerAnimEventKind::AttackPrimarySuper => {
+                                                            burst_start = ev.tick;
+                                                        }
+                                                        PlayerAnimEventKind::AttackPre
+                                                        | PlayerAnimEventKind::AttackPost => {
+                                                            break;
+                                                        }
+                                                        _ => {}
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        let last_el = ((last_atk1_tick[eid] - burst_start) as f64
                                             * tick_interval as f64)
-                                            as f32)
-                                            .rem_euclid(dur.max(0.1));
-                                        gestures.action =
-                                            Some((ActionGestureKind::AttackPrimary, burst_el, par));
+                                            .max(0.0) as f32;
+                                        let total_el = ((self.cur_tick - burst_start as f64)
+                                            * tick_interval as f64)
+                                            .max(0.0) as f32;
+                                        let final_cycle_end = ((last_el / dur).floor() + 1.0) * dur;
+                                        if total_el < final_cycle_end {
+                                            let burst_el = total_el.rem_euclid(dur);
+                                            gestures.action = Some((
+                                                ActionGestureKind::AttackPrimary,
+                                                burst_el,
+                                                par,
+                                            ));
+                                        } else {
+                                            gestures.action = None;
+                                        }
                                     }
                                 }
                             }
@@ -1984,6 +2059,7 @@ impl ViewerApp {
                                 stance,
                                 air_mode,
                                 p.is_ducking(),
+                                is_deployed,
                                 anim.stance_cps(stance),
                                 gestures,
                             );
@@ -2034,12 +2110,18 @@ impl ViewerApp {
                                     } else {
                                         anim.weapon_bone_idx.or(anim.weapon_bone_l_idx)
                                     };
-                                    if let Some(bm) = bonemerge_onto_skeleton(
+                                    let barrel_angle = if cid == 6 && stance == WeaponStance::Primary {
+                                        anim_st.barrel_angle
+                                    } else {
+                                        0.0
+                                    };
+                                    if let Some(bm) = bonemerge_onto_skeleton_ex(
                                         &self.player_globals,
                                         &anim.bone_name_to_idx,
                                         fb_hand,
                                         &wm.bones,
                                         MAX_BONE_MATRICES,
+                                        barrel_angle,
                                         &mut self.bone_mats,
                                     ) {
                                         let (m4, boff) = match bm {
@@ -2285,9 +2367,12 @@ impl ViewerApp {
                         let elapsed =
                             ((self.cur_tick - vm.seq_start_tick as f64).max(0.0) * tick_dt as f64)
                                 as f32;
+                        let loop_elapsed = ((self.cur_tick - vm.seq_change_tick as f64).max(0.0)
+                            * tick_dt as f64) as f32;
                         let arm_boff = arms.anim.evaluate_sequence(
                             vm.sequence,
                             elapsed,
+                            loop_elapsed,
                             vm.playback_rate,
                             &mut self.bone_mats,
                             &mut self.vm_globals,
@@ -2342,6 +2427,45 @@ impl ViewerApp {
                             .precache_weapons
                             .get(&pov_wmi)
                             .or_else(|| self.model_pack.class_default_weapons[pov_cid].as_ref());
+                        let pov_eid = pov_player.map(|p| p.entity_id).unwrap_or(0);
+                        let pov_is_minigun = pov_cid == 6
+                            && weap_opt.is_some_and(|wm| {
+                                classify_weapon_stance(pov_cid, &wm.path_lower)
+                                    == WeaponStance::Primary
+                            });
+                        let pov_spin_active =
+                            pov_is_minigun && pov_player.is_some_and(|p| p.is_aiming());
+                        let dt_pov =
+                            ((self.cur_tick - self.pov_barrel_last_tick_f) * tick_dt as f64) as f32;
+                        if self.pov_barrel_eid != pov_eid
+                            || !pov_is_minigun
+                            || dt_pov.abs() > 0.35
+                        {
+                            self.pov_barrel_vel = if pov_spin_active { 20.0 } else { 0.0 };
+                            self.pov_barrel_angle = if pov_spin_active {
+                                (time_secs * 20.0).rem_euclid(std::f32::consts::TAU)
+                            } else {
+                                0.0
+                            };
+                        } else if dt_pov.abs() >= 1e-6 {
+                            let adt = dt_pov.abs();
+                            if pov_spin_active {
+                                self.pov_barrel_vel = (self.pov_barrel_vel + adt * 26.7).min(20.0);
+                            } else {
+                                self.pov_barrel_vel = (self.pov_barrel_vel - adt * 20.0).max(0.0);
+                            }
+                            self.pov_barrel_angle = (self.pov_barrel_angle
+                                + self.pov_barrel_vel * dt_pov)
+                                .rem_euclid(std::f32::consts::TAU);
+                        }
+                        self.pov_barrel_last_tick_f = self.cur_tick;
+                        self.pov_barrel_eid = pov_eid;
+                        let pov_barrel_angle = if pov_is_minigun {
+                            self.pov_barrel_angle
+                        } else {
+                            0.0
+                        };
+
                         let mut pov_muzzle_cp0: Option<ControlPoint0> = None;
                         if let Some(wm) = weap_opt {
                             let weap_slice = wm.skins[pov_team_slot];
@@ -2351,12 +2475,13 @@ impl ViewerApp {
                                 arms.anim.weapon_bone_idx.or(arms.anim.weapon_bone_l_idx)
                             };
                             if !weap_slice.is_empty() {
-                                if let Some(bm) = bonemerge_onto_skeleton(
+                                if let Some(bm) = bonemerge_onto_skeleton_ex(
                                     &self.vm_globals,
                                     &arms.anim.bone_name_to_idx,
                                     fb_hand,
                                     &wm.bones,
                                     MAX_BONE_MATRICES,
+                                    pov_barrel_angle,
                                     &mut self.bone_mats,
                                 ) {
                                     let (m4, boff) = match bm {

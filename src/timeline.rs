@@ -208,6 +208,8 @@ pub struct PovViewModelSnapshot {
     pub skin: i8,
     pub visible: bool,
     pub seq_start_tick: i32,
+    /// Tick when `sequence` itself changed (stable across `m_nAnimationParity` bumps on loops).
+    pub seq_change_tick: i32,
     pub playback_rate: f32,
 }
 
@@ -1526,6 +1528,40 @@ impl DemoTimeline {
                             if is_pov
                                 && !is_stv
                                 && w_muzzle_style == MuzzleFlashStyle::Minigun
+                                && p.life_state == 0
+                            {
+                                // Drive POV Heavy third-person spoolup / firing / spooldown directly
+                                // from `CTFMinigun::m_iWeaponState` (`0=IDLE, 1=STARTFIRING, 2=FIRING,
+                                // 3=SPINNING, 4=DRYFIRE`), mirroring `tf_weapon_minigun.cpp`.
+                                let prev_w = prev_weapon_state[eid];
+                                if prev_w == 0 && w_state > 0 {
+                                    anim_events.push(PlayerAnimEvent {
+                                        tick,
+                                        entity_id: eid as u8,
+                                        kind: PlayerAnimEventKind::AttackPre,
+                                        data: 0,
+                                    });
+                                } else if prev_w > 0 && w_state == 0 {
+                                    anim_events.push(PlayerAnimEvent {
+                                        tick,
+                                        entity_id: eid as u8,
+                                        kind: PlayerAnimEventKind::AttackPost,
+                                        data: 0,
+                                    });
+                                }
+                                if w_state == 2 && tick - last_atk1_tick[eid] >= 6 {
+                                    last_atk1_tick[eid] = tick;
+                                    anim_events.push(PlayerAnimEvent {
+                                        tick,
+                                        entity_id: eid as u8,
+                                        kind: PlayerAnimEventKind::AttackPrimary,
+                                        data: 0,
+                                    });
+                                }
+                            }
+                            if is_pov
+                                && !is_stv
+                                && w_muzzle_style == MuzzleFlashStyle::Minigun
                                 && w_state == 2
                                 && p.life_state == 0
                                 && tick - last_pov_minigun_shot_tick >= 7
@@ -1585,7 +1621,7 @@ impl DemoTimeline {
                                     angles: [pitch, yaw, 0.0],
                                 });
                             }
-                            prev_weapon_state[eid] = w_state;
+                            prev_weapon_state[eid] = if p.life_state == 0 { w_state } else { 0 };
                             if weapon_model_index != 0
                                 && bit4096_test_and_set(&mut weapon_seen, weapon_model_index)
                             {
@@ -2050,6 +2086,7 @@ impl DemoTimeline {
                                         skin: vm.skin,
                                         visible: true,
                                         seq_start_tick: vm.seq_start_tick,
+                                        seq_change_tick: vm.seq_change_tick,
                                         playback_rate: vm.playback_rate,
                                     };
                                 } else {
@@ -2062,6 +2099,7 @@ impl DemoTimeline {
                                             skin: 0,
                                             visible: true,
                                             seq_start_tick: tick,
+                                            seq_change_tick: tick,
                                             playback_rate: 1.0,
                                         };
                                     }
@@ -2072,11 +2110,16 @@ impl DemoTimeline {
                             if let Some(pov_eid) = pov_entity_id {
                                 if !is_stv {
                                     let pe = (pov_eid as usize).min(127);
+                                    let pov_is_minigun = world.players.get(pe).is_some_and(|p| {
+                                        world.weapon_muzzle_style_from_ehandle(
+                                            p.active_weapon_ehandle,
+                                        ) == MuzzleFlashStyle::Minigun
+                                    });
                                     if vm_snap.seq_start_tick != pov_last_vm_seq_start
                                         && vm_snap.seq_start_tick >= tick - 2
                                     {
                                         pov_last_vm_seq_start = vm_snap.seq_start_tick;
-                                        if tick - pov_weapon_switch_tick > 12 {
+                                        if !pov_is_minigun && tick - pov_weapon_switch_tick > 12 {
                                             if tick - pov_last_in_attack_tick <= 6
                                                 && tick - last_atk1_tick[pe] >= 4
                                             {
@@ -2099,17 +2142,19 @@ impl DemoTimeline {
                                                 });
                                             }
                                         }
-                                    } else if tick - pov_last_in_attack_tick <= 2
+                                    } else if !pov_is_minigun
+                                        && tick - pov_last_in_attack_tick <= 2
                                         && tick - pov_weapon_switch_tick > 12
                                         && tick - last_atk1_tick[pe] >= 12
                                     {
-                                        // Continuous POV fire (Heavy Minigun / Pyro Flamethrower looping VM)
+                                        // Continuous POV fire (Pyro Flamethrower looping VM;
+                                        // Heavy Minigun is driven directly from `m_iWeaponState` above)
                                         let pov_cls = world
                                             .players
                                             .get(pe)
                                             .map(|p| p.class_id)
                                             .unwrap_or(0);
-                                        if pov_cls == 6 || pov_cls == 7 {
+                                        if pov_cls == 7 {
                                             last_atk1_tick[pe] = tick;
                                             anim_events.push(PlayerAnimEvent {
                                                 tick,

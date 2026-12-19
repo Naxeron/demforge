@@ -373,6 +373,9 @@ pub struct ViewModelState {
     pub new_seq_parity: u8,
     pub anim_parity: u8,
     pub seq_start_tick: i32,
+    /// Tick when `m_nSequence` itself changed (unaffected by `m_nAnimationParity` bumps so
+    /// looping viewmodel clips like Heavy `m_spool_idle` / `m_fire` advance continuously).
+    pub seq_change_tick: i32,
     pub muzzle_parity: u8,
     pub last_muzzle_tick: i32,
     pub effects: u16,
@@ -392,6 +395,7 @@ impl Default for ViewModelState {
             new_seq_parity: 0,
             anim_parity: 0,
             seq_start_tick: 0,
+            seq_change_tick: 0,
             muzzle_parity: 0,
             last_muzzle_tick: i32::MIN / 2,
             effects: 0,
@@ -935,6 +939,7 @@ impl EntityWorld {
                             vm.new_seq_parity,
                             vm.anim_parity,
                             vm.seq_start_tick,
+                            vm.seq_change_tick,
                             vm.muzzle_parity,
                             vm.last_muzzle_tick,
                         ))
@@ -1043,12 +1048,14 @@ impl EntityWorld {
                     } else if class.kind == ClassKind::ViewModel {
                         let vm = &mut self.viewmodels[eid];
                         if was_in_pvs {
-                            if let Some((seq, nsp, ap, start_t, prev_mfp, prev_mft)) = prev_vm_timing {
-                                if vm.sequence == seq
-                                    && vm.new_seq_parity == nsp
-                                    && vm.anim_parity == ap
-                                {
-                                    vm.seq_start_tick = start_t;
+                            if let Some((seq, nsp, ap, start_t, change_t, prev_mfp, prev_mft)) =
+                                prev_vm_timing
+                            {
+                                if vm.sequence == seq {
+                                    vm.seq_change_tick = change_t;
+                                    if vm.new_seq_parity == nsp && vm.anim_parity == ap {
+                                        vm.seq_start_tick = start_t;
+                                    }
                                 }
                                 if vm.muzzle_parity != prev_mfp {
                                     vm.last_muzzle_tick = tick;
@@ -1412,6 +1419,7 @@ impl EntityWorld {
             (ClassKind::ViewModel, OtherBaselinePayload::ViewModel(mut vm)) => {
                 vm.active = true;
                 vm.seq_start_tick = tick;
+                vm.seq_change_tick = tick;
                 self.viewmodels[eid] = vm;
                 self.active_viewmodels.insert(eid);
                 true
@@ -1530,6 +1538,7 @@ impl EntityWorld {
                 self.viewmodels[eid] = ViewModelState {
                     active: true,
                     seq_start_tick: tick,
+                    seq_change_tick: tick,
                     ..ViewModelState::default()
                 };
                 self.active_viewmodels.insert(eid);
@@ -2406,6 +2415,7 @@ impl EntityWorld {
                         if s != vm.sequence {
                             vm.sequence = s;
                             vm.seq_start_tick = tick;
+                            vm.seq_change_tick = tick;
                         }
                     }
                     (TrackSlot::PlaybackRate, DecodedValue::Float(r)) => {
