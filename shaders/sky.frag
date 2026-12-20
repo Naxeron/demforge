@@ -91,11 +91,8 @@ void main() {
     uv.y = clamp(uv.y * v_scale, 0.001, 0.999);
 
     // Use explicit LOD 0 to prevent GPU quad derivative jumps across cube face boundaries!
+    // Exact Valve `sky_ps2x.fxc:25`: skybox uses `TONEMAP_SCALE_LINEAR` (scaled by map exposure in
+    // `composite.frag`, with no `inv_exp` undo!) so sky brightness matches live TF2 `mat_hdr_level 2`.
     vec3 sky = textureLod(sampler2D(u_textures[nonuniformEXT(tex_id)], u_clamp_sampler), uv, 0.0).rgb;
-    if (u_scene.sun_dir_has_sky.w < 1.5) {
-        // SDR DXT1 skybox: compensate for map exposure so sky brightness matches vanilla TF2 `sky_dx9`
-        float inv_exp = u_scene.sky_vscale_1.w;
-        sky *= mix(1.0, inv_exp, 0.85);
-    }
     out_color = vec4(sky, 1.0);
 }

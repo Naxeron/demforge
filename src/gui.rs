@@ -14,7 +14,7 @@ use crate::browser::{
 };
 use crate::bsp::BspTree;
 use crate::hud_assets::Tf2HudAssets;
-use crate::math::{project_world_to_screen, source_angles_forward, Mat4};
+use crate::math::{project_world_to_screen, source_angles_forward, source_fov_43_to_fov_y, Mat4};
 use crate::timeline::{CombatTextKind, DemoTimeline, SampledFrame};
 use egui::{
     Align, Color32, CornerRadius, FontFamily, FontId, Layout, Pos2, Rect, Sense, Stroke,
@@ -107,13 +107,23 @@ pub fn resolve_active_camera(
     };
 
     let pov_zoomed = cam_mode == CameraMode::Pov
-        && sampled
-            .players
-            .iter()
-            .find(|p| p.is_pov())
-            .map(|p| p.is_alive() && p.is_zoomed())
-            .unwrap_or(false);
-    let active_fov = if pov_zoomed { 22.0 } else { fov_deg };
+        && {
+            let active_player = if sampled.pov_obs_mode == 4 && sampled.pov_obs_target != 0 {
+                sampled
+                    .players
+                    .iter()
+                    .find(|p| p.entity_id == sampled.pov_obs_target)
+            } else {
+                sampled.players.iter().find(|p| p.is_pov())
+            };
+            active_player
+                .map(|p| p.is_alive() && p.is_zoomed())
+                .unwrap_or(false)
+        };
+    // Exact Valve Source Engine 4:3 horizontal FOV -> vertical FOV conversion:
+    // Sniper zoom is 20° 4:3 (`TF_WEAPON_SNIPERRIFLE_ZOOM_FOV`), normal uses `fov_desired` (default 90°).
+    let active_fov_43 = if pov_zoomed { 20.0 } else { fov_deg };
+    let active_fov = source_fov_43_to_fov_y(active_fov_43);
     (cam_pos, cam_pitch, cam_yaw, active_fov, pov_zoomed)
 }
 
@@ -1264,7 +1274,7 @@ fn draw_inspector_tab(
                     }
                 });
                 ui.add_space(4.0);
-                ui.add(egui::Slider::new(&mut gui.fov_deg, 50.0..=120.0).text("FOV °"));
+                ui.add(egui::Slider::new(&mut gui.fov_deg, 70.0..=110.0).text("FOV °"));
                 ui.add(egui::Slider::new(&mut gui.vm_fov_deg, 54.0..=95.0).text("VM FOV °"));
                 ui.add(
                     egui::Slider::new(&mut gui.fly_speed, 200.0..=2200.0)

@@ -98,6 +98,19 @@ pub fn len3(v: [f32; 3]) -> f32 {
     dot3(v, v).sqrt()
 }
 
+/// Convert a Source Engine 4:3 horizontal FOV (`fov_desired`, `viewmodel_fov`, Sniper zoom `20°`)
+/// into exact vertical FOV (`fov_y_deg`) for perspective projection at any aspect ratio.
+///
+/// Matches Valve `ScaleFOVByWidthRatio(fov_43, aspect / (4/3))` followed by `CalcFovY(fov_x, aspect)`
+/// (`game/client/view.cpp:1136`, `engine/gl_rmain.cpp:450`): the viewport aspect cancels out, giving
+/// `tan(fov_y / 2) = tan(fov_43 / 2) * (3 / 4)`.
+/// Examples: `90° -> 73.74°`, `75° -> 59.84°`, `70° -> 55.41°`, `54° -> 41.83°`, `20° -> 15.07°`.
+#[inline]
+pub fn source_fov_43_to_fov_y(fov_43_deg: f32) -> f32 {
+    let half_rad = (fov_43_deg.clamp(5.0, 160.0) * 0.5).to_radians();
+    (half_rad.tan() * 0.75).atan().to_degrees() * 2.0
+}
+
 /// Project a 3D Source world-space point into 2D viewport screen coordinates using the active
 /// Vulkan reverse-Z `view_proj` matrix. Returns `None` if the point is behind the camera
 /// (matching Source Engine `GetVectorInHudSpace` / `FrustumTransform` `w < 0.001` rejection).
@@ -122,4 +135,19 @@ pub fn project_world_to_screen(
         vp_min[0] + (ndc_x * 0.5 + 0.5) * vp_size[0],
         vp_min[1] + (ndc_y * 0.5 + 0.5) * vp_size[1],
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_fov_43_to_fov_y_matches_valve_projection() {
+        // Exact Valve ScaleFOVByWidthRatio + CalcFovY: 2 * atan(tan(fov43/2) * 3/4)
+        assert!((source_fov_43_to_fov_y(90.0) - 73.73980).abs() < 1e-3);
+        assert!((source_fov_43_to_fov_y(75.0) - 59.84044).abs() < 1e-3);
+        assert!((source_fov_43_to_fov_y(70.0) - 55.41293).abs() < 1e-3);
+        assert!((source_fov_43_to_fov_y(54.0) - 41.82812).abs() < 1e-3);
+        assert!((source_fov_43_to_fov_y(20.0) - 15.06676).abs() < 1e-3);
+    }
 }

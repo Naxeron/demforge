@@ -2380,12 +2380,18 @@ impl VkRenderer {
             }
             destroy_image(&self.device, &self.lightmap_img);
             let lm_bytes = as_bytes(pixels);
-            let new_img = create_dedicated_image_2d(
+            let lm_layers: u32 = if pixels.len() >= (width as usize) * (height as usize) * 4 {
+                4
+            } else {
+                1
+            };
+            let new_img = create_dedicated_image_2d_array(
                 &self.device,
                 &self.mem_props,
                 width,
                 height,
                 1,
+                lm_layers,
                 vk::Format::B10G11R11_UFLOAT_PACK32,
             )?;
             let region = [vk::BufferImageCopy::default()
@@ -2394,7 +2400,7 @@ impl VkRenderer {
                     aspect_mask: vk::ImageAspectFlags::COLOR,
                     mip_level: 0,
                     base_array_layer: 0,
-                    layer_count: 1,
+                    layer_count: lm_layers,
                 })
                 .image_extent(vk::Extent3D {
                     width,
@@ -2411,7 +2417,7 @@ impl VkRenderer {
                     vk::PipelineStageFlags2::COPY,
                     vk::AccessFlags2::TRANSFER_WRITE,
                     1,
-                    1,
+                    lm_layers,
                 )];
                 device.cmd_pipeline_barrier2(
                     cmd,
@@ -2433,7 +2439,7 @@ impl VkRenderer {
                     vk::PipelineStageFlags2::FRAGMENT_SHADER,
                     vk::AccessFlags2::SHADER_SAMPLED_READ,
                     1,
-                    1,
+                    lm_layers,
                 )];
                 device.cmd_pipeline_barrier2(
                     cmd,
@@ -4545,6 +4551,8 @@ impl VkRenderer {
                             0,
                             vk::IndexType::UINT32,
                         );
+                        // Match exact Source MDL mesh order (`cappoint_hologram.mdl`: additive beam+logo,
+                        // then Mod2x `cappoint_logo_*_dark` multiplying both background and ring!)
                         for (bucket, pipe) in [
                             (2usize, self.model_translucent_pipeline),
                             (3usize, self.model_additive_pipeline),
@@ -4743,7 +4751,12 @@ impl VkRenderer {
                                         md.burn_level,
                                     ],
                                     bone_offset: md.bone_offset,
-                                    cubemap_id: prep.cam_cubemap,
+                                    cubemap_id: (md.cubemap_id & 0xFFFF_FF00)
+                                        | if (md.cubemap_id & 0xFF) != 0 {
+                                            md.cubemap_id & 0xFF
+                                        } else {
+                                            prep.cam_cubemap & 0xFF
+                                        },
                                     burn_packed: pack_burn_info(
                                         self.burn_detail_tex_id,
                                         self.burn_detail_meta,
@@ -6777,8 +6790,81 @@ fn parallel_stage_copy_direct_capped(copies: &[DirectCopy], total_bytes: u64, ma
     });
 }
 
+/// Create a 2D array `TRANSFER_DST | SAMPLED` image with its own dedicated `DEVICE_LOCAL` allocation
+/// (used for the 4-layer VRAD bumped `lightmap_img` so `update_lightmap` swaps cleanly without touching slabs).
+unsafe fn create_dedicated_image_2d_array(
+    device: &ash::Device,
+    mem_props: &vk::PhysicalDeviceMemoryProperties,
+    width: u32,
+    height: u32,
+    mips: u32,
+    layers: u32,
+    format: vk::Format,
+) -> Result<GpuImage, String> {
+    unsafe {
+        let mips = mips.max(1);
+        let layers = layers.max(1);
+        let img = device
+            .create_image(
+                &vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(format)
+                    .extent(vk::Extent3D {
+                        width,
+                        height,
+                        depth: 1,
+                    })
+                    .mip_levels(mips)
+                    .array_layers(layers)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED)
+                    .initial_layout(vk::ImageLayout::UNDEFINED),
+                None,
+            )
+            .map_err(|e| format!("create_image_array {width}x{height}x{layers} {format:?}: {e}"))?;
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(img)
+            .view_type(vk::ImageViewType::TYPE_2D_ARRAY)
+            .format(format)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: mips,
+                base_array_layer: 0,
+                layer_count: layers,
+            });
+        let req = device.get_image_memory_requirements(img);
+        let mem_type = find_mem_type(
+            mem_props,
+            req.memory_type_bits,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        )?;
+        let memory = device
+            .allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(req.size.max(16))
+                    .memory_type_index(mem_type),
+                None,
+            )
+            .map_err(|e| format!("alloc dedicated array image ({} bytes): {e}", req.size))?;
+        device
+            .bind_image_memory(img, memory, 0)
+            .map_err(|e| format!("bind dedicated array image: {e}"))?;
+        let view = device
+            .create_image_view(&view_info, None)
+            .map_err(|e| format!("dedicated array image view: {e}"))?;
+        Ok(GpuImage {
+            image: img,
+            memory,
+            view,
+        })
+    }
+}
+
 /// Create a 2D `TRANSFER_DST | SAMPLED` image with its own dedicated `DEVICE_LOCAL` allocation
 /// (used for `lightmap_img` so `update_lightmap` can swap & free it cleanly without touching slabs).
+#[allow(dead_code)]
 unsafe fn create_dedicated_image_2d(
     device: &ash::Device,
     mem_props: &vk::PhysicalDeviceMemoryProperties,
@@ -7263,14 +7349,22 @@ unsafe fn upload_world_and_models_batched(
             offset += align64(data.len() as u64);
         }
 
-        // 2. Create dedicated `lightmap_img`, bind LUT + cubemaps in `world_misc_slabs`, and bind
-        //    any unstreamed `bsp.textures` separately in `world_tex_slabs`!
-        let lightmap_img = create_dedicated_image_2d(
+        // 2. Create dedicated 4-layer `lightmap_img` (`sampler2DArray` for VRAD bumped lightmaps),
+        //    bind LUT + cubemaps in `world_misc_slabs`, and bind unstreamed `bsp.textures` in `world_tex_slabs`!
+        let lm_layers: u32 = if bsp.lightmap_b10g11r11.len()
+            >= (bsp.lightmap_width as usize) * (bsp.lightmap_height as usize) * 4
+        {
+            4
+        } else {
+            1
+        };
+        let lightmap_img = create_dedicated_image_2d_array(
             device,
             mem_props,
             bsp.lightmap_width,
             bsp.lightmap_height,
             1,
+            lm_layers,
             vk::Format::B10G11R11_UFLOAT_PACK32,
         )?;
         let mut misc_pending = Vec::with_capacity(1 + bsp.cubemaps.len());
@@ -7313,14 +7407,14 @@ unsafe fn upload_world_and_models_batched(
             img_copies.push((
                 lightmap_img.image,
                 1,
-                1,
+                lm_layers,
                 vec![vk::BufferImageCopy::default()
                     .buffer_offset(offset)
                     .image_subresource(vk::ImageSubresourceLayers {
                         aspect_mask: vk::ImageAspectFlags::COLOR,
                         mip_level: 0,
                         base_array_layer: 0,
-                        layer_count: 1,
+                        layer_count: lm_layers,
                     })
                     .image_extent(vk::Extent3D {
                         width: bsp.lightmap_width,

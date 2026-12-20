@@ -67,6 +67,7 @@ const SURF_TRIGGER: i32 = 0x0040;
 const SURF_NODRAW: i32 = 0x0080;
 const SURF_HINT: i32 = 0x0100;
 const SURF_SKIP: i32 = 0x0200;
+const SURF_BUMPLIGHT: i32 = 0x0800;
 
 const SKY_SURF_MASK: i32 = SURF_SKY | SURF_SKY2D;
 const SKIP_SURF_MASK: i32 = SURF_NODRAW | SURF_HINT | SURF_SKIP | SURF_TRIGGER;
@@ -471,6 +472,53 @@ pub struct BspSeedProp {
 
 /// Compact BSP tree for O(depth ~15) point-to-leaf, PVS-stage, VRAD ambient cube, worldlights,
 /// sky-visibility brush raytracing, & cubemap lookups.
+/// Static BSP `point_spotlight` volumetric light cone (clipped once against BSP geometry at load).
+#[derive(Debug, Clone, Copy)]
+pub struct MapSpotlight {
+    pub origin: [f32; 3],
+    pub end: [f32; 3],
+    pub dir: [f32; 3],
+    pub width: f32,
+    pub color: [f32; 3],
+    pub alpha: f32,
+}
+
+/// Static BSP `env_sprite` (worldglow/additive) or `env_lightglow` lamp halo.
+#[derive(Debug, Clone, Copy)]
+pub struct MapLightGlow {
+    pub origin: [f32; 3],
+    pub radius: f32,
+    pub color: [f32; 3],
+    pub max_dist: f32,
+    pub outer_max_dist: f32,
+}
+
+/// Pack nearest cubemap slot (bits 0..7), octahedral unit direction (bits 8..23), and linear key
+/// light radiance `[0..4.0]` (bits 24..31) into one `u32` for `ModelPush::cubemap_id`.
+#[inline]
+pub fn pack_cubemap_and_key_light(cubemap_id: u32, key_dir: [f32; 3], key_luma: f32) -> u32 {
+    let cm = cubemap_id & 0xFF;
+    let kl_q = ((key_luma.clamp(0.0, 4.0) * (255.0 / 4.0)).round() as u32) & 0xFF;
+    if kl_q == 0 {
+        return cm;
+    }
+    let l1 = key_dir[0].abs() + key_dir[1].abs() + key_dir[2].abs();
+    let (mut ex, mut ey) = if l1 > 1e-6 {
+        (key_dir[0] / l1, key_dir[1] / l1)
+    } else {
+        (0.0, 0.0)
+    };
+    if key_dir[2] < 0.0 {
+        let ox = (1.0 - ey.abs()) * if ex >= 0.0 { 1.0 } else { -1.0 };
+        let oy = (1.0 - ex.abs()) * if ey >= 0.0 { 1.0 } else { -1.0 };
+        ex = ox;
+        ey = oy;
+    }
+    let qx = (((ex * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u32) & 0xFF;
+    let qy = (((ey * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u32) & 0xFF;
+    cm | (qx << 8) | (qy << 16) | (kl_q << 24)
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct BspTree {
     nodes: Vec<BspNode>,
@@ -501,6 +549,10 @@ pub struct BspTree {
     pub seed_submodels: Vec<BspSeedSubmodel>,
     /// Map-owned dynamic `.mdl` entities (`prop_dynamic*`, pickups, control point holograms) seeded from `LUMP_ENTITIES`.
     pub seed_props: Vec<BspSeedProp>,
+    /// Static active `point_spotlight` volumetric light cones parsed from `LUMP_ENTITIES`.
+    pub map_spotlights: Vec<MapSpotlight>,
+    /// Static active `env_sprite` / `env_lightglow` lamp halos parsed from `LUMP_ENTITIES`.
+    pub map_light_glows: Vec<MapLightGlow>,
     wl_grid: WorldLightGrid,
 }
 
@@ -1029,13 +1081,16 @@ impl BspTree {
     }
 
     #[inline]
-    fn accum_world_light_hemi(
+    fn accum_world_light_key(
         &self,
         wl: &WorldLight,
         pos: [f32; 3],
         lm_scale: f32,
         top: &mut [f32; 3],
         bot: &mut [f32; 3],
+        best_luma: &mut f32,
+        best_dir: &mut [f32; 3],
+        best_rad: &mut [f32; 3],
     ) {
         let dx = wl.origin[0] - pos[0];
         let dy = wl.origin[1] - pos[1];
@@ -1089,37 +1144,100 @@ impl BspTree {
             return;
         }
         let sc = falloff * lm_scale;
-        // Weight upper/lower hemisphere softly so overhead streetlamps light top & sides smoothly
-        let w_top = (dir[2] * 0.45 + 0.55).clamp(0.18, 0.95);
-        let w_bot = (1.0 - w_top * 0.72).clamp(0.18, 0.85);
-        for k in 0..3 {
-            let rad = (wl.intensity[k] * sc).min(3.0);
-            top[k] += rad * w_top;
-            bot[k] += rad * w_bot;
+        let rad = [
+            (wl.intensity[0] * sc).min(2.5),
+            (wl.intensity[1] * sc).min(2.5),
+            (wl.intensity[2] * sc).min(2.5),
+        ];
+        let luma = rad[0] * 0.299 + rad[1] * 0.587 + rad[2] * 0.114;
+        if luma > *best_luma {
+            // Demote previous best into soft directional fill before promoting the new key lamp
+            if *best_luma > 0.0 {
+                let pt = best_dir[2].clamp(0.04, 1.0) * 0.45;
+                let pb = (-best_dir[2]).clamp(0.02, 0.85) * 0.45;
+                for k in 0..3 {
+                    top[k] += best_rad[k] * pt;
+                    bot[k] += best_rad[k] * pb;
+                }
+            }
+            *best_luma = luma;
+            *best_dir = dir;
+            *best_rad = rad;
+        } else {
+            // Secondary visible lamps contribute gentle directional fill (preserving underside shadow!)
+            let w_top = dir[2].clamp(0.04, 1.0) * 0.45;
+            let w_bot = (-dir[2]).clamp(0.02, 0.85) * 0.45;
+            for k in 0..3 {
+                top[k] += rad[k] * w_top;
+                bot[k] += rad[k] * w_bot;
+            }
         }
+    }
+
+    /// Evaluate nearby visible `LUMP_WORLDLIGHTS_HDR` lamps into `(fill_top, fill_bot, key_dir, key_luma)`.
+    /// The strongest visible lamp is kept directional (`key_dir`, `key_luma`) for exact TF2 `$lightwarptexture`
+    /// and `$phong` shading, while secondary lamps provide directional hemisphere fill.
+    pub fn eval_world_lights_with_key(
+        &self,
+        pos: [f32; 3],
+        lm_scale: f32,
+    ) -> ([f32; 3], [f32; 3], [f32; 3], f32) {
+        if self.world_lights.is_empty() {
+            return ([0.0; 3], [0.0; 3], [0.0, 0.0, 1.0], 0.0);
+        }
+        let mut top = [0.0f32; 3];
+        let mut bot = [0.0f32; 3];
+        let mut best_luma = 0.0f32;
+        let mut best_dir = [0.0f32, 0.0, 1.0];
+        let mut best_rad = [0.0f32; 3];
+        if let Some(cell) = self.wl_grid.cell_slice(pos) {
+            for &li in cell {
+                self.accum_world_light_key(
+                    &self.world_lights[li as usize],
+                    pos,
+                    lm_scale,
+                    &mut top,
+                    &mut bot,
+                    &mut best_luma,
+                    &mut best_dir,
+                    &mut best_rad,
+                );
+            }
+        } else {
+            for wl in &self.world_lights {
+                self.accum_world_light_key(
+                    wl,
+                    pos,
+                    lm_scale,
+                    &mut top,
+                    &mut bot,
+                    &mut best_luma,
+                    &mut best_dir,
+                    &mut best_rad,
+                );
+            }
+        }
+        (
+            [top[0].min(2.5), top[1].min(2.5), top[2].min(2.5)],
+            [bot[0].min(2.0), bot[1].min(2.0), bot[2].min(2.0)],
+            best_dir,
+            best_luma.min(3.5),
+        )
     }
 
     /// Evaluate nearby visible `LUMP_WORLDLIGHTS_HDR` point/spot/surface lamps into upper/lower
     /// hemisphere radiance (matching Source Engine `engine/l_studio.cpp` `Engine_WorldLightDistanceFalloff`).
     pub fn eval_world_lights_hemi(&self, pos: [f32; 3], lm_scale: f32) -> ([f32; 3], [f32; 3]) {
-        if self.world_lights.is_empty() {
-            return ([0.0; 3], [0.0; 3]);
-        }
-        let mut top = [0.0f32; 3];
-        let mut bot = [0.0f32; 3];
-        if let Some(cell) = self.wl_grid.cell_slice(pos) {
-            for &li in cell {
-                self.accum_world_light_hemi(&self.world_lights[li as usize], pos, lm_scale, &mut top, &mut bot);
-            }
-        } else {
-            for wl in &self.world_lights {
-                self.accum_world_light_hemi(wl, pos, lm_scale, &mut top, &mut bot);
+        let (mut top, mut bot, key_dir, key_luma) = self.eval_world_lights_with_key(pos, lm_scale);
+        if key_luma > 0.0 {
+            let w_top = (key_dir[2] * 0.45 + 0.55).clamp(0.15, 0.95);
+            let w_bot = (1.0 - w_top * 0.78).clamp(0.10, 0.80);
+            for k in 0..3 {
+                top[k] = (top[k] + key_luma * w_top).min(3.0);
+                bot[k] = (bot[k] + key_luma * w_bot).min(2.5);
             }
         }
-        (
-            [top[0].min(4.0), top[1].min(4.0), top[2].min(4.0)],
-            [bot[0].min(3.5), bot[1].min(3.5), bot[2].min(3.5)],
-        )
+        (top, bot)
     }
 
     /// Evaluate nearby visible `LUMP_WORLDLIGHTS_HDR` direct illumination for a surface `(pos, n)`.
@@ -1290,7 +1408,7 @@ impl BspTree {
         if self.lm_scale > 0.0 {
             self.lm_scale
         } else {
-            2.0
+            1.0
         }
     }
 
@@ -1634,14 +1752,14 @@ impl BspTree {
         }
     }
 
-    /// Sample baked VRAD 6-sided ambient lighting + nearby `LUMP_WORLDLIGHTS_HDR` lamps + exact
-    /// BSP sky visibility at `pos`, returning `(amb_top, amb_bot, sun_vis)` calibrated to the same
-    /// linear HDR `lm_scale` unit system as world lightmaps and `.vhv` static props!
-    pub fn sample_entity_lighting(
+    /// Sample baked VRAD 6-sided ambient lighting + nearby `LUMP_WORLDLIGHTS_HDR` directional key lamp
+    /// + exact BSP sky visibility at `pos`, returning `(amb_top, amb_bot, sun_vis, key_dir, key_luma)`
+    /// calibrated to exact Valve `HDR_TYPE_FLOAT` linear radiance (`lm_scale = 1.0` on HDR maps).
+    pub fn sample_entity_lighting_with_key(
         &self,
         pos: [f32; 3],
         env: &BspEnvironment,
-    ) -> ([f32; 3], [f32; 3], f32) {
+    ) -> ([f32; 3], [f32; 3], f32, [f32; 3], f32) {
         let lm_scale = self.effective_lm_scale();
         let leaf0 = self.point_leaf(pos);
         let cube = leaf0
@@ -1651,14 +1769,11 @@ impl BspTree {
                 self.point_leaf(p_up)
                     .and_then(|l| self.eval_leaf_ambient_at_leaf(l, p_up))
             });
-        let (wl_top, wl_bot) =
-            self.eval_world_lights_hemi([pos[0], pos[1], pos[2] + 18.0], lm_scale);
+        let (wl_top, wl_bot, key_dir, key_luma) =
+            self.eval_world_lights_with_key([pos[0], pos[1], pos[2] + 18.0], lm_scale);
         let sun_vis = self.sample_sun_visibility_with_leaf(pos, leaf0, env);
         if let Some(c) = cube {
-            // VRAD linear HDR ambient cube calibrated for `model.frag` (`1.36x` on HDR maps,
-            // `2.38x` on SDR maps) so shaded characters match world shadows without clipping skin/wraps
-            // under fixed map exposure + HDR bloom.
-            let amb_scale = lm_scale * 0.68;
+            let amb_scale = lm_scale;
             let up = c.eval([0.0, 0.0, 1.0]);
             let dn = c.eval([0.0, 0.0, -1.0]);
             let sx = c.eval([1.0, 0.0, 0.0]);
@@ -1671,30 +1786,41 @@ impl BspTree {
                 (sx[2] + nx[2] + sy[2] + ny[2]) * 0.25,
             ];
             let amb_top = [
-                ((up[0] * 0.65 + side_avg[0] * 0.35) * amb_scale + wl_top[0]).clamp(0.025, 5.0),
-                ((up[1] * 0.65 + side_avg[1] * 0.35) * amb_scale + wl_top[1]).clamp(0.025, 5.0),
-                ((up[2] * 0.65 + side_avg[2] * 0.35) * amb_scale + wl_top[2]).clamp(0.025, 5.0),
+                ((up[0] * 0.65 + side_avg[0] * 0.35) * amb_scale + wl_top[0]).clamp(0.012, 5.0),
+                ((up[1] * 0.65 + side_avg[1] * 0.35) * amb_scale + wl_top[1]).clamp(0.012, 5.0),
+                ((up[2] * 0.65 + side_avg[2] * 0.35) * amb_scale + wl_top[2]).clamp(0.012, 5.0),
             ];
             let amb_bot = [
-                ((dn[0] * 0.70 + side_avg[0] * 0.30) * amb_scale + wl_bot[0]).clamp(0.02, 4.2),
-                ((dn[1] * 0.70 + side_avg[1] * 0.30) * amb_scale + wl_bot[1]).clamp(0.02, 4.2),
-                ((dn[2] * 0.70 + side_avg[2] * 0.30) * amb_scale + wl_bot[2]).clamp(0.02, 4.2),
+                ((dn[0] * 0.72 + side_avg[0] * 0.28) * amb_scale + wl_bot[0]).clamp(0.008, 4.0),
+                ((dn[1] * 0.72 + side_avg[1] * 0.28) * amb_scale + wl_bot[1]).clamp(0.008, 4.0),
+                ((dn[2] * 0.72 + side_avg[2] * 0.28) * amb_scale + wl_bot[2]).clamp(0.008, 4.0),
             ];
-            (amb_top, amb_bot, sun_vis)
+            (amb_top, amb_bot, sun_vis, key_dir, key_luma)
         } else {
-            let amb_scale = lm_scale * 0.68;
+            let amb_scale = lm_scale;
             let amb_top = [
-                ((env.ambient_color[0] * amb_scale).max(0.30) + wl_top[0]).min(5.0),
-                ((env.ambient_color[1] * amb_scale).max(0.34) + wl_top[1]).min(5.0),
-                ((env.ambient_color[2] * amb_scale).max(0.42) + wl_top[2]).min(5.0),
+                ((env.ambient_color[0] * amb_scale).max(0.18) + wl_top[0]).min(5.0),
+                ((env.ambient_color[1] * amb_scale).max(0.20) + wl_top[1]).min(5.0),
+                ((env.ambient_color[2] * amb_scale).max(0.24) + wl_top[2]).min(5.0),
             ];
             let amb_bot = [
-                (amb_top[0] * 0.6 + wl_bot[0]).min(4.2),
-                (amb_top[1] * 0.6 + wl_bot[1]).min(4.2),
-                (amb_top[2] * 0.6 + wl_bot[2]).min(4.2),
+                (amb_top[0] * 0.55 + wl_bot[0]).min(4.0),
+                (amb_top[1] * 0.55 + wl_bot[1]).min(4.0),
+                (amb_top[2] * 0.55 + wl_bot[2]).min(4.0),
             ];
-            (amb_top, amb_bot, sun_vis)
+            (amb_top, amb_bot, sun_vis, key_dir, key_luma)
         }
+    }
+
+    /// Sample baked VRAD 6-sided ambient lighting + nearby `LUMP_WORLDLIGHTS_HDR` lamps + exact
+    /// BSP sky visibility at `pos`, returning `(amb_top, amb_bot, sun_vis)`.
+    pub fn sample_entity_lighting(
+        &self,
+        pos: [f32; 3],
+        env: &BspEnvironment,
+    ) -> ([f32; 3], [f32; 3], f32) {
+        let (amb_top, amb_bot, sun_vis, _, _) = self.sample_entity_lighting_with_key(pos, env);
+        (amb_top, amb_bot, sun_vis)
     }
 
     /// Return the nearest baked BSP `env_cubemap` slot for `pos` (0 = default map cubemap).
@@ -1838,7 +1964,7 @@ impl Default for BspEnvironment {
             has_cubemaps: false,
             tonemap_exposure: 0.88,
             tonemap_bloom_scale: 0.50,
-            lm_scale: 2.0,
+            lm_scale: 1.0,
             color_lut_weight: 0.0,
             shadow_color: [0.16, 0.18, 0.24],
             shadow_dir: norm3([0.1, 0.1, -1.0]),
@@ -1899,7 +2025,7 @@ impl BspWorld {
             cubemaps: vec![fallback_cubemap()],
             lightmap_width: 1,
             lightmap_height: 1,
-            lightmap_b10g11r11: vec![pack_r11g11b10f(1.0, 1.0, 1.0)],
+            lightmap_b10g11r11: vec![pack_r11g11b10f(1.0, 1.0, 1.0); 4],
             color_lut_rgba: None,
             env: BspEnvironment::default(),
             bounds_min: [-512.0; 3],
@@ -2028,6 +2154,8 @@ struct ParsedEntities {
     seed_props: Vec<BspSeedProp>,
     color_lut_file: Option<(String, f32)>,
     prop_lighting_origins: Vec<([f32; 3], [f32; 3])>,
+    map_spotlights: Vec<MapSpotlight>,
+    map_light_glows: Vec<MapLightGlow>,
 }
 
 /// 6-sided VRAD ambient light cube decoded to linear HDR RGB (`+X, -X, +Y, -Y, +Z, -Z`).
@@ -2051,14 +2179,13 @@ impl AmbientCube {
         ]
     }
 
-    /// True linear HDR evaluation calibrated to Source Engine `ColorRGBExp32ToVector` scale
-    /// (without over-boosting sky ambient blue on outdoor/3D-skybox cards).
+    /// True linear HDR evaluation calibrated to exact Source Engine `TexLightToLinear` scale.
     fn eval_mapped(&self, n: [f32; 3]) -> [f32; 3] {
         let raw_l = self.eval(n);
         [
-            (raw_l[0] * 1.15).clamp(0.015, 8.0),
-            (raw_l[1] * 1.15).clamp(0.015, 8.0),
-            (raw_l[2] * 1.15).clamp(0.015, 8.0),
+            raw_l[0].clamp(0.006, 8.0),
+            raw_l[1].clamp(0.006, 8.0),
+            raw_l[2].clamp(0.006, 8.0),
         ]
     }
 }
@@ -2069,6 +2196,7 @@ struct LmPatchReq {
     start: u32,
     lw: u16,
     lh: u16,
+    has_bumplight: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -2078,6 +2206,7 @@ struct LmPackedPatch {
     lw: u16,
     lh: u16,
     start: u32,
+    has_bumplight: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -2098,6 +2227,33 @@ struct LightmapLayout {
     patches: Vec<LmPackedPatch>,
     shelves: Vec<LmShelf>,
     face_rects: Vec<Option<(f32, f32, f32, f32)>>,
+}
+
+/// Exact Valve `ColorSpace::LinearToBumpedLightmap` (`materialsystem/colorspace.h:221-275`,
+/// called by `CMatLightmaps::BumpedLightmapBitsToPixelWriter_HDRI` for TF2 `mat_hdr_level 2`
+/// `HDR_TYPE_INTEGER`): rescales `(l1, l2, l3)` per channel so their average equals `l0`,
+/// clamped to `[0.0, 16.0]`. Preserves exact brightness parity between flat, `$bumpmap`,
+/// and `$ssbump` surfaces.
+#[inline]
+pub(crate) fn normalize_bumped_luxel(
+    l0: [f32; 3],
+    l1: [f32; 3],
+    l2: [f32; 3],
+    l3: [f32; 3],
+) -> ([f32; 3], [f32; 3], [f32; 3]) {
+    let mut b1 = [0.0f32; 3];
+    let mut b2 = [0.0f32; 3];
+    let mut b3 = [0.0f32; 3];
+    for c in 0..3 {
+        let avg = (l1[c] + l2[c] + l3[c]) * (1.0 / 3.0);
+        if avg > 1e-6 {
+            let sc = l0[c] / avg;
+            b1[c] = (l1[c] * sc).min(16.0);
+            b2[c] = (l2[c] * sc).min(16.0);
+            b3[c] = (l3[c] * sc).min(16.0);
+        }
+    }
+    (b1, b2, b3)
 }
 
 impl LightmapLayout {
@@ -2127,6 +2283,7 @@ impl LightmapLayout {
                 start: 0,
                 lw: 0,
                 lh: 0,
+                has_bumplight: false,
             };
             total
         ];
@@ -2178,6 +2335,7 @@ impl LightmapLayout {
                 lw: r.lw,
                 lh: r.lh,
                 start: r.start,
+                has_bumplight: r.has_bumplight,
             });
             patch_faces.push(r.face_idx);
         }
@@ -2215,102 +2373,176 @@ impl LightmapLayout {
     fn decode_parallel(&self, lighting: &[u8], lm_scale: f32, n_threads: usize) -> Vec<u32> {
         let w = self.width as usize;
         let h = self.height as usize;
-        let total_px = w * h;
+        let layer_px = w * h;
+        let total_px = layer_px * 4;
         let def_px = pack_r11g11b10f(0.55, 0.55, 0.55);
         let fb_px = pack_r11g11b10f(0.75, 0.75, 0.75);
 
-        // Precompute exact 256x256 RGBExp32 -> ufloat11/ufloat10 LUTs (~256 KiB, ~0.15 ms)
-        // so every texel decodes with 3 table lookups + 2 bit-ORs (zero float math, zero branches!).
+        // Precompute exact 256x256 RGBExp32 -> linear f32 + ufloat11/ufloat10 LUTs (~512 KiB, ~0.2 ms):
+        // - Flat faces use direct LUT bit-ORs (zero float math).
+        // - `SURF_BUMPLIGHT` faces use `lut_f32` + exact Valve `ColorSpace::LinearToBumpedLightmap`
+        //   (`colorspace.h:221-275`, `BumpedLightmapBitsToPixelWriter_HDRI` for `mat_hdr_level 2`)
+        //   which rescales `L1..L3` per luxel so `avg(L1, L2, L3) == L0`!
+        let mut lut_f32 = vec![0.0f32; 256 * 256];
         let mut lut11 = vec![0u16; 256 * 256];
         let mut lut10 = vec![0u16; 256 * 256];
         for e in 0..256usize {
             let sc = (2.0f32.powi((e as u8 as i8) as i32) / 255.0) * lm_scale;
             let base = e << 8;
             for c in 0..256usize {
-                let v = (c as f32 * sc).min(32.0);
+                let v = (c as f32 * sc).min(16.0);
+                lut_f32[base | c] = v;
                 lut11[base | c] = f32_to_ufloat11(v) as u16;
                 lut10[base | c] = f32_to_ufloat10(v) as u16;
             }
         }
 
-        // Allocate uninitialized backing Vec and fill+decode disjoint row bands in parallel!
+        // Allocate uninitialized backing Vec for 4 array layers (0=flat, 1..3=VRAD bumpBasis[0..2])
         let mut pixels: Vec<u32> = Vec::with_capacity(total_px);
         unsafe {
             pixels.set_len(total_px);
         }
 
-        let decode_band = |band: &mut [u32],
-                           y_base: usize,
-                           shelves: &[LmShelf],
-                           patches: &[LmPackedPatch],
-                           lighting: &[u8],
-                           lut11: &[u16],
-                           lut10: &[u16]| {
-            band.fill(def_px);
+        #[inline]
+        fn read_rgb_f32(lighting: &[u8], off: usize, lut_f32: &[f32]) -> [f32; 3] {
+            let eb = (lighting[off + 3] as usize) << 8;
+            [
+                lut_f32[eb | (lighting[off] as usize)],
+                lut_f32[eb | (lighting[off + 1] as usize)],
+                lut_f32[eb | (lighting[off + 2] as usize)],
+            ]
+        }
+
+        let decode_bands_4layer = |bands: [&mut [u32]; 4],
+                                   y_base: usize,
+                                   shelves: &[LmShelf],
+                                   patches: &[LmPackedPatch],
+                                   lighting: &[u8],
+                                   lut_f32: &[f32],
+                                   lut11: &[u16],
+                                   lut10: &[u16]| {
+            let [b0, b1, b2, b3] = bands;
+            b0.fill(def_px);
+            b1.fill(def_px);
+            b2.fill(def_px);
+            b3.fill(def_px);
             for sh in shelves {
                 for p in &patches[sh.patch_start..sh.patch_end] {
-                    let start = p.start as usize;
                     let lw = p.lw as usize;
                     let lh = p.lh as usize;
-                    let needed = lw * lh * 4;
-                    if start + needed > lighting.len() {
+                    let patch_bytes = lw * lh * 4;
+                    let start = p.start as usize;
+                    if start + patch_bytes > lighting.len() {
                         continue;
                     }
                     let ox = p.ox as usize;
                     let oy = (p.oy as usize) - y_base;
                     let pw = lw + 2;
+                    let has_bump = p.has_bumplight && (start + patch_bytes * 4 <= lighting.len());
 
-                    for ly in 0..lh {
-                        let src_row = start + ly * lw * 4;
-                        let dst_row = (oy + ly + 1) * w + ox;
-                        let s0 = &lighting[src_row..src_row + 4];
-                        let eb0 = (s0[3] as usize) << 8;
-                        let first = (lut11[eb0 | (s0[0] as usize)] as u32)
-                            | ((lut11[eb0 | (s0[1] as usize)] as u32) << 11)
-                            | ((lut10[eb0 | (s0[2] as usize)] as u32) << 22);
-                        band[dst_row] = first;
-                        band[dst_row + 1] = first;
-                        let mut last = first;
-                        for lx in 1..lw {
-                            let s = src_row + lx * 4;
-                            let eb = (lighting[s + 3] as usize) << 8;
-                            last = (lut11[eb | (lighting[s] as usize)] as u32)
-                                | ((lut11[eb | (lighting[s + 1] as usize)] as u32) << 11)
-                                | ((lut10[eb | (lighting[s + 2] as usize)] as u32) << 22);
-                            band[dst_row + lx + 1] = last;
+                    if has_bump {
+                        let s1_base = start + patch_bytes;
+                        let s2_base = start + patch_bytes * 2;
+                        let s3_base = start + patch_bytes * 3;
+                        for ly in 0..lh {
+                            let row_off = ly * lw * 4;
+                            let dst_row = (oy + ly + 1) * w + ox;
+                            let mut last = [0u32; 4];
+                            for lx in 0..lw {
+                                let loff = row_off + lx * 4;
+                                let l0 = read_rgb_f32(lighting, start + loff, lut_f32);
+                                let l1 = read_rgb_f32(lighting, s1_base + loff, lut_f32);
+                                let l2 = read_rgb_f32(lighting, s2_base + loff, lut_f32);
+                                let l3 = read_rgb_f32(lighting, s3_base + loff, lut_f32);
+                                let (n1, n2, n3) = normalize_bumped_luxel(l0, l1, l2, l3);
+                                let p0 = pack_r11g11b10f(l0[0], l0[1], l0[2]);
+                                let p1 = pack_r11g11b10f(n1[0], n1[1], n1[2]);
+                                let p2 = pack_r11g11b10f(n2[0], n2[1], n2[2]);
+                                let p3 = pack_r11g11b10f(n3[0], n3[1], n3[2]);
+                                if lx == 0 {
+                                    b0[dst_row] = p0;
+                                    b1[dst_row] = p1;
+                                    b2[dst_row] = p2;
+                                    b3[dst_row] = p3;
+                                }
+                                b0[dst_row + lx + 1] = p0;
+                                b1[dst_row + lx + 1] = p1;
+                                b2[dst_row + lx + 1] = p2;
+                                b3[dst_row + lx + 1] = p3;
+                                last = [p0, p1, p2, p3];
+                            }
+                            b0[dst_row + lw + 1] = last[0];
+                            b1[dst_row + lw + 1] = last[1];
+                            b2[dst_row + lw + 1] = last[2];
+                            b3[dst_row + lw + 1] = last[3];
                         }
-                        band[dst_row + lw + 1] = last;
+                    } else {
+                        for ly in 0..lh {
+                            let src_row = start + ly * lw * 4;
+                            let dst_row = (oy + ly + 1) * w + ox;
+                            let s0 = &lighting[src_row..src_row + 4];
+                            let eb0 = (s0[3] as usize) << 8;
+                            let first = (lut11[eb0 | (s0[0] as usize)] as u32)
+                                | ((lut11[eb0 | (s0[1] as usize)] as u32) << 11)
+                                | ((lut10[eb0 | (s0[2] as usize)] as u32) << 22);
+                            b0[dst_row] = first;
+                            b0[dst_row + 1] = first;
+                            let mut last = first;
+                            for lx in 1..lw {
+                                let s = src_row + lx * 4;
+                                let eb = (lighting[s + 3] as usize) << 8;
+                                last = (lut11[eb | (lighting[s] as usize)] as u32)
+                                    | ((lut11[eb | (lighting[s + 1] as usize)] as u32) << 11)
+                                    | ((lut10[eb | (lighting[s + 2] as usize)] as u32) << 22);
+                                b0[dst_row + lx + 1] = last;
+                            }
+                            b0[dst_row + lw + 1] = last;
+                            let row_slice = &b0[dst_row..dst_row + pw];
+                            b1[dst_row..dst_row + pw].copy_from_slice(row_slice);
+                            b2[dst_row..dst_row + pw].copy_from_slice(row_slice);
+                            b3[dst_row..dst_row + pw].copy_from_slice(row_slice);
+                        }
                     }
                     let top_src = (oy + 1) * w + ox;
                     let top_dst = oy * w + ox;
-                    band.copy_within(top_src..top_src + pw, top_dst);
                     let bot_src = (oy + lh) * w + ox;
                     let bot_dst = (oy + lh + 1) * w + ox;
-                    band.copy_within(bot_src..bot_src + pw, bot_dst);
+                    for b in [&mut *b0, &mut *b1, &mut *b2, &mut *b3] {
+                        b.copy_within(top_src..top_src + pw, top_dst);
+                        b.copy_within(bot_src..bot_src + pw, bot_dst);
+                    }
                 }
             }
         };
 
-        if self.shelves.is_empty() || lighting.is_empty() || n_threads <= 1 || h < 256 {
-            decode_band(
-                &mut pixels,
+        let (l0_all, rest) = pixels.split_at_mut(layer_px);
+        let (l1_all, rest) = rest.split_at_mut(layer_px);
+        let (l2_all, l3_all) = rest.split_at_mut(layer_px);
+
+        if self.shelves.is_empty() || lighting.is_empty() || n_threads <= 1 {
+            decode_bands_4layer(
+                [l0_all, l1_all, l2_all, l3_all],
                 0,
                 &self.shelves,
                 &self.patches,
                 lighting,
+                &lut_f32,
                 &lut11,
                 &lut10,
             );
         } else {
-            // Partition shelves into up to `n_threads` disjoint contiguous row bands (100% safe `split_at_mut`)
+            // Split all 4 layer slices in lockstep along shelf-aligned row bands and decode in parallel!
             let n_bands = n_threads.min(self.shelves.len()).max(1);
             let target_rows = (h / n_bands).max(1);
-            let mut bands: Vec<(&mut [u32], usize, &[LmShelf])> = Vec::with_capacity(n_bands + 1);
-            let mut rem: &mut [u32] = &mut pixels;
+            let mut work: Vec<([&mut [u32]; 4], usize, &[LmShelf])> =
+                Vec::with_capacity(n_bands + 1);
+            let mut r0 = l0_all;
+            let mut r1 = l1_all;
+            let mut r2 = l2_all;
+            let mut r3 = l3_all;
             let mut cur_y = 0usize;
             let mut s_start = 0usize;
-
-            while s_start < self.shelves.len() && bands.len() + 1 < n_bands {
+            while s_start < self.shelves.len() && work.len() + 1 < n_bands {
                 let mut s_end = s_start + 1;
                 while s_end < self.shelves.len() {
                     let sh = &self.shelves[s_end - 1];
@@ -2326,28 +2558,36 @@ impl LightmapLayout {
                     h
                 };
                 let split_px = (next_y - cur_y) * w;
-                let (head, tail) = rem.split_at_mut(split_px);
-                bands.push((head, cur_y, &self.shelves[s_start..s_end]));
-                rem = tail;
+                let (h0, t0) = r0.split_at_mut(split_px);
+                let (h1, t1) = r1.split_at_mut(split_px);
+                let (h2, t2) = r2.split_at_mut(split_px);
+                let (h3, t3) = r3.split_at_mut(split_px);
+                work.push(([h0, h1, h2, h3], cur_y, &self.shelves[s_start..s_end]));
+                r0 = t0;
+                r1 = t1;
+                r2 = t2;
+                r3 = t3;
                 cur_y = next_y;
                 s_start = s_end;
             }
-            if !rem.is_empty() {
-                bands.push((rem, cur_y, &self.shelves[s_start..]));
+            if !r0.is_empty() {
+                work.push(([r0, r1, r2, r3], cur_y, &self.shelves[s_start..]));
             }
 
             std::thread::scope(|s| {
                 let patches_ref = &self.patches;
+                let lut_f32_ref = &lut_f32;
                 let lut11_ref = &lut11;
                 let lut10_ref = &lut10;
-                for (band, y_base, sh_slice) in bands {
+                for (bands, y_base, sh_slice) in work {
                     s.spawn(move || {
-                        decode_band(
-                            band,
+                        decode_bands_4layer(
+                            bands,
                             y_base,
                             sh_slice,
                             patches_ref,
                             lighting,
+                            lut_f32_ref,
                             lut11_ref,
                             lut10_ref,
                         );
@@ -2356,10 +2596,13 @@ impl LightmapLayout {
             });
         }
 
-        // Write 4x4 neutral fallback texel block at (0..4, 0..4)
-        for y in 0..4usize {
-            for x in 0..4usize {
-                pixels[y * w + x] = fb_px;
+        // Write 4x4 neutral fallback texel block at (0..4, 0..4) across all 4 layers
+        for layer in 0..4usize {
+            let base = layer * layer_px;
+            for y in 0..4usize {
+                for x in 0..4usize {
+                    pixels[base + y * w + x] = fb_px;
+                }
             }
         }
         pixels
@@ -4140,7 +4383,13 @@ where
             td.reflectivity[2].clamp(0.15, 1.0).powf(1.0 / 2.2),
         ];
         let tint = if vmt.is_water {
-            vmt.color_tint
+            // Convert VMT `$fogcolor` from sRGB to linear HDR so deep water matches Source's
+            // `GammaToLinear($fogcolor)` (`shaderapidx8.cpp:5882`) instead of washing milky-bright!
+            [
+                vmt.color_tint[0].clamp(0.0, 1.0).powf(2.2),
+                vmt.color_tint[1].clamp(0.0, 1.0).powf(2.2),
+                vmt.color_tint[2].clamp(0.0, 1.0).powf(2.2),
+            ]
         } else if vmt.is_refract && albedo_slot == 0 {
             [0.65, 0.78, 0.85]
         } else if albedo_slot == 0 {
@@ -4168,7 +4417,7 @@ where
         if vmt.translucent || vmt.is_refract || vmt.decal_modulate {
             flags |= WORLD_FLAG_TRANSLUCENT;
         }
-        if vmt.additive || vmt.decal_modulate {
+        if vmt.additive {
             flags |= WORLD_FLAG_ADDITIVE | WORLD_FLAG_TRANSLUCENT;
         }
         if vmt.ssbump {
@@ -4195,7 +4444,21 @@ where
         }
 
         let alpha = if vmt.is_water {
-            0.78
+            // Compute authentic shallow-pond vs deep-water opacity from `$waterdepth` and
+            // `$fogstart..$fogend` (e.g. `koth_suijin` `water_well` depth=72, fogend=300 => ~0.24
+            // so the pond floor & lily pads show clearly through shallow water!).
+            if let Some(depth) = vmt.water_depth {
+                let fs = vmt.water_fog_start.unwrap_or(0.0);
+                let fe = vmt.water_fog_end.unwrap_or(300.0).max(fs + 16.0);
+                ((depth - fs) / (fe - fs)).clamp(0.14, 0.88)
+            } else {
+                let fe = vmt.water_fog_end.unwrap_or(300.0);
+                if fe >= 250.0 {
+                    0.28
+                } else {
+                    0.52
+                }
+            }
         } else if vmt.decal_modulate {
             0.22
         } else if vmt.is_refract && albedo_slot == 0 {
@@ -4331,11 +4594,33 @@ where
         prop_mat_map.insert(key, pm);
     }
 
-    // Source Engine applies `cOverbright = 2.0` to linear VRAD HDR lightmaps (and 4.0 to SDR-only lightmaps).
-    let lm_scale = if is_hdr_lighting { 2.0 } else { 3.5 };
+    // Exact Valve Source Engine HDR_TYPE_FLOAT (`mat_hdr_level 2`, `shaderapidx8.cpp:13128`,
+    // `cmatlightmaps.cpp:1620`): `GetLightMapScaleFactor() == 1.0`, `LightmapBitsToPixelWriter_HDRF`
+    // writes `1.0 * TexLightToLinear(r, exp)`! SDR-only maps without HDR lighting use `1.8`.
+    let lm_scale = if is_hdr_lighting { 1.0 } else { 1.8 };
     parsed_ents.env.lm_scale = lm_scale;
     bsp_tree.lm_scale = lm_scale;
     bsp_tree.prop_lighting_origins = parsed_ents.prop_lighting_origins;
+    // Clip static `point_spotlight` volumetric cones once against BSP walls/floors at load time
+    let mut clipped_spots = parsed_ents.map_spotlights;
+    for sp in &mut clipped_spots {
+        let p0 = [
+            sp.origin[0] + sp.dir[0] * 4.0,
+            sp.origin[1] + sp.dir[1] * 4.0,
+            sp.origin[2] + sp.dir[2] * 4.0,
+        ];
+        if let Some((frac, _)) = bsp_tree.trace_brush_ray(p0, sp.end) {
+            if frac > 0.02 && frac < 1.0 {
+                sp.end = [
+                    p0[0] + (sp.end[0] - p0[0]) * frac,
+                    p0[1] + (sp.end[1] - p0[1]) * frac,
+                    p0[2] + (sp.end[2] - p0[2]) * frac,
+                ];
+            }
+        }
+    }
+    bsp_tree.map_spotlights = clipped_spots;
+    bsp_tree.map_light_glows = parsed_ents.map_light_glows;
 
     // Join async `LUMP_LEAF_AMBIENT_LIGHTING_HDR` (launched at t=0, already done by now!)
     // and attach directly onto `bsp_tree` for both static props/overlays and runtime entity lighting.
@@ -4419,6 +4704,7 @@ where
             start: start as u32,
             lw: lw as u16,
             lh: lh as u16,
+            has_bumplight: (ti.flags & SURF_BUMPLIGHT) != 0,
         });
     };
     for fi in world_face_range.clone() {
@@ -4521,7 +4807,10 @@ where
         let lh = (face.lm_size[1] + 1).max(0) as u32;
         let lm_rect = lm_layout.face_rects.get(fi).copied().flatten();
         let alpha16 = (rt.alpha.clamp(0.0, 1.0) * 65535.0).round() as u32;
-        let brush_flags = rt.flags & !WORLD_FLAG_BLEND_MODULATE;
+        let mut brush_flags = rt.flags & !WORLD_FLAG_BLEND_MODULATE;
+        if (ti.flags & SURF_BUMPLIGHT) == 0 {
+            brush_flags &= !WORLD_FLAG_SSBUMP;
+        }
         let blend_flags = brush_flags | (alpha16 & 0xffff);
         let brush_tex_id2 = if (rt.flags & WORLD_FLAG_BLEND_MODULATE) != 0 {
             0
@@ -4895,6 +5184,11 @@ where
         }
 
         let base_v = vertices.len() as u32;
+        let disp_flags = if (ti.flags & SURF_BUMPLIGHT) == 0 {
+            rt.flags & !WORLD_FLAG_SSBUMP
+        } else {
+            rt.flags
+        };
         for i in 0..(side * side) {
             let a16 = (grid_alpha[i] * 65535.0).round() as u32;
             vertices.push(WorldVertex {
@@ -4905,7 +5199,7 @@ where
                 color: rt.tint,
                 tex_id: rt.slot,
                 tex_id2: rt.slot2,
-                blend_flags: rt.flags | (a16 & 0xffff),
+                blend_flags: disp_flags | (a16 & 0xffff),
             });
         }
 
@@ -4940,6 +5234,7 @@ where
         &edges,
         &surfedges,
         &face_stage,
+        &lm_layout,
         &bsp_tree,
         &parsed_ents.env,
         &mut resolve_texdata,
@@ -5305,7 +5600,7 @@ where
         cubemaps,
         lightmap_width: 1,
         lightmap_height: 1,
-        lightmap_b10g11r11: vec![pack_r11g11b10f(0.75, 0.75, 0.75)],
+        lightmap_b10g11r11: vec![pack_r11g11b10f(0.75, 0.75, 0.75); 4],
         color_lut_rgba,
         env: parsed_ents.env,
         bounds_min,
@@ -5521,12 +5816,14 @@ fn build_pvs_stages(
             brushes,
             leaf_brushes,
             leaf_brush_ranges,
-            lm_scale: 2.0,
+            lm_scale: 1.0,
             cubemap_probes: Vec::new(),
             world_lights: Vec::new(),
             prop_lighting_origins: Vec::new(),
             seed_submodels: Vec::new(),
             seed_props: Vec::new(),
+            map_spotlights: Vec::new(),
+            map_light_glows: Vec::new(),
             wl_grid: WorldLightGrid::default(),
         };
         let primary_sky = sky_cameras.first().map(|(_, s)| *s);
@@ -5744,12 +6041,14 @@ fn build_pvs_stages(
         brushes,
         leaf_brushes,
         leaf_brush_ranges,
-        lm_scale: 2.0,
+        lm_scale: 1.0,
         cubemap_probes: Vec::new(),
         world_lights: Vec::new(),
         prop_lighting_origins: Vec::new(),
         seed_submodels: Vec::new(),
         seed_props: Vec::new(),
+        map_spotlights: Vec::new(),
+        map_light_glows: Vec::new(),
         wl_grid: WorldLightGrid::default(),
     };
 
@@ -6009,6 +6308,7 @@ fn bake_overlays<F>(
     edges: &[[u16; 2]],
     surfedges: &[i32],
     face_stage: &[i16],
+    lm_layout: &LightmapLayout,
     bsp_tree: &BspTree,
     env: &BspEnvironment,
     resolve_texdata: &mut F,
@@ -6089,27 +6389,35 @@ where
             continue;
         }
 
+        let lm_scale = bsp_tree.effective_lm_scale();
         let lit_col = probe_leaf
             .and_then(|l| bsp_tree.eval_leaf_ambient_at_leaf(l, probe))
-            .map(|c| c.eval_mapped(basis_n))
+            .map(|c| {
+                let raw = c.eval(basis_n);
+                [
+                    (raw[0] * lm_scale).clamp(0.015, 8.0),
+                    (raw[1] * lm_scale).clamp(0.015, 8.0),
+                    (raw[2] * lm_scale).clamp(0.015, 8.0),
+                ]
+            })
             .unwrap_or_else(|| {
                 let hl = (dot3(basis_n, env.sun_dir) * 0.5 + 0.5).powi(2);
                 [
-                    env.ambient_color[0] * 0.65 + env.sun_color[0] * hl * 0.65,
-                    env.ambient_color[1] * 0.65 + env.sun_color[1] * hl * 0.65,
-                    env.ambient_color[2] * 0.65 + env.sun_color[2] * hl * 0.65,
+                    (env.ambient_color[0] * 0.65 + env.sun_color[0] * hl * 0.65) * lm_scale,
+                    (env.ambient_color[1] * 0.65 + env.sun_color[1] * hl * 0.65) * lm_scale,
+                    (env.ambient_color[2] * 0.65 + env.sun_color[2] * hl * 0.65) * lm_scale,
                 ]
             });
-        let color = [
+        let fallback_color = [
             lit_col[0] * rt.tint[0],
             lit_col[1] * rt.tint[1],
             lit_col[2] * rt.tint[2],
         ];
         let alpha16 = (rt.alpha.clamp(0.0, 1.0) * 65535.0).round() as u32;
-        let flags = (rt.flags & (WORLD_FLAG_UNLIT | WORLD_FLAG_SELFILLUM | WORLD_FLAG_ADDITIVE))
-            | WORLD_FLAG_OVERLAY
+        let base_flags = (rt.flags & (WORLD_FLAG_UNLIT | WORLD_FLAG_SELFILLUM | WORLD_FLAG_ADDITIVE))
             | WORLD_FLAG_TRANSLUCENT
             | (alpha16 & 0xffff);
+        let fallback_flags = base_flags | WORLD_FLAG_OVERLAY;
 
         let dst = if st == STAGE_SKY3D {
             &mut sky3d_buckets.overlays
@@ -6229,8 +6537,36 @@ where
             }
 
             if poly.len() >= 3 {
+                // Exact Source Engine overlay lightmapping: inherit the target brush face's baked
+                // HDR lightmap UV so wall signs/posters/arrows match the exact light gradient and
+                // shadows of the wall behind them (`DecalBaseTimesLightmapAlphaBlendSelfIllum`)!
+                let face_lm_rect = lm_layout.face_rects.get(fi as usize).copied().flatten();
+                let face_ti = texinfos.get(face.texinfo as usize);
+                let lw = (face.lm_size[0] + 1).max(0) as u32;
+                let lh = (face.lm_size[1] + 1).max(0) as u32;
+                let use_face_lm = face_lm_rect.is_some() && face_ti.is_some() && lw > 0 && lh > 0;
+                let (v_col, v_flags) = if use_face_lm {
+                    (rt.tint, base_flags)
+                } else {
+                    (fallback_color, fallback_flags)
+                };
+
                 let base_v = vertices.len() as u32;
                 for &(wp, p2) in &poly {
+                    let lm_uv = if let (Some((u0, v0, us, vs)), Some(fti)) = (face_lm_rect, face_ti)
+                    {
+                        if lw > 0 && lh > 0 {
+                            let lu = (dot4(wp, fti.lm_vecs[0]) - face.lm_mins[0] as f32 + 0.5)
+                                / lw as f32;
+                            let lv = (dot4(wp, fti.lm_vecs[1]) - face.lm_mins[1] as f32 + 0.5)
+                                / lh as f32;
+                            [u0 + lu.clamp(0.0, 1.0) * us, v0 + lv.clamp(0.0, 1.0) * vs]
+                        } else {
+                            [0.0, 0.0]
+                        }
+                    } else {
+                        [0.0, 0.0]
+                    };
                     vertices.push(WorldVertex {
                         pos: [
                             wp[0] + fnrm[0] * 0.35,
@@ -6239,11 +6575,11 @@ where
                         ],
                         normal: fnrm,
                         uv: map_uv(p2),
-                        lm_uv: [0.0, 0.0],
-                        color,
+                        lm_uv,
+                        color: v_col,
                         tex_id: rt.slot,
                         tex_id2: 0,
-                        blend_flags: flags,
+                        blend_flags: v_flags,
                     });
                 }
                 for k in 1..(poly.len() as u32 - 1) {
@@ -6275,10 +6611,10 @@ where
                     normal: basis_n,
                     uv: uvs[k],
                     lm_uv: [0.0, 0.0],
-                    color,
+                    color: fallback_color,
                     tex_id: rt.slot,
                     tex_id2: 0,
-                    blend_flags: flags,
+                    blend_flags: fallback_flags,
                 });
             }
             dst.extend_from_slice(&[
@@ -6975,6 +7311,8 @@ fn parse_entities(raw: &[u8]) -> ParsedEntities {
     let mut target_meta: FxHashMap<String, (String, bool, Option<String>)> = FxHashMap::default();
     let mut target_origins: FxHashMap<String, [f32; 3]> = FxHashMap::default();
     let mut pending_lighting_origins: Vec<([f32; 3], String)> = Vec::new();
+    let mut map_spotlights: Vec<MapSpotlight> = Vec::new();
+    let mut map_light_glows: Vec<MapLightGlow> = Vec::new();
     let mut got_light_env = false;
     let mut got_fog = false;
     let mut got_shadow_ctrl = false;
@@ -7042,8 +7380,8 @@ fn parse_entities(raw: &[u8]) -> ParsedEntities {
                     let fog_max_density = cur
                         .get("fogmaxdensity")
                         .and_then(|v| v.trim().parse::<f32>().ok())
-                        .unwrap_or(0.8)
-                        .clamp(0.0, 0.92);
+                        .unwrap_or(1.0)
+                        .clamp(0.0, 1.0);
                     let fog_enable = cur.get("fogenable").map(|v| v != "0").unwrap_or(true);
                     let tname = cur.get("targetname").cloned().unwrap_or_default();
                     sky_cameras.push((
@@ -7130,18 +7468,20 @@ fn parse_entities(raw: &[u8]) -> ParsedEntities {
                     }
                     if let Some(fs) = cur.get("fogstart").and_then(|v| v.trim().parse::<f32>().ok())
                     {
-                        env.fog_start = fs.max(50.0);
+                        env.fog_start = fs;
                     }
                     if let Some(fe) = cur.get("fogend").and_then(|v| v.trim().parse::<f32>().ok()) {
-                        env.fog_end = fe.max(env.fog_start + 500.0);
+                        env.fog_end = fe.max(env.fog_start + 1.0);
                     }
                     if let Some(fd) = cur
                         .get("fogmaxdensity")
                         .and_then(|v| v.trim().parse::<f32>().ok())
                     {
-                        env.fog_max_density = if enabled { fd.clamp(0.0, 0.85) } else { 0.0 };
+                        env.fog_max_density = if enabled { fd.clamp(0.0, 1.0) } else { 0.0 };
                     } else if !enabled {
                         env.fog_max_density = 0.0;
+                    } else {
+                        env.fog_max_density = 1.0;
                     }
                 }
                 "shadow_control" if !got_shadow_ctrl => {
@@ -7461,6 +7801,167 @@ fn parse_entities(raw: &[u8]) -> ParsedEntities {
                         }
                     }
                 }
+                "point_spotlight" => {
+                    let disabled = cur.get("startdisabled").map(|s| s == "1").unwrap_or(false);
+                    let spawnflags = cur
+                        .get("spawnflags")
+                        .and_then(|v| v.trim().parse::<u32>().ok())
+                        .unwrap_or(0);
+                    let has_parent = cur.get("parentname").is_some_and(|p| !p.trim().is_empty());
+                    // `SF_SPOTLIGHT_START_LIGHT_ON = 0x1` (`game/server/point_spotlight.cpp:15`)
+                    if !disabled && !has_parent && (spawnflags & 1) != 0 {
+                        if let Some(origin) = cur.get("origin").and_then(|v| parse_vec3(v)) {
+                            let ang = cur
+                                .get("angles")
+                                .and_then(|v| parse_vec3(v))
+                                .unwrap_or([90.0, 0.0, 0.0]);
+                            let p = ang[0].to_radians();
+                            let y = ang[1].to_radians();
+                            let dir = norm3([p.cos() * y.cos(), p.cos() * y.sin(), -p.sin()]);
+                            let length = cur
+                                .get("spotlightlength")
+                                .and_then(|v| v.trim().parse::<f32>().ok())
+                                .filter(|v| v.is_finite() && *v > 8.0)
+                                .unwrap_or(256.0)
+                                .clamp(16.0, 2048.0);
+                            let width = cur
+                                .get("spotlightwidth")
+                                .and_then(|v| v.trim().parse::<f32>().ok())
+                                .filter(|v| v.is_finite() && *v > 4.0)
+                                .unwrap_or(64.0)
+                                .clamp(8.0, 320.0);
+                            let rgb = cur
+                                .get("rendercolor")
+                                .and_then(|v| parse_rgb255(v))
+                                .unwrap_or([0.65, 0.62, 0.56]);
+                            let amt = cur
+                                .get("renderamt")
+                                .and_then(|v| v.trim().parse::<f32>().ok())
+                                .unwrap_or(255.0)
+                                .clamp(0.0, 255.0)
+                                / 255.0;
+                            let hdr_sc = cur
+                                .get("hdrcolorscale")
+                                .and_then(|v| v.trim().parse::<f32>().ok())
+                                .filter(|v| v.is_finite() && *v > 0.0)
+                                .unwrap_or(1.0)
+                                .clamp(0.1, 4.0);
+                            let end = [
+                                origin[0] + dir[0] * length,
+                                origin[1] + dir[1] * length,
+                                origin[2] + dir[2] * length,
+                            ];
+                            map_spotlights.push(MapSpotlight {
+                                origin,
+                                end,
+                                dir,
+                                width,
+                                color: [rgb[0] * hdr_sc, rgb[1] * hdr_sc, rgb[2] * hdr_sc],
+                                alpha: amt,
+                            });
+                        }
+                    }
+                }
+                "env_sprite" => {
+                    let disabled = cur.get("startdisabled").map(|s| s == "1").unwrap_or(false);
+                    let has_parent = cur.get("parentname").is_some_and(|p| !p.trim().is_empty());
+                    let has_name = cur.get("targetname").is_some_and(|t| !t.trim().is_empty());
+                    let spawnflags = cur
+                        .get("spawnflags")
+                        .and_then(|v| v.trim().parse::<u32>().ok())
+                        .unwrap_or(0);
+                    let rm = cur
+                        .get("rendermode")
+                        .and_then(|v| v.trim().parse::<u32>().ok())
+                        .unwrap_or(0);
+                    // Render static glow/additive sprites (`kRenderGlow=3`, `kRenderTransAdd=5`, `kRenderWorldGlow=9`)
+                    // that are either unnamed (always-on map fixtures) or explicitly `SF_SPRITE_STARTON` (`0x1`).
+                    if !disabled
+                        && !has_parent
+                        && matches!(rm, 3 | 5 | 9)
+                        && (!has_name || (spawnflags & 1) != 0)
+                    {
+                        if let Some(origin) = cur.get("origin").and_then(|v| parse_vec3(v)) {
+                            let scale = cur
+                                .get("scale")
+                                .and_then(|v| v.trim().parse::<f32>().ok())
+                                .filter(|v| v.is_finite() && *v > 0.01)
+                                .unwrap_or(1.0)
+                                .clamp(0.1, 4.0);
+                            let rgb = cur
+                                .get("rendercolor")
+                                .and_then(|v| parse_rgb255(v))
+                                .unwrap_or([0.85, 0.72, 0.50]);
+                            let amt = cur
+                                .get("renderamt")
+                                .and_then(|v| v.trim().parse::<f32>().ok())
+                                .unwrap_or(255.0)
+                                .clamp(0.0, 255.0)
+                                / 255.0;
+                            let hdr_sc = cur
+                                .get("hdrcolorscale")
+                                .and_then(|v| v.trim().parse::<f32>().ok())
+                                .filter(|v| v.is_finite() && *v > 0.0)
+                                .unwrap_or(1.0)
+                                .clamp(0.1, 4.0);
+                            let sc = amt * hdr_sc;
+                            if sc > 0.02 {
+                                map_light_glows.push(MapLightGlow {
+                                    origin,
+                                    radius: (scale * 32.0).clamp(10.0, 96.0),
+                                    color: [rgb[0] * sc, rgb[1] * sc, rgb[2] * sc],
+                                    max_dist: 1800.0,
+                                    outer_max_dist: 2800.0,
+                                });
+                            }
+                        }
+                    }
+                }
+                "env_lightglow" => {
+                    let disabled = cur.get("startdisabled").map(|s| s == "1").unwrap_or(false);
+                    let has_parent = cur.get("parentname").is_some_and(|p| !p.trim().is_empty());
+                    if !disabled && !has_parent {
+                        if let Some(origin) = cur.get("origin").and_then(|v| parse_vec3(v)) {
+                            let hsz = cur
+                                .get("horizontalglowsize")
+                                .and_then(|v| v.trim().parse::<f32>().ok())
+                                .unwrap_or(30.0);
+                            let vsz = cur
+                                .get("verticalglowsize")
+                                .and_then(|v| v.trim().parse::<f32>().ok())
+                                .unwrap_or(30.0);
+                            let radius = (0.5 * (hsz + vsz)).clamp(6.0, 80.0);
+                            let max_dist = cur
+                                .get("maxdist")
+                                .and_then(|v| v.trim().parse::<f32>().ok())
+                                .filter(|v| v.is_finite() && *v > 0.0)
+                                .unwrap_or(256.0);
+                            let outer_max_dist = cur
+                                .get("outermaxdist")
+                                .and_then(|v| v.trim().parse::<f32>().ok())
+                                .filter(|v| v.is_finite() && *v > 0.0)
+                                .unwrap_or(800.0)
+                                .max(max_dist + 64.0);
+                            let rgb = cur
+                                .get("rendercolor")
+                                .and_then(|v| parse_rgb255(v))
+                                .unwrap_or([0.55, 0.55, 0.55]);
+                            let hdr_sc = cur
+                                .get("hdrcolorscale")
+                                .and_then(|v| v.trim().parse::<f32>().ok())
+                                .filter(|v| v.is_finite() && *v > 0.0)
+                                .unwrap_or(1.0)
+                                .clamp(0.1, 4.0);
+                            map_light_glows.push(MapLightGlow {
+                                origin,
+                                radius,
+                                color: [rgb[0] * hdr_sc, rgb[1] * hdr_sc, rgb[2] * hdr_sc],
+                                max_dist,
+                                outer_max_dist,
+                            });
+                        }
+                    }
+                }
                 _ => {}
             }
         } else if s.starts_with('"') {
@@ -7476,9 +7977,9 @@ fn parse_entities(raw: &[u8]) -> ParsedEntities {
     }
 
     if let (Some(lo), Some(hi)) = (tonemap_min, tonemap_max) {
-        env.tonemap_exposure = ((lo + hi) * 0.56).clamp(0.55, 1.35);
+        env.tonemap_exposure = ((lo + hi) * 0.61).clamp(0.55, 1.35);
     } else if let Some(hi) = tonemap_max {
-        env.tonemap_exposure = (hi * 0.88).clamp(0.55, 1.35);
+        env.tonemap_exposure = (hi * 0.94).clamp(0.55, 1.35);
     }
     if let Some(bs) = tonemap_bloom {
         env.tonemap_bloom_scale = bs;
@@ -7555,6 +8056,8 @@ fn parse_entities(raw: &[u8]) -> ParsedEntities {
         seed_props,
         color_lut_file,
         prop_lighting_origins,
+        map_spotlights,
+        map_light_glows,
     }
 }
 
@@ -8292,5 +8795,168 @@ mod tests {
                 default_owner: 3,
             }
         );
+    }
+
+    #[test]
+    fn normalize_bumped_luxel_matches_valve_linear_to_bumped_lightmap() {
+        // Horizontal floor illuminated vertically: VRAD bumpBasis[0..2] have z = 1/sqrt(3) ≈ 0.577
+        let l0 = [0.766, 0.653, 0.353];
+        let l1 = [0.463, 0.392, 0.211];
+        let l2 = [0.478, 0.407, 0.229];
+        let l3 = [0.474, 0.405, 0.217];
+        let (b1, b2, b3) = normalize_bumped_luxel(l0, l1, l2, l3);
+        for c in 0..3 {
+            let avg = (b1[c] + b2[c] + b3[c]) / 3.0;
+            assert!((avg - l0[c]).abs() < 1e-4, "avg={avg} != l0={}", l0[c]);
+        }
+        // Zero-bump average must not produce NaN/Inf
+        let (z1, z2, z3) = normalize_bumped_luxel([0.5, 0.5, 0.5], [0.0; 3], [0.0; 3], [0.0; 3]);
+        assert_eq!(z1, [0.0; 3]);
+        assert_eq!(z2, [0.0; 3]);
+        assert_eq!(z3, [0.0; 3]);
+
+        // Verify 4-layer `LightmapLayout::decode_parallel` replicates layer 0 on unbumped faces
+        // and applies `normalize_bumped_luxel` across layers 1..3 on `SURF_BUMPLIGHT` faces!
+        let mut lighting = Vec::new();
+        // Patch 0 (1x1, bumped): L0 = 1.0 (255, e=0), L1 = 0.25 (64, e=0), L2 = 0.50 (128, e=0), L3 = 0.75 (191, e=0)
+        lighting.extend_from_slice(&[255, 255, 255, 0]);
+        lighting.extend_from_slice(&[64, 64, 64, 0]);
+        lighting.extend_from_slice(&[128, 128, 128, 0]);
+        lighting.extend_from_slice(&[191, 191, 191, 0]);
+        // Patch 1 (1x1, flat): L0 = 0.5 (128, e=0)
+        let flat_start = lighting.len() as u32;
+        lighting.extend_from_slice(&[128, 128, 128, 0]);
+
+        let reqs = [
+            LmPatchReq {
+                face_idx: 0,
+                start: 0,
+                lw: 1,
+                lh: 1,
+                has_bumplight: true,
+            },
+            LmPatchReq {
+                face_idx: 1,
+                start: flat_start,
+                lw: 1,
+                lh: 1,
+                has_bumplight: false,
+            },
+        ];
+        let layout = LightmapLayout::pack_layout(64, 64, 2, &reqs);
+        let px = layout.decode_parallel(&lighting, 1.0, 2);
+        let layer_px = (layout.width * layout.height) as usize;
+        assert_eq!(px.len(), layer_px * 4);
+        let p_bump = &layout.patches[0];
+        let idx_bump = (p_bump.oy as usize + 1) * layout.width as usize + (p_bump.ox as usize + 1);
+        // Layer 1, 2, 3 must be distinct & normalized upward (L1 < L0 < L3)
+        assert_ne!(px[layer_px + idx_bump], px[2 * layer_px + idx_bump]);
+        assert_ne!(px[2 * layer_px + idx_bump], px[3 * layer_px + idx_bump]);
+        let p_flat = &layout.patches[1];
+        let idx_flat = (p_flat.oy as usize + 1) * layout.width as usize + (p_flat.ox as usize + 1);
+        // Flat face replicates exact layer-0 texel across all 4 layers
+        assert_eq!(px[idx_flat], px[layer_px + idx_flat]);
+        assert_eq!(px[idx_flat], px[2 * layer_px + idx_flat]);
+        assert_eq!(px[idx_flat], px[3 * layer_px + idx_flat]);
+    }
+
+    #[test]
+    fn pack_cubemap_and_key_light_roundtrips_slot_dir_and_luma() {
+        // Zero-luma fast path leaves upper 24 bits zero
+        assert_eq!(pack_cubemap_and_key_light(17, [0.0, 0.0, 1.0], 0.0), 17);
+
+        let decode_oct = |p16: u32| -> [f32; 3] {
+            let ex = ((p16 & 0xFF) as f32) * (2.0 / 255.0) - 1.0;
+            let ey = (((p16 >> 8) & 0xFF) as f32) * (2.0 / 255.0) - 1.0;
+            let mut v = [ex, ey, 1.0 - ex.abs() - ey.abs()];
+            if v[2] < 0.0 {
+                let sx = if v[0] >= 0.0 { 1.0 } else { -1.0 };
+                let sy = if v[1] >= 0.0 { 1.0 } else { -1.0 };
+                let nx = (1.0 - v[1].abs()) * sx;
+                let ny = (1.0 - v[0].abs()) * sy;
+                v[0] = nx;
+                v[1] = ny;
+            }
+            norm3(v)
+        };
+
+        for dir in [
+            [1.0, 0.0, 0.0],
+            [0.0, -1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, -1.0],
+            norm3([0.6, -0.5, 0.62]),
+            norm3([-0.7, -0.4, -0.58]),
+        ] {
+            let packed = pack_cubemap_and_key_light(42, dir, 1.5);
+            assert_eq!(packed & 0xFF, 42);
+            let dec_dir = decode_oct((packed >> 8) & 0xFFFF);
+            assert!(
+                dot3(dir, dec_dir) > 0.998,
+                "dir={dir:?} decoded={dec_dir:?}"
+            );
+            let dec_luma = ((packed >> 24) & 0xFF) as f32 * (4.0 / 255.0);
+            assert!((dec_luma - 1.5).abs() < 0.03);
+        }
+    }
+
+    #[test]
+    fn parse_entities_preserves_fog_and_extracts_static_spotlights_and_glows() {
+        let ents = br#"
+{
+"classname" "env_fog_controller"
+"fogenable" "1"
+"fogstart" "0"
+"fogend" "4500"
+"fogmaxdensity" "1"
+"fogcolor" "180 190 210"
+}
+{
+"classname" "point_spotlight"
+"origin" "100 200 300"
+"angles" "90 0 0"
+"spotlightlength" "250"
+"spotlightwidth" "80"
+"rendercolor" "255 240 200"
+"renderamt" "160"
+"spawnflags" "1"
+}
+{
+"classname" "point_spotlight"
+"origin" "0 0 0"
+"spawnflags" "0"
+}
+{
+"classname" "env_sprite"
+"origin" "10 20 30"
+"rendermode" "9"
+"scale" "0.75"
+"rendercolor" "255 210 150"
+}
+{
+"classname" "env_sprite"
+"targetname" "off_sprite"
+"origin" "10 20 30"
+"rendermode" "9"
+"spawnflags" "0"
+}
+{
+"classname" "env_lightglow"
+"origin" "40 50 60"
+"horizontalglowsize" "48"
+"verticalglowsize" "36"
+"rendercolor" "255 230 180"
+"maxdist" "1000"
+"outermaxdist" "2000"
+}
+"#;
+        let parsed = parse_entities(ents);
+        assert_eq!(parsed.env.fog_start, 0.0);
+        assert_eq!(parsed.env.fog_end, 4500.0);
+        assert!((parsed.env.fog_max_density - 1.0).abs() < 1e-5);
+        assert_eq!(parsed.map_spotlights.len(), 1);
+        assert!(parsed.map_spotlights[0].dir[2] < -0.99);
+        // Unnamed env_sprite (always-on) + env_lightglow = 2; named start-off env_sprite skipped
+        assert_eq!(parsed.map_light_glows.len(), 2);
     }
 }

@@ -143,10 +143,38 @@ vec3 sample_skybox_fallback(vec3 dir) {
 
 vec3 sample_entity_env(vec3 refl_dir, float lod) {
     if (u_scene.dlight_info.z != 0u) {
-        vec3 c = textureLod(samplerCube(u_cubemaps[v_cubemap_id], u_clamp_sampler), refl_dir, lod).rgb;
+        uint cm_slot = v_cubemap_id & 0xFFu;
+        vec3 c = textureLod(samplerCube(u_cubemaps[nonuniformEXT(cm_slot)], u_clamp_sampler), refl_dir, lod).rgb;
         return min(c, vec3(6.0));
     }
     return sample_skybox_fallback(refl_dir);
+}
+
+// Decode 16-bit octahedral unit direction stored in `v_cubemap_id` bits 8..23.
+vec3 decode_oct_dir(uint packed_u16) {
+    float ex = (float(packed_u16 & 0xFFu) * (2.0 / 255.0)) - 1.0;
+    float ey = (float((packed_u16 >> 8u) & 0xFFu) * (2.0 / 255.0)) - 1.0;
+    vec3 v = vec3(ex, ey, 1.0 - abs(ex) - abs(ey));
+    if (v.z < 0.0) {
+        vec2 s = vec2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
+        v.xy = (1.0 - abs(v.yx)) * s;
+    }
+    return normalize(v);
+}
+
+vec3 eval_lightwarp(uint lightwarp_id, bool use_halflambert, float ndotl_raw) {
+    float ndotl_pos = max(ndotl_raw, 0.0);
+    float warp_u = use_halflambert ? clamp(ndotl_raw * 0.5 + 0.5, 0.0, 1.0) : ndotl_pos;
+    if (lightwarp_id != 0u) {
+        return 2.0 * textureLod(
+            sampler2D(u_char_textures[nonuniformEXT(lightwarp_id)], u_clamp_sampler),
+            vec2(clamp(warp_u, 0.004, 0.996), 0.5),
+            0.0
+        ).rgb;
+    } else if (use_halflambert) {
+        return vec3(warp_u * warp_u);
+    }
+    return vec3(ndotl_pos);
 }
 
 // Exact Valve piecewise quadratic Fresnel (`common_vertexlitgeneric_dx9.h` `Fresnel(N, V, ranges)`)
@@ -352,14 +380,16 @@ void main() {
         mat_alpha = clamp(sine_val, 0.0, 1.0);
     }
 
-    // Distance fog matching the map in linear HDR space (single inversesqrt shared with view_dir!)
+    // Exact Valve PS2b range fog (`common_ps_fxc.h:234-272` + `shaderapidx8.cpp:5870`):
+    // `proj_z = 1 / gl_FragCoord.w` is view-space depth `-z_eye`; squared factor `fog_f * fog_f`!
     vec3 to_cam = u_scene.cam_pos_pad.xyz - v_world_pos;
     float cam_d2 = dot(to_cam, to_cam);
     float inv_cam_d = inversesqrt(max(cam_d2, 1e-8));
-    float dist = cam_d2 * inv_cam_d;
     vec3 view_dir = to_cam * inv_cam_d;
+    float proj_z = 1.0 / max(gl_FragCoord.w, 1e-6);
     float fog_start = u_scene.sun_color_fog_start.w;
-    float fog = clamp((dist - fog_start) * u_scene.ambient_fog_end.w, 0.0, 1.0) * (u_scene.fog_color_density.w * 0.85);
+    float fog_f = clamp(min(u_scene.fog_color_density.w, (proj_z - fog_start) * u_scene.ambient_fog_end.w), 0.0, 1.0);
+    float fog = fog_f * fog_f;
     float inv_exp = u_scene.sky_vscale_1.w;
 
 #ifndef OPAQUE_ONLY
@@ -369,11 +399,15 @@ void main() {
     if (is_modulate) {
         vec4 tex = texture(sampler2D(u_char_textures[nonuniformEXT(albedo_id)], u_world_sampler), uv1);
         vec4 mod_c = clamp(tex * vec4(mat_col * v_tint_uber.rgb, mat_alpha), 0.0, 1.0);
-        vec3 out_rgb = is_mod2x
+        vec3 mod_srgb = is_mod2x
             ? mix(vec3(0.5), mod_c.rgb, mod_c.a)
             : (0.5 * mix(vec3(1.0), mod_c.rgb, mod_c.a));
         // Valve `FogToGrey()` for mod2x / neutral 0.5 for shared mod2x pipeline
-        out_color = vec4(mix(out_rgb, vec3(0.5), fog), 1.0);
+        vec3 fogged = mix(mod_srgb, vec3(0.5), fog);
+        // Valve `Modulate_DX9` (`modulate_dx9.cpp:144-156`) leaves `EnableSRGBWrite` OFF, so `2 * fogged`
+        // multiplies the gamma-encoded framebuffer; equivalent linear HDR multiplier is `(2 * fogged)^2.2`.
+        vec3 out_rgb = 0.5 * pow(clamp(2.0 * fogged, 0.0, 2.0), vec3(2.2));
+        out_color = vec4(out_rgb, 1.0);
         return;
     }
 #endif
@@ -398,7 +432,7 @@ void main() {
         // Compensate map tonemap exposure (`TONEMAP_SCALE_LINEAR` parity with `fx.frag`!)
         rgb *= inv_exp;
 #ifdef OPAQUE_ONLY
-        vec3 fog_hdr = u_scene.fog_color_density.rgb * mix(1.0, inv_exp, 0.45);
+        vec3 fog_hdr = u_scene.fog_color_density.rgb;
         out_color = vec4(mix(rgb, fog_hdr, fog), 1.0);
 #else
         if (is_additive) {
@@ -416,7 +450,7 @@ void main() {
             if (is_translucent && out_a < 0.01) {
                 discard;
             }
-            vec3 fog_hdr = u_scene.fog_color_density.rgb * mix(1.0, inv_exp, 0.45);
+            vec3 fog_hdr = u_scene.fog_color_density.rgb;
             out_color = vec4(mix(rgb, fog_hdr, fog), out_a);
         }
 #endif
@@ -527,44 +561,52 @@ void main() {
     float ndotl_raw = dot(n, sun_dir);
     float ndotl_pos = max(ndotl_raw, 0.0);
 
-    // 1. Per-entity linear HDR VRAD Leaf Ambient Hemisphere (calibrated to world `lm_scale`)
+    // Unpack dominant local visible worldlight (direction + linear radiance) from `v_cubemap_id` bits 8..31
+    // so indoor viewmodels, players, and dynamic props get authentic TF2 directional `$lightwarptexture`
+    // contrast, `$phong` highlights, and `$rimlight` from real ceiling/wall lamps!
+    float local_key_luma = float((v_cubemap_id >> 24u) & 0xFFu) * (4.0 / 255.0);
+    vec3 local_key_dir = (local_key_luma > 0.004)
+        ? decode_oct_dir((v_cubemap_id >> 8u) & 0xFFFFu)
+        : vec3(0.0, 0.0, 1.0);
+    float k_ndotl_raw = dot(n, local_key_dir);
+    float k_ndotl_pos = max(k_ndotl_raw, 0.0);
+
+    // 1. Per-entity linear HDR VRAD Leaf Ambient Hemisphere (exact 1.0x Valve HDR scale!)
     float lm_scale = max(u_scene.sky_vscale_1.z, 1.0);
     float sun_vis = v_amb_top_sun.a;
     vec3 vrad_amb = mix(v_amb_bot_burn.rgb, v_amb_top_sun.rgb, n.z * 0.5 + 0.5);
 
-    // 2. Exact Valve TF2 Illustrative Rendering (`$lightwarptexture` VTF sampled linearly at LOD 0 * 2.0!)
-    float warp_u = use_halflambert ? clamp(ndotl_raw * 0.5 + 0.5, 0.0, 1.0) : ndotl_pos;
-    vec3 diffuse_warp;
-    if (lightwarp_id != 0u) {
-        // Real TF2 lightwarp VTF (e.g., `pyro_lightwarp.vtf`, `weapon_lightwarp.vtf`):
-        // Force LOD 0 so rapid normal derivatives on curved/distant characters never mip-blur the ramp!
-        diffuse_warp = 2.0 * textureLod(sampler2D(u_char_textures[nonuniformEXT(lightwarp_id)], u_clamp_sampler), vec2(clamp(warp_u, 0.004, 0.996), 0.5), 0.0).rgb;
-    } else if (use_halflambert) {
-        float hl2 = warp_u * warp_u;
-        diffuse_warp = vec3(hl2);
-    } else {
-        diffuse_warp = vec3(ndotl_pos);
-    }
+    // Derive local key lamp tint softly from room upper ambient chroma (warm indoor lamps, neutral outdoor)
+    vec3 top_c = max(v_amb_top_sun.rgb, vec3(0.02));
+    float top_y = max(dot(top_c, vec3(0.299, 0.587, 0.114)), 0.02);
+    vec3 key_tint = mix(vec3(1.0, 0.96, 0.90), clamp(top_c / top_y, vec3(0.65), vec3(1.35)), 0.55);
+    vec3 local_key_col = key_tint * local_key_luma;
 
-    // Exact VRAD `emit_skylight` linear HDR radiance (`1.0x` on HDR maps, `1.75x` on SDR-only maps):
-    // combined with TF2's `2.0 * lightwarp` (up to 1.7x on lit side), this matches `lm_scale * world`
-    // without blowing out sunlit skin tones or white wraps/sleeves into HDR bloom!
-    float sun_scale = lm_scale * 0.50;
-    vec3 sun_col = u_scene.sun_color_fog_start.rgb * sun_scale;
+    // 2. Exact Valve TF2 Illustrative Rendering (`$lightwarptexture` VTF sampled linearly at LOD 0 * 2.0!)
+    vec3 diffuse_warp = eval_lightwarp(lightwarp_id, use_halflambert, ndotl_raw);
+    vec3 local_warp = (local_key_luma > 0.004)
+        ? eval_lightwarp(lightwarp_id, use_halflambert, k_ndotl_raw)
+        : vec3(0.0);
+
+    // Exact VRAD `emit_skylight` linear HDR radiance (`lm_scale = 1.0` on HDR maps):
+    // combined with TF2's `2.0 * lightwarp` (peaking ~1.5x on lit side), matches Valve `skin_ps20b.fxc`!
+    vec3 sun_col = u_scene.sun_color_fog_start.rgb * lm_scale;
     vec3 dlight = eval_dlights(v_world_pos, n);
     vec3 shadow_mul = (invuln_state == 0u && shadow_slot != 0xFFu)
         ? eval_player_shadows(v_world_pos, geo_n, shadow_slot)
         : vec3(1.0);
-    // Authentic Source Engine model lighting (`skin_ps20b.fxc`): linear VRAD ambient + local worldlights + lightwarped key sun!
-    vec3 diffuse_light = (vrad_amb + sun_col * (diffuse_warp * sun_vis)) * shadow_mul + dlight;
+    vec3 diffuse_light = (vrad_amb + sun_col * (diffuse_warp * sun_vis) + local_key_col * local_warp) * shadow_mul + dlight;
 
     // 3. Exact Valve Phong Specular (`$phong` + `$phongexponenttexture` + `$phongfresnelranges` + `$phongalbedotint`)
+    //    Driven ONLY by real directional lights (sun + dominant local worldlight + dynamic lights),
+    //    matching Valve `skin_ps20b.fxc:279-305` (no artificial isotropic ambient grey wash!).
     uint char_cm_slot = mat.fx_slots.y;
     vec3 specular = vec3(0.0);
     vec3 spec_tint = vec3(1.0);
     float rim_mask = 1.0;
     vec3 refl_v = reflect(-view_dir, n);
     float ldotr = max(dot(refl_v, sun_dir), 0.0);
+    float k_ldotr = max(dot(refl_v, local_key_dir), 0.0);
 
     if (has_phong) {
         float phong_exp = max(mat.phong_params.x, 1.0);
@@ -578,18 +620,17 @@ void main() {
             }
         }
         float f_term = valve_fresnel(ndotv, mat.fresnel_rim.xyz);
-        float spec_pow = pow(ldotr, phong_exp) * ndotl_pos;
+        float sun_spec_pow = pow(ldotr, phong_exp) * ndotl_pos;
+        float key_spec_pow = (local_key_luma > 0.004) ? (pow(k_ldotr, phong_exp) * k_ndotl_pos) : 0.0;
         spec_tint = mix(vec3(1.0), base_rgb, clamp(albedo_tint_mask, 0.0, 1.0));
-        // On Ubercharge chrome materials (`char_cm_slot != 0u`, `$phongfresnelranges [11 1 8]`),
-        // match Valve `skin_ps20b.fxc:279-305`: directional specular comes strictly from unscaled
-        // real light sources (never `vrad_amb` or misdirected `dlight`), and skip synthetic zenith wash.
-        vec3 key_spec_col = (char_cm_slot != 0u)
+        vec3 sun_spec_col = (char_cm_slot != 0u)
             ? (u_scene.sun_color_fog_start.rgb * (sun_vis * 0.50))
-            : ((sun_col * sun_vis + vrad_amb * 0.45) * shadow_mul + dlight * 0.75);
-        float amb_spec = (char_cm_slot != 0u)
-            ? 0.0
-            : (pow(max(dot(refl_v, vec3(0.0, 0.0, 1.0)), 0.0), max(phong_exp * 0.45, 2.0)) * max(n.z * 0.5 + 0.5, 0.0));
-        specular = (key_spec_col * spec_pow + vrad_amb * (amb_spec * 0.30)) * spec_tint * (phong_mask * f_term * eff_phong_boost * 0.55);
+            : (sun_col * sun_vis * shadow_mul);
+        vec3 key_spec_col = (char_cm_slot != 0u)
+            ? (local_key_col * 0.50)
+            : (local_key_col * shadow_mul);
+        specular = (sun_spec_col * sun_spec_pow + key_spec_col * key_spec_pow)
+            * spec_tint * (phong_mask * f_term * eff_phong_boost * 0.90);
     }
 
     // 4. Exact Valve TF2 Dedicated Rim Lighting (`skin_ps20b.fxc:341-355`) + Crit/Ready Glow (non-invuln only)
@@ -607,17 +648,18 @@ void main() {
             ? (u_scene.sun_color_fog_start.rgb * 0.50)
             : sun_col;
         vec3 dir_rim = rim_sun * (pow(ldotr, rim_exp) * ndotl_pos * fresnel4 * sun_vis * rim_mask) * spec_tint;
+        if (local_key_luma > 0.004) {
+            vec3 rim_key = (char_cm_slot != 0u) ? (local_key_col * 0.50) : local_key_col;
+            dir_rim += rim_key * (pow(k_ldotr, rim_exp) * k_ndotl_pos * fresnel4 * rim_mask) * spec_tint;
+        }
         specular = max(specular, dir_rim);
         vec3 rim_amb_col = mix(v_amb_bot_burn.rgb, v_amb_top_sun.rgb, view_dir.z * 0.5 + 0.5);
         if (char_cm_slot != 0u) {
-            // Undo `bsp.rs` `lm_scale * 0.68` and soft-compress local `wl_top` ceiling-lamp spikes
-            // so `vRimAmbientCubeColor * $rimlightboost (5.0)` matches Valve's unscaled leaf `cAmbientCube`
-            // instead of bleaching upward-facing Uber surfaces white!
-            rim_amb_col /= max(lm_scale * 0.68, 1.0);
+            rim_amb_col /= max(lm_scale, 1.0);
             rim_amb_col = rim_amb_col / (vec3(1.0) + rim_amb_col * 2.0);
             rim = rim_amb_col * (fresnel4 * rim_up * rim_boost * rim_mask * 0.45) * spec_tint;
         } else {
-            rim = rim_amb_col * (fresnel4 * rim_up * rim_boost * rim_mask * 0.55) * spec_tint;
+            rim = rim_amb_col * (fresnel4 * rim_up * rim_boost * rim_mask * 0.85) * spec_tint;
         }
     }
     if (glow_amt > 0.01) {
@@ -670,8 +712,8 @@ void main() {
             diffuse_component = mix(diffuse_component, base_rgb * si_tint * sif_max, albedo.a * fl_sif);
             diffuse_component = max(vec3(0.0), diffuse_component);
         } else {
-            float glow = clamp(albedo.a, 0.25, 1.0);
-            diffuse_component = mix(diffuse_component, base_rgb * si_tint * 2.05, glow);
+            float glow = clamp(albedo.a, 0.0, 1.0);
+            diffuse_component = mix(diffuse_component, base_rgb * si_tint * 1.65, glow);
         }
     }
 
@@ -715,7 +757,7 @@ void main() {
 
     vec3 lit = diffuse_component + specular + rim + env_spec;
 
-    vec3 fog_hdr = u_scene.fog_color_density.rgb * mix(1.0, inv_exp, 0.45);
+    vec3 fog_hdr = u_scene.fog_color_density.rgb;
 
 #ifdef OPAQUE_ONLY
     out_color = vec4(mix(lit, fog_hdr, fog), 1.0);

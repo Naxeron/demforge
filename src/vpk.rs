@@ -1072,6 +1072,9 @@ pub struct VmtInfo {
     pub colortint_base: Option<[f32; 3]>,
     pub color_tint: [f32; 3],
     pub alpha: f32,
+    pub water_fog_start: Option<f32>,
+    pub water_fog_end: Option<f32>,
+    pub water_depth: Option<f32>,
 }
 
 impl AssetStore {
@@ -1862,6 +1865,21 @@ fn parse_vmt_text_into(text: &str, out: &mut VmtInfo) -> Option<String> {
                         water_fog_color = Some(c);
                     }
                 }
+                "$fogstart" if out.water_fog_start.is_none() => {
+                    if let Ok(fs) = v.trim().parse::<f32>() {
+                        out.water_fog_start = Some(fs);
+                    }
+                }
+                "$fogend" if out.water_fog_end.is_none() => {
+                    if let Ok(fe) = v.trim().parse::<f32>() {
+                        out.water_fog_end = Some(fe);
+                    }
+                }
+                "$waterdepth" if out.water_depth.is_none() => {
+                    if let Ok(wd) = v.trim().parse::<f32>() {
+                        out.water_depth = Some(wd);
+                    }
+                }
                 "$refracttint" if water_refract_tint.is_none() => {
                     if let Some(c) = parse_vmt_color(v) {
                         water_refract_tint = Some(c);
@@ -2255,6 +2273,9 @@ mod tests {
     "$refracttint" "[0.95 1.0 0.97]"
     "$normalmap" "water/tfwater001_normal"
     "$fogcolor" "{24 38 53}"
+    "$fogstart" "0"
+    "$fogend" "300"
+    "$waterdepth" "72"
 }
 "#,
         );
@@ -2264,5 +2285,8 @@ mod tests {
             Some("materials/water/tfwater001_normal.vtf")
         );
         assert!(water.color_tint[0] < 0.2 && water.color_tint[2] > water.color_tint[0]);
+        assert_eq!(water.water_fog_start, Some(0.0));
+        assert_eq!(water.water_fog_end, Some(300.0));
+        assert_eq!(water.water_depth, Some(72.0));
     }
 }

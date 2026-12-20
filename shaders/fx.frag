@@ -181,6 +181,16 @@ void main() {
         float a = pow(1.0 - r2, 1.9) * v_color.a;
         vec3 sc = u_scene.shadow_col_exposure.rgb * 0.25;
         out_color = vec4(sc * a, a);
+    } else if (v_kind == 6u) {
+        // Authentic Source Engine `point_spotlight` volumetric light cone (pure additive premul: alpha=0)!
+        float dist_edge = abs(p.y);
+        if (dist_edge >= 1.0) discard;
+        float across = 1.0 - dist_edge;
+        across = across * across * across;
+        float along = smoothstep(0.0, 0.15, p.x) * pow(clamp(1.0 - p.x, 0.0, 1.0), 1.45);
+        vec3 rgb = v_color.rgb * (across * along * v_color.a);
+        if (max(rgb.r, max(rgb.g, rgb.b)) < 0.001) discard;
+        out_color = vec4(rgb, 0.0);
     } else {
         // Authentic TF2 muzzle flash star (`materials/effects/starflash01.vtf`!)
         uint tex_id = u_scene.fx_tex_ids.w;

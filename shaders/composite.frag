@@ -15,12 +15,12 @@ layout(push_constant) uniform CompositePush {
 layout(location = 0) in vec2 v_uv;
 layout(location = 0) out vec4 out_color;
 
-// Authentic Source Engine HDR tonemap (`floatcombine_ps2x` linear pass-through up to ~0.72,
-// with a smooth photographic highlight shoulder above 0.72 so sunlit walls & explosions never hard-clip!).
+// Authentic Source Engine HDR tonemap (`floatcombine_ps2x` linear pass-through up to ~0.86,
+// with a smooth photographic highlight shoulder above 0.86 so bright skies stay crisp while explosions never hard-clip!).
 vec3 tonemap_source_hdr(vec3 x) {
     vec3 c = max(x, vec3(0.0));
-    const float shoulder = 0.72;
-    const float knee = 1.0 - shoulder; // 0.28
+    const float shoulder = 0.86;
+    const float knee = 1.0 - shoulder; // 0.14
     vec3 over = max(c - vec3(shoulder), vec3(0.0));
     vec3 rolled = vec3(shoulder) + (over * knee) / (over + vec3(knee));
     return mix(c, rolled, step(vec3(shoulder), c));

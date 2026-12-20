@@ -2230,7 +2230,7 @@ impl DemoTimeline {
                             }
                         }
 
-                        // Snapshot POV first-person viewmodel state
+                        // Snapshot POV first-person viewmodel state (both alive POV & `OBS_MODE_IN_EYE` spectating!)
                         let mut vm_snap = PovViewModelSnapshot::default();
                         if let Some(pov_eid) = pov_entity_id {
                             let pov_alive = world
@@ -2238,14 +2238,38 @@ impl DemoTimeline {
                                 .get(pov_eid as usize)
                                 .map(|p| p.in_pvs && p.life_state == 0)
                                 .unwrap_or(false);
-                            if pov_alive {
-                                if let Some((_, vm, wmi)) = world.resolve_pov_viewmodel(pov_eid) {
+                            let obs_in_eye_target = if !pov_alive
+                                && pov_obs_mode == 4
+                                && pov_obs_target != 0
+                                && world
+                                    .players
+                                    .get(pov_obs_target as usize)
+                                    .map(|p| p.life_state == 0)
+                                    .unwrap_or(false)
+                            {
+                                Some(pov_obs_target as u16)
+                            } else {
+                                None
+                            };
+                            if pov_alive || obs_in_eye_target.is_some() {
+                                let actor_eid = obs_in_eye_target.unwrap_or(pov_eid);
+                                if let Some(ap) = world.players.get(actor_eid as usize) {
+                                    let cid = ap.class_id as usize;
+                                    if (1..=9).contains(&cid) && !used_models.pov_classes[cid] {
+                                        used_models.pov_classes[cid] = true;
+                                        pending_batch.pov_classes[cid] = true;
+                                        pending_has_new = true;
+                                    }
+                                }
+                                if let Some((_, vm, wmi)) =
+                                    world.resolve_pov_viewmodel(pov_eid, obs_in_eye_target)
+                                {
                                     if vm.last_muzzle_tick == tick {
                                         let mut style =
                                             world.weapon_muzzle_style_from_ehandle(vm.weapon_ehandle);
                                         let mut tr_style =
                                             world.weapon_tracer_style_from_ehandle(vm.weapon_ehandle);
-                                        if let Some(pp) = world.players.get(pov_eid as usize) {
+                                        if let Some(pp) = world.players.get(actor_eid as usize) {
                                             if style == MuzzleFlashStyle::None {
                                                 style = world.weapon_muzzle_style_from_ehandle(
                                                     pp.active_weapon_ehandle,
@@ -2257,6 +2281,7 @@ impl DemoTimeline {
                                                 );
                                             }
                                             if !is_stv
+                                                && pov_alive
                                                 && tr_style != BulletTracerStyle::None
                                                 && tr_style != BulletTracerStyle::Minigun
                                             {
@@ -2272,7 +2297,7 @@ impl DemoTimeline {
                                                 let (_, default_spread, _) = tr_style.firing_params();
                                                 tracers.push(BulletShotEvent {
                                                     tick,
-                                                    entity_id: pov_eid as u8,
+                                                    entity_id: actor_eid as u8,
                                                     team: pp.team as u8,
                                                     style: tr_style,
                                                     origin: eye_orig,
@@ -2281,7 +2306,7 @@ impl DemoTimeline {
                                                     spread: default_spread,
                                                     seed: (tick as u8)
                                                         .wrapping_mul(37)
-                                                        .wrapping_add(pov_eid as u8),
+                                                        .wrapping_add(actor_eid as u8),
                                                     is_crit: (pp.effective_cond() & (1 << 11)) != 0,
                                                     from_te: false,
                                                     shot_seq: 0,
@@ -2291,7 +2316,7 @@ impl DemoTimeline {
                                         if style != MuzzleFlashStyle::None {
                                             muzzle_flashes.push(MuzzleFlashEvent {
                                                 tick,
-                                                entity_id: pov_eid as u8,
+                                                entity_id: actor_eid as u8,
                                                 style,
                                             });
                                         }
@@ -2307,7 +2332,7 @@ impl DemoTimeline {
                                         playback_rate: vm.playback_rate,
                                     };
                                 } else {
-                                    let wmi = world.player_weapon_model_index(pov_eid as usize);
+                                    let wmi = world.player_weapon_model_index(actor_eid as usize);
                                     if wmi != 0 {
                                         vm_snap = PovViewModelSnapshot {
                                             arms_model_index: 0,

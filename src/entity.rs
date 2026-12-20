@@ -971,23 +971,28 @@ impl EntityWorld {
     }
 
     /// Resolve the active primary first-person viewmodel (`vm_index == 0`) and its attached
-    /// `CTFWearableVM` (or active weapon) model index for `pov_entity`.
+    /// `CTFWearableVM` (or active weapon) model index for `pov_entity` (or `obs_target` when
+    /// spectating in `OBS_MODE_IN_EYE`).
     pub fn resolve_pov_viewmodel(
         &self,
         pov_entity: u16,
+        obs_target: Option<u16>,
     ) -> Option<(usize, &ViewModelState, u16)> {
         const EF_NODRAW: u16 = 0x0020;
+        let preferred_owner = obs_target.unwrap_or(pov_entity);
         let mut best: Option<(usize, &ViewModelState)> = None;
         for eid in self.active_viewmodels.iter_ones() {
             let vm = &self.viewmodels[eid];
             if !vm.active || vm.vm_index != 0 || (vm.effects & EF_NODRAW) != 0 {
                 continue;
             }
-            if vm.owner_entity == pov_entity {
+            if vm.owner_entity == preferred_owner {
                 best = Some((eid, vm));
                 break;
             }
-            if best.is_none() && vm.model_index != 0 {
+            // When spectating in `OBS_MODE_IN_EYE` (`obs_target.is_some()`), NEVER fall back to
+            // the dead POV player's stale holstered viewmodel!
+            if obs_target.is_none() && best.is_none() && vm.model_index != 0 {
                 best = Some((eid, vm));
             }
         }
@@ -1001,7 +1006,7 @@ impl EntityWorld {
                 continue;
             }
             if wvm.move_parent as usize == vm_eid
-                || (wvm.owner_entity == pov_entity && wvm.move_parent == 0)
+                || (wvm.owner_entity == preferred_owner && wvm.move_parent == 0)
             {
                 weapon_mi = wvm.model_index;
                 break;
@@ -1019,7 +1024,7 @@ impl EntityWorld {
             }
         }
         if weapon_mi == 0 {
-            weapon_mi = self.player_weapon_model_index(pov_entity as usize);
+            weapon_mi = self.player_weapon_model_index(preferred_owner as usize);
         }
         Some((vm_eid, vm, weapon_mi))
     }
@@ -4499,5 +4504,52 @@ mod tests {
             .unwrap();
         assert!(world.dynamic_props[150].active, "permanent map prop must stay loaded");
         assert!(!world.dynamic_props[151].active, "deleted sentry must be evicted even out-of-PVS");
+    }
+
+    #[test]
+    fn resolve_pov_viewmodel_prefers_obs_target_and_never_falls_back_to_dead_pov() {
+        let mut world = EntityWorld::new();
+        // Dead POV player (eid=24) still has a stale active non-EF_NODRAW holstered viewmodel
+        world.viewmodels[80] = super::ViewModelState {
+            active: true,
+            model_index: 101,
+            owner_entity: 24,
+            weapon_ehandle: 90,
+            vm_index: 0,
+            ..Default::default()
+        };
+        world.active_viewmodels.insert(80);
+        // Spectated target (eid=20) has their live first-person viewmodel & attached weapon
+        world.viewmodels[81] = super::ViewModelState {
+            active: true,
+            model_index: 202,
+            owner_entity: 20,
+            weapon_ehandle: 91,
+            vm_index: 0,
+            ..Default::default()
+        };
+        world.active_viewmodels.insert(81);
+        world.wearable_vms[82] = super::WearableVmState {
+            active: true,
+            model_index: 303,
+            owner_entity: 20,
+            ..Default::default()
+        };
+        world.active_wearable_vms.insert(82);
+
+        // Alive POV: returns POV's own viewmodel (80)
+        let (eid, vm, wvm) = world.resolve_pov_viewmodel(24, None).unwrap();
+        assert_eq!(eid, 80);
+        assert_eq!(vm.model_index, 101);
+        assert_eq!(wvm, 0);
+
+        // OBS_MODE_IN_EYE spectating target 20: MUST return target 20's VM (81) + wearable (303)
+        let (eid, vm, wvm) = world.resolve_pov_viewmodel(24, Some(20)).unwrap();
+        assert_eq!(eid, 81);
+        assert_eq!(vm.model_index, 202);
+        assert_eq!(wvm, 303);
+
+        // OBS_MODE_IN_EYE spectating target 15 (who has no VM): MUST return None, NOT dead POV's stale VM!
+        assert!(world.resolve_pov_viewmodel(24, Some(15)).is_none());
     }
 }

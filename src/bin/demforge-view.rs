@@ -9,8 +9,8 @@ use demforge::browser::{
     FolderScan, SequenceClip,
 };
 use demforge::bsp::{
-    angle_matrix, load_bsp_streaming_ex, BspEnvironment, BspSeedKind, BspTree, BspWorld,
-    ReadyLightmap,
+    angle_matrix, load_bsp_streaming_ex, pack_cubemap_and_key_light, BspEnvironment, BspSeedKind,
+    BspTree, BspWorld, ReadyLightmap,
 };
 use demforge::datatable::{BulletTracerStyle, MuzzleFlashStyle};
 use demforge::demo::peek_header_file;
@@ -20,7 +20,9 @@ use demforge::gui::{
     LeftTab, LoadedMapStats, RightTab, SPEEDS,
 };
 use demforge::hud_assets::{PreloadedHudAssets, Tf2HudAssets};
-use demforge::math::{cross3, len3, source_angles_forward, source_angles_right, Mat4};
+use demforge::math::{
+    cross3, len3, source_angles_forward, source_angles_right, source_fov_43_to_fov_y, Mat4,
+};
 use demforge::models::{srgb_to_linear_ch, ClassModelPack, ModelBlendPass, ModelSlices};
 use demforge::pcf::{
     ControlPoint0, EffectKey, EmittedSpriteQuad, FlameHistorySample, HitboxWorldPose,
@@ -691,8 +693,9 @@ fn sample_cached_lighting(
             return (slot.amb_top, slot.amb_bot, slot.sun_vis, slot.cubemap_id);
         }
     }
-    let (amb_top, amb_bot, sun_vis) = bsp_tree.sample_entity_lighting(pos, bsp_env);
-    let cubemap_id = bsp_tree.nearest_cubemap(pos);
+    let (amb_top, amb_bot, sun_vis, key_dir, key_luma) =
+        bsp_tree.sample_entity_lighting_with_key(pos, bsp_env);
+    let cubemap_id = pack_cubemap_and_key_light(bsp_tree.nearest_cubemap(pos), key_dir, key_luma);
     *slot = EntityLightCache {
         epoch,
         pos,
@@ -775,7 +778,7 @@ impl ViewerApp {
             loading_message: None,
             map_stats: LoadedMapStats::default(),
             pov_highlights_only: opts.pov_highlights_only,
-            fov_deg: 75.0,
+            fov_deg: 90.0,
             vm_fov_deg: 70.0,
             fly_speed: 650.0,
             show_class_models: true,
@@ -2866,7 +2869,17 @@ impl ViewerApp {
                 && self.sampled.pov_viewmodel.visible
             {
                 let vm = self.sampled.pov_viewmodel;
-                let pov_player = self.sampled.players.iter().find(|p| p.is_pov()).copied();
+                let pov_player = if self.sampled.pov_obs_mode == 4 && self.sampled.pov_obs_target != 0
+                {
+                    self.sampled
+                        .players
+                        .iter()
+                        .find(|p| p.entity_id == self.sampled.pov_obs_target)
+                        .copied()
+                        .or_else(|| self.sampled.players.iter().find(|p| p.is_pov()).copied())
+                } else {
+                    self.sampled.players.iter().find(|p| p.is_pov()).copied()
+                };
                 let pov_cid = pov_player
                     .map(|p| (p.class_id as usize).clamp(1, 9))
                     .unwrap_or(3);
@@ -3100,8 +3113,8 @@ impl ViewerApp {
                         }
 
                         if !self.viewmodel_draws.is_empty() {
-                            let vm_proj =
-                                Mat4::perspective_reverse_z_vk(self.gui.vm_fov_deg, aspect, 0.5);
+                            let vm_fov_y = source_fov_43_to_fov_y(self.gui.vm_fov_deg);
+                            let vm_proj = Mat4::perspective_reverse_z_vk(vm_fov_y, aspect, 0.5);
                             vm_view_proj = Some(vm_proj.mul(view));
 
                             // Synced POV Muzzle Flash (rendered in Pass 10b with `vm_view_proj` & VM depth!)
@@ -3724,7 +3737,7 @@ impl ViewerApp {
                         cam_pitch,
                         cam_yaw,
                         active_fov,
-                        self.gui.vm_fov_deg,
+                        source_fov_43_to_fov_y(self.gui.vm_fov_deg),
                         bsp_tree,
                         &self.player_muzzle_cp0,
                         &self.player_burn_hitboxes,
@@ -3741,6 +3754,18 @@ impl ViewerApp {
                 if let Some(t) = t_fx {
                     combat_fx_ns += t.elapsed().as_nanos() as u64;
                 }
+            }
+
+            // Static BSP `point_spotlight` volumetric light cones & `env_sprite`/`env_lightglow` lamp halos
+            if !bsp_tree.map_spotlights.is_empty() || !bsp_tree.map_light_glows.is_empty() {
+                emit_map_light_fx(
+                    bsp_tree,
+                    cam_pos,
+                    cam_fwd,
+                    cam_right,
+                    cam_up,
+                    &mut self.fx_verts,
+                );
             }
 
             // Keep the 16 closest dynamic point lights to the active camera
@@ -4007,9 +4032,10 @@ impl ApplicationHandler for ViewerApp {
         } else {
             String::from("DemForge Studio")
         };
+        let win_h = if self.gui.visible { 920.0 } else { 900.0 };
         let attrs = WindowAttributes::default()
             .with_title(title)
-            .with_inner_size(LogicalSize::new(1600.0, 920.0));
+            .with_inner_size(LogicalSize::new(1600.0, win_h));
         let t_win = Instant::now();
         let window = Arc::new(
             event_loop
@@ -4281,12 +4307,16 @@ impl ApplicationHandler for ViewerApp {
             }
             window.set_title(&format!("DemForge Studio — {}", tl.header.map_name));
             self.timeline = Some(tl);
+            if self.screenshot.is_some() && self.bench_frames.is_none() {
+                self.playing = false;
+            }
         }
 
         self.egui_state = Some(egui_state);
         self.window = Some(window);
         self.renderer = Some(renderer);
         self.rebuild_bsp_seed_tables();
+        self.last_frame = Instant::now();
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
@@ -6043,6 +6073,95 @@ fn push_ground_shadow(origin: [f32; 3], radius: f32, alpha: f32, out: &mut Vec<F
 }
 
 #[inline]
+fn emit_map_light_fx(
+    bsp_tree: &BspTree,
+    cam_pos: [f32; 3],
+    cam_fwd: [f32; 3],
+    cam_right: [f32; 3],
+    cam_up: [f32; 3],
+    out: &mut Vec<FxVertex>,
+) {
+    // 1. Static `point_spotlight` volumetric light cones (clipped to BSP geometry at load time)
+    for sp in &bsp_tree.map_spotlights {
+        let mid = [
+            0.5 * (sp.origin[0] + sp.end[0]),
+            0.5 * (sp.origin[1] + sp.end[1]),
+            0.5 * (sp.origin[2] + sp.end[2]),
+        ];
+        let to_mid = [mid[0] - cam_pos[0], mid[1] - cam_pos[1], mid[2] - cam_pos[2]];
+        let d2 = to_mid[0] * to_mid[0] + to_mid[1] * to_mid[1] + to_mid[2] * to_mid[2];
+        if d2 > 2200.0 * 2200.0 || d2 < 16.0 {
+            continue;
+        }
+        let dist = d2.sqrt();
+        let inv_d = 1.0 / dist;
+        let to_mid_n = [to_mid[0] * inv_d, to_mid[1] * inv_d, to_mid[2] * inv_d];
+        if to_mid_n[0] * cam_fwd[0] + to_mid_n[1] * cam_fwd[1] + to_mid_n[2] * cam_fwd[2] < -0.25 {
+            continue;
+        }
+        // Valve `point_spotlight` softens when viewed nearly end-on to avoid billboard edge pop
+        let axis_dot = (to_mid_n[0] * sp.dir[0] + to_mid_n[1] * sp.dir[1] + to_mid_n[2] * sp.dir[2]).abs();
+        let angle_fade = (1.0 - ((axis_dot - 0.80) / 0.20).clamp(0.0, 1.0)).max(0.15);
+        let dist_fade = (1.0 - ((dist - 1200.0) / 1000.0).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+        let near_fade = ((dist - 24.0) / 48.0).clamp(0.0, 1.0);
+        let alpha = sp.alpha * 0.12 * angle_fade * dist_fade * near_fade;
+        if alpha <= 0.004 {
+            continue;
+        }
+        let col = [sp.color[0], sp.color[1], sp.color[2], alpha];
+        push_fx_ribbon(
+            &[sp.origin, sp.end],
+            sp.width * 0.30,
+            sp.width * 0.85,
+            cam_pos,
+            col,
+            6,
+            out,
+        );
+    }
+
+    // 2. Static `env_sprite` (worldglow/additive) & `env_lightglow` lamp halos
+    for g in &bsp_tree.map_light_glows {
+        let to_g = [
+            g.origin[0] - cam_pos[0],
+            g.origin[1] - cam_pos[1],
+            g.origin[2] - cam_pos[2],
+        ];
+        let d2 = to_g[0] * to_g[0] + to_g[1] * to_g[1] + to_g[2] * to_g[2];
+        if d2 > g.outer_max_dist * g.outer_max_dist || d2 < 20.0 * 20.0 {
+            continue;
+        }
+        let dist = d2.sqrt();
+        let inv_d = 1.0 / dist;
+        let to_n = [to_g[0] * inv_d, to_g[1] * inv_d, to_g[2] * inv_d];
+        if to_n[0] * cam_fwd[0] + to_n[1] * cam_fwd[1] + to_n[2] * cam_fwd[2] < 0.15 {
+            continue;
+        }
+        if !bsp_tree.trace_brush_los(cam_pos, g.origin) {
+            continue;
+        }
+        let dist_fade = if dist <= g.max_dist {
+            1.0
+        } else {
+            let span = (g.outer_max_dist - g.max_dist).max(1.0);
+            (1.0 - (dist - g.max_dist) / span).clamp(0.0, 1.0)
+        };
+        let near_fade = ((dist - 20.0) / 48.0).clamp(0.0, 1.0);
+        let gain = 0.34 * dist_fade * near_fade;
+        if gain <= 0.004 {
+            continue;
+        }
+        // Nudge 4 HU toward camera so wall-mounted lamp fixtures don't Z-clip the halo center
+        let nudged = [
+            g.origin[0] - to_n[0] * 4.0,
+            g.origin[1] - to_n[1] * 4.0,
+            g.origin[2] - to_n[2] * 4.0,
+        ];
+        let col = [g.color[0] * gain, g.color[1] * gain, g.color[2] * gain, 0.0];
+        push_fx_billboard(nudged, g.radius, cam_right, cam_up, col, 0, out);
+    }
+}
+
 fn push_fx_billboard(
     center: [f32; 3],
     radius: f32,

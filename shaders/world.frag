@@ -2,7 +2,7 @@
 #extension GL_EXT_nonuniform_qualifier : require
 
 layout(set = 0, binding = 0) uniform sampler u_world_sampler;
-layout(set = 0, binding = 1) uniform sampler2D u_lightmap;
+layout(set = 0, binding = 1) uniform sampler2DArray u_lightmap;
 layout(set = 0, binding = 2) uniform texture2D u_textures[];
 layout(set = 0, binding = 4) uniform sampler u_clamp_sampler;
 layout(set = 0, binding = 5) uniform textureCube u_cubemaps[];
@@ -96,11 +96,7 @@ vec3 sample_skybox(vec3 dir) {
     }
     uv.x = clamp(uv.x, 0.002, 0.998);
     uv.y = clamp(uv.y * v_scale, 0.002, 0.998);
-    vec3 sky = textureLod(sampler2D(u_textures[nonuniformEXT(tex_id)], u_clamp_sampler), uv, 0.0).rgb;
-    if (u_scene.sun_dir_has_sky.w < 1.5) {
-        sky *= mix(1.0, u_scene.sky_vscale_1.w, 0.85);
-    }
-    return sky;
+    return textureLod(sampler2D(u_textures[nonuniformEXT(tex_id)], u_clamp_sampler), uv, 0.0).rgb;
 }
 
 // Sample the nearest baked BSP `env_cubemap` probe around this world position (falls back to skybox if none).
@@ -154,12 +150,12 @@ vec3 sample_water_env(vec3 world_pos, vec3 refl_dir, bool is_sky3d) {
         }
     }
     float d1 = sqrt(best_d2);
-    float sky_mix = smoothstep(500.0, 1400.0, d1);
+    float sky_mix = smoothstep(650.0, 1750.0, d1);
     if (sky_mix >= 0.999) {
         return sky_refl;
     }
     vec3 local_refl = min(
-        textureLod(samplerCube(u_cubemaps[nonuniformEXT(best_slot)], u_clamp_sampler), refl_dir, 1.1).rgb,
+        textureLod(samplerCube(u_cubemaps[nonuniformEXT(best_slot)], u_clamp_sampler), refl_dir, 0.65).rgb,
         vec3(2.5)
     );
     if (second_slot != best_slot && second_d2 < 1e29) {
@@ -167,13 +163,13 @@ vec3 sample_water_env(vec3 world_pos, vec3 refl_dir, bool is_sky3d) {
         float blend2 = smoothstep(0.55, 1.0, d1 / max(d2, 1.0)) * 0.5;
         if (blend2 > 0.01) {
             vec3 refl2 = min(
-                textureLod(samplerCube(u_cubemaps[nonuniformEXT(second_slot)], u_clamp_sampler), refl_dir, 1.1).rgb,
+                textureLod(samplerCube(u_cubemaps[nonuniformEXT(second_slot)], u_clamp_sampler), refl_dir, 0.65).rgb,
                 vec3(2.5)
             );
             local_refl = mix(local_refl, refl2, blend2);
         }
     }
-    return mix(local_refl, sky_refl, max(sky_mix, 0.30));
+    return mix(local_refl, sky_refl, sky_mix);
 }
 
 vec3 perturb_normal_from_uv(vec3 N, vec3 world_pos, vec2 uv, vec3 ts_n, float strength) {
@@ -402,22 +398,27 @@ void main() {
     }
 #endif
 
-    // Real VMT $bumpmap / $ssbump normal perturbation + specular mask!
+    // Exact Valve Source Engine `g_localBumpBasis` (`public/mathlib/bumpvects.h:22-27`)
+    const vec3 BUMP_B0 = vec3( 0.81649658,  0.0,        0.57735027);
+    const vec3 BUMP_B1 = vec3(-0.40824829,  0.70710678, 0.57735027);
+    const vec3 BUMP_B2 = vec3(-0.40824829, -0.70710678, 0.57735027);
+
+    // Real VMT $bumpmap / $ssbump tangent-space sample & world-space normal perturbation
     vec3 n = geo_n;
     float spec_mask = has_phong ? 0.45 : (has_envmap ? 0.35 : 0.0);
-    float ssbump_ao = 1.0;
+    vec4 bsample = vec4(0.5, 0.5, 1.0, 1.0);
+    vec3 ts_n_valve = vec3(0.0, 0.0, 1.0);
     if (bump_id != 0u && !is_water && !is_unlit) {
-        vec4 bsample = texture(sampler2D(u_textures[nonuniformEXT(bump_id)], u_world_sampler), uv);
+        bsample = texture(sampler2D(u_textures[nonuniformEXT(bump_id)], u_world_sampler), uv);
         if (is_ssbump) {
-            const vec3 b0 = vec3( 0.81649658,  0.0,        0.57735027);
-            const vec3 b1 = vec3(-0.40824829,  0.70710678, 0.57735027);
-            const vec3 b2 = vec3(-0.40824829, -0.70710678, 0.57735027);
-            vec3 ts_n = normalize(bsample.r * b0 + bsample.g * b1 + bsample.b * b2 + vec3(0.0, 0.0, 0.001));
+            // Exact Valve `lightmappedgeneric_ps2_3_x.h:447`: reconstruct reflection normal from ssbump
+            vec3 ts_n = normalize(bsample.r * BUMP_B0 + bsample.g * BUMP_B1 + bsample.b * BUMP_B2 + vec3(0.0, 0.0, 0.001));
             n = perturb_normal_from_uv(geo_n, v_world_pos, uv, ts_n, 0.68);
-            ssbump_ao = clamp(dot(bsample.rgb, vec3(0.57735)) * 1.15, 0.60, 1.12);
         } else {
-            vec3 ts_n = vec3(bsample.x * 2.0 - 1.0, -(bsample.y * 2.0 - 1.0), max(bsample.z * 2.0 - 1.0, 0.1));
-            n = perturb_normal_from_uv(geo_n, v_world_pos, uv, normalize(ts_n), 0.72);
+            // Exact Valve `lightmappedgeneric_ps2_3_x.h:218`: `vNormal = bsample.xyz * 2 - 1`
+            ts_n_valve = normalize(vec3(bsample.x * 2.0 - 1.0, bsample.y * 2.0 - 1.0, max(bsample.z * 2.0 - 1.0, 0.08)));
+            vec3 ts_n_gl = vec3(ts_n_valve.x, -ts_n_valve.y, ts_n_valve.z);
+            n = perturb_normal_from_uv(geo_n, v_world_pos, uv, ts_n_gl, 0.72);
             if (has_phong || has_envmap) {
                 spec_mask = clamp(bsample.a, 0.08, 1.0);
             }
@@ -461,20 +462,26 @@ void main() {
             wn = normalize(geo_n + vec3((w1 + w3) * ripple_fade, (w2 - w3 * 0.7) * ripple_fade, 0.0));
         }
 
-        float fresnel = pow(1.0 - max(dot(wn, view_dir), 0.0), 3.2);
+        float f0 = 1.0 - max(dot(wn, view_dir), 0.0);
+        float f2 = f0 * f0;
+        float fresnel = clamp(0.04 + 0.90 * (f2 * f2), 0.04, 0.95);
         vec3 refl_dir = reflect(-view_dir, wn);
-        refl_dir.z = max(refl_dir.z, 0.04);
+        refl_dir.z = max(refl_dir.z, 0.02);
         vec3 env_refl = sample_water_env(v_world_pos, refl_dir, is_sky3d);
         vec3 half_v = normalize(sun_dir + view_dir);
-        float spec = pow(max(dot(wn, half_v), 0.0), 64.0) * (0.35 + 0.65 * ripple_fade);
-        vec3 deep = v_color * (amb_col * 0.65 + sun_col * 0.35 + dlight * 0.6);
-        lit = mix(deep, env_refl, clamp(0.22 + fresnel * 0.68, 0.0, 0.88))
-            + sun_col * (spec * 0.95) + dlight * 0.25;
-        // Deep 3D skybox ocean & distant world ocean become opaque so underlying skybox seabed
-        // brushes and world/skybox overlap edges never bleed through as bright rectangles!
+        float spec = pow(max(dot(wn, half_v), 0.0), 72.0) * (0.35 + 0.65 * ripple_fade);
+        // `v_color` carries linearized VMT `$fogcolor`; blend deep water tint with Fresnel-weighted
+        // local `env_cubemap` reflection and let shallow pond beds (`mat_alpha` from `$waterdepth / $fogend`)
+        // show cleanly through at downward viewing angles!
+        vec3 deep = v_color * (0.55 + amb_col * 0.55 + sun_col * 0.25 + dlight * 0.45);
+        float refl_mix = clamp(fresnel * 1.15, 0.08, 0.92);
+        lit = mix(deep, env_refl, refl_mix)
+            + sun_col * (spec * 0.85) + dlight * 0.20;
+        // Deep 3D skybox ocean & distant world ocean become opaque; shallow courtyard ponds stay clear!
+        float depth_alpha = clamp(mat_alpha, 0.14, 0.92);
         out_alpha = is_sky3d
             ? 1.0
-            : clamp(0.74 + fresnel * 0.24 + smoothstep(900.0, 2400.0, dist) * 0.26, 0.65, 1.0);
+            : clamp(max(depth_alpha, fresnel * 0.92) + smoothstep(1400.0, 3200.0, dist) * 0.45, 0.14, 1.0);
 #endif
     } else if (is_unlit) {
         lit = albedo.rgb * v_color * (has_scroll ? 0.82 : 0.96) * mix(1.0, inv_exp, 0.5);
@@ -487,11 +494,11 @@ void main() {
         }
 #endif
     } else if (is_prop || is_overlay) {
-        // Static prop or map overlay: `v_color` carries true linear HDR VRAD 6-sided ambient cube * VMT tint!
+        // Static prop or map overlay: `v_color` carries true linear HDR VRAD `.vhv` / ambient cube * VMT tint!
         float hl = dot(n, sun_dir) * 0.5 + 0.5;
         float bump_contrast = (bump_id != 0u) ? (0.86 + 0.28 * hl) : (0.94 + 0.12 * hl);
         vec3 shadow_mul = eval_player_shadows(v_world_pos, geo_n);
-        vec3 prop_light = v_color * (bump_contrast * ssbump_ao) * shadow_mul + dlight;
+        vec3 prop_light = v_color * bump_contrast * shadow_mul + dlight;
         lit = albedo.rgb * prop_light;
 
         // Crisp Phong / baked local `env_cubemap` reflections on metallic or glossy TF2 props
@@ -511,8 +518,9 @@ void main() {
         }
 
         if (is_selfillum) {
-            float glow = clamp(albedo.a, 0.15, 1.0);
-            lit = mix(lit, albedo.rgb * 2.1, glow);
+            // Exact Valve `$selfillum`: alpha 0.0 = fully lit by world (no bogus floor glow!)
+            float glow = clamp(albedo.a, 0.0, 1.0);
+            lit = mix(lit, albedo.rgb * 1.65, glow);
         }
 #ifndef OPAQUE_ONLY
         if (is_translucent || is_overlay) {
@@ -523,11 +531,31 @@ void main() {
         }
 #endif
     } else {
-        // Brush & displacement surfaces: TRUE `R16G16B16A16_SFLOAT` linear HDR VRAD lightmap!
-        vec3 lm = texture(u_lightmap, v_lm_uv).rgb;
-        float n_diff = (bump_id != 0u) ? clamp(1.0 + (dot(n, sun_dir) - dot(geo_n, sun_dir)) * 0.55, 0.62, 1.38) : 1.0;
+        // Brush & displacement surfaces: EXACT Valve 4-layer linear HDR VRAD lightmap
+        // (`lightmappedgeneric_ps2_3_x.h:440-472`, `SURF_BUMPLIGHT` layers 1..3)!
+        vec3 lm;
+        if (bump_id != 0u && is_ssbump) {
+            vec3 lm1 = texture(u_lightmap, vec3(v_lm_uv, 1.0)).rgb;
+            vec3 lm2 = texture(u_lightmap, vec3(v_lm_uv, 2.0)).rgb;
+            vec3 lm3 = texture(u_lightmap, vec3(v_lm_uv, 3.0)).rgb;
+            lm = bsample.r * lm1 + bsample.g * lm2 + bsample.b * lm3;
+        } else if (bump_id != 0u) {
+            vec3 lm1 = texture(u_lightmap, vec3(v_lm_uv, 1.0)).rgb;
+            vec3 lm2 = texture(u_lightmap, vec3(v_lm_uv, 2.0)).rgb;
+            vec3 lm3 = texture(u_lightmap, vec3(v_lm_uv, 3.0)).rgb;
+            vec3 dp = clamp(vec3(
+                dot(ts_n_valve, BUMP_B0),
+                dot(ts_n_valve, BUMP_B1),
+                dot(ts_n_valve, BUMP_B2)
+            ), 0.0, 1.0);
+            dp *= dp;
+            float dp_sum = max(dp.x + dp.y + dp.z, 1e-4);
+            lm = (dp.x * lm1 + dp.y * lm2 + dp.z * lm3) / dp_sum;
+        } else {
+            lm = texture(u_lightmap, vec3(v_lm_uv, 0.0)).rgb;
+        }
         vec3 shadow_mul = eval_player_shadows(v_world_pos, geo_n);
-        vec3 light = max(lm * ssbump_ao * n_diff, vec3(0.003)) * shadow_mul + dlight;
+        vec3 light = max(lm, vec3(0.002)) * shadow_mul + dlight;
         lit = albedo.rgb * v_color * light;
 
         // Baked local `env_cubemap` + Phong sheen on metal walls, glass windows, & wet stone
@@ -548,8 +576,9 @@ void main() {
         }
 
         if (is_selfillum) {
-            float glow = clamp(albedo.a, 0.25, 1.0);
-            lit = mix(lit, albedo.rgb * 2.15, glow);
+            // Exact Valve `$selfillum`: alpha 0.0 = unlit dark body, 1.0 = glowing emissive mask
+            float glow = clamp(albedo.a, 0.0, 1.0);
+            lit = mix(lit, albedo.rgb * 1.65, glow);
         }
 #ifndef OPAQUE_ONLY
         if (is_translucent) {
@@ -568,10 +597,15 @@ void main() {
     }
 #endif
 
-    // Map-authentic atmospheric fog from `env_fog_controller` (in true linear HDR space!)
+    // Exact Valve Source Engine PS2b range fog (`common_ps_fxc.h:234-272` + `shaderapidx8.cpp:5854-5872`):
+    // `proj_z = 1 / gl_FragCoord.w` is exact view-space depth `-z_eye` for reverse-Z infinite perspective,
+    // clamped against `fogmaxdensity`, then SQUARED (`fog_f * fog_f`) in linear HDR space!
+    // `g_LinearFogColor` scales by `tonemap_exposure` identically to scene radiance in `composite.frag` (no `inv_exp` boost!).
+    float proj_z = 1.0 / max(gl_FragCoord.w, 1e-6);
     float fog_start = u_scene.sun_color_fog_start.w;
     float fog_max = u_scene.fog_color_density.w;
-    float fog = clamp((dist - fog_start) * u_scene.ambient_fog_end.w, 0.0, 1.0) * fog_max;
-    vec3 fog_hdr = u_scene.fog_color_density.rgb * mix(1.0, inv_exp, 0.72);
+    float fog_f = clamp(min(fog_max, (proj_z - fog_start) * u_scene.ambient_fog_end.w), 0.0, 1.0);
+    float fog = fog_f * fog_f;
+    vec3 fog_hdr = u_scene.fog_color_density.rgb;
     out_color = vec4(mix(lit, fog_hdr, fog), out_alpha);
 }
