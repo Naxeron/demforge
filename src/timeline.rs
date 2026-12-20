@@ -7,7 +7,7 @@ use crate::datatable::{BulletTracerStyle, ClassKind, DataTables, MuzzleFlashStyl
 use crate::demo::{parse_header, DemoError, DemoFrame, DemoHeader, FrameIter};
 use crate::entity::{
     decode_temp_entities, iter_u128_ones, read_usercmd_buttons, DecodedTempEvent, EntityWorld,
-    ObjectiveResourceState, ProjectileState,
+    ObjectiveResourceState, ProjectileState, PropAnimOverlay,
 };
 use crate::gameevent::{
     parse_building_healed, parse_npc_hurt, parse_object_destroyed_index, parse_player_death,
@@ -172,9 +172,12 @@ pub struct DynamicPropSnapshot {
     pub playback_rate: f32,
     pub cycle: f32,
     pub client_side_anim: bool,
+    pub pose_loop_mask: u8,
     pub scale: f32,
     pub origin: [f32; 3],
     pub angles: [f32; 3],
+    pub pose_params: [f32; 4],
+    pub overlays: [PropAnimOverlay; 4],
 }
 
 /// Compact player cosmetic / hat / shield / backpack snapshot (`CTFWearable` bone-merged onto player).
@@ -1959,9 +1962,12 @@ impl DemoTimeline {
                                             playback_rate: dp.playback_rate,
                                             cycle: dp.cycle,
                                             client_side_anim: dp.client_side_anim,
+                                            pose_loop_mask: dp.pose_loop_mask,
                                             scale: dp.scale,
                                             origin: w_orig,
                                             angles: w_ang,
+                                            pose_params: dp.pose_params,
+                                            overlays: dp.active_overlays(),
                                         })
                                     }
                                 } else {
@@ -2992,15 +2998,59 @@ impl DemoTimeline {
                             lerp_angle(sa.angles[2], sb.angles[2], alpha),
                         ];
                     }
-                    if !sa.client_side_anim && !sb.client_side_anim && sa.sequence == sb.sequence {
-                        let dc = sb.cycle - sa.cycle;
-                        snap.cycle = if dc < -0.5 {
-                            (sa.cycle + (dc + 1.0) * alpha).rem_euclid(1.0)
-                        } else if dc > 0.5 {
-                            (sa.cycle + (dc - 1.0) * alpha).rem_euclid(1.0)
-                        } else {
-                            (sa.cycle + dc * alpha).clamp(0.0, 1.0)
-                        };
+                }
+            }
+            // Smoothly interpolate server-driven animation cycle, pose parameters (e.g. Sentry
+            // `aim_pitch`/`aim_yaw` updated every ~3-4 ticks by 20Hz `SentryThink`), and overlay
+            // layers across short sparse server-update spans (<= 12 ticks / ~180ms).
+            if ia + 1 < tr.ticks.len() {
+                let ta = tr.ticks[ia];
+                let tb = tr.ticks[ia + 1];
+                let dt_prop = tb - ta;
+                if dt_prop > 0 && dt_prop <= 12 {
+                    if let Some(sb) = tr.states[ia + 1] {
+                        if sa.model_index == sb.model_index {
+                            let t_prop =
+                                ((clamped - ta as f64) / dt_prop as f64).clamp(0.0, 1.0) as f32;
+                            if t_prop > 0.0 {
+                                if !sa.client_side_anim
+                                    && !sb.client_side_anim
+                                    && sa.sequence == sb.sequence
+                                {
+                                    snap.cycle = lerp_cycle_01(sa.cycle, sb.cycle, t_prop);
+                                }
+                                for k in 0..4 {
+                                    if (sa.pose_loop_mask & (1 << k)) != 0 {
+                                        snap.pose_params[k] = lerp_cycle_01(
+                                            sa.pose_params[k],
+                                            sb.pose_params[k],
+                                            t_prop,
+                                        );
+                                    } else {
+                                        snap.pose_params[k] = (sa.pose_params[k]
+                                            + (sb.pose_params[k] - sa.pose_params[k]) * t_prop)
+                                            .clamp(0.0, 1.0);
+                                    }
+                                }
+                                for s in 0..4 {
+                                    let oa = sa.overlays[s];
+                                    let ob = sb.overlays[s];
+                                    if oa.is_active()
+                                        && ob.is_active()
+                                        && oa.sequence == ob.sequence
+                                    {
+                                        snap.overlays[s].cycle =
+                                            lerp_cycle_01(oa.cycle, ob.cycle, t_prop);
+                                        snap.overlays[s].weight =
+                                            (oa.weight + (ob.weight - oa.weight) * t_prop)
+                                                .clamp(0.0, 1.0);
+                                    } else if oa.is_active() && !ob.is_active() {
+                                        snap.overlays[s].weight =
+                                            (oa.weight * (1.0 - t_prop)).clamp(0.0, 1.0);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -3633,6 +3683,18 @@ fn lerp_angle(a: f32, b: f32, t: f32) -> f32 {
         d += 360.0;
     }
     a + d * t
+}
+
+#[inline]
+fn lerp_cycle_01(a: f32, b: f32, t: f32) -> f32 {
+    let d = b - a;
+    if d < -0.5 {
+        (a + (d + 1.0) * t).rem_euclid(1.0)
+    } else if d > 0.5 {
+        (a + (d - 1.0) * t).rem_euclid(1.0)
+    } else {
+        (a + d * t).clamp(0.0, 1.0)
+    }
 }
 
 #[inline]
@@ -4740,9 +4802,12 @@ mod tests {
             playback_rate: 1.0,
             cycle: 0.0,
             client_side_anim: true,
+            pose_loop_mask: 0,
             scale: 1.0,
             origin: [x, 0.0, 0.0],
             angles: [0.0, yaw, 0.0],
+            pose_params: [0.0; 4],
+            overlays: [PropAnimOverlay::INACTIVE; 4],
         };
         let tl = DemoTimeline {
             header: DemoHeader {
@@ -5469,7 +5534,163 @@ mod tests {
                 tl.objective_states.len(),
                 tl.objective_states.last(),
             );
+            if demo_name == "swift.dem" {
+                let mut sentry_pose_changes = 0usize;
+                let mut sentry_build_seq2 = 0usize;
+                let mut sentry_active_overlays = 0usize;
+                for tr in &tl.prop_tracks {
+                    let mut prev_yaw: Option<f32> = None;
+                    for st in tr.states.iter().flatten() {
+                        let mpath = tl
+                            .model_precache
+                            .get(st.model_index as usize)
+                            .map(|s| s.as_str())
+                            .unwrap_or("");
+                        if mpath.contains("buildables/sentry") && !mpath.contains("gibs/") {
+                            assert_eq!(st.pose_loop_mask, 1 << 1, "sentry aim_yaw must loop ({mpath})");
+                            assert!(!st.client_side_anim, "sentry must be server-side animated ({mpath})");
+                            if let Some(py) = prev_yaw {
+                                if (st.pose_params[1] - py).abs() > 1e-3 {
+                                    sentry_pose_changes += 1;
+                                }
+                            }
+                            prev_yaw = Some(st.pose_params[1]);
+                            if mpath.ends_with("sentry1_heavy.mdl") && st.sequence == 2 && st.cycle > 0.05 {
+                                sentry_build_seq2 += 1;
+                            }
+                            if st.overlays.iter().any(|o| o.is_active()) {
+                                sentry_active_overlays += 1;
+                            }
+                        }
+                    }
+                }
+                eprintln!(
+                    "[verify swift.dem sentries] pose_changes={sentry_pose_changes} build_seq2={sentry_build_seq2} active_overlays={sentry_active_overlays}"
+                );
+                assert!(sentry_pose_changes > 50, "expected live sentry aim_yaw changes");
+                assert!(sentry_build_seq2 > 20, "expected sentry1_heavy build seq=2 animation progress");
+                assert!(sentry_active_overlays > 10, "expected active sentry firing overlays");
+            }
         }
+    }
+
+    #[test]
+    fn sparse_prop_animation_interpolates_looping_yaw_linear_pitch_and_overlays() {
+        let mk_sentry = |cycle: f32, pitch: f32, yaw: f32, ov_cycle: f32, ov_weight: f32| {
+            let mut overlays = [PropAnimOverlay::INACTIVE; 4];
+            if ov_weight > 0.0 {
+                overlays[0] = PropAnimOverlay {
+                    sequence: 1,
+                    order: 0,
+                    cycle: ov_cycle,
+                    weight: ov_weight,
+                };
+            }
+            DynamicPropSnapshot {
+                entity_id: 200,
+                model_index: 55,
+                skin: 0,
+                body: 0,
+                team: 2,
+                sequence: 0,
+                seq_start_tick: 10,
+                playback_rate: 1.0,
+                cycle,
+                client_side_anim: false,
+                pose_loop_mask: 1 << 1, // bit 1 = aim_yaw loops; bit 0 = aim_pitch linear
+                scale: 1.0,
+                origin: [100.0, 200.0, 0.0],
+                angles: [0.0, 0.0, 0.0],
+                pose_params: [pitch, yaw, 0.0, 0.0],
+                overlays,
+            }
+        };
+        let tl = DemoTimeline {
+            header: DemoHeader {
+                demo_protocol: 3,
+                network_protocol: 24,
+                server_name: String::new(),
+                client_name: String::new(),
+                map_name: String::new(),
+                game_directory: String::new(),
+                playback_time: 1.0,
+                playback_ticks: 10,
+                playback_frames: 10,
+                signon_length: 0,
+            },
+            tick_interval: 0.015,
+            is_stv: false,
+            pov_entity_id: Some(1),
+            player_names: Vec::new(),
+            model_precache: Vec::new(),
+            dynamic_models: Vec::new(),
+            ticks: (10..=14).map(mk_tick).collect(),
+            pov_bob_keys: Vec::new(),
+            player_tracks: Vec::new(),
+            player_track_by_eid: [u16::MAX; 128],
+            projectiles_flat: Vec::new(),
+            prop_tracks: vec![DynamicPropTrack {
+                entity_id: 200,
+                min_tick: 10,
+                max_tick: i32::MAX,
+                // Sparse 4-tick SentryThink interval: 10 -> 14
+                // Pitch sweeps 0.1 -> 0.9 (must stay linear at 0.5, NOT wrap!)
+                // Yaw wraps 0.96 -> 0.04 (must take shortest path across 0.0!)
+                // Overlay fire cycle wraps 0.90 -> 0.10 while weight fades 1.0 -> 0.5
+                ticks: vec![10, 14],
+                states: vec![
+                    Some(mk_sentry(0.90, 0.10, 0.96, 0.90, 1.0)),
+                    Some(mk_sentry(0.10, 0.90, 0.04, 0.10, 0.5)),
+                ],
+            }],
+            observed_prop_seeds: Vec::new(),
+            objective_ticks: Vec::new(),
+            objective_states: Vec::new(),
+            wearables_flat: Vec::new(),
+            medibeams_flat: Vec::new(),
+            explosions: Vec::new(),
+            damage_numbers: Vec::new(),
+            airblasts: Vec::new(),
+            muzzle_flashes: Vec::new(),
+            tracers: Vec::new(),
+            sniper_rails: Vec::new(),
+            kills: Vec::new(),
+            anim_events: Vec::new(),
+            highlights: Vec::new(),
+            clips: Vec::new(),
+            used_models: UsedDemoModels::default(),
+        };
+
+        let mut out = SampledFrame::default();
+        // Midpoint tick 12.0 is strictly inside the sparse [10, 14] span!
+        tl.sample_into(12.0, &mut out);
+        assert_eq!(out.dynamic_props.len(), 1);
+        let s = out.dynamic_props[0];
+        assert!(
+            s.cycle.abs() < 1e-3 || (s.cycle - 1.0).abs() < 1e-3,
+            "server cycle must wrap smoothly across 0.9->0.1 at midpoint: {}",
+            s.cycle
+        );
+        assert!(
+            (s.pose_params[0] - 0.5).abs() < 1e-3,
+            "non-looping aim_pitch must linearly interpolate 0.1->0.9 to 0.5, got {}",
+            s.pose_params[0]
+        );
+        assert!(
+            s.pose_params[1].abs() < 1e-3 || (s.pose_params[1] - 1.0).abs() < 1e-3,
+            "looping aim_yaw must wrap shortest path 0.96->0.04 through 0.0, got {}",
+            s.pose_params[1]
+        );
+        assert!(
+            s.overlays[0].cycle.abs() < 1e-3 || (s.overlays[0].cycle - 1.0).abs() < 1e-3,
+            "overlay cycle must wrap smoothly 0.9->0.1 through 0.0, got {}",
+            s.overlays[0].cycle
+        );
+        assert!(
+            (s.overlays[0].weight - 0.75).abs() < 1e-3,
+            "overlay weight must interpolate 1.0->0.5 to 0.75, got {}",
+            s.overlays[0].weight
+        );
     }
 }
 

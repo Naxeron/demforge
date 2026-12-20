@@ -4,6 +4,7 @@
 //! Valve RLE/compressed track formats (`Quaternion48`, `Quaternion64`, `Vector48`,
 //! `mstudioanimvalue_t`) from `source-sdk-2013/src/public/{studio.h,bone_setup.cpp,compressed_vector.h}`.
 
+use crate::entity::PropAnimOverlay;
 use crate::fxhash::FxHashMap;
 use crate::mdl::{parse_mdl_bones, MdlAttachment, MdlBone, STUDIOHDR_FLAGS_STATIC_PROP};
 use crate::vpk::AssetStore;
@@ -17,8 +18,10 @@ const STUDIO_ANIM_DELTA: u8 = 0x10;
 const STUDIO_ANIM_RAWROT2: u8 = 0x20;
 const STUDIO_LOOPING: i32 = 0x0001;
 const STUDIO_DELTA: i32 = 0x0004;
+const STUDIO_AUTOPLAY: i32 = 0x0008;
 const STUDIO_POST: i32 = 0x0010;
 const STUDIO_ALLZEROS: i32 = 0x0020;
+const STUDIO_CYCLEPOSE: i32 = 0x0080;
 const STUDIO_REALTIME: i32 = 0x0100;
 const STUDIO_OVERRIDE: i32 = 0x0800;
 
@@ -3342,31 +3345,94 @@ impl ViewModelAnimSet {
     }
 }
 
-/// One decoded StudioMDL sequence clip for a dynamic map/gameplay prop (`CDynamicProp`,
-/// `CBaseAnimating`, `CObject*`, `CItem`, etc.).
+/// Decoded `mstudioposeparamdesc_t` for dynamic props (`aim_pitch`, `aim_yaw`, `direction`, etc.).
+#[derive(Debug, Clone, Copy)]
+pub struct PropPoseParam {
+    pub start: f32,
+    pub end: f32,
+    pub loop_span: f32,
+}
+
+/// Compiled `mstudioautolayer_t` entry attached to a `PropSeq` (e.g. `layer_aim_yaw`, `layer_aim_pitch`).
+#[derive(Debug, Clone, Copy)]
+pub struct PropAutoLayer {
+    /// Virtual sequence index inside `PropAnimSet::sequences`.
+    pub target_seq: u16,
+    /// Shared virtual pose parameter index when `STUDIO_AL_POSE` is set (`-1` if unused).
+    pub pose_idx: i16,
+    pub flags: i32,
+    pub start: f32,
+    pub peak: f32,
+    pub tail: f32,
+    pub end: f32,
+}
+
+/// One decoded StudioMDL sequence for a dynamic map/gameplay prop (`CDynamicProp`,
+/// `CBaseAnimating`, `CObjectSentrygun`, `CObjectDispenser`, `CObjectTeleporter`, etc.).
+///
+/// Supports single clips, 1D/2D pose-parameter blend grids (`layer_aim_yaw` 5x1,
+/// `layer_aim_pitch` 3x1, `layer_direction` 5x1), `STUDIO_DELTA`/`STUDIO_POST` additive
+/// layers with per-bone `weightlist`s, sequence `AutoLayer`s, and `STUDIO_AUTOPLAY`.
 #[derive(Debug, Clone)]
-pub struct PropSeqClip {
-    pub clip: AnimClip,
-    /// Precomputed GPU skinning matrices for 1-frame poses (e.g. `idle` on spawn doors &
-    /// resupply lockers): evaluating a 1-frame sequence is a single slice copy!
+pub struct PropSeq {
+    pub flags: i32,
+    pub groupsize: [usize; 2],
+    /// Shared virtual pose parameter indices (`-1` if unused) for axis 0 and axis 1.
+    pub param_idx: [i32; 2],
+    pub param_start: [f32; 2],
+    pub param_end: [f32; 2],
+    /// Explicit pose keys for axis 0 (`len == g0` when present).
+    pub pose_keys_0: Vec<f32>,
+    /// Explicit pose keys for axis 1 (`len == g1` when present).
+    pub pose_keys_1: Vec<f32>,
+    /// Shared pose parameter index for `STUDIO_CYCLEPOSE` (`-1` if unused).
+    pub cycle_pose_idx: i32,
+    /// Decoded clips in `i1 * g0 + i0` layout matching Valve `mstudioseqdesc_t::anim(i0, i1)`.
+    pub clips: Vec<AnimClip>,
+    /// Optional per-mesh-bone weightlist (`None` means all bones have weight `1.0`).
+    pub bone_weights: Option<Vec<f32>>,
+    /// Sequence autolayers evaluated via Valve `AddSequenceLayers`.
+    pub autolayers: Vec<PropAutoLayer>,
+    /// Precomputed GPU skinning matrices for 1-frame non-delta, non-grid, no-autolayer poses:
+    /// evaluating a 1-frame idle pose with no active overlays/autoplay is a single slice copy!
     pub static_gpu_mats: Option<Vec<[[f32; 4]; 4]>>,
 }
 
-/// Complete StudioMDL sequence table for an animated dynamic prop (`door_slide_large_dynamic`,
-/// `resupply_locker`, `cappoint_hologram`, `ammopack_*`, `medkit_*`, Engineer buildings, etc.).
+impl PropSeq {
+    #[inline]
+    fn clip_at(&self, i0: usize, i1: usize) -> &AnimClip {
+        let g0 = self.groupsize[0].max(1);
+        let g1 = self.groupsize[1].max(1);
+        let idx = (i1.min(g1 - 1) * g0 + i0.min(g0 - 1)).min(self.clips.len() - 1);
+        &self.clips[idx]
+    }
+
+    #[inline]
+    fn primary_clip(&self) -> &AnimClip {
+        &self.clips[0]
+    }
+}
+
+/// Complete StudioMDL virtual sequence & pose-parameter table for an animated dynamic prop
+/// (`door_slide_large_dynamic`, `resupply_locker`, `cappoint_hologram`, Engineer sentries,
+/// dispensers, teleporters, sappers, etc.).
 #[derive(Debug, Clone)]
 pub struct PropAnimSet {
     pub mesh_bones: Vec<MdlBone>,
-    /// Sequences indexed by Valve `m_nSequence` (`None` for overlay/delta sequences).
-    pub sequences: Vec<Option<PropSeqClip>>,
-    /// Default fallback non-delta sequence index (typically `0`, e.g. `idle` / `ref`).
+    /// Merged virtual pose parameters (`virtualmodel_t::AppendPoseParameters`).
+    pub pose_params: Vec<PropPoseParam>,
+    /// Virtual sequences indexed by Valve `m_nSequence` (`None` for forward-declared overrides).
+    pub sequences: Vec<Option<PropSeq>>,
+    /// Virtual sequence indices with `STUDIO_AUTOPLAY` set.
+    pub autoplay_seqs: Vec<u16>,
+    /// Default fallback non-delta sequence index (typically `0`, e.g. `idle` / `idle_off` / `ref`).
     pub default_seq: usize,
 }
 
 /// Load-time pose classification for a dynamic prop `.mdl`:
 /// - `Identity`: `$staticprop` or single 1-frame identity pose (zero runtime skinning).
 /// - `StaticBake`: single 1-frame non-identity pose -> pre-bake into vertices at load time.
-/// - `Animated`: multi-sequence or multi-frame prop -> runtime GPU skinning via `PropAnimSet`.
+/// - `Animated`: multi-sequence, multi-frame, pose-driven, or layered prop -> runtime GPU skinning.
 #[derive(Debug, Clone)]
 pub enum PropPose {
     Identity,
@@ -3407,13 +3473,37 @@ fn is_identity_skin(skins: &[[[f32; 4]; 3]]) -> bool {
     true
 }
 
+fn make_fallback_prop_clip(mesh_bones: &[MdlBone], is_delta: bool) -> AnimClip {
+    let nb = mesh_bones.len();
+    if is_delta {
+        AnimClip {
+            fps: 30.0,
+            num_frames: 1,
+            num_bones: nb,
+            looping: false,
+            pos: vec![[0.0; 3]; nb],
+            quat: vec![[0.0, 0.0, 0.0, 1.0]; nb],
+        }
+    } else {
+        AnimClip {
+            fps: 30.0,
+            num_frames: 1,
+            num_bones: nb,
+            looping: false,
+            pos: mesh_bones.iter().map(|b| b.pos).collect(),
+            quat: mesh_bones.iter().map(|b| b.quat).collect(),
+        }
+    }
+}
+
 impl PropAnimSet {
-    /// Load and classify the StudioMDL pose/sequence table for a dynamic prop `.mdl`.
+    /// Load and classify the full StudioMDL virtual sequence, `$includemodel`, pose-parameter,
+    /// and autolayer table for a dynamic prop `.mdl`.
     ///
-    /// In Source Engine (`C_BaseAnimating::SetupBones`), EVERY non-`$staticprop` model evaluates
-    /// its active sequence (`m_nSequence`, defaulting to `0`) through `global[b] * pose_to_bone[b]`.
-    /// Even 1-frame `idle` sequences frequently carry Maya Y-up -> Source Z-up or +90 deg yaw
-    /// root transforms (`door_slide_large_dynamic.mdl`, `resupply_locker.mdl`, buildables, etc.).
+    /// Mirrors Valve's `virtualmodel_t::AppendModels` + `AppendSequences` + `AppendPoseParameters`
+    /// (`studio_virtualmodel.cpp`), so models with `$includemodel` (e.g. `sentry1_heavy.mdl` ->
+    /// `sentry1_animations.mdl`), pose-parameter aim layers (`sentry1..3.mdl`, `teleporter_light.mdl`),
+    /// and server overlay gestures (`fire`, `fire_empty`, `fire_rocket`) match live TF2 bit-for-bit.
     pub fn load_pose(assets: &AssetStore, mdl_path: &str, mesh_bones: Vec<MdlBone>) -> PropPose {
         if mesh_bones.is_empty() {
             return PropPose::Identity;
@@ -3422,84 +3512,413 @@ impl PropAnimSet {
             .replace('\\', "/")
             .trim_start_matches('/')
             .to_ascii_lowercase();
-        let Some(mdl) = assets.read_file(&norm) else {
+        let Some(root_mdl) = assets.read_file(&norm) else {
             return PropPose::Identity;
         };
-        if mdl.len() < 244 || &mdl[0..4] != b"IDST" {
+        if root_mdl.len() < 244 || &root_mdl[0..4] != b"IDST" {
             return PropPose::Identity;
         }
-        let hdr_flags = i32_le(&mdl, 152) as u32;
-        let num_seq = i32_le(&mdl, 188).max(0) as usize;
-        let seq_idx = i32_le(&mdl, 192).max(0) as usize;
-        let num_inc = if mdl.len() >= 344 {
-            i32_le(&mdl, 336).max(0).min(16) as usize
+        let hdr_flags = i32_le(&root_mdl, 152) as u32;
+        let root_num_seq = i32_le(&root_mdl, 188).max(0) as usize;
+        let root_num_inc = if root_mdl.len() >= 344 {
+            i32_le(&root_mdl, 336).max(0).min(16) as usize
         } else {
             0
         };
         if (hdr_flags & STUDIOHDR_FLAGS_STATIC_PROP) != 0
-            && num_seq <= 1
-            && num_inc == 0
+            && root_num_seq <= 1
+            && root_num_inc == 0
             && mesh_bones.len() <= 1
         {
             return PropPose::Identity;
         }
-        if num_seq == 0 && num_inc == 0 {
+        if root_num_seq == 0 && root_num_inc == 0 {
             return PropPose::Identity;
         }
 
-        let abones = parse_mdl_bones(&mdl);
-        let mut by_name: HashMap<String, usize> = HashMap::with_capacity(abones.len());
-        for (i, b) in abones.iter().enumerate() {
-            by_name.insert(b.name.to_ascii_lowercase(), i);
+        // Gather group 0 + transitive `$includemodel` files (`virtualmodel_t::AppendModels`)
+        let mut group_mdls: Vec<Vec<u8>> = vec![root_mdl];
+        let mut visited: HashSet<String> = HashSet::new();
+        visited.insert(norm);
+        let mut g_scan = 0usize;
+        while g_scan < group_mdls.len() && group_mdls.len() < 16 {
+            let inc_paths: Vec<String> = {
+                let m = &group_mdls[g_scan];
+                if m.len() < 344 {
+                    Vec::new()
+                } else {
+                    let n_inc = i32_le(m, 336).max(0).min(16) as usize;
+                    let inc_idx = i32_le(m, 340).max(0) as usize;
+                    let mut out = Vec::with_capacity(n_inc);
+                    for i in 0..n_inc {
+                        let io = inc_idx + i * 8;
+                        if io + 8 > m.len() {
+                            break;
+                        }
+                        let name_rel = i32_le(m, io + 4);
+                        if let Some(p) = read_cstr_rel(m, io, name_rel) {
+                            let np = p
+                                .replace('\\', "/")
+                                .trim_start_matches('/')
+                                .to_ascii_lowercase();
+                            if !np.is_empty() {
+                                out.push(np);
+                            }
+                        }
+                    }
+                    out
+                }
+            };
+            g_scan += 1;
+            for ip in inc_paths {
+                if group_mdls.len() >= 16 || !visited.insert(ip.clone()) {
+                    continue;
+                }
+                if let Some(bytes) = assets.read_file(&ip) {
+                    if bytes.len() >= 244 && &bytes[0..4] == b"IDST" {
+                        group_mdls.push(bytes);
+                    }
+                }
+            }
         }
-        let m2a: Vec<Option<usize>> = mesh_bones
-            .iter()
-            .map(|b| by_name.get(&b.name.to_ascii_lowercase()).copied())
-            .collect();
 
-        let cap = num_seq.min(64);
-        let mut sequences: Vec<Option<PropSeqClip>> = Vec::with_capacity(cap);
+        // Parse per-group bones and map mesh bones -> group anim bones by name
+        let mut group_abones: Vec<Vec<MdlBone>> = Vec::with_capacity(group_mdls.len());
+        let mut group_m2a: Vec<Vec<Option<usize>>> = Vec::with_capacity(group_mdls.len());
+        for mdl in &group_mdls {
+            let abones = parse_mdl_bones(mdl);
+            let mut by_name: HashMap<String, usize> = HashMap::with_capacity(abones.len());
+            for (i, b) in abones.iter().enumerate() {
+                by_name.insert(b.name.to_ascii_lowercase(), i);
+            }
+            let m2a: Vec<Option<usize>> = mesh_bones
+                .iter()
+                .map(|b| by_name.get(&b.name.to_ascii_lowercase()).copied())
+                .collect();
+            group_abones.push(abones);
+            group_m2a.push(m2a);
+        }
+
+        // Exact Valve `virtualmodel_t::AppendPoseParameters`
+        let mut pose_params: Vec<PropPoseParam> = Vec::new();
+        let mut pose_names: Vec<String> = Vec::new();
+        let mut master_pose: Vec<Vec<usize>> = Vec::with_capacity(group_mdls.len());
+        for mdl in &group_mdls {
+            let num_check = pose_params.len();
+            let (num_pp, pp_idx) = if mdl.len() >= 308 {
+                (
+                    i32_le(mdl, 300).clamp(0, 64) as usize,
+                    i32_le(mdl, 304).max(0) as usize,
+                )
+            } else {
+                (0, 0)
+            };
+            let mut mp = Vec::with_capacity(num_pp);
+            for j in 0..num_pp {
+                let po = pp_idx + j * MSTUDIO_POSEPARAM_SIZE;
+                if po + MSTUDIO_POSEPARAM_SIZE > mdl.len() {
+                    break;
+                }
+                let name_rel = i32_le(mdl, po);
+                let pname = read_cstr_rel(mdl, po, name_rel)
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                let start = f32_le(mdl, po + 8);
+                let end = f32_le(mdl, po + 12);
+                let loop_span = f32_le(mdl, po + 16);
+                let mut found = None;
+                for (k, existing) in pose_names.iter().enumerate().take(num_check) {
+                    if *existing == pname {
+                        found = Some(k);
+                        break;
+                    }
+                }
+                let shared_idx = if let Some(k) = found {
+                    let s = pose_params[k].start.min(start).min(pose_params[k].end).min(end);
+                    let e = pose_params[k].end.max(end).max(pose_params[k].start).max(start);
+                    pose_params[k].start = s;
+                    pose_params[k].end = e;
+                    if pose_params[k].loop_span == 0.0 && loop_span != 0.0 {
+                        pose_params[k].loop_span = loop_span;
+                    }
+                    k
+                } else {
+                    let k = pose_params.len();
+                    pose_names.push(pname);
+                    pose_params.push(PropPoseParam {
+                        start,
+                        end,
+                        loop_span,
+                    });
+                    k
+                };
+                mp.push(shared_idx);
+            }
+            master_pose.push(mp);
+        }
+
+        // Exact Valve `virtualmodel_t::AppendSequences`
+        #[derive(Clone)]
+        struct VirtSeq {
+            name_lower: String,
+            group: usize,
+            local_seq_idx: usize,
+            flags: i32,
+        }
+        let mut vseqs: Vec<VirtSeq> = Vec::with_capacity(64);
+        let mut master_seq: Vec<Vec<usize>> = Vec::with_capacity(group_mdls.len());
+        for (g, mdl) in group_mdls.iter().enumerate() {
+            let num_check = vseqs.len();
+            let num_seq = i32_le(mdl, 188).max(0) as usize;
+            let seq_idx = i32_le(mdl, 192).max(0) as usize;
+            let mut ms = Vec::with_capacity(num_seq);
+            for j in 0..num_seq {
+                let so = seq_idx + j * MSTUDIO_SEQDESC_SIZE;
+                if so + MSTUDIO_SEQDESC_SIZE > mdl.len() {
+                    break;
+                }
+                let lbl_off = i32_le(mdl, so + 4);
+                let name_lower = read_cstr_rel(mdl, so, lbl_off)
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                let flags = i32_le(mdl, so + 12);
+                let mut k = num_check;
+                for (ci, existing) in vseqs.iter().enumerate().take(num_check) {
+                    if existing.name_lower == name_lower {
+                        k = ci;
+                        break;
+                    }
+                }
+                if k == num_check {
+                    k = vseqs.len();
+                    vseqs.push(VirtSeq {
+                        name_lower,
+                        group: g,
+                        local_seq_idx: j,
+                        flags,
+                    });
+                } else if (vseqs[k].flags & STUDIO_OVERRIDE) != 0 {
+                    vseqs[k] = VirtSeq {
+                        name_lower,
+                        group: g,
+                        local_seq_idx: j,
+                        flags,
+                    };
+                }
+                ms.push(k);
+            }
+            master_seq.push(ms);
+        }
+
+        let cap = vseqs.len().min(128);
+        let mut sequences: Vec<Option<PropSeq>> = Vec::with_capacity(cap);
+        let mut autoplay_seqs: Vec<u16> = Vec::new();
         let mut non_empty_count = 0usize;
         let mut any_multiframe = false;
+        let mut any_autolayers = false;
+        let mut any_delta_seqs = false;
         let mut default_seq: Option<usize> = None;
 
-        for j in 0..cap {
-            let so = seq_idx + j * MSTUDIO_SEQDESC_SIZE;
+        for (vi, vs) in vseqs.iter().enumerate().take(cap) {
+            if (vs.flags & STUDIO_OVERRIDE) != 0 {
+                sequences.push(None);
+                continue;
+            }
+            let mdl = &group_mdls[vs.group];
+            let abones = &group_abones[vs.group];
+            let m2a = &group_m2a[vs.group];
+            let seq_idx_base = i32_le(mdl, 192).max(0) as usize;
+            let so = seq_idx_base + vs.local_seq_idx * MSTUDIO_SEQDESC_SIZE;
             if so + MSTUDIO_SEQDESC_SIZE > mdl.len() {
-                break;
-            }
-            let sflags = i32_le(&mdl, so + 12);
-            if (sflags & (STUDIO_DELTA | STUDIO_OVERRIDE)) != 0 {
                 sequences.push(None);
                 continue;
             }
-            let anim_idx_off = i32_le(&mdl, so + 60);
-            let Some(aid) = checked_rel(so, anim_idx_off, mdl.len(), 2)
-                .map(|o| i16_le(&mdl, o).max(0) as usize)
-            else {
+            let sflags = i32_le(mdl, so + 12);
+            let is_delta = (sflags & STUDIO_DELTA) != 0;
+            let anim_idx_off = i32_le(mdl, so + 60);
+            let g0 = i32_le(mdl, so + 68).clamp(1, 16) as usize;
+            let g1 = i32_le(mdl, so + 72).clamp(1, 16) as usize;
+            let local_p0 = i32_le(mdl, so + 76);
+            let local_p1 = i32_le(mdl, so + 80);
+            let ps0 = f32_le(mdl, so + 84);
+            let ps1 = f32_le(mdl, so + 88);
+            let pe0 = f32_le(mdl, so + 92);
+            let pe1 = f32_le(mdl, so + 96);
+            let local_cycle_pose = i32_le(mdl, so + 180);
+
+            let map_pose = |lp: i32| -> i32 {
+                if lp >= 0 {
+                    master_pose[vs.group]
+                        .get(lp as usize)
+                        .map(|&v| v as i32)
+                        .unwrap_or(-1)
+                } else {
+                    -1
+                }
+            };
+            let param_idx = [map_pose(local_p0), map_pose(local_p1)];
+            let cycle_pose_idx = map_pose(local_cycle_pose);
+
+            let total_cells = g0.saturating_mul(g1);
+            let Some(table_off) = checked_rel(so, anim_idx_off, mdl.len(), total_cells * 2) else {
                 sequences.push(None);
                 continue;
             };
-            let Some(mut clip) = decode_anim_clip(&mdl, &abones, &mesh_bones, &m2a, aid) else {
+            let mut clips = Vec::with_capacity(total_cells);
+            let mut any_decoded = false;
+            for k in 0..total_cells {
+                let aid = i16_le(mdl, table_off + k * 2);
+                let clip_opt = if aid >= 0 {
+                    decode_anim_clip_ex(mdl, abones, &mesh_bones, m2a, aid as usize, is_delta)
+                } else {
+                    None
+                };
+                let mut clip = match clip_opt {
+                    Some(c) => {
+                        any_decoded = true;
+                        c
+                    }
+                    None => make_fallback_prop_clip(&mesh_bones, is_delta),
+                };
+                if (sflags & STUDIO_LOOPING) != 0 {
+                    clip.looping = true;
+                }
+                if clip.num_frames > 1 {
+                    any_multiframe = true;
+                }
+                clips.push(clip);
+            }
+            if !any_decoded {
                 sequences.push(None);
                 continue;
-            };
-            if (sflags & STUDIO_LOOPING) != 0 {
-                clip.looping = true;
             }
-            let static_gpu_mats = if clip.num_frames <= 1 {
-                let skins = compute_frame0_skins(&mesh_bones, &clip);
-                Some(skins.into_iter().map(mat3x4_to_col_major_mat4).collect())
+
+            // Explicit pose keys (`mstudioseqdesc_t::pPoseKey(iParam, iAnim)`)
+            let pk_rel = i32_le(mdl, so + 160);
+            let mut pose_keys_0 = Vec::new();
+            let mut pose_keys_1 = Vec::new();
+            if pk_rel != 0 {
+                if g0 > 1 {
+                    if let Some(pk_base) = checked_rel(so, pk_rel, mdl.len(), g0 * 4) {
+                        pose_keys_0 = (0..g0).map(|k| f32_le(mdl, pk_base + k * 4)).collect();
+                    }
+                }
+                if g1 > 1 {
+                    if let Some(pk_base) = checked_rel(so, pk_rel, mdl.len(), (g0 + g1) * 4) {
+                        pose_keys_1 = (0..g1)
+                            .map(|k| f32_le(mdl, pk_base + (g0 + k) * 4))
+                            .collect();
+                    }
+                }
+            }
+
+            // Per-bone weightlist mapped through `m2a` (`bone_setup.cpp:1423`)
+            let wl_rel = i32_le(mdl, so + 156);
+            let bone_weights = if wl_rel != 0 && !abones.is_empty() {
+                checked_rel(so, wl_rel, mdl.len(), abones.len() * 4).and_then(|wl_base| {
+                    let mut weights = Vec::with_capacity(mesh_bones.len());
+                    let mut any_non_one = false;
+                    for &ai_opt in m2a {
+                        let w = match ai_opt {
+                            Some(ai) => f32_le(mdl, wl_base + ai * 4).clamp(0.0, 1.0),
+                            None => 0.0,
+                        };
+                        if (w - 1.0).abs() > 1e-4 {
+                            any_non_one = true;
+                        }
+                        weights.push(w);
+                    }
+                    if any_non_one { Some(weights) } else { None }
+                })
             } else {
-                any_multiframe = true;
                 None
             };
-            if default_seq.is_none() {
-                default_seq = Some(j);
+
+            // Sequence autolayers (`mstudioautolayer_t`)
+            let num_al = i32_le(mdl, so + 148).clamp(0, 32) as usize;
+            let al_rel = i32_le(mdl, so + 152);
+            let mut autolayers = Vec::new();
+            if num_al > 0 && al_rel != 0 {
+                if let Some(al_base) =
+                    checked_rel(so, al_rel, mdl.len(), num_al * MSTUDIO_AUTOLAYER_SIZE)
+                {
+                    for k in 0..num_al {
+                        let ao = al_base + k * MSTUDIO_AUTOLAYER_SIZE;
+                        let local_seq = i16_le(mdl, ao);
+                        let local_pose = i16_le(mdl, ao + 2);
+                        let al_flags = i32_le(mdl, ao + 4);
+                        let start = f32_le(mdl, ao + 8);
+                        let peak = f32_le(mdl, ao + 12);
+                        let tail = f32_le(mdl, ao + 16);
+                        let end = f32_le(mdl, ao + 20);
+                        if local_seq < 0 {
+                            continue;
+                        }
+                        let Some(&vtarget) = master_seq[vs.group].get(local_seq as usize) else {
+                            continue;
+                        };
+                        if vtarget == vi || vtarget >= cap {
+                            continue;
+                        }
+                        let mapped_pose = if (al_flags & STUDIO_AL_POSE) != 0 && local_pose >= 0 {
+                            master_pose[vs.group]
+                                .get(local_pose as usize)
+                                .map(|&p| p as i16)
+                                .unwrap_or(-1)
+                        } else {
+                            -1
+                        };
+                        autolayers.push(PropAutoLayer {
+                            target_seq: vtarget as u16,
+                            pose_idx: mapped_pose,
+                            flags: al_flags,
+                            start,
+                            peak,
+                            tail,
+                            end,
+                        });
+                    }
+                }
+            }
+            if !autolayers.is_empty() {
+                any_autolayers = true;
+            }
+            if is_delta {
+                any_delta_seqs = true;
+            }
+            if (sflags & STUDIO_AUTOPLAY) != 0 {
+                autoplay_seqs.push(vi as u16);
+            }
+
+            let static_gpu_mats = if !is_delta
+                && (sflags & (STUDIO_REALTIME | STUDIO_CYCLEPOSE | STUDIO_AUTOPLAY)) == 0
+                && g0 == 1
+                && g1 == 1
+                && clips[0].num_frames <= 1
+                && autolayers.is_empty()
+            {
+                let skins = compute_frame0_skins(&mesh_bones, &clips[0]);
+                Some(skins.into_iter().map(mat3x4_to_col_major_mat4).collect())
+            } else {
+                None
+            };
+
+            if !is_delta && default_seq.is_none() {
+                default_seq = Some(vi);
             }
             non_empty_count += 1;
-            sequences.push(Some(PropSeqClip {
-                clip,
+            sequences.push(Some(PropSeq {
+                flags: sflags,
+                groupsize: [g0, g1],
+                param_idx,
+                param_start: [ps0, ps1],
+                param_end: [pe0, pe1],
+                pose_keys_0,
+                pose_keys_1,
+                cycle_pose_idx,
+                clips,
+                bone_weights,
+                autolayers,
                 static_gpu_mats,
             }));
         }
@@ -3508,10 +3927,17 @@ impl PropAnimSet {
             return PropPose::Identity;
         };
 
-        // Single constant 1-frame pose -> bake directly into vertices at load time (0 per-frame cost)!
-        if non_empty_count == 1 && !any_multiframe {
+        // Single constant 1-frame pose with no pose params, autolayers, delta seqs, or autoplay ->
+        // bake directly into vertices at load time (0 per-frame GPU skinning cost)!
+        if non_empty_count == 1
+            && !any_multiframe
+            && pose_params.is_empty()
+            && !any_autolayers
+            && !any_delta_seqs
+            && autoplay_seqs.is_empty()
+        {
             if let Some(Some(sc)) = sequences.get(def_idx) {
-                let skins = compute_frame0_skins(&mesh_bones, &sc.clip);
+                let skins = compute_frame0_skins(&mesh_bones, sc.primary_clip());
                 return if is_identity_skin(&skins) {
                     PropPose::Identity
                 } else {
@@ -3522,9 +3948,310 @@ impl PropAnimSet {
 
         PropPose::Animated(Self {
             mesh_bones,
+            pose_params,
             sequences,
+            autoplay_seqs,
             default_seq: def_idx,
         })
+    }
+
+    /// Exact Valve `Studio_LocalPoseParameter` (`bone_setup.cpp:1682-1765`) for a `PropSeq` axis.
+    #[inline]
+    fn eval_local_pose(&self, seq: &PropSeq, axis: usize, pose_params: &[f32; 4]) -> (usize, f32) {
+        let g = seq.groupsize[axis];
+        if g <= 1 {
+            return (0, 0.0);
+        }
+        let pi = seq.param_idx[axis];
+        if pi < 0 {
+            return (0, 0.0);
+        }
+        let Some(pp) = self.pose_params.get(pi as usize) else {
+            return (0, 0.0);
+        };
+        let raw = pose_params
+            .get(pi as usize)
+            .copied()
+            .unwrap_or(0.0)
+            .clamp(0.0, 1.0);
+        let keys = if axis == 0 {
+            &seq.pose_keys_0
+        } else {
+            &seq.pose_keys_1
+        };
+        if keys.len() >= 2 {
+            let val = raw * (pp.end - pp.start) + pp.start;
+            eval_pose_key(keys, val)
+        } else {
+            let span = pp.end - pp.start;
+            let s = if span.abs() > 1e-6 {
+                let ls = (seq.param_start[axis] - pp.start) / span;
+                let le = (seq.param_end[axis] - pp.start) / span;
+                let ld = le - ls;
+                if ld.abs() > 1e-6 {
+                    ((raw - ls) / ld).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                }
+            } else {
+                raw
+            };
+            if g > 2 {
+                let scaled = s * (g - 1) as f32;
+                let idx = (scaled as usize).min(g - 2);
+                (idx, (scaled - idx as f32).clamp(0.0, 1.0))
+            } else {
+                (0, s)
+            }
+        }
+    }
+
+    /// Exact Valve `CalcPoseSingle` + `SlerpBones` + `AddSequenceLayers` (`bone_setup.cpp`).
+    #[allow(clippy::too_many_arguments)]
+    fn accumulate_pose(
+        &self,
+        seq_idx: usize,
+        cycle: f32,
+        fl_weight: f32,
+        pose_params: &[f32; 4],
+        time_secs: f32,
+        dst_pos: &mut [[f32; 3]],
+        dst_quat: &mut [[f32; 4]],
+        depth: u8,
+    ) {
+        if depth > 4 || fl_weight <= 1e-4 {
+            return;
+        }
+        let Some(Some(seq)) = self.sequences.get(seq_idx) else {
+            return;
+        };
+        let nb = self.mesh_bones.len();
+        let (i0, s0) = self.eval_local_pose(seq, 0, pose_params);
+        let (i1, s1) = self.eval_local_pose(seq, 1, pose_params);
+        let wrap = (seq.flags & STUDIO_LOOPING) != 0;
+        let eff_cycle = if (seq.flags & STUDIO_REALTIME) != 0 {
+            let c0 = seq.clip_at(i0, i1);
+            let span = (c0.num_frames.saturating_sub(1)).max(1) as f32;
+            (time_secs * c0.fps / span).rem_euclid(1.0)
+        } else if (seq.flags & STUDIO_CYCLEPOSE) != 0 {
+            if seq.cycle_pose_idx >= 0 {
+                pose_params
+                    .get(seq.cycle_pose_idx as usize)
+                    .copied()
+                    .unwrap_or(0.0)
+                    .clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        } else if wrap {
+            cycle.rem_euclid(1.0)
+        } else {
+            cycle.clamp(0.0, 1.0)
+        };
+
+        // Stack-allocated scratch for <= MAX_STACK_BONES (covers all Valve buildables & props!)
+        let mut p1_stack = [[0.0f32; 3]; MAX_STACK_BONES];
+        let mut q1_stack = [[0.0f32, 0.0, 0.0, 1.0]; MAX_STACK_BONES];
+        let mut p2_stack = [[0.0f32; 3]; MAX_STACK_BONES];
+        let mut q2_stack = [[0.0f32, 0.0, 0.0, 1.0]; MAX_STACK_BONES];
+        let mut p3_stack = [[0.0f32; 3]; MAX_STACK_BONES];
+        let mut q3_stack = [[0.0f32, 0.0, 0.0, 1.0]; MAX_STACK_BONES];
+        let mut p1_heap = Vec::new();
+        let mut q1_heap = Vec::new();
+        let mut p2_heap = Vec::new();
+        let mut q2_heap = Vec::new();
+        let mut p3_heap = Vec::new();
+        let mut q3_heap = Vec::new();
+        let (p1, q1, p2, q2, p3, q3): (
+            &mut [[f32; 3]],
+            &mut [[f32; 4]],
+            &mut [[f32; 3]],
+            &mut [[f32; 4]],
+            &mut [[f32; 3]],
+            &mut [[f32; 4]],
+        ) = if nb <= MAX_STACK_BONES {
+            (
+                &mut p1_stack[..nb],
+                &mut q1_stack[..nb],
+                &mut p2_stack[..nb],
+                &mut q2_stack[..nb],
+                &mut p3_stack[..nb],
+                &mut q3_stack[..nb],
+            )
+        } else {
+            p1_heap.resize(nb, [0.0; 3]);
+            q1_heap.resize(nb, [0.0, 0.0, 0.0, 1.0]);
+            p2_heap.resize(nb, [0.0; 3]);
+            q2_heap.resize(nb, [0.0, 0.0, 0.0, 1.0]);
+            p3_heap.resize(nb, [0.0; 3]);
+            q3_heap.resize(nb, [0.0, 0.0, 0.0, 1.0]);
+            (
+                &mut p1_heap,
+                &mut q1_heap,
+                &mut p2_heap,
+                &mut q2_heap,
+                &mut p3_heap,
+                &mut q3_heap,
+            )
+        };
+
+        // 1. Valve `CalcPoseSingle` (1-cell, 1D pose blend, or 2D bilinear pose blend)
+        let blend_slerp = |dp: &mut [[f32; 3]],
+                           dq: &mut [[f32; 4]],
+                           sp: &[[f32; 3]],
+                           sq: &[[f32; 4]],
+                           t: f32| {
+            for i in 0..nb {
+                dp[i] = lerp3(dp[i], sp[i], t);
+                dq[i] = slerp_quat(dq[i], sq[i], t);
+            }
+        };
+        if s0 < 0.001 {
+            if s1 < 0.001 {
+                seq.clip_at(i0, i1).sample_inner(eff_cycle, wrap, p1, q1);
+            } else if s1 > 0.999 {
+                seq.clip_at(i0, i1 + 1).sample_inner(eff_cycle, wrap, p1, q1);
+            } else {
+                seq.clip_at(i0, i1).sample_inner(eff_cycle, wrap, p1, q1);
+                seq.clip_at(i0, i1 + 1).sample_inner(eff_cycle, wrap, p2, q2);
+                blend_slerp(p1, q1, p2, q2, s1);
+            }
+        } else if s0 > 0.999 {
+            if s1 < 0.001 {
+                seq.clip_at(i0 + 1, i1).sample_inner(eff_cycle, wrap, p1, q1);
+            } else if s1 > 0.999 {
+                seq.clip_at(i0 + 1, i1 + 1)
+                    .sample_inner(eff_cycle, wrap, p1, q1);
+            } else {
+                seq.clip_at(i0 + 1, i1).sample_inner(eff_cycle, wrap, p1, q1);
+                seq.clip_at(i0 + 1, i1 + 1)
+                    .sample_inner(eff_cycle, wrap, p2, q2);
+                blend_slerp(p1, q1, p2, q2, s1);
+            }
+        } else if s1 < 0.001 {
+            seq.clip_at(i0, i1).sample_inner(eff_cycle, wrap, p1, q1);
+            seq.clip_at(i0 + 1, i1).sample_inner(eff_cycle, wrap, p2, q2);
+            blend_slerp(p1, q1, p2, q2, s0);
+        } else if s1 > 0.999 {
+            seq.clip_at(i0, i1 + 1).sample_inner(eff_cycle, wrap, p1, q1);
+            seq.clip_at(i0 + 1, i1 + 1)
+                .sample_inner(eff_cycle, wrap, p2, q2);
+            blend_slerp(p1, q1, p2, q2, s0);
+        } else {
+            seq.clip_at(i0, i1).sample_inner(eff_cycle, wrap, p1, q1);
+            seq.clip_at(i0 + 1, i1).sample_inner(eff_cycle, wrap, p2, q2);
+            blend_slerp(p1, q1, p2, q2, s0);
+            seq.clip_at(i0, i1 + 1).sample_inner(eff_cycle, wrap, p2, q2);
+            seq.clip_at(i0 + 1, i1 + 1)
+                .sample_inner(eff_cycle, wrap, p3, q3);
+            blend_slerp(p2, q2, p3, q3, s0);
+            blend_slerp(p1, q1, p2, q2, s1);
+        }
+
+        // 2. Valve `SlerpBones` (handles `STUDIO_DELTA | STUDIO_POST`, `STUDIO_DELTA`, and normal blend)
+        let is_delta = (seq.flags & STUDIO_DELTA) != 0;
+        let is_post = (seq.flags & STUDIO_POST) != 0;
+        if is_delta {
+            for i in 0..nb {
+                let bw = seq
+                    .bone_weights
+                    .as_ref()
+                    .map_or(1.0, |w| w.get(i).copied().unwrap_or(0.0));
+                let s2 = fl_weight * bw;
+                if s2 <= 1e-5 {
+                    continue;
+                }
+                dst_quat[i] = if is_post {
+                    quat_ma(dst_quat[i], s2, q1[i])
+                } else {
+                    quat_sm(s2, q1[i], dst_quat[i])
+                };
+                dst_pos[i][0] += p1[i][0] * s2;
+                dst_pos[i][1] += p1[i][1] * s2;
+                dst_pos[i][2] += p1[i][2] * s2;
+            }
+        } else {
+            for i in 0..nb {
+                let bw = seq
+                    .bone_weights
+                    .as_ref()
+                    .map_or(1.0, |w| w.get(i).copied().unwrap_or(0.0));
+                let s2 = (fl_weight * bw).clamp(0.0, 1.0);
+                if s2 <= 1e-5 {
+                    continue;
+                }
+                if s2 >= 0.9999 {
+                    dst_pos[i] = p1[i];
+                    dst_quat[i] = q1[i];
+                } else {
+                    dst_pos[i] = lerp3(dst_pos[i], p1[i], s2);
+                    dst_quat[i] = slerp_quat(dst_quat[i], q1[i], s2);
+                }
+            }
+        }
+
+        // 3. Valve `AddSequenceLayers` (e.g. Sentry `idle_off` -> `layer_aim_yaw` + `layer_aim_pitch`,
+        //    Teleporter `running` -> `layer_direction`)
+        for al in &seq.autolayers {
+            if (al.flags & STUDIO_AL_LOCAL) != 0 {
+                continue;
+            }
+            let mut layer_cycle = eff_cycle;
+            let mut layer_weight = fl_weight;
+            if al.start != al.end {
+                let index = if (al.flags & STUDIO_AL_POSE) != 0 {
+                    if al.pose_idx >= 0 {
+                        if let Some(pp) = self.pose_params.get(al.pose_idx as usize) {
+                            let raw = pose_params
+                                .get(al.pose_idx as usize)
+                                .copied()
+                                .unwrap_or(0.0)
+                                .clamp(0.0, 1.0);
+                            raw * (pp.end - pp.start) + pp.start
+                        } else {
+                            0.0
+                        }
+                    } else {
+                        0.0
+                    }
+                } else {
+                    eff_cycle
+                };
+                if index < al.start || index >= al.end {
+                    continue;
+                }
+                let mut s = 1.0f32;
+                if index < al.peak && al.start != al.peak {
+                    s = (index - al.start) / (al.peak - al.start);
+                } else if index > al.tail && al.end != al.tail {
+                    s = (al.end - index) / (al.end - al.tail);
+                }
+                if (al.flags & STUDIO_AL_SPLINE) != 0 {
+                    s = s * s * (3.0 - 2.0 * s);
+                }
+                if (al.flags & STUDIO_AL_XFADE) != 0 && index > al.tail {
+                    let denom = 1.0 - fl_weight + s * fl_weight;
+                    layer_weight = if denom > 1e-5 { (s * fl_weight) / denom } else { 0.0 };
+                } else if (al.flags & STUDIO_AL_NOBLEND) != 0 {
+                    layer_weight = s;
+                } else {
+                    layer_weight = fl_weight * s;
+                }
+                if (al.flags & STUDIO_AL_POSE) == 0 {
+                    layer_cycle = (eff_cycle - al.start) / (al.end - al.start);
+                }
+            }
+            self.accumulate_pose(
+                al.target_seq as usize,
+                layer_cycle,
+                layer_weight,
+                pose_params,
+                time_secs,
+                dst_pos,
+                dst_quat,
+                depth + 1,
+            );
+        }
     }
 
     /// Evaluate GPU skinning matrices for a live `DynamicPropSnapshot` into `out_gpu_mats`.
@@ -3537,6 +4264,8 @@ impl PropAnimSet {
         playback_rate: f32,
         server_cycle: f32,
         client_side_anim: bool,
+        pose_params: &[f32; 4],
+        overlays: &[PropAnimOverlay],
         cur_tick_f: f64,
         tick_interval: f64,
         time_secs: f32,
@@ -3546,75 +4275,63 @@ impl PropAnimSet {
         if nb == 0 {
             return u32::MAX;
         }
-        let sc = self
+        let seq_idx = if self
             .sequences
             .get(sequence as usize)
             .and_then(|s| s.as_ref())
-            .or_else(|| self.sequences.get(self.default_seq).and_then(|s| s.as_ref()));
-        let Some(sc) = sc else {
+            .is_some()
+        {
+            sequence as usize
+        } else {
+            self.default_seq
+        };
+        let Some(Some(sc)) = self.sequences.get(seq_idx) else {
             return u32::MAX;
         };
 
-        // O(1) memcpy fast path for 1-frame poses (closed doors, idle resupply lockers, etc.)!
-        if let Some(ref mats) = sc.static_gpu_mats {
-            let bone_offset = out_gpu_mats.len() as u32;
-            out_gpu_mats.extend_from_slice(mats);
-            return bone_offset;
+        let has_active_overlays = overlays.iter().any(|o| o.is_active());
+
+        // O(1) memcpy fast path for 1-frame poses with no autolayers, overlays, or autoplay!
+        if !has_active_overlays && self.autoplay_seqs.is_empty() {
+            if let Some(ref mats) = sc.static_gpu_mats {
+                let bone_offset = out_gpu_mats.len() as u32;
+                out_gpu_mats.extend_from_slice(mats);
+                return bone_offset;
+            }
         }
 
         let bone_offset = out_gpu_mats.len() as u32;
-        let clip = &sc.clip;
+        let clip = sc.primary_clip();
         let span = (clip.num_frames.saturating_sub(1)).max(1) as f32;
-        let (cycle, wrap) = if client_side_anim {
+        let base_cycle = if client_side_anim {
             if clip.looping {
                 if playback_rate.abs() < 1e-4 {
-                    (server_cycle.rem_euclid(1.0), true)
+                    server_cycle.rem_euclid(1.0)
                 } else {
                     let base_t = if seq_start_tick > 0 {
                         ((cur_tick_f - seq_start_tick as f64) * tick_interval) as f32
                     } else {
                         time_secs
                     };
-                    ((base_t * playback_rate * clip.fps / span).rem_euclid(1.0), true)
+                    (base_t * playback_rate * clip.fps / span).rem_euclid(1.0)
                 }
             } else if playback_rate.abs() < 1e-4 {
-                (server_cycle.clamp(0.0, 1.0), false)
+                server_cycle.clamp(0.0, 1.0)
             } else {
                 let elapsed =
                     ((cur_tick_f - seq_start_tick as f64) * tick_interval).max(0.0) as f32;
-                let c = if playback_rate > 0.0 {
+                if playback_rate > 0.0 {
                     (elapsed * playback_rate * clip.fps / span).clamp(0.0, 1.0)
                 } else {
                     (1.0 + elapsed * playback_rate * clip.fps / span).clamp(0.0, 1.0)
-                };
-                (c, false)
+                }
             }
         } else if clip.looping {
-            (server_cycle.rem_euclid(1.0), true)
+            server_cycle.rem_euclid(1.0)
         } else {
-            (server_cycle.clamp(0.0, 1.0), false)
+            server_cycle.clamp(0.0, 1.0)
         };
 
-        const SMALL_PROP_BONES: usize = 16;
-        if nb <= SMALL_PROP_BONES {
-            let mut lpos = [[0.0f32; 3]; SMALL_PROP_BONES];
-            let mut lquat = [[0.0f32, 0.0, 0.0, 1.0]; SMALL_PROP_BONES];
-            let mut globals = [IDENTITY_3X4; SMALL_PROP_BONES];
-            clip.sample_inner(cycle, wrap, &mut lpos[..nb], &mut lquat[..nb]);
-            out_gpu_mats.reserve(nb);
-            for i in 0..nb {
-                let local_m = quat_pos_to_mat3x4(lquat[i], lpos[i]);
-                let par = self.mesh_bones[i].parent;
-                globals[i] = if par >= 0 && (par as usize) < i {
-                    mul_mat3x4(globals[par as usize], local_m)
-                } else {
-                    local_m
-                };
-                let skin = mul_mat3x4(globals[i], self.mesh_bones[i].pose_to_bone);
-                out_gpu_mats.push(mat3x4_to_col_major_mat4(skin));
-            }
-            return bone_offset;
-        }
         let mut pos_stack = [[0.0f32; 3]; MAX_STACK_BONES];
         let mut quat_stack = [[0.0f32, 0.0, 0.0, 1.0]; MAX_STACK_BONES];
         let mut glob_stack = [IDENTITY_3X4; MAX_STACK_BONES];
@@ -3623,7 +4340,11 @@ impl PropAnimSet {
         let mut glob_heap = Vec::new();
         let (lpos, lquat, globals): (&mut [[f32; 3]], &mut [[f32; 4]], &mut [[[f32; 4]; 3]]) =
             if nb <= MAX_STACK_BONES {
-                (&mut pos_stack[..nb], &mut quat_stack[..nb], &mut glob_stack[..nb])
+                (
+                    &mut pos_stack[..nb],
+                    &mut quat_stack[..nb],
+                    &mut glob_stack[..nb],
+                )
             } else {
                 pos_heap.resize(nb, [0.0; 3]);
                 quat_heap.resize(nb, [0.0, 0.0, 0.0, 1.0]);
@@ -3631,7 +4352,77 @@ impl PropAnimSet {
                 (&mut pos_heap, &mut quat_heap, &mut glob_heap)
             };
 
-        clip.sample_inner(cycle, wrap, lpos, lquat);
+        // 1. Valve `InitPose`
+        for i in 0..nb {
+            lpos[i] = self.mesh_bones[i].pos;
+            lquat[i] = self.mesh_bones[i].quat;
+        }
+
+        // 2. Base sequence + its AutoLayers (`layer_aim_yaw`, `layer_aim_pitch`, `layer_direction`)
+        self.accumulate_pose(
+            seq_idx,
+            base_cycle,
+            1.0,
+            pose_params,
+            time_secs,
+            lpos,
+            lquat,
+            0,
+        );
+
+        // 3. Server-driven `DT_BaseAnimatingOverlay` layers sorted by `m_nOrder`
+        //    (e.g. Sentry `fire`, `fire_empty`, `fire_rocket`)
+        if has_active_overlays {
+            let mut active = [PropAnimOverlay::INACTIVE; 4];
+            let mut count = 0usize;
+            for &ov in overlays {
+                if ov.is_active() && count < 4 {
+                    active[count] = ov;
+                    count += 1;
+                }
+            }
+            for i in 1..count {
+                let mut j = i;
+                while j > 0 && active[j].order < active[j - 1].order {
+                    active.swap(j, j - 1);
+                    j -= 1;
+                }
+            }
+            for ov in &active[..count] {
+                self.accumulate_pose(
+                    ov.sequence as usize,
+                    ov.cycle,
+                    ov.weight,
+                    pose_params,
+                    time_secs,
+                    lpos,
+                    lquat,
+                    0,
+                );
+            }
+        }
+
+        // 4. `STUDIO_AUTOPLAY` sequences (e.g. Breadmonster sapper idle wiggle)
+        for &ap_seq in &self.autoplay_seqs {
+            if let Some(Some(aps)) = self.sequences.get(ap_seq as usize) {
+                let c0 = aps.primary_clip();
+                let ap_span = (c0.num_frames.saturating_sub(1)).max(1) as f32;
+                let ap_cycle = (time_secs * c0.fps / ap_span).rem_euclid(1.0);
+                self.accumulate_pose(
+                    ap_seq as usize,
+                    ap_cycle,
+                    1.0,
+                    pose_params,
+                    time_secs,
+                    lpos,
+                    lquat,
+                    0,
+                );
+            }
+        }
+
+        // 5. Bone hierarchy -> GPU skinning matrices (`global[b] * pose_to_bone[b]`)
+        out_gpu_mats.reserve(nb);
         for i in 0..nb {
             let local_m = quat_pos_to_mat3x4(lquat[i], lpos[i]);
             let par = self.mesh_bones[i].parent;
@@ -3640,10 +4431,6 @@ impl PropAnimSet {
             } else {
                 local_m
             };
-        }
-
-        out_gpu_mats.reserve(nb);
-        for i in 0..nb {
             let skin = mul_mat3x4(globals[i], self.mesh_bones[i].pose_to_bone);
             out_gpu_mats.push(mat3x4_to_col_major_mat4(skin));
         }
@@ -4456,10 +5243,19 @@ fn decode_anim_clip_ex(
                 section_tables.push(vec![None; anim_bones.len()]);
             }
         }
-    } else {
-        if anim_data_rel == 0 {
-            return None;
+    } else if anim_data_rel == 0 {
+        if is_delta {
+            return Some(AnimClip {
+                fps,
+                num_frames,
+                num_bones: nb,
+                looping,
+                pos: vec![[0.0; 3]; num_frames * nb],
+                quat: vec![[0.0, 0.0, 0.0, 1.0]; num_frames * nb],
+            });
         }
+        return None;
+    } else {
         let start_off = checked_rel(ao, anim_data_rel, mdl.len(), 4)?;
         section_tables.push(walk_anim_tracks(mdl, start_off, anim_bones.len()));
     }
@@ -4817,6 +5613,28 @@ fn move_toward(cur: f32, target: f32, max_delta: f32) -> f32 {
     } else {
         cur + d.signum() * max_delta
     }
+}
+
+#[inline]
+fn slerp_quat(a: [f32; 4], mut b: [f32; 4], t: f32) -> [f32; 4] {
+    let mut dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+    if dot < 0.0 {
+        b = [-b[0], -b[1], -b[2], -b[3]];
+        dot = -dot;
+    }
+    if dot > 0.9995 {
+        return nlerp_quat(a, b, t);
+    }
+    let omega = dot.clamp(-1.0, 1.0).acos();
+    let sin_omega = omega.sin();
+    let s0 = ((1.0 - t) * omega).sin() / sin_omega;
+    let s1 = (t * omega).sin() / sin_omega;
+    [
+        a[0] * s0 + b[0] * s1,
+        a[1] * s0 + b[1] * s1,
+        a[2] * s0 + b[2] * s1,
+        a[3] * s0 + b[3] * s1,
+    ]
 }
 
 #[inline]
@@ -5397,28 +6215,43 @@ mod tests {
         }
         let anim = PropAnimSet {
             mesh_bones: vec![base_bone, spinner_bone],
-            sequences: vec![Some(PropSeqClip {
-                clip: AnimClip {
+            pose_params: Vec::new(),
+            sequences: vec![Some(PropSeq {
+                flags: STUDIO_LOOPING,
+                groupsize: [1, 1],
+                param_idx: [-1, -1],
+                param_start: [0.0, 0.0],
+                param_end: [0.0, 0.0],
+                pose_keys_0: Vec::new(),
+                pose_keys_1: Vec::new(),
+                cycle_pose_idx: -1,
+                clips: vec![AnimClip {
                     fps: 4.0,
                     num_frames: 5,
                     num_bones: 2,
                     looping: true,
                     pos,
                     quat,
-                },
+                }],
+                bone_weights: None,
+                autolayers: Vec::new(),
                 static_gpu_mats: None,
             })],
+            autoplay_seqs: Vec::new(),
             default_seq: 0,
         };
 
         let mut mats = Vec::new();
+        let zero_pp = [0.0f32; 4];
         // t = 0.0 s -> identity skin matrix on spinner
-        let off0 = anim.evaluate(0, 0, 1.0, 0.0, true, 0.0, 0.015, 0.0, &mut mats) as usize;
+        let off0 = anim.evaluate(0, 0, 1.0, 0.0, true, &zero_pp, &[], 0.0, 0.015, 0.0, &mut mats)
+            as usize;
         let m0 = mats[off0 + 1];
         assert!((m0[0][0] - 1.0).abs() < 1e-4 && m0[3][2].abs() < 1e-4);
 
         // t = 0.5 s -> 180 deg rotation around Z: (10, 20, 150) -> (-10, -20, 150)
-        let off_half = anim.evaluate(0, 0, 1.0, 0.0, true, 0.0, 0.015, 0.5, &mut mats) as usize;
+        let off_half =
+            anim.evaluate(0, 0, 1.0, 0.0, true, &zero_pp, &[], 0.0, 0.015, 0.5, &mut mats) as usize;
         let mh = mats[off_half + 1];
         let vx = mh[0][0] * 10.0 + mh[1][0] * 20.0 + mh[2][0] * 150.0 + mh[3][0];
         let vy = mh[0][1] * 10.0 + mh[1][1] * 20.0 + mh[2][1] * 150.0 + mh[3][1];
@@ -5428,7 +6261,8 @@ mod tests {
         assert!((vz - 150.0).abs() < 1e-3);
 
         // t = 1.0 s -> wraps seamlessly back to identity
-        let off1 = anim.evaluate(0, 0, 1.0, 0.0, true, 0.0, 0.015, 1.0, &mut mats) as usize;
+        let off1 = anim.evaluate(0, 0, 1.0, 0.0, true, &zero_pp, &[], 0.0, 0.015, 1.0, &mut mats)
+            as usize;
         let m1 = mats[off1 + 1];
         assert!((m1[0][0] - 1.0).abs() < 1e-4 && (m1[1][1] - 1.0).abs() < 1e-4);
     }
@@ -5481,22 +6315,46 @@ mod tests {
         };
         let anim = PropAnimSet {
             mesh_bones: vec![root_bone, slat_bone],
+            pose_params: Vec::new(),
             sequences: vec![
-                Some(PropSeqClip {
-                    clip: idle_clip,
+                Some(PropSeq {
+                    flags: 0,
+                    groupsize: [1, 1],
+                    param_idx: [-1, -1],
+                    param_start: [0.0, 0.0],
+                    param_end: [0.0, 0.0],
+                    pose_keys_0: Vec::new(),
+                    pose_keys_1: Vec::new(),
+                    cycle_pose_idx: -1,
+                    clips: vec![idle_clip],
+                    bone_weights: None,
+                    autolayers: Vec::new(),
                     static_gpu_mats: Some(idle_mats),
                 }),
-                Some(PropSeqClip {
-                    clip: open_clip,
+                Some(PropSeq {
+                    flags: 0,
+                    groupsize: [1, 1],
+                    param_idx: [-1, -1],
+                    param_start: [0.0, 0.0],
+                    param_end: [0.0, 0.0],
+                    pose_keys_0: Vec::new(),
+                    pose_keys_1: Vec::new(),
+                    cycle_pose_idx: -1,
+                    clips: vec![open_clip],
+                    bone_weights: None,
+                    autolayers: Vec::new(),
                     static_gpu_mats: None,
                 }),
             ],
+            autoplay_seqs: Vec::new(),
             default_seq: 0,
         };
 
         let mut mats = Vec::new();
+        let zero_pp = [0.0f32; 4];
         // seq 0 (idle): VVD point (10, 20, 96) -> Source (96, 10, 20)
-        let off_idle = anim.evaluate(0, 0, 0.0, 0.0, true, 0.0, 0.015, 0.0, &mut mats) as usize;
+        let off_idle =
+            anim.evaluate(0, 0, 0.0, 0.0, true, &zero_pp, &[], 0.0, 0.015, 0.0, &mut mats) as usize;
         let mi = mats[off_idle];
         let ix = mi[0][0] * 10.0 + mi[1][0] * 20.0 + mi[2][0] * 96.0 + mi[3][0];
         let iy = mi[0][1] * 10.0 + mi[1][1] * 20.0 + mi[2][1] * 96.0 + mi[3][1];
@@ -5504,7 +6362,9 @@ mod tests {
         assert!((ix - 96.0).abs() < 1e-3 && (iy - 10.0).abs() < 1e-3 && (iz - 20.0).abs() < 1e-3);
 
         // seq 1 (open) started at tick 100; at tick 200 (1.5 s > 0.1 s duration), must stay clamped at Z = +60!
-        let off_open = anim.evaluate(1, 100, 1.0, 0.0, true, 200.0, 0.015, 3.0, &mut mats) as usize;
+        let off_open =
+            anim.evaluate(1, 100, 1.0, 0.0, true, &zero_pp, &[], 200.0, 0.015, 3.0, &mut mats)
+                as usize;
         let ms = mats[off_open + 1];
         assert!((ms[3][2] - 60.0).abs() < 1e-3, "open door must stay held at +60, got {}", ms[3][2]);
     }
@@ -5979,5 +6839,221 @@ mod tests {
             (carry_mx - 1.0).abs() < 1e-3,
             "Engineer hauling at 270 HU/s (90% max speed) should normalize move_x to 1.0, got {carry_mx}"
         );
+    }
+
+    #[test]
+    fn loads_tf2_sentry_and_teleporter_pose_autolayers_overlays_and_includes() {
+        let tf_dir = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
+            .join(".local/share/Steam/steamapps/common/Team Fortress 2/tf");
+        if !tf_dir.join("tf2_misc_dir.vpk").exists() {
+            return;
+        }
+        let assets = AssetStore::open_tf2(&tf_dir, None);
+
+        let load_prop = |path: &str| -> PropAnimSet {
+            let mdl = assets.read_file(path).expect(path);
+            let bones = parse_mdl_bones(&mdl);
+            match PropAnimSet::load_pose(&assets, path, bones) {
+                PropPose::Animated(a) => a,
+                other => panic!("{path} must load as PropPose::Animated, got {other:?}"),
+            }
+        };
+        let find_bone = |a: &PropAnimSet, name: &str| -> usize {
+            a.mesh_bones
+                .iter()
+                .position(|b| b.name.eq_ignore_ascii_case(name))
+                .unwrap_or_else(|| panic!("bone {name} missing"))
+        };
+        // Transform a rest-pose point on `bone` through its skinning matrix `m = global * pose_to_bone`
+        let bone_rest_pos = |a: &PropAnimSet, bi: usize| -> [f32; 3] {
+            // Invert rigid `pose_to_bone` to get rest-pose bone origin in model space
+            let p2b = a.mesh_bones[bi].pose_to_bone;
+            let t = [p2b[0][3], p2b[1][3], p2b[2][3]];
+            [
+                -(p2b[0][0] * t[0] + p2b[1][0] * t[1] + p2b[2][0] * t[2]),
+                -(p2b[0][1] * t[0] + p2b[1][1] * t[1] + p2b[2][1] * t[2]),
+                -(p2b[0][2] * t[0] + p2b[1][2] * t[1] + p2b[2][2] * t[2]),
+            ]
+        };
+        let xform_pt = |m: [[f32; 4]; 4], p: [f32; 3]| -> [f32; 3] {
+            [
+                m[0][0] * p[0] + m[1][0] * p[1] + m[2][0] * p[2] + m[3][0],
+                m[0][1] * p[0] + m[1][1] * p[1] + m[2][1] * p[2] + m[3][1],
+                m[0][2] * p[0] + m[1][2] * p[1] + m[2][2] * p[2] + m[3][2],
+            ]
+        };
+
+        // 1. Level 1 Sentry (`sentry1.mdl`): aim_yaw + aim_pitch autolayers & `fire` overlay
+        let s1 = load_prop("models/buildables/sentry1.mdl");
+        assert_eq!(s1.pose_params.len(), 2);
+        let b_root = find_bone(&s1, "root");
+        let b_muzzle = find_bone(&s1, "turret_muzzle");
+        let muzzle_rest = bone_rest_pos(&s1, b_muzzle);
+        let root_rest = bone_rest_pos(&s1, b_root);
+
+        let eval_s1 = |pitch_n: f32, yaw_n: f32, ov: &[PropAnimOverlay]| -> ([f32; 3], [f32; 3]) {
+            let mut mats = Vec::new();
+            let off = s1.evaluate(
+                0,
+                0,
+                1.0,
+                0.0,
+                false,
+                &[pitch_n, yaw_n, 0.0, 0.0],
+                ov,
+                0.0,
+                0.015,
+                0.0,
+                &mut mats,
+            ) as usize;
+            (
+                xform_pt(mats[off + b_root], root_rest),
+                xform_pt(mats[off + b_muzzle], muzzle_rest),
+            )
+        };
+        let (r_fwd, m_fwd) = eval_s1(0.5, 0.5, &[]);
+        let (r_left, m_left) = eval_s1(0.5, 0.25, &[]);   // -90 deg aim_yaw -> turret turns left (+Y)
+        let (r_right, m_right) = eval_s1(0.5, 0.75, &[]); // +90 deg aim_yaw -> turret turns right (-Y)
+        let (r_back, m_back) = eval_s1(0.5, 0.0, &[]);    // -180 deg aim_yaw -> turret faces back (-X)
+        let (_, m_up) = eval_s1(1.0, 0.5, &[]);           // +50 deg aim_pitch -> muzzle aims up (+Z)
+        let (_, m_down) = eval_s1(0.0, 0.5, &[]);         // -50 deg aim_pitch -> muzzle aims down (-Z)
+        let (_, m_mid45) = eval_s1(0.5, 0.625, &[]);      // +45 deg aim_yaw -> smooth midpoint!
+
+        eprintln!(
+            "[sentry1] fwd={m_fwd:?} left={m_left:?} right={m_right:?} back={m_back:?} mid45={m_mid45:?} up={m_up:?} down={m_down:?}"
+        );
+
+        // Tripod root must stay stationary while turret rotates!
+        for r in [r_left, r_right, r_back] {
+            for k in 0..3 {
+                assert!((r[k] - r_fwd[k]).abs() < 1e-3, "sentry tripod root must not move");
+            }
+        }
+        // Compute exact horizontal rotation pivot (upper_telescope_01 center) from fwd & back
+        let pivot = [0.5 * (m_fwd[0] + m_back[0]), 0.5 * (m_fwd[1] + m_back[1])];
+        let rel = |p: [f32; 3]| [p[0] - pivot[0], p[1] - pivot[1]];
+        let rf = rel(m_fwd);
+        let rl = rel(m_left);
+        let rr = rel(m_right);
+        let rb = rel(m_back);
+        let r45 = rel(m_mid45);
+        // Exact 90° CCW (left: (-y, x)), 90° CW (right: (y, -x)), 180° (back: (-x, -y)), and 45° CW!
+        assert!(rf[0] > 10.0, "fwd muzzle offset from pivot must be +X: {rf:?}");
+        assert!((rl[0] + rf[1]).abs() < 0.2 && (rl[1] - rf[0]).abs() < 0.2, "left must be exact +90° CCW: fwd={rf:?} left={rl:?}");
+        assert!((rr[0] - rf[1]).abs() < 0.2 && (rr[1] + rf[0]).abs() < 0.2, "right must be exact -90° CW: fwd={rf:?} right={rr:?}");
+        assert!((rb[0] + rf[0]).abs() < 0.2 && (rb[1] + rf[1]).abs() < 0.2, "back must be exact 180°: fwd={rf:?} back={rb:?}");
+        let c45 = std::f32::consts::FRAC_1_SQRT_2;
+        let exp45 = [rf[0] * c45 + rf[1] * c45, -rf[0] * c45 + rf[1] * c45];
+        assert!(
+            (r45[0] - exp45[0]).abs() < 0.2 && (r45[1] - exp45[1]).abs() < 0.2,
+            "+45° CW must match exact SLERP rotation: got={r45:?} exp={exp45:?}"
+        );
+        // Pitch up raises muzzle Z, pitch down lowers muzzle Z
+        assert!(m_up[2] > m_fwd[2] + 7.5, "pitch up must raise muzzle Z: up={m_up:?} fwd={m_fwd:?}");
+        assert!(m_down[2] + 8.0 < m_fwd[2], "pitch down must lower muzzle Z: down={m_down:?} fwd={m_fwd:?}");
+
+        // Server `fire` overlay (Seq[1]) must recoil `turret_muzzle` along -X!
+        let fire_ov = [PropAnimOverlay {
+            sequence: 1,
+            order: 0,
+            cycle: 0.12,
+            weight: 1.0,
+        }];
+        let (_, m_fire) = eval_s1(0.5, 0.5, &fire_ov);
+        let recoil_dist = ((m_fire[0] - m_fwd[0]).powi(2)
+            + (m_fire[1] - m_fwd[1]).powi(2)
+            + (m_fire[2] - m_fwd[2]).powi(2))
+        .sqrt();
+        eprintln!("[sentry1] fire recoil muzzle={m_fire:?} delta={recoil_dist:.2}");
+        assert!(
+            recoil_dist > 1.0,
+            "sentry1 fire overlay must visibly recoil muzzle: fwd={m_fwd:?}, fire={m_fire:?}"
+        );
+
+        // 2. Level 1 Building (`sentry1_heavy.mdl` -> `$includemodel sentry1_animations.mdl`, Seq[2] = `build`)
+        let s1h = load_prop("models/buildables/sentry1_heavy.mdl");
+        assert!(s1h.sequences.len() >= 8, "sentry1_heavy must merge sentry1_animations sequences");
+        let b_tback = find_bone(&s1h, "turret_back");
+        let tback_rest = bone_rest_pos(&s1h, b_tback);
+        let eval_s1h = |cycle: f32| -> [f32; 3] {
+            let mut mats = Vec::new();
+            let off = s1h.evaluate(
+                2,
+                0,
+                1.0,
+                cycle,
+                false,
+                &[0.5, 0.5, 0.0, 0.0],
+                &[],
+                0.0,
+                0.015,
+                0.0,
+                &mut mats,
+            ) as usize;
+            xform_pt(mats[off + b_tback], tback_rest)
+        };
+        let b0 = eval_s1h(0.0);
+        let b1 = eval_s1h(1.0);
+        eprintln!("[sentry1_heavy build] cycle=0.0 turret_back={b0:?} -> cycle=1.0 turret_back={b1:?}");
+        assert!(
+            b1[2] > b0[2] + 15.0,
+            "sentry1_heavy build seq[2] must raise turret from toolbox: c0={b0:?} c1={b1:?}"
+        );
+
+        // 3. Level 2 & 3 Sentries (`sentry2.mdl`, `sentry3.mdl`, `sentry2_heavy.mdl`, `sentry3_heavy.mdl`)
+        let s2 = load_prop("models/buildables/sentry2.mdl");
+        let b_gun_l2 = find_bone(&s2, "S2chaingunL_02");
+        let mut mats2 = Vec::new();
+        let o2_a = s2.evaluate(0, 0, 1.0, 0.0, false, &[0.5, 0.5, 0.0, 0.0], &[], 0.0, 0.015, 0.0, &mut mats2) as usize;
+        let o2_b = s2.evaluate(0, 0, 1.0, 0.0, false, &[0.5, 0.75, 0.0, 0.0], &[], 0.0, 0.015, 0.0, &mut mats2) as usize;
+        let o2_fire = s2.evaluate(
+            0, 0, 1.0, 0.0, false, &[0.5, 0.5, 0.0, 0.0],
+            &[PropAnimOverlay { sequence: 1, order: 0, cycle: 0.25, weight: 1.0 }],
+            0.0, 0.015, 0.0, &mut mats2,
+        ) as usize;
+        let g2_rest = bone_rest_pos(&s2, b_gun_l2);
+        let g2_a = xform_pt(mats2[o2_a + b_gun_l2], g2_rest);
+        let g2_b = xform_pt(mats2[o2_b + b_gun_l2], g2_rest);
+        let yaw_move_2 = ((g2_a[0] - g2_b[0]).powi(2) + (g2_a[1] - g2_b[1]).powi(2)).sqrt();
+        assert!(yaw_move_2 > 10.0, "sentry2 must rotate turret on aim_yaw: a={g2_a:?} b={g2_b:?}");
+        // Minigun barrel must spin during `fire` overlay (rotation columns differ from idle!)
+        let mf = mats2[o2_fire + b_gun_l2];
+        let ma = mats2[o2_a + b_gun_l2];
+        let rot_diff_2: f32 = (0..3)
+            .flat_map(|c| (0..3).map(move |r| (mf[c][r] - ma[c][r]).abs()))
+            .sum();
+        assert!(rot_diff_2 > 0.5, "sentry2 fire overlay must spin minigun barrels, rot_diff={rot_diff_2}");
+
+        let s3 = load_prop("models/buildables/sentry3.mdl");
+        let b_rkt = find_bone(&s3, "boxRocket");
+        let rkt_rest = bone_rest_pos(&s3, b_rkt);
+        let mut mats3 = Vec::new();
+        let o3_idle = s3.evaluate(0, 0, 1.0, 0.0, false, &[0.5, 0.5, 0.0, 0.0], &[], 0.0, 0.015, 0.0, &mut mats3) as usize;
+        let o3_rkt = s3.evaluate(
+            0, 0, 1.0, 0.0, false, &[0.5, 0.5, 0.0, 0.0],
+            &[PropAnimOverlay { sequence: 3, order: 0, cycle: 0.1, weight: 1.0 }],
+            0.0, 0.015, 0.0, &mut mats3,
+        ) as usize;
+        let r3_idle = xform_pt(mats3[o3_idle + b_rkt], rkt_rest);
+        let r3_fire = xform_pt(mats3[o3_rkt + b_rkt], rkt_rest);
+        let rkt_move = ((r3_fire[0] - r3_idle[0]).powi(2) + (r3_fire[1] - r3_idle[1]).powi(2) + (r3_fire[2] - r3_idle[2]).powi(2)).sqrt();
+        assert!(rkt_move > 1.0, "sentry3 fire_rocket overlay must move rocket pod: idle={r3_idle:?} fire={r3_fire:?}");
+
+        // Upgrade models must load as Animated and respect pose params
+        let _s2h = load_prop("models/buildables/sentry2_heavy.mdl");
+        let _s3h = load_prop("models/buildables/sentry3_heavy.mdl");
+
+        // 4. Teleporter (`teleporter_light.mdl`): `direction` pose parameter rotates arrow bone!
+        let tp = load_prop("models/buildables/teleporter_light.mdl");
+        let b_dir = find_bone(&tp, "direction");
+        let mut matst = Vec::new();
+        let ot_a = tp.evaluate(2, 0, 1.0, 0.0, true, &[0.5, 0.0, 0.0, 0.0], &[], 0.0, 0.015, 0.0, &mut matst) as usize;
+        let ot_b = tp.evaluate(2, 0, 1.0, 0.0, true, &[0.75, 0.0, 0.0, 0.0], &[], 0.0, 0.015, 0.0, &mut matst) as usize;
+        let mtb = matst[ot_b + b_dir];
+        let mta = matst[ot_a + b_dir];
+        let tp_diff: f32 = (0..3)
+            .flat_map(|c| (0..3).map(move |r| (mtb[c][r] - mta[c][r]).abs()))
+            .sum();
+        assert!(tp_diff > 1.0, "teleporter_light direction pose param must rotate arrow bone, diff={tp_diff}");
     }
 }

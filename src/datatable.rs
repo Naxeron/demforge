@@ -384,6 +384,12 @@ pub enum TrackSlot {
     AnimParity,       // m_nAnimationParity
     ClientSideAnim,   // DT_BaseAnimating::m_bClientSideAnimation
     ServerCycle,      // DT_ServerAnimationData::m_flCycle
+    PoseParam(u8),    // DT_BaseAnimating::m_flPoseParameter["000".."003"]
+    OverlayLen,       // _LPT_m_AnimOverlay_15::lengthprop15
+    OverlaySeq(u8),   // DT_Animationlayer["000".."003"]::m_nSequence
+    OverlayCycle(u8), // DT_Animationlayer["000".."003"]::m_flCycle
+    OverlayWeight(u8),// DT_Animationlayer["000".."003"]::m_flWeight
+    OverlayOrder(u8), // DT_Animationlayer["000".."003"]::m_nOrder
     MuzzleFlashParity,// m_nMuzzleFlashParity (DT_BaseAnimating / DT_BaseViewModel)
     ViewModelIndex,       // m_nViewModelIndex
     ViewModelWeapon,      // m_hWeapon
@@ -1154,6 +1160,11 @@ pub struct CompiledClass {
     pub prop_is_transient: bool,
     /// True for Engineer buildings (`CObjectSentrygun`/`CObjectDispenser`/`CObjectTeleporter`/`CBaseObject`).
     pub prop_is_building: bool,
+    /// Bitmask of looping pose parameters (`bit i` = `PoseParam[i].loop != 0.0`) for smooth
+    /// shortest-path mod-1.0 interpolation across sparse server updates:
+    /// - `CObjectSentrygun`: bit 1 (`aim_yaw`, 360° loop; bit 0 `aim_pitch` does NOT loop)
+    /// - `CObjectTeleporter`: bit 0 (`direction`, 360° loop)
+    pub prop_pose_loop_mask: u8,
     /// Hot 4-byte-per-prop skip/dispatch table (L1d-friendly).
     pub fast_props: Vec<FastProp>,
     /// Compact `Copy` L1d-hot decoders for tracked properties only (indexed by `K_TRACKED` payload).
@@ -1317,6 +1328,7 @@ impl DataTables {
                 is_no_model_proj: false,
                 prop_is_transient: false,
                 prop_is_building: false,
+                prop_pose_loop_mask: 0,
                 fast_props: Vec::new(),
                 tracked_props: Vec::new(),
                 props: Vec::new(),
@@ -1364,6 +1376,11 @@ impl DataTables {
                         | "CPhysicsProp"
                         | "CPhysicsPropMultiplayer"
                 );
+            let prop_pose_loop_mask = match info.class_name.as_str() {
+                "CObjectSentrygun" => 1 << 1,  // aim_yaw (index 1) wraps 360°
+                "CObjectTeleporter" => 1 << 0, // direction (index 0) wraps 360°
+                _ => 0,
+            };
             classes[info.class_id as usize] = CompiledClass {
                 class_id: info.class_id,
                 class_name: info.class_name,
@@ -1376,6 +1393,7 @@ impl DataTables {
                 is_no_model_proj,
                 prop_is_transient,
                 prop_is_building,
+                prop_pose_loop_mask,
                 fast_props,
                 tracked_props,
                 props: flat,
@@ -1495,6 +1513,7 @@ fn classify_server_class(
 
 fn classify_track_slot(
     kind: ClassKind,
+    parent_prop: &str,
     table: &str,
     prop: &str,
     ty: SendPropType,
@@ -1593,6 +1612,21 @@ fn classify_track_slot(
             ("DT_BaseAnimating", "m_bClientSideAnimation", _) => TrackSlot::ClientSideAnim,
             ("DT_BaseAnimating", "m_nNewSequenceParity", _) => TrackSlot::NewSeqParity,
             ("DT_ServerAnimationData", "m_flCycle", _) => TrackSlot::ServerCycle,
+            ("m_flPoseParameter", p, SendPropType::Float) => match p.parse::<u8>() {
+                Ok(i) if i < 4 => TrackSlot::PoseParam(i),
+                _ => TrackSlot::None,
+            },
+            ("_LPT_m_AnimOverlay_15", "lengthprop15", _) => TrackSlot::OverlayLen,
+            ("DT_Animationlayer", p, _) => match parent_prop.parse::<u8>() {
+                Ok(slot) if slot < 4 => match p {
+                    "m_nSequence" => TrackSlot::OverlaySeq(slot),
+                    "m_flCycle" => TrackSlot::OverlayCycle(slot),
+                    "m_flWeight" => TrackSlot::OverlayWeight(slot),
+                    "m_nOrder" => TrackSlot::OverlayOrder(slot),
+                    _ => TrackSlot::None,
+                },
+                _ => TrackSlot::None,
+            },
             _ => TrackSlot::None,
         },
         ClassKind::ObjectiveResource => match (table, prop) {
@@ -1701,7 +1735,7 @@ fn flatten_send_table(
     collect_excludes(tables, root_dt, &mut excludes);
 
     let mut flat: Vec<(u32, CompiledProp)> = Vec::with_capacity(128);
-    gather_props(tables, root_dt, &excludes, kind, track_scene, &mut flat)?;
+    gather_props(tables, root_dt, "", &excludes, kind, track_scene, &mut flat)?;
 
     // Exact Valve `SendTable_SortByChangesOften`:
     // Moves `SPROP_CHANGES_OFTEN` props to front using pairwise swaps (NOT stable sort!).
@@ -1738,20 +1772,32 @@ fn collect_excludes(
 fn gather_props(
     tables: &HashMap<String, RawSendTable>,
     dt_name: &str,
+    parent_prop: &str,
     excludes: &HashSet<(String, String)>,
     kind: ClassKind,
     track_scene: bool,
     out: &mut Vec<(u32, CompiledProp)>,
 ) -> Result<(), DemoError> {
     let mut tmp = Vec::new();
-    gather_props_iterate(tables, dt_name, excludes, kind, track_scene, &mut tmp, out)?;
+    gather_props_iterate(
+        tables,
+        dt_name,
+        parent_prop,
+        excludes,
+        kind,
+        track_scene,
+        &mut tmp,
+        out,
+    )?;
     out.extend(tmp);
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn gather_props_iterate(
     tables: &HashMap<String, RawSendTable>,
     dt_name: &str,
+    parent_prop: &str,
     excludes: &HashSet<(String, String)>,
     kind: ClassKind,
     track_scene: bool,
@@ -1773,6 +1819,7 @@ fn gather_props_iterate(
                 gather_props_iterate(
                     tables,
                     &prop.exclude_or_dt_name,
+                    parent_prop,
                     excludes,
                     kind,
                     track_scene,
@@ -1783,6 +1830,7 @@ fn gather_props_iterate(
                 gather_props(
                     tables,
                     &prop.exclude_or_dt_name,
+                    &prop.name,
                     excludes,
                     kind,
                     track_scene,
@@ -1796,7 +1844,8 @@ fn gather_props_iterate(
                 None
             };
             let decoder = PropDecoder::from_raw(prop, arr_elem)?;
-            let track = classify_track_slot(kind, &table.name, &prop.name, prop.ty, track_scene);
+            let track =
+                classify_track_slot(kind, parent_prop, &table.name, &prop.name, prop.ty, track_scene);
             tmp.push((
                 prop.flags,
                 CompiledProp {

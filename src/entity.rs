@@ -315,6 +315,40 @@ pub struct FlameManagerState {
     pub is_firing: bool,
 }
 
+/// Source Engine `CBaseAnimatingOverlay::MAX_OVERLAYS` sentinel meaning an unused overlay slot.
+pub const PROP_OVERLAY_INACTIVE: u8 = 15;
+
+/// One server-driven `DT_BaseAnimatingOverlay` (`m_AnimOverlay`) gesture/firing layer on a
+/// dynamic prop (e.g. Sentry Level 1-3 `fire` barrel spin/recoil, `fire_empty`, Level 3 `fire_rocket`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PropAnimOverlay {
+    pub sequence: u16,
+    /// Valve `m_nOrder` (`0..14` = active blend order, `15` = inactive).
+    pub order: u8,
+    pub cycle: f32,
+    pub weight: f32,
+}
+
+impl PropAnimOverlay {
+    pub const INACTIVE: Self = Self {
+        sequence: 0,
+        order: PROP_OVERLAY_INACTIVE,
+        cycle: 0.0,
+        weight: 0.0,
+    };
+
+    #[inline]
+    pub fn is_active(self) -> bool {
+        self.order < PROP_OVERLAY_INACTIVE && self.weight > 1e-4
+    }
+}
+
+impl Default for PropAnimOverlay {
+    fn default() -> Self {
+        Self::INACTIVE
+    }
+}
+
 /// Tracked live dynamic map/gameplay entity (payload cart, sentries, dispensers, doors, ammo/health).
 ///
 /// `active` means the entity exists on the server (persists across `LEAVE_PVS` until an explicit
@@ -343,6 +377,31 @@ pub struct DynamicPropState {
     pub playback_rate: f32,
     pub cycle: f32,
     pub seq_start_tick: i32,
+    /// Normalized `[0.0, 1.0]` `DT_BaseAnimating::m_flPoseParameter[0..4]`
+    /// (e.g. Sentry `[0] = aim_pitch`, `[1] = aim_yaw`; Teleporter `[0] = direction`).
+    pub pose_params: [f32; 4],
+    /// Bitmask of looping pose parameters (bit `i` = wraps mod 1.0 across `0.0 <-> 1.0`).
+    pub pose_loop_mask: u8,
+    /// Active server `m_AnimOverlay` vector length (`_LPT_m_AnimOverlay_15::lengthprop15`).
+    pub overlay_len: u8,
+    /// Server-driven animation overlay slots `0..4` (`DT_Animationlayer`).
+    pub overlays: [PropAnimOverlay; 4],
+}
+
+impl DynamicPropState {
+    /// Canonicalized active server overlay slots (`>= overlay_len` or inactive zeroed to `INACTIVE`).
+    #[inline]
+    pub fn active_overlays(&self) -> [PropAnimOverlay; 4] {
+        let mut out = [PropAnimOverlay::INACTIVE; 4];
+        let n = (self.overlay_len as usize).min(4);
+        for i in 0..n {
+            let ov = self.overlays[i];
+            if ov.is_active() {
+                out[i] = ov;
+            }
+        }
+        out
+    }
 }
 
 impl Default for DynamicPropState {
@@ -365,10 +424,14 @@ impl Default for DynamicPropState {
             team: 0,
             sequence: 0,
             new_seq_parity: 0,
-            client_side_anim: true,
+            client_side_anim: false,
             playback_rate: 1.0,
             cycle: 0.0,
             seq_start_tick: 0,
+            pose_params: [0.0; 4],
+            pose_loop_mask: 0,
+            overlay_len: 0,
+            overlays: [PropAnimOverlay::INACTIVE; 4],
         }
     }
 }
@@ -1173,6 +1236,7 @@ impl EntityWorld {
                         dp.active = true;
                         dp.is_transient = class.prop_is_transient;
                         dp.is_building = class.prop_is_building;
+                        dp.pose_loop_mask = class.prop_pose_loop_mask;
                         if let Some((prev_seq, prev_nsp, prev_start)) = prev_dp_anim {
                             if dp.sequence == prev_seq && dp.new_seq_parity == prev_nsp {
                                 dp.seq_start_tick = prev_start;
@@ -2297,6 +2361,65 @@ impl EntityWorld {
                         }
                     }
                 }
+                TrackSlot::PoseParam(pidx) => {
+                    let v = hp.decoder.decode_f32(&mut br, cold)?;
+                    let i = pidx as usize;
+                    if i < 4 && v.is_finite() {
+                        let c = v.clamp(0.0, 1.0);
+                        if (dp.pose_params[i] - c).abs() > 1e-4 {
+                            dp.pose_params[i] = c;
+                            changed = true;
+                        }
+                    }
+                }
+                TrackSlot::OverlayLen => {
+                    let v = hp.decoder.decode_i32(&mut br, cold)?.clamp(0, 15) as u8;
+                    if dp.overlay_len != v {
+                        dp.overlay_len = v;
+                        changed = true;
+                    }
+                }
+                TrackSlot::OverlaySeq(sidx) => {
+                    let v = hp.decoder.decode_i32(&mut br, cold)?.clamp(0, 65535) as u16;
+                    let i = sidx as usize;
+                    if i < 4 && dp.overlays[i].sequence != v {
+                        dp.overlays[i].sequence = v;
+                        changed = true;
+                    }
+                }
+                TrackSlot::OverlayCycle(sidx) => {
+                    let c = hp.decoder.decode_f32(&mut br, cold)?;
+                    let i = sidx as usize;
+                    if i < 4 && c.is_finite() {
+                        let c = c.clamp(0.0, 1.0);
+                        if (dp.overlays[i].cycle - c).abs() > 1e-4 {
+                            dp.overlays[i].cycle = c;
+                            changed = true;
+                        }
+                    }
+                }
+                TrackSlot::OverlayWeight(sidx) => {
+                    let w = hp.decoder.decode_f32(&mut br, cold)?;
+                    let i = sidx as usize;
+                    if i < 4 && w.is_finite() {
+                        let w = w.clamp(0.0, 1.0);
+                        if (dp.overlays[i].weight - w).abs() > 1e-4 {
+                            dp.overlays[i].weight = w;
+                            changed = true;
+                        }
+                    }
+                }
+                TrackSlot::OverlayOrder(sidx) => {
+                    let v = hp
+                        .decoder
+                        .decode_i32(&mut br, cold)?
+                        .clamp(0, PROP_OVERLAY_INACTIVE as i32) as u8;
+                    let i = sidx as usize;
+                    if i < 4 && dp.overlays[i].order != v {
+                        dp.overlays[i].order = v;
+                        changed = true;
+                    }
+                }
                 _ => {
                     let _ = hp.decoder.skip(&mut br, cold)?;
                 }
@@ -2939,6 +3062,63 @@ impl EntityWorld {
                             let c = c.clamp(0.0, 1.0);
                             if (dp.cycle - c).abs() > 1e-4 {
                                 dp.cycle = c;
+                                changed = true;
+                            }
+                        }
+                    }
+                    (TrackSlot::PoseParam(idx), DecodedValue::Float(v)) => {
+                        let i = idx as usize;
+                        if i < 4 && v.is_finite() {
+                            let c = v.clamp(0.0, 1.0);
+                            if (dp.pose_params[i] - c).abs() > 1e-4 {
+                                dp.pose_params[i] = c;
+                                changed = true;
+                            }
+                        }
+                    }
+                    (TrackSlot::OverlayLen, DecodedValue::Int(n)) => {
+                        let v = n.clamp(0, 15) as u8;
+                        if dp.overlay_len != v {
+                            dp.overlay_len = v;
+                            changed = true;
+                        }
+                    }
+                    (TrackSlot::OverlaySeq(idx), DecodedValue::Int(seq)) => {
+                        let i = idx as usize;
+                        if i < 4 {
+                            let v = seq.clamp(0, 65535) as u16;
+                            if dp.overlays[i].sequence != v {
+                                dp.overlays[i].sequence = v;
+                                changed = true;
+                            }
+                        }
+                    }
+                    (TrackSlot::OverlayCycle(idx), DecodedValue::Float(c)) => {
+                        let i = idx as usize;
+                        if i < 4 && c.is_finite() {
+                            let c = c.clamp(0.0, 1.0);
+                            if (dp.overlays[i].cycle - c).abs() > 1e-4 {
+                                dp.overlays[i].cycle = c;
+                                changed = true;
+                            }
+                        }
+                    }
+                    (TrackSlot::OverlayWeight(idx), DecodedValue::Float(w)) => {
+                        let i = idx as usize;
+                        if i < 4 && w.is_finite() {
+                            let w = w.clamp(0.0, 1.0);
+                            if (dp.overlays[i].weight - w).abs() > 1e-4 {
+                                dp.overlays[i].weight = w;
+                                changed = true;
+                            }
+                        }
+                    }
+                    (TrackSlot::OverlayOrder(idx), DecodedValue::Int(ord)) => {
+                        let i = idx as usize;
+                        if i < 4 {
+                            let v = ord.clamp(0, PROP_OVERLAY_INACTIVE as i32) as u8;
+                            if dp.overlays[i].order != v {
+                                dp.overlays[i].order = v;
                                 changed = true;
                             }
                         }
@@ -3664,6 +3844,7 @@ mod tests {
                     is_no_model_proj: false,
                     prop_is_transient: false,
                     prop_is_building: false,
+                    prop_pose_loop_mask: 0,
                     fast_props: anim_fast,
                     tracked_props: anim_tracked,
                     props: anim_props,
@@ -3680,6 +3861,7 @@ mod tests {
                     is_no_model_proj: false,
                     prop_is_transient: false,
                     prop_is_building: false,
+                    prop_pose_loop_mask: 0,
                     fast_props: fb_fast,
                     tracked_props: fb_tracked,
                     props: fb_props,
@@ -3862,6 +4044,7 @@ mod tests {
                 is_no_model_proj: false,
                 prop_is_transient: false,
                 prop_is_building: false,
+                prop_pose_loop_mask: 0,
                 fast_props: rkt_fast,
                 tracked_props: rkt_tracked,
                 props: rkt_props,
@@ -4001,6 +4184,7 @@ mod tests {
                     is_no_model_proj: false,
                     prop_is_transient: false,
                     prop_is_building: false,
+                    prop_pose_loop_mask: 0,
                     fast_props: wep_fast,
                     tracked_props: wep_tracked,
                     props: wep_props,
@@ -4017,6 +4201,7 @@ mod tests {
                     is_no_model_proj: false,
                     prop_is_transient: false,
                     prop_is_building: false,
+                    prop_pose_loop_mask: 0,
                     fast_props: ply_fast,
                     tracked_props: ply_tracked,
                     props: ply_props,
@@ -4130,6 +4315,7 @@ mod tests {
                     is_no_model_proj: false,
                     prop_is_transient: false,
                     prop_is_building: false,
+                    prop_pose_loop_mask: 0,
                     fast_props: dp_fast.clone(),
                     tracked_props: dp_tracked.clone(),
                     props: dp_props.clone(),
@@ -4146,6 +4332,7 @@ mod tests {
                     is_no_model_proj: false,
                     prop_is_transient: true,
                     prop_is_building: true,
+                    prop_pose_loop_mask: 1 << 1,
                     fast_props: dp_fast,
                     tracked_props: dp_tracked,
                     props: dp_props,
@@ -4162,6 +4349,7 @@ mod tests {
                     is_no_model_proj: false,
                     prop_is_transient: false,
                     prop_is_building: false,
+                    prop_pose_loop_mask: 0,
                     fast_props: obj_fast,
                     tracked_props: obj_tracked,
                     props: obj_props,
