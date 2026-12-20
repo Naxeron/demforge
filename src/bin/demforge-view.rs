@@ -26,7 +26,7 @@ use demforge::pcf::{
     ControlPoint0, EffectKey, EmittedSpriteQuad, FlameHistorySample, HitboxWorldPose,
     ModelHitboxSet, ParticleBank, ParticleWorldManager,
 };
-use demforge::stringtable::resolve_model_path;
+use demforge::stringtable::{is_phlogistinator_model_path, resolve_model_path};
 use demforge::timeline::{
     add_tf2_viewmodel_bob, CombatTextKind, DemoTimeline, ExplosionKind, ModelStreamBatch,
     PlayerAnimEventKind, SampledFrame,
@@ -5022,7 +5022,7 @@ fn emit_combat_fx(
             }
 
             // 2b. Post-Jungle Inferno Flamethrower (`CTFFlameManager` 30-point wall-curling stream
-            //     driving `new_flame` / `new_flame_crit_red` / `new_flame_crit_blue`!)
+            //     driving `new_flame` / `new_flame_crit_*` or Phlogistinator `drg_phlo_stream*_new_flame`!)
             if p.is_flamethrowing() {
                 let compute_muzzle = |pos: [f32; 3], pitch: f32, yaw: f32, is_pov_eye: bool| -> [f32; 3] {
                     let fwd = source_angles_forward(pitch, yaw);
@@ -5052,7 +5052,29 @@ fn emit_combat_fx(
                 } else {
                     (compute_muzzle(p.origin, p.pitch, p.yaw, false), p.pitch, p.yaw)
                 };
-                let (sys, crit_variant) = if p.is_critboosted() {
+                let is_phlog = p.is_phlogistinator()
+                    || resolve_model_path(
+                        &tl.model_precache,
+                        &tl.dynamic_models,
+                        p.weapon_model_index,
+                    )
+                    .is_some_and(is_phlogistinator_model_path)
+                    || (p.is_pov()
+                        && sampled.pov_viewmodel.weapon_model_index != 0
+                        && resolve_model_path(
+                            &tl.model_precache,
+                            &tl.dynamic_models,
+                            sampled.pov_viewmodel.weapon_model_index,
+                        )
+                        .is_some_and(is_phlogistinator_model_path));
+                let is_flame_crit = p.is_flamethrower_crit() || p.is_critboosted();
+                let (sys, flame_variant) = if is_phlog {
+                    if is_flame_crit {
+                        ("drg_phlo_stream_crit_new_flame", 4u8)
+                    } else {
+                        ("drg_phlo_stream_new_flame", 3u8)
+                    }
+                } else if is_flame_crit {
                     if p.team == 3 {
                         ("new_flame_crit_blue", 2u8)
                     } else {
@@ -5061,7 +5083,7 @@ fn emit_combat_fx(
                 } else {
                     ("new_flame", 0u8)
                 };
-                let key = EffectKey::Flamethrower(p.entity_id, crit_variant);
+                let key = EffectKey::Flamethrower(p.entity_id, flame_variant);
                 // Only build historical motion buffer on the first frame / post-seek warm-sim!
                 let mut hist_samples: Vec<FlameHistorySample> = Vec::new();
                 if !pmgr.has_effect(key) {
@@ -5103,7 +5125,13 @@ fn emit_combat_fx(
                     muzzle_pos[1] + lf[1] * 95.0,
                     muzzle_pos[2] + lf[2] * 95.0,
                 ]);
-                let light_col = if p.is_critboosted() {
+                let light_col = if is_phlog {
+                    if is_flame_crit {
+                        [2.25, 1.05, 0.22]
+                    } else {
+                        [1.95, 0.72, 0.14]
+                    }
+                } else if is_flame_crit {
                     if p.team == 3 {
                         [0.65, 1.15, 2.10]
                     } else {

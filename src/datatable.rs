@@ -360,8 +360,10 @@ pub enum TrackSlot {
     WorldModelIndex, // m_iWorldModelIndex (weapons)
     WeaponClip1,     // m_iClip1 (live magazine clip for POV HUD, scene-tracked only)
     WeaponState,     // m_iWeaponState (Flamethrower firing=2 / airblast=3, scene-tracked only)
+    WeaponCritFire,  // CTFFlameThrower::m_bCritFire (live crit flame state, scene-tracked only)
     FlameIsFiring,   // CTFFlameManager::m_bIsFiring (Jungle Inferno+ flamethrower firing state)
     FlameAttacker,   // CTFFlameManager::m_hAttacker (EHandle)
+    FlameWeapon,     // CTFFlameManager::m_hWeapon (EHandle -> owning CTFFlameThrower)
     // Projectile & dynamic prop fields
     InitialVel,      // m_vInitialVelocity / m_vecInitialVelocity
     Critical,        // m_bCritical
@@ -1568,12 +1570,14 @@ fn classify_track_slot(
             "m_iItemDefinitionIndex" if track_scene => TrackSlot::ItemDefIndex,
             "m_iClip1" if track_scene => TrackSlot::WeaponClip1,
             "m_iWeaponState" if track_scene => TrackSlot::WeaponState,
+            "m_bCritFire" if track_scene => TrackSlot::WeaponCritFire,
             "m_nMuzzleFlashParity" if track_scene => TrackSlot::MuzzleFlashParity,
             _ => TrackSlot::None,
         },
         ClassKind::FlameManager => match prop {
             "m_bIsFiring" => TrackSlot::FlameIsFiring,
             "m_hAttacker" => TrackSlot::FlameAttacker,
+            "m_hWeapon" => TrackSlot::FlameWeapon,
             _ => TrackSlot::None,
         },
         ClassKind::Projectile => match (prop, ty) {

@@ -104,9 +104,14 @@ pub struct StringTableStore {
     /// Precomputed flag per `model_precache` index indicating a Pyro flamethrower weapon model
     /// (eliminates millions of per-player per-tick `to_ascii_lowercase()` allocations in `timeline.rs`).
     pub model_is_flamethrower: Vec<bool>,
+    /// Precomputed flag per `model_precache` index indicating The Phlogistinator (`c_drg_phlogistinator`).
+    pub model_is_phlogistinator: Vec<bool>,
     /// `DynamicModels` streamed cosmetic/item model paths indexed by `(-2 - m_nModelIndex) >> 1`
     /// (stored at unified index `DYNAMIC_MODEL_INDEX_BASE + slot`).
     pub dynamic_models: Vec<String>,
+    /// Precomputed flamethrower/Phlogistinator flags parallel to `dynamic_models`.
+    pub dynamic_model_is_flamethrower: Vec<bool>,
+    pub dynamic_model_is_phlogistinator: Vec<bool>,
     /// Monotonic revision bumped whenever any `dynamic_models` string entry is inserted or updated.
     pub dynamic_models_rev: u32,
     /// `ParticleEffectNames` particle system names indexed by `m_iParticleSystemIndex`.
@@ -128,6 +133,38 @@ impl StringTableStore {
         self.instance_baselines
             .get(class_id as usize)
             .and_then(|o| o.as_ref())
+    }
+
+    /// O(1) check whether `model_index` (either `modelprecache` or `DynamicModels`) is a Pyro flamethrower.
+    #[inline]
+    pub fn is_flamethrower_model(&self, model_index: u16) -> bool {
+        if model_index >= DYNAMIC_MODEL_INDEX_BASE {
+            self.dynamic_model_is_flamethrower
+                .get((model_index - DYNAMIC_MODEL_INDEX_BASE) as usize)
+                .copied()
+                .unwrap_or(false)
+        } else {
+            self.model_is_flamethrower
+                .get(model_index as usize)
+                .copied()
+                .unwrap_or(false)
+        }
+    }
+
+    /// O(1) check whether `model_index` (either `modelprecache` or `DynamicModels`) is The Phlogistinator.
+    #[inline]
+    pub fn is_phlogistinator_model(&self, model_index: u16) -> bool {
+        if model_index >= DYNAMIC_MODEL_INDEX_BASE {
+            self.dynamic_model_is_phlogistinator
+                .get((model_index - DYNAMIC_MODEL_INDEX_BASE) as usize)
+                .copied()
+                .unwrap_or(false)
+        } else {
+            self.model_is_phlogistinator
+                .get(model_index as usize)
+                .copied()
+                .unwrap_or(false)
+        }
     }
 
     /// Parse an outer `dem_stringtables` container frame (which stores a flat
@@ -198,14 +235,21 @@ impl StringTableStore {
                     if slot >= self.model_precache.len() {
                         self.model_precache.resize(slot + 1, String::new());
                         self.model_is_flamethrower.resize(slot + 1, false);
+                        self.model_is_phlogistinator.resize(slot + 1, false);
                     }
                     self.model_is_flamethrower[slot] = is_flamethrower_model_path(&key);
+                    self.model_is_phlogistinator[slot] = is_phlogistinator_model_path(&key);
                     self.model_precache[slot] = key.clone();
                 } else if is_dynamic_models && !key.is_empty() {
                     let norm = normalize_dynamic_model_path(&key);
                     if slot >= self.dynamic_models.len() {
                         self.dynamic_models.resize(slot + 1, String::new());
+                        self.dynamic_model_is_flamethrower.resize(slot + 1, false);
+                        self.dynamic_model_is_phlogistinator.resize(slot + 1, false);
                     }
+                    self.dynamic_model_is_flamethrower[slot] = is_flamethrower_model_path(&norm);
+                    self.dynamic_model_is_phlogistinator[slot] =
+                        is_phlogistinator_model_path(&norm);
                     if self.dynamic_models[slot] != norm {
                         self.dynamic_models[slot] = norm;
                         self.dynamic_models_rev = self.dynamic_models_rev.wrapping_add(1);
@@ -436,14 +480,20 @@ impl StringTableStore {
                 if idx >= self.model_precache.len() {
                     self.model_precache.resize(idx + 1, String::new());
                     self.model_is_flamethrower.resize(idx + 1, false);
+                    self.model_is_phlogistinator.resize(idx + 1, false);
                 }
                 self.model_is_flamethrower[idx] = is_flamethrower_model_path(&entry_key);
+                self.model_is_phlogistinator[idx] = is_phlogistinator_model_path(&entry_key);
                 self.model_precache[idx] = entry_key;
             } else if is_dynamic_models && !entry_key.is_empty() {
                 let norm = normalize_dynamic_model_path(&entry_key);
                 if idx >= self.dynamic_models.len() {
                     self.dynamic_models.resize(idx + 1, String::new());
+                    self.dynamic_model_is_flamethrower.resize(idx + 1, false);
+                    self.dynamic_model_is_phlogistinator.resize(idx + 1, false);
                 }
+                self.dynamic_model_is_flamethrower[idx] = is_flamethrower_model_path(&norm);
+                self.dynamic_model_is_phlogistinator[idx] = is_phlogistinator_model_path(&norm);
                 if self.dynamic_models[idx] != norm {
                     self.dynamic_models[idx] = norm;
                     self.dynamic_models_rev = self.dynamic_models_rev.wrapping_add(1);
@@ -494,6 +544,11 @@ fn is_flamethrower_model_path(path: &str) -> bool {
         || contains_ascii_ci(path, b"backburner")
         || contains_ascii_ci(path, b"phlogistinator")
         || contains_ascii_ci(path, b"rainblower")
+}
+
+#[inline]
+pub fn is_phlogistinator_model_path(path: &str) -> bool {
+    contains_ascii_ci(path, b"phlogistinator")
 }
 
 /// Parse TF2's `player_info_t` (see `source-sdk-2013/src/public/cdll_int.h`).

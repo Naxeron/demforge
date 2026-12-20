@@ -33,7 +33,7 @@ pub struct PlayerSnapshot {
     pub entity_id: u8,
     pub team: u8,     // 2 = RED, 3 = BLU
     pub class_id: u8, // 1..=9
-    pub flags: u16,   // bit0=alive, bit1=airborne, bit2=is_pov, bit3=ducking, bit4=jumping, bit5=airwalk, bit6=air_dashing, bit7=flamethrowing, bit8=carrying_object
+    pub flags: u16,   // bit0=alive, bit1=airborne, bit2=is_pov, bit3=ducking, bit4=jumping, bit5=airwalk, bit6=air_dashing, bit7=flamethrowing, bit8=carrying_object, bit9=flamethrower_crit, bit10=phlogistinator
     pub health: i16,
     pub uber_pct: u8,
     pub weapon_model_index: u16,
@@ -90,6 +90,16 @@ impl PlayerSnapshot {
     #[inline]
     pub fn is_carrying_object(self) -> bool {
         (self.flags & 256) != 0
+    }
+
+    #[inline]
+    pub fn is_flamethrower_crit(self) -> bool {
+        (self.flags & 512) != 0
+    }
+
+    #[inline]
+    pub fn is_phlogistinator(self) -> bool {
+        (self.flags & 1024) != 0
     }
 
     #[inline]
@@ -1584,7 +1594,8 @@ impl DemoTimeline {
                             }
                         }
 
-                        let fm_firing_mask = world.active_flamethrower_mask();
+                        let (fm_firing_mask, fm_phlog_mask, fm_crit_mask) =
+                            world.active_flamethrower_masks(&st);
                         ever_seen_players |= world.active_players & !1u128;
                         let mut cur_alive_lo = 0u64;
                         let mut cur_alive_hi = 0u64;
@@ -1658,8 +1669,14 @@ impl DemoTimeline {
                                 (p.eye_pitch, p.eye_yaw)
                             };
                             let uber = if has_mediguns { uber_by_owner[eid] } else { 0 };
-                            let (weapon_model_index, clip1, w_state, w_muzzle_style) =
-                                world.player_weapon_info(p.active_weapon_ehandle);
+                            let (
+                                weapon_model_index,
+                                clip1,
+                                w_state,
+                                w_muzzle_style,
+                                w_item_def,
+                                w_crit_fire,
+                            ) = world.player_weapon_info_ex(p.active_weapon_ehandle);
                             if w_muzzle_style == MuzzleFlashStyle::Minigun
                                 && w_state == 2
                                 && p.life_state == 0
@@ -1734,11 +1751,11 @@ impl DemoTimeline {
                                     shot_seq: 0,
                                 });
                             }
-                            let w_is_flamethrower = st
-                                .model_is_flamethrower
-                                .get(weapon_model_index as usize)
-                                .copied()
-                                .unwrap_or(false);
+                            let w_is_phlog = w_item_def == 594
+                                || st.is_phlogistinator_model(weapon_model_index)
+                                || ((fm_phlog_mask & (1u128 << eid)) != 0);
+                            let w_is_flamethrower =
+                                w_is_phlog || st.is_flamethrower_model(weapon_model_index);
                             let is_flaming = (fm_firing_mask & (1u128 << eid)) != 0
                                 || (w_is_flamethrower && (w_state == 1 || w_state == 2))
                                 || (is_pov
@@ -1746,8 +1763,23 @@ impl DemoTimeline {
                                     && p.class_id == 7
                                     && w_is_flamethrower
                                     && (tick - pov_last_in_attack_tick <= 3));
+                            let mut eff_cond = p.effective_cond();
+                            // Exact Valve `CTFPlayerShared::IsCritBoosted()` (`tf_player_shared.cpp:8078`):
+                            // `TF_COND_CRITBOOSTED_RAGE_BUFF` (Phlogistinator Mmmph!) crits the primary weapon.
+                            if w_is_flamethrower && p.has_rage_crit_buff() {
+                                eff_cond |= 1 << 11;
+                            }
+                            if w_is_phlog && p.life_state == 0 {
+                                flags |= 1024;
+                            }
                             if is_flaming && p.life_state == 0 {
                                 flags |= 128;
+                                if w_crit_fire
+                                    || ((fm_crit_mask & (1u128 << eid)) != 0)
+                                    || ((eff_cond & (1 << 11)) != 0)
+                                {
+                                    flags |= 512;
+                                }
                             }
                             if w_is_flamethrower
                                 && w_state == 3
@@ -1813,7 +1845,7 @@ impl DemoTimeline {
                                     weapon_model_index,
                                     body: p.body,
                                     clip1,
-                                    cond: p.effective_cond(),
+                                    cond: eff_cond,
                                     origin: p.origin,
                                     vel: p.velocity,
                                     pitch,
@@ -3237,8 +3269,18 @@ impl DemoTimeline {
         out: &mut Vec<(f32, [f32; 3], [f32; 3], f32, f32, bool)>,
     ) {
         out.clear();
-        let Some(track) = self.player_tracks.get(entity_id as usize) else {
-            return;
+        let idx_slot = self
+            .player_track_by_eid
+            .get(entity_id as usize)
+            .copied()
+            .unwrap_or(u16::MAX);
+        let track = if idx_slot != u16::MAX {
+            &self.player_tracks[idx_slot as usize]
+        } else {
+            let Some(tr) = self.player_tracks.iter().find(|t| t.entity_id == entity_id) else {
+                return;
+            };
+            tr
         };
         if track.ticks.is_empty() {
             return;
@@ -5389,6 +5431,102 @@ mod tests {
         s.flags |= 256;
         assert!(s.is_carrying_object());
         assert!(s.is_alive());
+    }
+
+    #[test]
+    fn phlogistinator_flags_dynamic_models_and_rage_crit_buff() {
+        use crate::entity::PlayerEntityState;
+        use crate::stringtable::DYNAMIC_MODEL_INDEX_BASE;
+
+        assert_eq!(std::mem::size_of::<PlayerSnapshot>(), 52);
+        let mut s = mk_snap(7, [0.0; 3], [0.0; 3], 0.0, 0.0);
+        assert!(!s.is_phlogistinator());
+        assert!(!s.is_flamethrower_crit());
+        s.flags |= 128 | 512 | 1024;
+        assert!(s.is_flamethrowing());
+        assert!(s.is_flamethrower_crit());
+        assert!(s.is_phlogistinator());
+
+        let mut st = StringTableStore::default();
+        st.model_precache
+            .push("models/weapons/c_models/c_flamethrower/c_flamethrower.mdl".into());
+        st.model_is_flamethrower.push(true);
+        st.model_is_phlogistinator.push(false);
+        st.dynamic_models.push(
+            "models/workshop/weapons/c_models/c_drg_phlogistinator/c_drg_phlogistinator.mdl".into(),
+        );
+        st.dynamic_model_is_flamethrower.push(true);
+        st.dynamic_model_is_phlogistinator.push(true);
+
+        assert!(st.is_flamethrower_model(0));
+        assert!(!st.is_phlogistinator_model(0));
+        assert!(st.is_flamethrower_model(DYNAMIC_MODEL_INDEX_BASE));
+        assert!(st.is_phlogistinator_model(DYNAMIC_MODEL_INDEX_BASE));
+
+        let mut pe = PlayerEntityState::default();
+        // `TF_COND_CRITBOOSTED_RAGE_BUFF` (44 -> `m_nPlayerCondEx` bit 12): Phlogistinator Mmmph!
+        pe.player_cond_ex = 1 << (44 - 32);
+        assert!(pe.has_rage_crit_buff());
+        assert_eq!(pe.effective_cond() & (1 << 11), 0);
+        // `TF_COND_CRITBOOSTED_USER_BUFF` (34 -> bit 2) folds directly into bit 11
+        pe.player_cond_ex = 1 << (34 - 32);
+        assert_ne!(pe.effective_cond() & (1 << 11), 0);
+
+        // Verify `sample_player_flame_history` matches compact `player_tracks` by `entity_id`,
+        // not by vector index (prevents silent empty/wrong-player flame warm-sim!).
+        let mut s_fire = mk_snap(19, [100.0, 200.0, 50.0], [0.0; 3], 5.0, 90.0);
+        s_fire.flags |= 128 | 1024;
+        let tl = DemoTimeline {
+            header: DemoHeader {
+                demo_protocol: 4,
+                network_protocol: 24,
+                server_name: String::new(),
+                client_name: String::new(),
+                map_name: String::new(),
+                game_directory: String::new(),
+                playback_time: 1.0,
+                playback_ticks: 66,
+                playback_frames: 66,
+                signon_length: 0,
+            },
+            tick_interval: 0.015,
+            is_stv: false,
+            pov_entity_id: None,
+            player_names: Vec::new(),
+            model_precache: Vec::new(),
+            dynamic_models: Vec::new(),
+            ticks: Vec::new(),
+            pov_bob_keys: Vec::new(),
+            player_tracks: vec![mk_track(19, vec![100, 105, 110], vec![s_fire, s_fire, s_fire])],
+            player_track_by_eid: [u16::MAX; 128],
+            projectiles_flat: Vec::new(),
+            prop_tracks: Vec::new(),
+            observed_prop_seeds: Vec::new(),
+            objective_ticks: Vec::new(),
+            objective_states: Vec::new(),
+            wearables_flat: Vec::new(),
+            medibeams_flat: Vec::new(),
+            explosions: Vec::new(),
+            damage_numbers: Vec::new(),
+            airblasts: Vec::new(),
+            muzzle_flashes: Vec::new(),
+            tracers: Vec::new(),
+            sniper_rails: Vec::new(),
+            kills: Vec::new(),
+            anim_events: Vec::new(),
+            highlights: Vec::new(),
+            clips: Vec::new(),
+            used_models: UsedDemoModels::default(),
+        };
+        let mut hist = Vec::new();
+        tl.sample_player_flame_history(19, 110.0, 0.68, false, &mut hist);
+        assert_eq!(hist.len(), 3);
+        assert!(hist.iter().all(|h| h.5));
+        let mut tl_indexed = tl;
+        tl_indexed.player_track_by_eid[19] = 0;
+        tl_indexed.sample_player_flame_history(19, 110.0, 0.68, false, &mut hist);
+        assert_eq!(hist.len(), 3);
+        assert!(hist.iter().all(|h| h.5));
     }
 
     #[test]

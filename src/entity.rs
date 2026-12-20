@@ -235,7 +235,26 @@ impl PlayerEntityState {
         if (self.player_cond_ex & ((1 << (52 - 32)) | (1 << (57 - 32)))) != 0 {
             c |= 1 << 5;
         }
+        // Fold all-weapon extended crit-boost conditions (`tf_player_shared.cpp:8058-8068`)
+        // into `TF_COND_CRITBOOSTED` (bit 11): PUMPKIN(33), USER_BUFF(34), FIRST_BLOOD(37),
+        // BONUS_TIME(38), CTF_CAPTURE(39), ON_KILL(40), CARD_EFFECT(56).
+        const ALL_WEAPON_CRIT_EX: u32 = (1 << (33 - 32))
+            | (1 << (34 - 32))
+            | (1 << (37 - 32))
+            | (1 << (38 - 32))
+            | (1 << (39 - 32))
+            | (1 << (40 - 32))
+            | (1 << (56 - 32));
+        if (self.player_cond_ex & ALL_WEAPON_CRIT_EX) != 0 {
+            c |= 1 << 11;
+        }
         c
+    }
+
+    /// `TF_COND_CRITBOOSTED_RAGE_BUFF` (`44` -> `m_nPlayerCondEx` bit 12): Phlogistinator Mmmph crits!
+    #[inline]
+    pub fn has_rage_crit_buff(&self) -> bool {
+        (self.player_cond_ex & (1 << (44 - 32))) != 0
     }
 
     #[inline]
@@ -283,6 +302,8 @@ pub struct WeaponState {
     pub clip1: i16,
     /// `CTFWeaponFlameThrower::m_iWeaponState` / `CTFMinigun::m_iWeaponState` (2=firing, 3=airblast/spun).
     pub weapon_state: u8,
+    /// `CTFFlameThrower::m_bCritFire` (live crit flame state for normal & Phlogistinator flamethrowers).
+    pub crit_fire: bool,
     pub muzzle_style: MuzzleFlashStyle,
     pub tracer_style: BulletTracerStyle,
     pub muzzle_parity: u8,
@@ -299,6 +320,7 @@ impl Default for WeaponState {
             item_def_index: 0,
             clip1: -1,
             weapon_state: 0,
+            crit_fire: false,
             muzzle_style: MuzzleFlashStyle::None,
             tracer_style: BulletTracerStyle::None,
             muzzle_parity: 0,
@@ -312,6 +334,7 @@ impl Default for WeaponState {
 pub struct FlameManagerState {
     pub active: bool,
     pub attacker_entity: u16,
+    pub weapon_entity: u16,
     pub is_firing: bool,
 }
 
@@ -755,6 +778,37 @@ impl EntityWorld {
         mask
     }
 
+    /// Return `(firing_mask, phlog_mask, crit_mask)` bitmasks (`u128`) of all player entity IDs
+    /// currently firing a `CTFFlameManager`, resolving Phlogistinator (`item_def_index == 594` or
+    /// model path) and `m_bCritFire` directly from `CTFFlameManager::m_hWeapon`.
+    #[inline]
+    pub fn active_flamethrower_masks(&self, st: &StringTableStore) -> (u128, u128, u128) {
+        let mut firing_mask = 0u128;
+        let mut phlog_mask = 0u128;
+        let mut crit_mask = 0u128;
+        for eid in self.active_flame_managers.iter_ones() {
+            let fm = self.flame_managers[eid];
+            if fm.active && fm.is_firing && fm.attacker_entity >= 1 && fm.attacker_entity < 128 {
+                let bit = 1u128 << fm.attacker_entity;
+                firing_mask |= bit;
+                if let Some(w) = self.weapons.get(fm.weapon_entity as usize) {
+                    let mi = if w.world_model_index != 0 {
+                        w.world_model_index
+                    } else {
+                        w.model_index
+                    };
+                    if w.item_def_index == 594 || st.is_phlogistinator_model(mi) {
+                        phlog_mask |= bit;
+                    }
+                    if w.crit_fire {
+                        crit_mask |= bit;
+                    }
+                }
+            }
+        }
+        (firing_mask, phlog_mask, crit_mask)
+    }
+
     /// Resolve the active weapon's `MuzzleFlashStyle` from a weapon EHandle (`m_hActiveWeapon` or `CTFViewModel::m_hWeapon`).
     #[inline(always)]
     pub fn weapon_muzzle_style_from_ehandle(&self, weapon_ehandle: u32) -> MuzzleFlashStyle {
@@ -787,8 +841,18 @@ impl EntityWorld {
         &self,
         active_weapon_ehandle: u32,
     ) -> (u16, i16, u8, MuzzleFlashStyle) {
+        let (mi, clip, ws, ms, _, _) = self.player_weapon_info_ex(active_weapon_ehandle);
+        (mi, clip, ws, ms)
+    }
+
+    /// Resolve a player's active weapon `(model_index, clip1, weapon_state, muzzle_style, item_def_index, crit_fire)` in ONE lookup.
+    #[inline(always)]
+    pub fn player_weapon_info_ex(
+        &self,
+        active_weapon_ehandle: u32,
+    ) -> (u16, i16, u8, MuzzleFlashStyle, u16, bool) {
         if active_weapon_ehandle == 0 || active_weapon_ehandle == 0x1F_FFFF {
-            return (0, -1, 0, MuzzleFlashStyle::None);
+            return (0, -1, 0, MuzzleFlashStyle::None, 0, false);
         }
         let weid = (active_weapon_ehandle & 0x7FF) as usize;
         if let Some(w) = self.weapons.get(weid) {
@@ -798,12 +862,12 @@ impl EntityWorld {
                 w.model_index
             };
             if w.active {
-                (mi, w.clip1, w.weapon_state, w.muzzle_style)
+                (mi, w.clip1, w.weapon_state, w.muzzle_style, w.item_def_index, w.crit_fire)
             } else {
-                (mi, -1, 0, w.muzzle_style)
+                (mi, -1, 0, w.muzzle_style, w.item_def_index, false)
             }
         } else {
-            (0, -1, 0, MuzzleFlashStyle::None)
+            (0, -1, 0, MuzzleFlashStyle::None, 0, false)
         }
     }
 
@@ -2165,6 +2229,9 @@ impl EntityWorld {
                 TrackSlot::WeaponState => {
                     w.weapon_state = hp.decoder.decode_i32(&mut br, cold)?.clamp(0, 255) as u8;
                 }
+                TrackSlot::WeaponCritFire => {
+                    w.crit_fire = hp.decoder.decode_i32(&mut br, cold)? != 0;
+                }
                 TrackSlot::MuzzleFlashParity => {
                     let pv = (hp.decoder.decode_i32(&mut br, cold)? as u32 & 0xFF) as u8;
                     if pv != w.muzzle_parity {
@@ -2874,6 +2941,9 @@ impl EntityWorld {
                     (TrackSlot::WeaponState, DecodedValue::Int(ws)) => {
                         w.weapon_state = ws.clamp(0, 255) as u8;
                     }
+                    (TrackSlot::WeaponCritFire, DecodedValue::Int(cf)) => {
+                        w.crit_fire = cf != 0;
+                    }
                     _ => {}
                 }
             }
@@ -2886,6 +2956,14 @@ impl EntityWorld {
                     (TrackSlot::FlameAttacker, DecodedValue::Int(h)) => {
                         let u = h as u32;
                         fm.attacker_entity = if u == 0 || u == 0x1F_FFFF || (u & 0x7FF) == 0x7FF {
+                            0
+                        } else {
+                            (u & 0x7FF) as u16
+                        };
+                    }
+                    (TrackSlot::FlameWeapon, DecodedValue::Int(h)) => {
+                        let u = h as u32;
+                        fm.weapon_entity = if u == 0 || u == 0x1F_FFFF || (u & 0x7FF) == 0x7FF {
                             0
                         } else {
                             (u & 0x7FF) as u16

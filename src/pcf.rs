@@ -659,6 +659,15 @@ pub enum InitDef {
         off_max: f32,
         exp: f32,
     },
+    /// Exact Source `C_INIT_RandomRotationSpeed` (`builtin_initializers.cpp:1621`):
+    /// initializes `PARTICLE_ATTRIBUTE_ROTATION_SPEED` (deg/s -> rad/s) for `Rotation Basic`.
+    RotationSpeedRandom {
+        constant: f32, // deg/s
+        min: f32,
+        max: f32,
+        exp: f32,
+        randomly_flip: bool,
+    },
     RotationYawFlipRandom {
         flip_pct: f32,
     },
@@ -758,6 +767,24 @@ pub enum InitDef {
         dir_bias: [f32; 3],
         force_inside: i32,
     },
+    /// Exact Source `C_INIT_CreateFromParentParticles` (`builtin_initializers.cpp:4038`):
+    /// spawns child particles (e.g. `phlo_stream_noise_sharp_new_flame`) at live parent particle positions.
+    PositionFromParentParticles {
+        vel_scale: f32,
+        random_dist: bool,
+    },
+    /// Exact Source `C_INIT_DistanceToCPInit` (`builtin_initializers.cpp:4170`, Tier 2 modifier):
+    /// remaps initial distance from `cp` into lifetime (1), radius (3), alpha (7), or alpha2 (16).
+    RemapInitialDistanceToCpScalar {
+        cp: u8,
+        dist_min: f32,
+        dist_max: f32,
+        out_field: i32,
+        out_min: f32,
+        out_max: f32,
+        scale_initial: bool,
+        active_range: bool,
+    },
 }
 
 impl InitDef {
@@ -772,6 +799,8 @@ impl InitDef {
                 | InitDef::PositionModifyOffset { .. }
                 | InitDef::RemapInitialScalar { .. }
                 | InitDef::RemapScalarToVector { .. }
+                | InitDef::RemapInitialDistanceToCpScalar { .. }
+                | InitDef::RotationSpeedRandom { .. }
                 | InitDef::RotationYawFlipRandom { .. }
         )
     }
@@ -832,6 +861,18 @@ pub enum OpDef {
     RotationSpinRoll {
         spin_deg_min: f32,
         spin_deg: f32,
+    },
+    /// Exact Source `C_OP_SpinUpdate` (`builtin_particle_ops.cpp:1543`):
+    /// integrates `PARTICLE_ATTRIBUTE_ROTATION += PARTICLE_ATTRIBUTE_ROTATION_SPEED * dt`.
+    RotationBasic,
+    /// Exact Source `C_OP_RemapDotProductToScalar` (`builtin_particle_ops.cpp:4183`):
+    /// maps `dot(cp0.fwd, viewer.fwd)` into `PARTICLE_ATTRIBUTE_YAW` (field 12) for 3D Phlogistinator rings.
+    RemapDotProductToScalar {
+        in_min: f32,
+        in_max: f32,
+        out_field: i32,
+        out_min: f32,
+        out_max: f32,
     },
     OscillateScalar {
         field: i32,
@@ -1141,6 +1182,7 @@ impl ParticleBank {
             "particles/explosion.pcf",
             "particles/flamethrower_high.pcf",
             "particles/flamethrower.pcf",
+            "particles/drg_pyro.pcf",
             "particles/burningplayer.pcf",
             "particles/rockettrail.pcf",
             "particles/crit.pcf",
@@ -1166,6 +1208,8 @@ impl ParticleBank {
             "new_flame",
             "new_flame_crit_red",
             "new_flame_crit_blue",
+            "drg_phlo_stream_new_flame",
+            "drg_phlo_stream_crit_new_flame",
             "pyro_blast",
             "projectile_fireball",
             "burningplayer_red",
@@ -1289,6 +1333,7 @@ impl ParticleBank {
         ensure_vanilla_muzzle_flashes(&mut systems, &mut by_name, &mut resolve_vmt);
         ensure_vanilla_bullet_tracers(&mut systems, &mut by_name, &mut resolve_vmt);
         ensure_vanilla_medicgun_beam(&mut systems, &mut by_name, &mut resolve_vmt);
+        ensure_vanilla_phlogistinator(&mut systems, &mut by_name, &mut resolve_vmt);
 
         crate::prof::mark("pcf.load_bank", t0);
         Self {
@@ -1413,6 +1458,15 @@ fn compile_system_recursive<F: FnMut(&str) -> usize>(
                         exp: op.get_f32("rotation_random_exponent", 1.0),
                     });
                 }
+                "Rotation Speed Random" | "rotation_speed_random" => {
+                    inits.push(InitDef::RotationSpeedRandom {
+                        constant: op.get_f32("rotation_speed_constant", 0.0),
+                        min: op.get_f32("rotation_speed_random_min", 0.0),
+                        max: op.get_f32("rotation_speed_random_max", 360.0),
+                        exp: op.get_f32("rotation_speed_random_exponent", 1.0),
+                        randomly_flip: op.get_bool("randomly_flip_direction", true),
+                    });
+                }
                 "Rotation Yaw Flip Random" => {
                     inits.push(InitDef::RotationYawFlipRandom {
                         flip_pct: op.get_f32("Flip Percentage", 0.5),
@@ -1503,6 +1557,24 @@ fn compile_system_recursive<F: FnMut(&str) -> usize>(
                         hitbox_scale: op.get_f32("hitbox scale", 1.0).clamp(0.1, 4.0),
                         dir_bias: op.get_vec3("direction bias", [0.0; 3]),
                         force_inside: op.get_i32("force to be inside model", 0),
+                    });
+                }
+                "Position From Parent Particles" | "create from parent particles" => {
+                    inits.push(InitDef::PositionFromParentParticles {
+                        vel_scale: op.get_f32("Inherited Velocity Scale", 0.0),
+                        random_dist: op.get_bool("Random Parent Particle Distribution", false),
+                    });
+                }
+                "Remap Initial Distance to Control Point to Scalar" => {
+                    inits.push(InitDef::RemapInitialDistanceToCpScalar {
+                        cp: op.get_i32("control point", 0).clamp(0, 30) as u8,
+                        dist_min: op.get_f32("distance minimum", 0.0),
+                        dist_max: op.get_f32("distance maximum", 128.0),
+                        out_field: op.get_i32("output field", 3),
+                        out_min: op.get_f32("output minimum", 0.0),
+                        out_max: op.get_f32("output maximum", 1.0),
+                        scale_initial: op.get_bool("output is scalar of initial random range", false),
+                        active_range: op.get_bool("only active within specified distance", false),
                     });
                 }
                 "Assign target CP" => {
@@ -1609,6 +1681,18 @@ fn compile_system_recursive<F: FnMut(&str) -> usize>(
                     ops.push(OpDef::RotationSpinRoll {
                         spin_deg_min: op.get_i32("spin_rate_min", 0) as f32,
                         spin_deg: op.get_i32("spin_rate_degrees", 0) as f32,
+                    });
+                }
+                "Rotation Basic" | "rotation_movement" => {
+                    ops.push(OpDef::RotationBasic);
+                }
+                "Remap Dot Product to Scalar" => {
+                    ops.push(OpDef::RemapDotProductToScalar {
+                        in_min: op.get_f32("input minimum (-1 to 1)", 0.0),
+                        in_max: op.get_f32("input maximum (-1 to 1)", 1.0),
+                        out_field: op.get_i32("output field", 3),
+                        out_min: op.get_f32("output minimum", 0.0),
+                        out_max: op.get_f32("output maximum", 1.0),
                     });
                 }
                 "Oscillate Scalar" | "oscillate_scalar" => {
@@ -6018,6 +6102,881 @@ fn ensure_vanilla_medicgun_beam<F: FnMut(&str) -> usize>(
     }
 }
 
+/// Restore untouched vanilla TF2 `particles/drg_pyro.pcf` (`drg_phlo_stream_new_flame` &
+/// `drg_phlo_stream_crit_new_flame` + ALL authentic Valve child systems) whenever a local TF2
+/// VPK had an FPS particle reducer mod applied (which strips `drg_phlo_stream_*` down to a single
+/// 8-particle child and drops plasma/glow/electric/crit layers).
+///
+/// Every parameter matches Valve's untouched stock `particles/drg_pyro.pcf` 1:1 using TF2's REAL
+/// VTF textures (`effects/splash_ring1.vtf`, `effects/electric1.vtf`, `effects/softglow.vtf`,
+/// `effects/plasma1.vtf`, `effects/tp_crescent.vtf`, `effects/brightglow_y.vtf`).
+fn ensure_vanilla_phlogistinator<F: FnMut(&str) -> usize>(
+    systems: &mut Vec<ParticleSystemDef>,
+    by_name: &mut FxHashMap<String, usize>,
+    resolve_vmt: &mut F,
+) {
+    let needs_restore = {
+        let base_bad = match by_name.get("drg_phlo_stream_new_flame") {
+            None => true,
+            Some(&idx) => systems[idx].children.len() < 5,
+        };
+        let crit_bad = match by_name.get("drg_phlo_stream_crit_new_flame") {
+            None => true,
+            Some(&idx) => systems[idx].children.len() < 6,
+        };
+        let main_bad = match by_name.get("phlo_stream_main_new_flame") {
+            None => true,
+            Some(&idx) => {
+                let d = &systems[idx];
+                d.max_particles <= 16 || d.children.is_empty()
+            }
+        };
+        base_bad || crit_bad || main_bad
+    };
+    if !needs_restore {
+        return;
+    }
+
+    let put_sys = |systems: &mut Vec<ParticleSystemDef>,
+                   by_name: &mut FxHashMap<String, usize>,
+                   key: &str,
+                   def: ParticleSystemDef| -> usize {
+        if let Some(&idx) = by_name.get(key) {
+            systems[idx] = def;
+            idx
+        } else {
+            let idx = systems.len();
+            systems.push(def);
+            by_name.insert(key.into(), idx);
+            idx
+        }
+    };
+    let rgb = |r: u8, g: u8, b: u8| [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0];
+
+    let ring_mat = resolve_vmt("effects/splash_ring1_depth.vmt");
+    let elec_mat = resolve_vmt("effects/electric1.vmt");
+    let glow_depth_mat = resolve_vmt("effects/sc_softglow2_depth.vmt");
+    let glow_muzzle_mat = resolve_vmt("effects/sc_softglow2.vmt");
+    let plasma_mat = resolve_vmt("effects/plasma1_depth.vmt");
+    let crescent_mat = resolve_vmt("effects/tp_crescent.vmt");
+    let drip_mat = resolve_vmt("effects/brightglow_y_nomodel.vmt");
+
+    // 1. `phlo_stream_noise_sharp_new_flame` — crackling golden electric sparks near the muzzle
+    //    (child of `phlo_stream_main_new_flame` via `Position From Parent Particles`)
+    let noise_sharp_idx = put_sys(
+        systems,
+        by_name,
+        "phlo_stream_noise_sharp_new_flame",
+        ParticleSystemDef {
+            name: "phlo_stream_noise_sharp_new_flame".into(),
+            mat_idx: elec_mat,
+            max_particles: 256,
+            default_radius: 16.0,
+            default_color: [1.0; 3],
+            default_alpha: 1.0,
+            sort_particles: true,
+            emitters: vec![EmitterDef::Continuous {
+                rate: 600.0,
+                start_time: 0.25,
+                duration: 0.0,
+            }],
+            inits: vec![
+                InitDef::RotationRandom {
+                    initial: 0.0,
+                    off_min: 0.0,
+                    off_max: 360.0,
+                    exp: 1.0,
+                },
+                InitDef::RotationYawFlipRandom { flip_pct: 0.5 },
+                InitDef::ColorRandom {
+                    c1: rgb(244, 222, 147),
+                    c2: rgb(248, 240, 104),
+                },
+                InitDef::RemapInitialDistanceToCpScalar {
+                    cp: 0,
+                    dist_min: 0.0,
+                    dist_max: 350.0,
+                    out_field: 1,
+                    out_min: 0.05,
+                    out_max: 0.01,
+                    scale_initial: false,
+                    active_range: false,
+                },
+                InitDef::PositionFromParentParticles {
+                    vel_scale: 0.0,
+                    random_dist: false,
+                },
+                InitDef::AssignTargetCp {
+                    start_cp: 0,
+                    max_cp: 30,
+                },
+                InitDef::LifetimeFromCpLifeTime,
+                InitDef::AlphaRandom {
+                    min: 1.0,
+                    max: 1.0,
+                    exp: 1.0,
+                },
+            ],
+            ops: vec![
+                OpDef::LifespanDecay,
+                OpDef::MovementBasic {
+                    gravity: [0.0; 3],
+                    drag: 0.02,
+                },
+                OpDef::RemapDistanceToCpScalar {
+                    cp: 0,
+                    dist_min: 0.0,
+                    dist_max: 100.0,
+                    out_field: 16,
+                    out_min: 0.5,
+                    out_max: 0.0,
+                    scale_initial: false,
+                    active_range: false,
+                },
+                OpDef::RemapDistanceToCpScalar {
+                    cp: 0,
+                    dist_min: 0.0,
+                    dist_max: 250.0,
+                    out_field: 3,
+                    out_min: 0.0,
+                    out_max: 14.0,
+                    scale_initial: false,
+                    active_range: false,
+                },
+                OpDef::MovementLockToCp {
+                    start_fadeout_min: 1.0,
+                    start_fadeout_max: 1.0,
+                    end_fadeout_min: 1.0,
+                    end_fadeout_max: 1.0,
+                    lock_rotation: true,
+                },
+                OpDef::AlphaFadeInRandom {
+                    time_min: 0.25,
+                    time_max: 0.25,
+                    proportional: true,
+                },
+                OpDef::AlphaFadeOutRandom {
+                    time_min: 0.25,
+                    time_max: 0.25,
+                    proportional: true,
+                    ease_in_out: true,
+                },
+                OpDef::MovementFollowCp {
+                    catch_up_speed: 0.0,
+                    lerp_radius_speed: 0.0,
+                },
+            ],
+            renderers: vec![RenderDef::AnimatedSprites {
+                anim_rate: 0.1,
+                use_fps: false,
+                fit_lifetime: false,
+                orientation_type: 0,
+            }],
+            has_collision: true,
+            collision_bounce: 0.0,
+            children: Vec::new(),
+        },
+    );
+
+    // 2. `phlo_stream_main_new_flame` — signature expanding crimson-orange energy wave rings
+    let main_idx = put_sys(
+        systems,
+        by_name,
+        "phlo_stream_main_new_flame",
+        ParticleSystemDef {
+            name: "phlo_stream_main_new_flame".into(),
+            mat_idx: ring_mat,
+            max_particles: 100,
+            default_radius: 5.0,
+            default_color: [1.0; 3],
+            default_alpha: 1.0,
+            sort_particles: true,
+            emitters: vec![EmitterDef::Continuous {
+                rate: 20.0,
+                start_time: 0.0,
+                duration: 0.0,
+            }],
+            inits: vec![
+                InitDef::PositionWithinSphere {
+                    dist_min: 0.0,
+                    dist_max: 0.0,
+                    dist_bias: [1.0; 3],
+                    speed_min: 0.0,
+                    speed_max: 0.0,
+                    speed_exp: 1.0,
+                    local_speed_min: [800.0, -5.0, -5.0],
+                    local_speed_max: [1000.0, 5.0, 5.0],
+                    local_coords: false,
+                },
+                InitDef::RadiusRandom {
+                    min: 2.0,
+                    max: 4.0,
+                    exp: 1.0,
+                },
+                InitDef::ColorRandom {
+                    c1: rgb(219, 106, 6),
+                    c2: rgb(201, 6, 6),
+                },
+                InitDef::RotationYawFlipRandom { flip_pct: 0.5 },
+                InitDef::RotationSpeedRandom {
+                    constant: 0.0,
+                    min: 50.0,
+                    max: 150.0,
+                    exp: 1.0,
+                    randomly_flip: true,
+                },
+                InitDef::AlphaRandom {
+                    min: 160.0 / 255.0,
+                    max: 200.0 / 255.0,
+                    exp: 1.0,
+                },
+                InitDef::AssignTargetCp {
+                    start_cp: 0,
+                    max_cp: 30,
+                },
+                InitDef::LifetimeFromCpLifeTime,
+            ],
+            ops: vec![
+                OpDef::RadiusScale {
+                    start_time: 0.0,
+                    end_time: 1.0,
+                    start_scale: 1.0,
+                    end_scale: 20.0,
+                    bias: 0.33,
+                    ease_in_out: false,
+                },
+                OpDef::ColorFade {
+                    target: rgb(78, 0, 0),
+                    start_time: 0.6,
+                    end_time: 1.0,
+                    ease_in_out: true,
+                },
+                OpDef::RotationBasic,
+                OpDef::LifespanDecay,
+                OpDef::AlphaFadeOutRandom {
+                    time_min: 0.5,
+                    time_max: 0.5,
+                    proportional: true,
+                    ease_in_out: true,
+                },
+                OpDef::RemapDotProductToScalar {
+                    in_min: -1.0,
+                    in_max: 1.0,
+                    out_field: 12,
+                    out_min: 0.0,
+                    out_max: std::f32::consts::PI,
+                },
+                OpDef::MovementFollowCp {
+                    catch_up_speed: 0.0,
+                    lerp_radius_speed: 0.0,
+                },
+                OpDef::MovementLockToCp {
+                    start_fadeout_min: 0.5,
+                    start_fadeout_max: 0.7,
+                    end_fadeout_min: 0.8,
+                    end_fadeout_max: 1.0,
+                    lock_rotation: true,
+                },
+            ],
+            renderers: vec![RenderDef::AnimatedSprites {
+                anim_rate: 30.0,
+                use_fps: true,
+                fit_lifetime: true,
+                orientation_type: 0,
+            }],
+            has_collision: true,
+            collision_bounce: 0.0,
+            children: vec![(noise_sharp_idx, 0.0)],
+        },
+    );
+
+    // 3 & 4. `phlo_stream_glow_unlocked_new_flame` & `phlo_stream_glow_new_flame`
+    let make_glow = |name: &str, rate: f32, smin: f32, smax: f32, emin: f32, emax: f32| {
+        ParticleSystemDef {
+            name: name.into(),
+            mat_idx: glow_depth_mat,
+            max_particles: 100,
+            default_radius: 6.0,
+            default_color: [1.0; 3],
+            default_alpha: 1.0,
+            sort_particles: true,
+            emitters: vec![EmitterDef::Continuous {
+                rate,
+                start_time: 0.0,
+                duration: 0.0,
+            }],
+            inits: vec![
+                InitDef::PositionWithinSphere {
+                    dist_min: 0.0,
+                    dist_max: 2.0,
+                    dist_bias: [1.0; 3],
+                    speed_min: 0.0,
+                    speed_max: 0.0,
+                    speed_exp: 1.0,
+                    local_speed_min: [800.0, -45.0, -45.0],
+                    local_speed_max: [1000.0, 45.0, 45.0],
+                    local_coords: false,
+                },
+                InitDef::ColorRandom {
+                    c1: rgb(243, 213, 13),
+                    c2: rgb(250, 8, 8),
+                },
+                InitDef::AlphaRandom {
+                    min: 160.0 / 255.0,
+                    max: 160.0 / 255.0,
+                    exp: 1.0,
+                },
+                InitDef::AssignTargetCp {
+                    start_cp: 0,
+                    max_cp: 30,
+                },
+                InitDef::LifetimeFromCpLifeTime,
+            ],
+            ops: vec![
+                OpDef::RadiusScale {
+                    start_time: 0.0,
+                    end_time: 1.0,
+                    start_scale: 2.5,
+                    end_scale: 18.0,
+                    bias: 0.5,
+                    ease_in_out: false,
+                },
+                OpDef::ColorFade {
+                    target: rgb(199, 2, 2),
+                    start_time: 0.5,
+                    end_time: 1.0,
+                    ease_in_out: true,
+                },
+                OpDef::MovementLockToCp {
+                    start_fadeout_min: smin,
+                    start_fadeout_max: smax,
+                    end_fadeout_min: emin,
+                    end_fadeout_max: emax,
+                    lock_rotation: true,
+                },
+                OpDef::LifespanDecay,
+                OpDef::RemapDistanceToCpScalar {
+                    cp: 0,
+                    dist_min: 0.0,
+                    dist_max: 400.0,
+                    out_field: 16,
+                    out_min: 0.4,
+                    out_max: 1.0,
+                    scale_initial: false,
+                    active_range: false,
+                },
+                OpDef::AlphaFadeOutRandom {
+                    time_min: 0.2,
+                    time_max: 0.2,
+                    proportional: true,
+                    ease_in_out: true,
+                },
+                OpDef::MovementFollowCp {
+                    catch_up_speed: 0.0,
+                    lerp_radius_speed: 0.0,
+                },
+            ],
+            renderers: vec![RenderDef::AnimatedSprites {
+                anim_rate: 30.0,
+                use_fps: true,
+                fit_lifetime: true,
+                orientation_type: 0,
+            }],
+            has_collision: true,
+            collision_bounce: 0.0,
+            children: Vec::new(),
+        }
+    };
+    let glow_unlocked_idx = put_sys(
+        systems,
+        by_name,
+        "phlo_stream_glow_unlocked_new_flame",
+        make_glow("phlo_stream_glow_unlocked_new_flame", 10.0, 0.5, 0.5, 0.7, 0.7),
+    );
+    let glow_idx = put_sys(
+        systems,
+        by_name,
+        "phlo_stream_glow_new_flame",
+        make_glow("phlo_stream_glow_new_flame", 20.0, 0.5, 0.7, 0.8, 1.0),
+    );
+
+    // 5. `phlo_stream_muzzle` — bright yellow-red plasma core glow inside the muzzle rings
+    let muzzle_idx = put_sys(
+        systems,
+        by_name,
+        "phlo_stream_muzzle",
+        ParticleSystemDef {
+            name: "phlo_stream_muzzle".into(),
+            mat_idx: glow_muzzle_mat,
+            max_particles: 100,
+            default_radius: 6.0,
+            default_color: [1.0; 3],
+            default_alpha: 1.0,
+            sort_particles: true,
+            emitters: vec![EmitterDef::Continuous {
+                rate: 20.0,
+                start_time: 0.0,
+                duration: 0.0,
+            }],
+            inits: vec![
+                InitDef::PositionWithinSphere {
+                    dist_min: 0.0,
+                    dist_max: 1.0,
+                    dist_bias: [1.0; 3],
+                    speed_min: 0.0,
+                    speed_max: 0.0,
+                    speed_exp: 1.0,
+                    local_speed_min: [0.0; 3],
+                    local_speed_max: [0.0; 3],
+                    local_coords: false,
+                },
+                InitDef::ColorRandom {
+                    c1: rgb(243, 213, 13),
+                    c2: rgb(250, 8, 8),
+                },
+                InitDef::LifetimeRandom {
+                    min: 1.0,
+                    max: 1.0,
+                    exp: 1.0,
+                },
+                InitDef::AlphaRandom {
+                    min: 220.0 / 255.0,
+                    max: 180.0 / 255.0,
+                    exp: 1.0,
+                },
+                InitDef::PositionModifyOffset {
+                    min: [-10.0, 0.0, 0.0],
+                    max: [-10.0, 0.0, 0.0],
+                    local_space: true,
+                },
+            ],
+            ops: vec![
+                OpDef::MovementBasic {
+                    gravity: [0.0; 3],
+                    drag: 0.115,
+                },
+                OpDef::RadiusScale {
+                    start_time: 0.0,
+                    end_time: 1.0,
+                    start_scale: 0.2,
+                    end_scale: 1.0,
+                    bias: 0.5,
+                    ease_in_out: false,
+                },
+                OpDef::ColorFade {
+                    target: rgb(119, 0, 0),
+                    start_time: 0.5,
+                    end_time: 1.0,
+                    ease_in_out: true,
+                },
+                OpDef::LifespanDecay,
+                OpDef::AlphaFadeInRandom {
+                    time_min: 0.5,
+                    time_max: 0.5,
+                    proportional: true,
+                },
+                OpDef::AlphaFadeOutRandom {
+                    time_min: 0.5,
+                    time_max: 0.5,
+                    proportional: true,
+                    ease_in_out: true,
+                },
+                OpDef::MovementLockToCp {
+                    start_fadeout_min: 1.0,
+                    start_fadeout_max: 1.0,
+                    end_fadeout_min: 1.0,
+                    end_fadeout_max: 1.0,
+                    lock_rotation: true,
+                },
+            ],
+            renderers: vec![RenderDef::AnimatedSprites {
+                anim_rate: 30.0,
+                use_fps: true,
+                fit_lifetime: true,
+                orientation_type: 0,
+            }],
+            has_collision: true,
+            collision_bounce: 0.2,
+            children: Vec::new(),
+        },
+    );
+
+    // 6 & 7. `phlo_stream_noise_unlocked_new_flame` & `phlo_stream_noise_new_flame` (`effects/plasma1_depth.vmt`)
+    let make_noise = |name: &str, rate: f32, smin: f32, smax: f32, emin: f32, emax: f32| {
+        ParticleSystemDef {
+            name: name.into(),
+            mat_idx: plasma_mat,
+            max_particles: 100,
+            default_radius: 5.0,
+            default_color: [1.0; 3],
+            default_alpha: 1.0,
+            sort_particles: true,
+            emitters: vec![EmitterDef::Continuous {
+                rate,
+                start_time: 0.0,
+                duration: 0.0,
+            }],
+            inits: vec![
+                InitDef::PositionWithinSphere {
+                    dist_min: 0.0,
+                    dist_max: 0.0,
+                    dist_bias: [1.0; 3],
+                    speed_min: 0.0,
+                    speed_max: 0.0,
+                    speed_exp: 1.0,
+                    local_speed_min: [800.0, -5.0, -5.0],
+                    local_speed_max: [1000.0, 5.0, 5.0],
+                    local_coords: false,
+                },
+                InitDef::RadiusRandom {
+                    min: 2.0,
+                    max: 4.0,
+                    exp: 1.0,
+                },
+                InitDef::ColorRandom {
+                    c1: rgb(219, 106, 6),
+                    c2: rgb(201, 6, 6),
+                },
+                InitDef::RotationYawFlipRandom { flip_pct: 0.5 },
+                InitDef::AlphaRandom {
+                    min: 128.0 / 255.0,
+                    max: 160.0 / 255.0,
+                    exp: 1.0,
+                },
+                InitDef::RotationRandom {
+                    initial: 0.0,
+                    off_min: 0.0,
+                    off_max: 360.0,
+                    exp: 1.0,
+                },
+                InitDef::AssignTargetCp {
+                    start_cp: 0,
+                    max_cp: 30,
+                },
+                InitDef::LifetimeFromCpLifeTime,
+            ],
+            ops: vec![
+                OpDef::RadiusScale {
+                    start_time: 0.0,
+                    end_time: 1.0,
+                    start_scale: 1.0,
+                    end_scale: 30.0,
+                    bias: 0.33,
+                    ease_in_out: false,
+                },
+                OpDef::ColorFade {
+                    target: rgb(78, 0, 0),
+                    start_time: 0.6,
+                    end_time: 1.0,
+                    ease_in_out: true,
+                },
+                OpDef::MovementLockToCp {
+                    start_fadeout_min: smin,
+                    start_fadeout_max: smax,
+                    end_fadeout_min: emin,
+                    end_fadeout_max: emax,
+                    lock_rotation: true,
+                },
+                OpDef::RotationBasic,
+                OpDef::LifespanDecay,
+                OpDef::AlphaFadeOutRandom {
+                    time_min: 0.5,
+                    time_max: 0.5,
+                    proportional: true,
+                    ease_in_out: true,
+                },
+                OpDef::RemapDotProductToScalar {
+                    in_min: 0.0,
+                    in_max: 1.0,
+                    out_field: 12,
+                    out_min: 0.0,
+                    out_max: std::f32::consts::PI,
+                },
+                OpDef::MovementFollowCp {
+                    catch_up_speed: 0.0,
+                    lerp_radius_speed: 0.0,
+                },
+            ],
+            renderers: vec![RenderDef::AnimatedSprites {
+                anim_rate: 30.0,
+                use_fps: true,
+                fit_lifetime: true,
+                orientation_type: 0,
+            }],
+            has_collision: true,
+            collision_bounce: 0.0,
+            children: Vec::new(),
+        }
+    };
+    let noise_unlocked_idx = put_sys(
+        systems,
+        by_name,
+        "phlo_stream_noise_unlocked_new_flame",
+        make_noise("phlo_stream_noise_unlocked_new_flame", 10.0, 0.5, 0.5, 0.7, 0.7),
+    );
+    let noise_idx = put_sys(
+        systems,
+        by_name,
+        "phlo_stream_noise_new_flame",
+        make_noise("phlo_stream_noise_new_flame", 20.0, 0.5, 0.7, 0.8, 1.0),
+    );
+
+    // 8. `phlo_stream_crit_extras_new_flame` — spinning golden crit crescents (`effects/tp_crescent.vmt`)
+    let crit_extras_idx = put_sys(
+        systems,
+        by_name,
+        "phlo_stream_crit_extras_new_flame",
+        ParticleSystemDef {
+            name: "phlo_stream_crit_extras_new_flame".into(),
+            mat_idx: crescent_mat,
+            max_particles: 100,
+            default_radius: 5.0,
+            default_color: [1.0; 3],
+            default_alpha: 1.0,
+            sort_particles: true,
+            emitters: vec![EmitterDef::Continuous {
+                rate: 20.0,
+                start_time: 0.0,
+                duration: 0.0,
+            }],
+            inits: vec![
+                InitDef::PositionWithinSphere {
+                    dist_min: 0.0,
+                    dist_max: 0.0,
+                    dist_bias: [1.0; 3],
+                    speed_min: 0.0,
+                    speed_max: 0.0,
+                    speed_exp: 1.0,
+                    local_speed_min: [800.0, -5.0, -5.0],
+                    local_speed_max: [1000.0, 5.0, 5.0],
+                    local_coords: false,
+                },
+                InitDef::RadiusRandom {
+                    min: 2.0,
+                    max: 4.0,
+                    exp: 1.0,
+                },
+                InitDef::ColorRandom {
+                    c1: rgb(255, 162, 0),
+                    c2: rgb(248, 101, 3),
+                },
+                InitDef::RotationYawFlipRandom { flip_pct: 0.5 },
+                InitDef::RotationSpeedRandom {
+                    constant: 0.0,
+                    min: 50.0,
+                    max: 250.0,
+                    exp: 1.0,
+                    randomly_flip: true,
+                },
+                InitDef::AlphaRandom {
+                    min: 20.0 / 255.0,
+                    max: 60.0 / 255.0,
+                    exp: 1.0,
+                },
+                InitDef::AssignTargetCp {
+                    start_cp: 0,
+                    max_cp: 30,
+                },
+                InitDef::LifetimeFromCpLifeTime,
+            ],
+            ops: vec![
+                OpDef::RadiusScale {
+                    start_time: 0.0,
+                    end_time: 1.0,
+                    start_scale: 1.0,
+                    end_scale: 20.0,
+                    bias: 0.33,
+                    ease_in_out: false,
+                },
+                OpDef::RotationBasic,
+                OpDef::LifespanDecay,
+                OpDef::AlphaFadeOutRandom {
+                    time_min: 0.5,
+                    time_max: 0.5,
+                    proportional: true,
+                    ease_in_out: true,
+                },
+                OpDef::RemapDotProductToScalar {
+                    in_min: -1.0,
+                    in_max: 1.0,
+                    out_field: 12,
+                    out_min: 0.0,
+                    out_max: std::f32::consts::PI,
+                },
+                OpDef::MovementLockToCp {
+                    start_fadeout_min: 1.0,
+                    start_fadeout_max: 1.0,
+                    end_fadeout_min: 1.0,
+                    end_fadeout_max: 1.0,
+                    lock_rotation: true,
+                },
+                OpDef::MovementFollowCp {
+                    catch_up_speed: 0.0,
+                    lerp_radius_speed: 0.0,
+                },
+            ],
+            renderers: vec![RenderDef::AnimatedSprites {
+                anim_rate: 30.0,
+                use_fps: true,
+                fit_lifetime: true,
+                orientation_type: 0,
+            }],
+            has_collision: true,
+            collision_bounce: 0.0,
+            children: Vec::new(),
+        },
+    );
+
+    // 9. `phlo_stream_drips` — blazing orange crit spark trails (`effects/brightglow_y_nomodel.vmt`)
+    let drips_idx = put_sys(
+        systems,
+        by_name,
+        "phlo_stream_drips",
+        ParticleSystemDef {
+            name: "phlo_stream_drips".into(),
+            mat_idx: drip_mat,
+            max_particles: 12,
+            default_radius: 5.0,
+            default_color: [1.0; 3],
+            default_alpha: 1.0,
+            sort_particles: true,
+            emitters: vec![EmitterDef::Continuous {
+                rate: 12.0,
+                start_time: 0.0,
+                duration: 0.0,
+            }],
+            inits: vec![
+                InitDef::PositionWithinSphere {
+                    dist_min: 1.0,
+                    dist_max: 1.0,
+                    dist_bias: [1.0; 3],
+                    speed_min: 0.0,
+                    speed_max: 0.0,
+                    speed_exp: 1.0,
+                    local_speed_min: [264.0, 0.0, 0.0],
+                    local_speed_max: [710.0, 0.0, 0.0],
+                    local_coords: false,
+                },
+                InitDef::ColorRandom {
+                    c1: [0.0; 3],
+                    c2: [0.0; 3],
+                },
+                InitDef::RadiusRandom {
+                    min: 0.0,
+                    max: 2.0,
+                    exp: 1.0,
+                },
+                InitDef::AlphaRandom {
+                    min: 0.0,
+                    max: 1.0,
+                    exp: 0.5,
+                },
+                InitDef::LifetimeRandom {
+                    min: 0.1,
+                    max: 1.0,
+                    exp: 1.0,
+                },
+            ],
+            ops: vec![
+                OpDef::AlphaFadeAndDecay {
+                    start_alpha: 1.0,
+                    end_alpha: 0.0,
+                    start_fade_in: 0.0,
+                    end_fade_in: 0.5,
+                    start_fade_out: 0.5,
+                    end_fade_out: 1.0,
+                },
+                OpDef::MovementBasic {
+                    gravity: [0.0, 0.0, -150.0],
+                    drag: 0.1,
+                },
+                OpDef::ColorFade {
+                    target: rgb(255, 150, 0),
+                    start_time: 0.0,
+                    end_time: 1.0,
+                    ease_in_out: true,
+                },
+                OpDef::MovementLockToCp {
+                    start_fadeout_min: 0.3,
+                    start_fadeout_max: 0.6,
+                    end_fadeout_min: 0.6,
+                    end_fadeout_max: 0.8,
+                    lock_rotation: false,
+                },
+            ],
+            renderers: vec![RenderDef::SpriteTrail {
+                min_length: 0.0,
+                max_length: 2000.0,
+                length_fade_in: 0.0,
+            }],
+            has_collision: true,
+            collision_bounce: 0.2,
+            children: Vec::new(),
+        },
+    );
+
+    // 10. Root `drg_phlo_stream_new_flame`
+    put_sys(
+        systems,
+        by_name,
+        "drg_phlo_stream_new_flame",
+        ParticleSystemDef {
+            name: "drg_phlo_stream_new_flame".into(),
+            mat_idx: 0,
+            max_particles: 4,
+            default_radius: 5.0,
+            default_color: [1.0; 3],
+            default_alpha: 1.0,
+            sort_particles: true,
+            emitters: Vec::new(),
+            inits: Vec::new(),
+            ops: Vec::new(),
+            renderers: Vec::new(),
+            has_collision: false,
+            collision_bounce: 0.0,
+            children: vec![
+                (main_idx, 0.0),
+                (glow_unlocked_idx, 0.0),
+                (glow_idx, 0.0),
+                (muzzle_idx, 0.0),
+                (noise_unlocked_idx, 0.0),
+                (noise_idx, 0.0),
+            ],
+        },
+    );
+
+    // 11. Root `drg_phlo_stream_crit_new_flame`
+    put_sys(
+        systems,
+        by_name,
+        "drg_phlo_stream_crit_new_flame",
+        ParticleSystemDef {
+            name: "drg_phlo_stream_crit_new_flame".into(),
+            mat_idx: 0,
+            max_particles: 4,
+            default_radius: 5.0,
+            default_color: [1.0; 3],
+            default_alpha: 1.0,
+            sort_particles: true,
+            emitters: Vec::new(),
+            inits: Vec::new(),
+            ops: Vec::new(),
+            renderers: Vec::new(),
+            has_collision: false,
+            collision_bounce: 0.0,
+            children: vec![
+                (main_idx, 0.0),
+                (noise_unlocked_idx, 0.0),
+                (crit_extras_idx, 0.0),
+                (muzzle_idx, 0.0),
+                (drips_idx, 0.0),
+                (glow_unlocked_idx, 0.0),
+                (glow_idx, 0.0),
+            ],
+        },
+    );
+}
+
 // =============================================================================
 // 4. DETERMINISTIC TF2 PARTICLE SIMULATOR & WORLD MANAGER
 // =============================================================================
@@ -6621,6 +7580,8 @@ struct Particle {
     color: [f32; 3],      // sRGB [0..1]
     init_alpha: f32,
     alpha: f32,
+    /// `PARTICLE_ATTRIBUTE_ALPHA2` (field 16, defaults to `1.0`, multiplied into rendered alpha!).
+    alpha2: f32,
     rotation_rad: f32,
     rot_speed_rad: f32,
     flip_u: bool,
@@ -6637,6 +7598,8 @@ struct Particle {
 
 struct SubSystemInstance {
     def_idx: usize,
+    parent_sub: Option<usize>,
+    parent_cursor: usize,
     cur_time: f32,
     prev_dt: f32,
     emitted_instant: bool,
@@ -6646,9 +7609,17 @@ struct SubSystemInstance {
 }
 
 impl SubSystemInstance {
-    fn new(def_idx: usize, delay: f32, seed: u64, cap: usize) -> Self {
+    fn new(
+        def_idx: usize,
+        parent_sub: Option<usize>,
+        delay: f32,
+        seed: u64,
+        cap: usize,
+    ) -> Self {
         Self {
             def_idx,
+            parent_sub,
+            parent_cursor: 0,
             cur_time: -delay,
             prev_dt: 1.0 / 60.0,
             emitted_instant: false,
@@ -6667,6 +7638,7 @@ impl SubSystemInstance {
         cp1: &ControlPoint0,
         flame_sim: Option<&FlameManagerSim>,
         hitboxes: Option<&ModelHitboxSet>,
+        parent_particles: Option<&[Particle]>,
         emitting: bool,
         dt: f32,
         scale: f32,
@@ -6706,6 +7678,8 @@ impl SubSystemInstance {
                                     cp1,
                                     flame_sim,
                                     hitboxes,
+                                    parent_particles,
+                                    1.0,
                                     self.prev_dt.max(1e-6),
                                     start_time.max(0.0),
                                     scale,
@@ -6756,6 +7730,8 @@ impl SubSystemInstance {
                                     &sub_cp1,
                                     flame_sim,
                                     hitboxes,
+                                    parent_particles,
+                                    frac,
                                     self.prev_dt.max(1e-6),
                                     spawn_time,
                                     scale,
@@ -7194,6 +8170,13 @@ impl SubSystemInstance {
                             };
                             p.rotation_rad += rate * eff_dt;
                         }
+                        OpDef::RotationBasic => {
+                            p.rotation_rad += p.rot_speed_rad * eff_dt;
+                        }
+                        OpDef::RemapDotProductToScalar { .. } => {
+                            // Evaluated against live camera orientation in `gather_and_sort_keys`
+                            // so orbiting Free-Cam while paused still tilts 3D Phlogistinator rings!
+                        }
                         OpDef::OscillateScalar {
                             field,
                             rate_min,
@@ -7241,8 +8224,8 @@ impl SubSystemInstance {
                             freq_max,
                         } => {
                             for k in 0..3 {
-                                let h = (p.seed.wrapping_add((k as u32 + 1) * 0x9E3779B9) & 0xFFFF)
-                                    as f32
+                                let h = (p.seed.wrapping_add((k as u32 + 1).wrapping_mul(0x9E3779B9))
+                                    & 0xFFFF) as f32
                                     / 65535.0;
                                 let r = rate_min[k] + (rate_max[k] - rate_min[k]) * h;
                                 let f = freq_min[k] + (freq_max[k] - freq_min[k]) * h;
@@ -7357,11 +8340,16 @@ impl SubSystemInstance {
                                 if let Some(pt) = sim.cp_slot(p.target_cp) {
                                     if pt.slot_gen == p.target_cp_gen {
                                         let old_pos = p.pos;
+                                        let step_frac = if is_first_step {
+                                            (p.age / eff_dt).clamp(0.0, 1.0)
+                                        } else {
+                                            1.0
+                                        };
                                         // Inherit exact live flame-point displacement (drag + buoyancy + wall slide)
                                         let mut next = [
-                                            old_pos[0] + (pt.pos[0] - pt.prev_pos[0]),
-                                            old_pos[1] + (pt.pos[1] - pt.prev_pos[1]),
-                                            old_pos[2] + (pt.pos[2] - pt.prev_pos[2]),
+                                            old_pos[0] + (pt.pos[0] - pt.prev_pos[0]) * step_frac,
+                                            old_pos[1] + (pt.pos[1] - pt.prev_pos[1]) * step_frac,
+                                            old_pos[2] + (pt.pos[2] - pt.prev_pos[2]) * step_frac,
                                         ];
                                         if catch_up_speed > 1e-4 {
                                             // Close nozzle-spawn offset toward `pt.pos` at `catch_up_speed` HU/s
@@ -7457,6 +8445,15 @@ impl SubSystemInstance {
                                     let clamped = val.clamp(0.0, 1.0);
                                     p.alpha = if scale_initial {
                                         (p.init_alpha * clamped).clamp(0.0, 1.0)
+                                    } else {
+                                        clamped
+                                    };
+                                }
+                                16 => {
+                                    // PARTICLE_ATTRIBUTE_ALPHA2 (`particle_sort.cpp:95` multiplies `alpha * alpha2`)
+                                    let clamped = val.clamp(0.0, 1.0);
+                                    p.alpha2 = if scale_initial {
+                                        (p.alpha2 * clamped).clamp(0.0, 1.0)
                                     } else {
                                         clamped
                                     };
@@ -7598,6 +8595,8 @@ impl SubSystemInstance {
         cp1: &ControlPoint0,
         flame_sim: Option<&FlameManagerSim>,
         hitboxes: Option<&ModelHitboxSet>,
+        parent_particles: Option<&[Particle]>,
+        subframe_frac: f32,
         dt: f32,
         spawn_time: f32,
         scale: f32,
@@ -7615,6 +8614,7 @@ impl SubSystemInstance {
             color: def.default_color,
             init_alpha: def.default_alpha,
             alpha: def.default_alpha,
+            alpha2: 1.0,
             rotation_rad: 0.0,
             rot_speed_rad: 0.0,
             flip_u: false,
@@ -7671,6 +8671,19 @@ impl SubSystemInstance {
                 } => {
                     let deg = initial + self.rng.range_exp(off_min, off_max, exp);
                     p.rotation_rad = deg.to_radians();
+                }
+                InitDef::RotationSpeedRandom {
+                    constant,
+                    min,
+                    max,
+                    exp,
+                    randomly_flip,
+                } => {
+                    let mut spd = (constant + self.rng.range_exp(min, max, exp)).to_radians();
+                    if randomly_flip && self.rng.f01() >= 0.5 {
+                        spd = -spd;
+                    }
+                    p.rot_speed_rad += spd;
                 }
                 InitDef::RotationYawFlipRandom { flip_pct } => {
                     p.flip_u = self.rng.f01() < flip_pct;
@@ -7774,7 +8787,12 @@ impl SubSystemInstance {
                 }
                 InitDef::LifetimeFromCpLifeTime => {
                     if let Some(sim) = flame_sim {
-                        if let Some(pt) = sim.cp_slot(p.target_cp) {
+                        let cp = if p.target_cp != 0 {
+                            p.target_cp
+                        } else {
+                            sim.target_cp
+                        };
+                        if let Some(pt) = sim.cp_slot(cp) {
                             let rem = (pt.lifetime - pt.age).max(0.08);
                             p.lifetime = rem;
                         } else {
@@ -8098,6 +9116,108 @@ impl SubSystemInstance {
                         vel = [0.0; 3];
                     }
                 }
+                InitDef::PositionFromParentParticles {
+                    vel_scale,
+                    random_dist,
+                } => {
+                    let Some(parents) = parent_particles.filter(|pp| !pp.is_empty()) else {
+                        // Exact Valve `C_INIT_CreateFromParentParticles` (`builtin_initializers.cpp:4064`):
+                        // when no live parent particles exist, abort spawn immediately!
+                        return;
+                    };
+                    let n = parents.len();
+                    let pidx = if random_dist {
+                        (self.rng.next_u32() as usize) % n
+                    } else {
+                        let cur = if self.parent_cursor >= n {
+                            0
+                        } else {
+                            self.parent_cursor
+                        };
+                        self.parent_cursor = cur + 1;
+                        cur
+                    };
+                    let parent = &parents[pidx];
+                    let f = subframe_frac.clamp(0.0, 1.0);
+                    let pos = [
+                        parent.prev_pos[0] + (parent.pos[0] - parent.prev_pos[0]) * f,
+                        parent.prev_pos[1] + (parent.pos[1] - parent.prev_pos[1]) * f,
+                        parent.prev_pos[2] + (parent.pos[2] - parent.prev_pos[2]) * f,
+                    ];
+                    p.pos = pos;
+                    if vel_scale.abs() > 1e-4 && dt > 1e-6 {
+                        let inv_dt = vel_scale / dt;
+                        vel = [
+                            (pos[0] - parent.prev_pos[0]) * inv_dt,
+                            (pos[1] - parent.prev_pos[1]) * inv_dt,
+                            (pos[2] - parent.prev_pos[2]) * inv_dt,
+                        ];
+                    } else {
+                        vel = [0.0; 3];
+                    }
+                }
+                InitDef::RemapInitialDistanceToCpScalar {
+                    cp,
+                    dist_min,
+                    dist_max,
+                    out_field,
+                    out_min,
+                    out_max,
+                    scale_initial,
+                    active_range,
+                } => {
+                    let ref_pos = if cp == 0 {
+                        cp0.pos
+                    } else if let Some(pt) = flame_sim.and_then(|s| s.cp_slot(cp)) {
+                        pt.pos
+                    } else {
+                        cp0.pos
+                    };
+                    let dist = len3([
+                        p.pos[0] - ref_pos[0],
+                        p.pos[1] - ref_pos[1],
+                        p.pos[2] - ref_pos[2],
+                    ]);
+                    if active_range && (dist < dist_min || dist > dist_max) {
+                        continue;
+                    }
+                    let span = (dist_max - dist_min).max(1e-4);
+                    let u = ((dist - dist_min) / span).clamp(0.0, 1.0);
+                    let val = out_min + (out_max - out_min) * u;
+                    match out_field {
+                        1 => {
+                            let v = if scale_initial { p.lifetime * val } else { val };
+                            p.lifetime = v.max(0.008);
+                        }
+                        3 => {
+                            let v = if scale_initial {
+                                p.init_radius * val
+                            } else {
+                                val * scale
+                            };
+                            p.init_radius = v.max(0.05);
+                            p.radius = p.init_radius;
+                        }
+                        7 => {
+                            let clamped = val.clamp(0.0, 1.0);
+                            p.init_alpha = if scale_initial {
+                                (p.init_alpha * clamped).clamp(0.0, 1.0)
+                            } else {
+                                clamped
+                            };
+                            p.alpha = p.init_alpha;
+                        }
+                        16 => {
+                            let clamped = val.clamp(0.0, 1.0);
+                            p.alpha2 = if scale_initial {
+                                (p.alpha2 * clamped).clamp(0.0, 1.0)
+                            } else {
+                                clamped
+                            };
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
         }
@@ -8203,7 +9323,7 @@ impl ActiveEffect {
         color_override: Option<[f32; 3]>,
     ) -> Self {
         let mut subs = Vec::new();
-        collect_sub_instances(bank, root_def_idx, 0.0, seed, &mut subs);
+        collect_sub_instances(bank, root_def_idx, None, 0.0, seed, &mut subs);
         Self {
             subs,
             cp0,
@@ -8230,7 +9350,13 @@ impl ActiveEffect {
             }
             let sim_ref = self.flame_sim.as_deref();
             let hb_ref = self.hitboxes.as_ref();
-            for sub in &mut self.subs {
+            for sub_i in 0..self.subs.len() {
+                let (before, rest) = self.subs.split_at_mut(sub_i);
+                let sub = &mut rest[0];
+                let parent_particles = sub
+                    .parent_sub
+                    .and_then(|pi| before.get(pi))
+                    .map(|ps| ps.particles.as_slice());
                 let def = &bank.systems[sub.def_idx];
                 let mat = &bank.materials[def.mat_idx];
                 sub.step(
@@ -8240,6 +9366,7 @@ impl ActiveEffect {
                     &self.cp1,
                     sim_ref,
                     hb_ref,
+                    parent_particles,
                     self.emitting,
                     s,
                     self.scale,
@@ -8248,7 +9375,13 @@ impl ActiveEffect {
                 );
             }
             self.cp0.prev_pos = self.cp0.pos;
+            self.cp0.prev_fwd = self.cp0.fwd;
+            self.cp0.prev_right = self.cp0.right;
+            self.cp0.prev_up = self.cp0.up;
             self.cp1.prev_pos = self.cp1.pos;
+            self.cp1.prev_fwd = self.cp1.fwd;
+            self.cp1.prev_right = self.cp1.right;
+            self.cp1.prev_up = self.cp1.up;
             if let Some(ref mut hb) = self.hitboxes {
                 hb.prev_boxes.clone_from(&hb.boxes);
             }
@@ -8272,6 +9405,7 @@ impl ActiveEffect {
 fn collect_sub_instances(
     bank: &ParticleBank,
     def_idx: usize,
+    parent_sub: Option<usize>,
     delay_acc: f32,
     seed: u64,
     out: &mut Vec<SubSystemInstance>,
@@ -8279,20 +9413,24 @@ fn collect_sub_instances(
     let Some(def) = bank.systems.get(def_idx) else {
         return;
     };
+    let mut child_parent = parent_sub;
     if def.max_particles > 0 && !def.emitters.is_empty() && !def.renderers.is_empty() {
-        let sub_seed = seed.wrapping_add((out.len() as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let my_idx = out.len();
+        let sub_seed = seed.wrapping_add((my_idx as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
         out.push(SubSystemInstance::new(
             def_idx,
+            parent_sub,
             delay_acc,
             sub_seed,
             def.max_particles,
         ));
+        child_parent = Some(my_idx);
     }
     for &(ch_idx, ch_delay) in &def.children {
         if out.len() >= 32 {
             break;
         }
-        collect_sub_instances(bank, ch_idx, delay_acc + ch_delay, seed, out);
+        collect_sub_instances(bank, ch_idx, child_parent, delay_acc + ch_delay, seed, out);
     }
 }
 
@@ -8767,11 +9905,7 @@ impl ParticleWorldManager {
         if let Some(eff) = self.effects.get_mut(&key) {
             eff.touched_frame = frame_seq;
             eff.emitting = true;
-            eff.cp0.prev_pos = eff.cp0.pos;
-            eff.cp0.pos = cp0.pos;
-            eff.cp0.fwd = cp0.fwd;
-            eff.cp0.right = cp0.right;
-            eff.cp0.up = cp0.up;
+            eff.cp0.update_transform(cp0);
             eff.attacker_vel = attacker_vel;
             if dt > 0.0 {
                 eff.step(bank, dt, bsp_tree);
@@ -8785,9 +9919,9 @@ impl ParticleWorldManager {
         eff.attacker_vel = attacker_vel;
         eff.touched_frame = frame_seq;
 
-        // Warm-simulate over the last `0.65s` using the Pyro's actual historical motion & aim sweep
-        // so paused screenshots and scrubs show the exact curving, wall-curling Jungle Inferno jet!
-        let total = 0.65f32;
+        // Warm-simulate over the last `0.67s` (within the 0.68s history lookback; non-multiple of
+        // the 0.05s Phlogistinator 20 Hz period so near-muzzle rings & electric sparks are populated!)
+        let total = 0.67f32;
         let step = 1.0 / 90.0;
         let steps = ((total / step).ceil() as usize).max(1);
         let s = total / steps as f32;
@@ -8798,7 +9932,8 @@ impl ParticleWorldManager {
                 .iter()
                 .find(|h| h.is_firing)
                 .map(|h| h.time_offset)
-                .unwrap_or(-total);
+                .unwrap_or(0.0);
+            let mut initialized_cp = false;
             for i in 0..steps {
                 let t = -total + (i as f32 + 0.5) * s;
                 if t < first_fire_t - s {
@@ -8834,13 +9969,21 @@ impl ParticleWorldManager {
                 ];
                 let firing = if u < 0.5 { a.is_firing } else { b.is_firing };
                 let step_cp = ControlPoint0::from_angles(mpos, pitch, yaw);
-                eff.cp0.prev_pos = eff.cp0.pos;
-                eff.cp0.pos = step_cp.pos;
-                eff.cp0.fwd = step_cp.fwd;
-                eff.cp0.right = step_cp.right;
-                eff.cp0.up = step_cp.up;
+                if !initialized_cp {
+                    eff.cp0 = step_cp;
+                    initialized_cp = true;
+                } else {
+                    eff.cp0.update_transform(step_cp);
+                }
                 eff.attacker_vel = vel;
                 eff.emitting = firing;
+                eff.step(bank, s, bsp_tree);
+            }
+            // Ensure first-tick ignitions (where only the current frame is firing) still emit a live flame!
+            if !eff.flame_sim.as_deref().is_some_and(|f| f.any_spawned) {
+                eff.cp0 = cp0;
+                eff.attacker_vel = attacker_vel;
+                eff.emitting = true;
                 eff.step(bank, s, bsp_tree);
             }
         } else {
@@ -8901,6 +10044,36 @@ impl ParticleWorldManager {
                 }
                 let prev_dt = sub.prev_dt.max(1e-6);
                 let is_additive_f = if mat.additive { 1.0 } else { 0.0 };
+                // Evaluate optional `Remap Dot Product to Scalar` (`output field = 12` = `YAW`)
+                // once per subsystem against live viewer forward (Phlogistinator 3D energy rings!).
+                let view_fwd = cam_fwd.unwrap_or_else(|| cross3(cam_up, cam_right));
+                let mut sub_yaw_rad = 0.0f32;
+                for op in &def.ops {
+                    if let OpDef::RemapDotProductToScalar {
+                        in_min,
+                        in_max,
+                        out_field: 12,
+                        out_min,
+                        out_max,
+                    } = *op
+                    {
+                        let d = dot3(eff.cp0.fwd, view_fwd);
+                        let span = (in_max - in_min).max(1e-5);
+                        let u = ((d - in_min) / span).clamp(0.0, 1.0);
+                        sub_yaw_rad = out_min + (out_max - out_min) * u;
+                    }
+                }
+                let screen_bx = if sub_yaw_rad.abs() > 1e-4 {
+                    // Exact `spritecard_vsxx.fxc:236-241` view-space yaw tilt around `cam_up`!
+                    let (sy, cy) = sub_yaw_rad.sin_cos();
+                    [
+                        cam_right[0] * cy - view_fwd[0] * sy,
+                        cam_right[1] * cy - view_fwd[1] * sy,
+                        cam_right[2] * cy - view_fwd[2] * sy,
+                    ]
+                } else {
+                    cam_right
+                };
 
                 for rend in &def.renderers {
                     match *rend {
@@ -8916,7 +10089,8 @@ impl ParticleWorldManager {
                                 orientation_type
                             };
                             for p in &sub.particles {
-                                if p.alpha <= 0.004 || p.radius <= 0.05 {
+                                let eff_alpha = p.alpha * p.alpha2;
+                                if eff_alpha <= 0.004 || p.radius <= 0.05 {
                                     continue;
                                 }
                                 let dx = p.pos[0] - cam_pos[0];
@@ -8998,7 +10172,7 @@ impl ParticleWorldManager {
                                         rt = [rt[0] * inv_rl, rt[1] * inv_rl, rt[2] * inv_rl];
                                         (rt, up)
                                     }
-                                    _ => (cam_right, cam_up),
+                                    _ => (screen_bx, cam_up),
                                 };
                                 let (rx, uy) = if p.rotation_rad == 0.0 {
                                     (
@@ -9042,14 +10216,14 @@ impl ParticleWorldManager {
                                         p.color[0].clamp(0.0, 1.0),
                                         p.color[1].clamp(0.0, 1.0),
                                         p.color[2].clamp(0.0, 1.0),
-                                        (p.alpha * size_fade).clamp(0.0, 1.0),
+                                        (eff_alpha * size_fade).clamp(0.0, 1.0),
                                     ]
                                 } else {
                                     [
                                         srgb_to_linear_lut(srgb_lut, p.color[0]),
                                         srgb_to_linear_lut(srgb_lut, p.color[1]),
                                         srgb_to_linear_lut(srgb_lut, p.color[2]),
-                                        (p.alpha * size_fade).clamp(0.0, 1.0),
+                                        (eff_alpha * size_fade).clamp(0.0, 1.0),
                                     ]
                                 };
 
@@ -9079,7 +10253,8 @@ impl ParticleWorldManager {
                         } => {
                             // Exact Source `render_sprite_trail` (`builtin_particle_render_ops.cpp:1350-1623`)
                             for p in &sub.particles {
-                                if p.alpha <= 0.004 || p.radius <= 0.05 {
+                                let eff_alpha = p.alpha * p.alpha2;
+                                if eff_alpha <= 0.004 || p.radius <= 0.05 {
                                     continue;
                                 }
                                 // Tail direction = prev_pos - pos (opposite velocity)
@@ -9169,14 +10344,14 @@ impl ParticleWorldManager {
                                         p.color[0].clamp(0.0, 1.0),
                                         p.color[1].clamp(0.0, 1.0),
                                         p.color[2].clamp(0.0, 1.0),
-                                        p.alpha.clamp(0.0, 1.0),
+                                        eff_alpha.clamp(0.0, 1.0),
                                     ]
                                 } else {
                                     [
                                         srgb_to_linear_lut(srgb_lut, p.color[0]),
                                         srgb_to_linear_lut(srgb_lut, p.color[1]),
                                         srgb_to_linear_lut(srgb_lut, p.color[2]),
-                                        p.alpha.clamp(0.0, 1.0),
+                                        eff_alpha.clamp(0.0, 1.0),
                                     ]
                                 };
                                 let q_idx = self.quad_scratch.len() as u32;
@@ -9352,8 +10527,8 @@ mod tests {
         };
         let mat = ParticleMaterial::default();
         let cp0 = ControlPoint0::from_normal([0.0; 3], [0.0, 0.0, 1.0]);
-        let mut sub = SubSystemInstance::new(0, 0.0, 12345, 45);
-        sub.step(&def, &mat, &cp0, &cp0, None, None, true, 1.0 / 60.0, 1.0, None, None);
+        let mut sub = SubSystemInstance::new(0, None, 0.0, 12345, 45);
+        sub.step(&def, &mat, &cp0, &cp0, None, None, None, true, 1.0 / 60.0, 1.0, None, None);
         assert_eq!(sub.particles.len(), 30);
     }
 
@@ -9406,7 +10581,7 @@ mod tests {
             [0.0, 1.0, 0.0, 200.0],
             [0.0, 0.0, 1.0, 300.0],
         ]);
-        let mut sub = SubSystemInstance::new(flash_idx, 0.0, 777, 128);
+        let mut sub = SubSystemInstance::new(flash_idx, None, 0.0, 777, 128);
         // Step 0.045s in 3x 1/60s substeps so the cone spans ~2..22 HU along +X
         for _ in 0..3 {
             sub.step(
@@ -9414,6 +10589,7 @@ mod tests {
                 &mat,
                 &cp0,
                 &cp0,
+                None,
                 None,
                 None,
                 true,
@@ -9468,10 +10644,10 @@ mod tests {
         let cp1 = ControlPoint0::from_normal(cp1_pos, [1.0, 0.0, 0.0]);
 
         // Step at high-refresh 240Hz (`dt = 1/240s`) for 12 steps (0.05s = exact halfway -> x = 350!)
-        let mut sub = SubSystemInstance::new(tr_idx, 0.0, 42, 4);
+        let mut sub = SubSystemInstance::new(tr_idx, None, 0.0, 42, 4);
         let dt = 1.0 / 240.0;
         for _ in 0..12 {
-            sub.step(&systems[tr_idx], &mat, &cp0, &cp1, None, None, true, dt, 1.0, None, None);
+            sub.step(&systems[tr_idx], &mat, &cp0, &cp1, None, None, None, true, dt, 1.0, None, None);
         }
         assert_eq!(sub.particles.len(), 1);
         let p = &sub.particles[0];
@@ -9484,7 +10660,7 @@ mod tests {
 
         // Step another 14 steps -> age > 0.10s -> tracer reaches CP1 and dies cleanly
         for _ in 0..14 {
-            sub.step(&systems[tr_idx], &mat, &cp0, &cp1, None, None, true, dt, 1.0, None, None);
+            sub.step(&systems[tr_idx], &mat, &cp0, &cp1, None, None, None, true, dt, 1.0, None, None);
         }
         assert!(sub.particles.is_empty(), "tracer should die upon reaching CP1");
 
@@ -9547,8 +10723,8 @@ mod tests {
         );
 
         // Impact sparks spawn at CP1 (x ~= 600), not CP0 (x = 100)!
-        let mut imp = SubSystemInstance::new(imp_idx, 0.0, 99, 24);
-        imp.step(&systems[imp_idx], &mat, &cp0, &cp1, None, None, true, 1.0 / 60.0, 1.0, None, None);
+        let mut imp = SubSystemInstance::new(imp_idx, None, 0.0, 99, 24);
+        imp.step(&systems[imp_idx], &mat, &cp0, &cp1, None, None, None, true, 1.0 / 60.0, 1.0, None, None);
         assert_eq!(imp.particles.len(), 8);
         for sp in &imp.particles {
             assert!(
@@ -9608,7 +10784,7 @@ mod tests {
         };
         let mat = ParticleMaterial::default();
         let cp0 = ControlPoint0::from_normal([100.0, 200.0, 0.0], [1.0, 0.0, 0.0]);
-        let mut sub = SubSystemInstance::new(blueglow_idx, 0.0, 7, 280);
+        let mut sub = SubSystemInstance::new(blueglow_idx, None, 0.0, 7, 280);
         sub.step(
             &systems[blueglow_idx],
             &mat,
@@ -9616,6 +10792,7 @@ mod tests {
             &cp0,
             None,
             Some(&hb_set),
+            None,
             true,
             1.0 / 60.0,
             1.0,
@@ -9635,6 +10812,7 @@ mod tests {
             &cp0,
             None,
             Some(&hb_set),
+            None,
             false,
             1.0 / 60.0,
             1.0,
@@ -9655,7 +10833,7 @@ mod tests {
             .find(|&&(ci, _)| systems[ci].name == "burningplayer_glow")
             .unwrap()
             .0;
-        let mut g_sub = SubSystemInstance::new(glow_idx, 0.0, 11, 15);
+        let mut g_sub = SubSystemInstance::new(glow_idx, None, 0.0, 11, 15);
         for _ in 0..15 {
             g_sub.step(
                 &systems[glow_idx],
@@ -9664,6 +10842,7 @@ mod tests {
                 &cp0,
                 None,
                 Some(&hb_set),
+                None,
                 true,
                 1.0 / 60.0,
                 1.0,
@@ -9700,7 +10879,7 @@ mod tests {
             sequences: seqs,
             first_seq: 0,
         });
-        let mut r_sub = SubSystemInstance::new(red_idx, 0.0, 99, 280);
+        let mut r_sub = SubSystemInstance::new(red_idx, None, 0.0, 99, 280);
         for _ in 0..8 {
             r_sub.step(
                 &systems[red_idx],
@@ -9709,6 +10888,7 @@ mod tests {
                 &cp0,
                 None,
                 Some(&hb_set),
+                None,
                 true,
                 1.0 / 60.0,
                 1.0,
@@ -9914,6 +11094,175 @@ mod tests {
             for c in &q.corners {
                 assert!(c[0].is_finite() && c[1].is_finite() && c[2].is_finite());
             }
+        }
+    }
+
+    #[test]
+    fn vanilla_phlogistinator_simulates_rings_parent_sparks_alpha2_and_crit_extras() {
+        let mut systems = Vec::new();
+        let mut by_name = FxHashMap::default();
+        let mut resolve_vmt = |_vmt: &str| 0usize;
+        ensure_vanilla_phlogistinator(&mut systems, &mut by_name, &mut resolve_vmt);
+
+        for name in [
+            "drg_phlo_stream_new_flame",
+            "drg_phlo_stream_crit_new_flame",
+            "phlo_stream_main_new_flame",
+            "phlo_stream_noise_sharp_new_flame",
+            "phlo_stream_glow_unlocked_new_flame",
+            "phlo_stream_glow_new_flame",
+            "phlo_stream_muzzle",
+            "phlo_stream_noise_unlocked_new_flame",
+            "phlo_stream_noise_new_flame",
+            "phlo_stream_crit_extras_new_flame",
+            "phlo_stream_drips",
+        ] {
+            assert!(by_name.contains_key(name), "missing vanilla Phlog system {name}");
+        }
+
+        let mut bank_mat = ParticleMaterial::default();
+        bank_mat.tex_id = 1;
+        let bank = ParticleBank {
+            textures: Vec::new(),
+            legacy_fx_tex_ids: [0; 6],
+            burn_tiled_tex_id: 0,
+            burn_tiled_meta: 0,
+            burn_screen_mask_tex_id: 0,
+            materials: vec![bank_mat],
+            systems,
+            by_name,
+        };
+
+        let cp0 = ControlPoint0::from_normal([0.0, 0.0, 50.0], [1.0, 0.0, 0.0]);
+        let mut mgr = ParticleWorldManager::new();
+        mgr.begin_frame(5.0);
+        let centroid = mgr.update_jungle_inferno_flamethrower(
+            &bank,
+            EffectKey::Flamethrower(1, 3),
+            "drg_phlo_stream_new_flame",
+            cp0,
+            [0.0; 3],
+            &[],
+            0.0,
+            0xF1A3,
+            None,
+        );
+        assert!(centroid.is_some(), "expected active flame centroid");
+
+        let eff = mgr
+            .effects
+            .get(&EffectKey::Flamethrower(1, 3))
+            .expect("phlog normal effect missing");
+        let find_sub = |name: &str| {
+            let idx = *bank.by_name.get(name).unwrap();
+            eff.subs.iter().find(|s| s.def_idx == idx).expect(name)
+        };
+
+        // 1. Main wave rings follow the 30-point Jungle Inferno jet & spin via RotationSpeedRandom + RotationBasic!
+        let main_sub = find_sub("phlo_stream_main_new_flame");
+        assert!(main_sub.particles.len() >= 8, "main rings={}", main_sub.particles.len());
+        let max_x = main_sub.particles.iter().map(|p| p.pos[0]).fold(0.0f32, f32::max);
+        assert!(max_x > 180.0, "main wave rings should reach downrange, got max_x={max_x:.1}");
+        assert!(
+            main_sub.particles.iter().any(|p| p.rotation_rad.abs() > 0.2),
+            "main wave rings should spin via RotationSpeedRandom + RotationBasic"
+        );
+
+        // 2. Child `phlo_stream_noise_sharp_new_flame` links to `main_sub`, spawns via PositionFromParentParticles,
+        //    gets short 0.01..0.05s lifetimes from tier-2 RemapInitialDistanceToCpScalar, and zeros `alpha2` beyond 100 HU!
+        let sparks_sub = find_sub("phlo_stream_noise_sharp_new_flame");
+        assert!(sparks_sub.parent_sub.is_some(), "sparks must reference parent main_sub");
+        assert!(!sparks_sub.particles.is_empty(), "expected active muzzle electric sparks");
+        for sp in &sparks_sub.particles {
+            assert!(
+                sp.lifetime <= 0.055,
+                "tier-2 RemapInitialDistanceToCpScalar must cap spark lifetime <=0.05s, got {}",
+                sp.lifetime
+            );
+            let dist = len3([sp.pos[0] - cp0.pos[0], sp.pos[1] - cp0.pos[1], sp.pos[2] - cp0.pos[2]]);
+            if dist >= 100.0 {
+                assert!(
+                    sp.alpha2 <= 1e-4,
+                    "sparks beyond 100 HU must have alpha2=0, got {} at dist={dist:.1}",
+                    sp.alpha2
+                );
+            }
+        }
+
+        // 3. Glow layers modulate `alpha2` from 0.4..1.0 over distance 0..400 HU
+        let glow_sub = find_sub("phlo_stream_glow_new_flame");
+        assert!(!glow_sub.particles.is_empty());
+        assert!(glow_sub.particles.iter().all(|p| (0.39..=1.01).contains(&p.alpha2)));
+
+        // 4. Crit Phlogistinator (`drg_phlo_stream_crit_new_flame`) spawns golden crescents & trailing drips!
+        mgr.update_jungle_inferno_flamethrower(
+            &bank,
+            EffectKey::Flamethrower(2, 4),
+            "drg_phlo_stream_crit_new_flame",
+            cp0,
+            [0.0; 3],
+            &[],
+            0.0,
+            0xC217,
+            None,
+        );
+        let ceff = mgr
+            .effects
+            .get(&EffectKey::Flamethrower(2, 4))
+            .expect("phlog crit effect missing");
+        let crit_idx = *bank.by_name.get("phlo_stream_crit_extras_new_flame").unwrap();
+        let drips_idx = *bank.by_name.get("phlo_stream_drips").unwrap();
+        let crit_sub = ceff.subs.iter().find(|s| s.def_idx == crit_idx).expect("crit_extras");
+        let drips_sub = ceff.subs.iter().find(|s| s.def_idx == drips_idx).expect("drips");
+        assert!(!crit_sub.particles.is_empty(), "expected crit crescent particles");
+        assert!(!drips_sub.particles.is_empty(), "expected crit drip trail particles");
+
+        // 5. Render quads cleanly from side view (tests RemapDotProductToScalar 3D ring yaw tilt!)
+        let quads = mgr.collect_sorted_quads(
+            &bank,
+            [120.0, -240.0, 80.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+        );
+        assert!(quads.len() >= 40, "expected rich Phlogistinator quad output, got {}", quads.len());
+        for q in quads {
+            for c in &q.corners {
+                assert!(c[0].is_finite() && c[1].is_finite() && c[2].is_finite());
+            }
+        }
+    }
+
+    #[test]
+    fn loads_tf2_phlogistinator_particles_from_vpk() {
+        let tf_dir = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
+            .join(".local/share/Steam/steamapps/common/Team Fortress 2/tf");
+        if !tf_dir.join("tf2_misc_dir.vpk").exists() {
+            return;
+        }
+        let bank = ParticleBank::load_from_tf_dir(&tf_dir);
+        let base_idx = bank
+            .find("drg_phlo_stream_new_flame")
+            .expect("drg_phlo_stream_new_flame missing from ParticleBank");
+        let crit_idx = bank
+            .find("drg_phlo_stream_crit_new_flame")
+            .expect("drg_phlo_stream_crit_new_flame missing from ParticleBank");
+        assert!(bank.systems[base_idx].children.len() >= 6);
+        assert!(bank.systems[crit_idx].children.len() >= 7);
+
+        for name in [
+            "phlo_stream_main_new_flame",
+            "phlo_stream_noise_sharp_new_flame",
+            "phlo_stream_glow_unlocked_new_flame",
+            "phlo_stream_glow_new_flame",
+            "phlo_stream_muzzle",
+            "phlo_stream_noise_unlocked_new_flame",
+            "phlo_stream_noise_new_flame",
+            "phlo_stream_crit_extras_new_flame",
+            "phlo_stream_drips",
+        ] {
+            let idx = bank.find(name).unwrap_or_else(|| panic!("missing {name}"));
+            let mat = &bank.materials[bank.systems[idx].mat_idx];
+            assert_ne!(mat.tex_id, 0, "{name}: expected real TF2 VTF texture id");
         }
     }
 }
