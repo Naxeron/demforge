@@ -3142,16 +3142,34 @@ fn paint_tf2_hud_overlay(
             18.5,
             Color32::from_rgba_unmultiplied(110, 225, 255, 58),
         );
+    } else if is_low {
+        painter.circle_filled(
+            Pos2::new(cx, cy),
+            17.5,
+            Color32::from_rgba_unmultiplied(235, 54, 42, 48),
+        );
     }
+    // Outer dark border + clearly visible unfilled gray cross (matching TF2 `HealthBG`)
+    // so mid/low HP reads cleanly as a draining cross rather than a chopped-off shape.
     painter.rect_filled(
         Rect::from_center_size(Pos2::new(cx, cy), Vec2::new(26.0, 10.0)),
         CornerRadius::same(1),
-        Color32::from_rgb(38, 35, 32),
+        Color32::from_rgb(18, 17, 16),
     );
     painter.rect_filled(
         Rect::from_center_size(Pos2::new(cx, cy), Vec2::new(10.0, 26.0)),
         CornerRadius::same(1),
-        Color32::from_rgb(38, 35, 32),
+        Color32::from_rgb(18, 17, 16),
+    );
+    painter.rect_filled(
+        Rect::from_center_size(Pos2::new(cx, cy), Vec2::new(22.0, 7.0)),
+        CornerRadius::same(1),
+        Color32::from_rgb(76, 72, 68),
+    );
+    painter.rect_filled(
+        Rect::from_center_size(Pos2::new(cx, cy), Vec2::new(7.0, 22.0)),
+        CornerRadius::same(1),
+        Color32::from_rgb(76, 72, 68),
     );
     let hp_ratio = (hp as f32 / base_hp.max(1) as f32).clamp(0.0, 1.0);
     let fill_h = 22.0 * hp_ratio;
@@ -3194,31 +3212,9 @@ fn paint_tf2_hud_overlay(
     );
 
     // 4. Bottom-Right Live Weapon Clip Ammo &/or Medic Ubercharge Meter!
-    //    Hide `0 CLIP` on clip-less TF2 weapons (Sniper Rifle, Minigun, Flamethrower, Medigun, Melee).
-    let pov_wpath = tl
-        .model_precache
-        .get(pov.weapon_model_index as usize)
-        .map(|s| s.as_str())
-        .unwrap_or("");
-    let clipless_weapon = pov.clip1 == 0
-        && (pov.class_id == 2
-            || pov.class_id == 6
-            || pov.class_id == 7
-            || pov_wpath.contains("sniper")
-            || pov_wpath.contains("flamethrower")
-            || pov_wpath.contains("minigun")
-            || pov_wpath.contains("medigun")
-            || pov_wpath.contains("shovel")
-            || pov_wpath.contains("market_gardener")
-            || pov_wpath.contains("bat")
-            || pov_wpath.contains("wrench")
-            || pov_wpath.contains("knife")
-            || pov_wpath.contains("sword")
-            || pov_wpath.contains("axe")
-            || pov_wpath.contains("saw")
-            || pov_wpath.contains("bottle"));
+    //    `m_iClip1` decodes `-1` (via `RecvProxy_IntSubOne`) on all clip-less/melee TF2 weapons.
     let mut right_y = monitor.bottom() - 88.0;
-    if pov.clip1 >= 0 && !clipless_weapon {
+    if pov.clip1 >= 0 {
         let ammo_box = Rect::from_min_size(
             Pos2::new(monitor.right() - 120.0, right_y),
             Vec2::new(106.0, 50.0),

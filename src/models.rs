@@ -50,6 +50,8 @@ pub const MAT_EXTRA_SELFILLUM_FRESNEL: u32 = 1 << 13;
 pub const MAT_EXTRA_INVULN_PROXY: u32 = 1 << 14;
 pub const MAT_EXTRA_ANIM_BUMP: u32 = 1 << 15;
 pub const MAT_EXTRA_DETAIL_ADDITIVE_SELFILLUM: u32 = 1 << 16;
+pub const MAT_EXTRA_CLAMP_UV: u32 = 1 << 17;
+pub const MAT_EXTRA_REFRACT_GLASS: u32 = 1 << 18;
 
 /// Hardware Vulkan blend pass for a model submesh slice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -2658,6 +2660,7 @@ fn resolve_and_load_materials_parallel(
             ModelBlendPass::Opaque
         };
 
+        let is_refract_glass = vmt.is_refract && albedo_slot == 0;
         let mut f = 0u32;
         if vmt.alphatest && blend_pass == ModelBlendPass::OpaqueNoCull {
             f |= MODEL_FLAG_ALPHATEST;
@@ -2668,7 +2671,7 @@ fn resolve_and_load_materials_parallel(
         if vmt.nocull {
             f |= MODEL_FLAG_NOCULL;
         }
-        if vmt.phong {
+        if vmt.phong || is_refract_glass {
             f |= MODEL_FLAG_PHONG;
         }
         if vmt.basemap_alpha_phong_mask {
@@ -2677,7 +2680,7 @@ fn resolve_and_load_materials_parallel(
         if vmt.rimlight {
             f |= MODEL_FLAG_RIMLIGHT;
         }
-        if vmt.envmap {
+        if vmt.envmap || is_refract_glass {
             f |= MODEL_FLAG_ENVMAP;
         }
         if vmt.blend_tint_by_base_alpha {
@@ -2685,6 +2688,12 @@ fn resolve_and_load_materials_parallel(
         }
 
         let mut extra = 0u32;
+        if vmt.is_eye {
+            extra |= MAT_EXTRA_CLAMP_UV;
+        }
+        if is_refract_glass {
+            extra |= MAT_EXTRA_REFRACT_GLASS;
+        }
         if vmt.halflambert || lightwarp_slot != 0 {
             extra |= MAT_EXTRA_HALFLAMBERT;
         }
@@ -2723,7 +2732,9 @@ fn resolve_and_load_materials_parallel(
                 extra |= MAT_EXTRA_MOD2X;
             }
         }
-        let fx_params = if vmt.selfillum && vmt.selfillum_fresnel {
+        let fx_params = if is_refract_glass {
+            [0.0, 1.0, 1.0, (vmt.alpha * 0.36).min(0.45)]
+        } else if vmt.selfillum && vmt.selfillum_fresnel {
             extra |= MAT_EXTRA_SELFILLUM_FRESNEL;
             if vmt.has_invuln_proxy {
                 extra |= MAT_EXTRA_INVULN_PROXY;
@@ -2773,24 +2784,32 @@ fn resolve_and_load_materials_parallel(
             let id = materials.len() as u32;
             let packed_flags_self = (f & 0xFFFF) | ((id & 0xFFFF) << 16);
             materials.push(GpuModelMaterial {
-                phong_params: [
-                    vmt.phong_exponent,
-                    vmt.phong_boost,
-                    exp_factor,
-                    if vmt.phong_albedo_tint { 1.0 } else { 0.0 },
-                ],
+                phong_params: if is_refract_glass {
+                    [64.0, 1.15, exp_factor, 0.0]
+                } else {
+                    [
+                        vmt.phong_exponent,
+                        vmt.phong_boost,
+                        exp_factor,
+                        if vmt.phong_albedo_tint { 1.0 } else { 0.0 },
+                    ]
+                },
                 fresnel_rim: [
                     vmt.phong_fresnel_ranges[0],
                     vmt.phong_fresnel_ranges[1],
                     vmt.phong_fresnel_ranges[2],
                     vmt.rimlight_exponent,
                 ],
-                env_rim_tint: [
-                    vmt.envmap_tint[0],
-                    vmt.envmap_tint[1],
-                    vmt.envmap_tint[2],
-                    vmt.rimlight_boost,
-                ],
+                env_rim_tint: if is_refract_glass {
+                    [0.65, 0.72, 0.80, 0.0]
+                } else {
+                    [
+                        vmt.envmap_tint[0],
+                        vmt.envmap_tint[1],
+                        vmt.envmap_tint[2],
+                        vmt.rimlight_boost,
+                    ]
+                },
                 tex_slots: [lightwarp_slot, phong_exp_slot, extra, si_packed],
                 scroll_vel: [
                     vmt.scroll1_vel[0],
@@ -2799,12 +2818,16 @@ fn resolve_and_load_materials_parallel(
                     vmt.scroll2_vel[1],
                 ],
                 fx_params,
-                fx_color: [
-                    vmt.color_tint[0],
-                    vmt.color_tint[1],
-                    vmt.color_tint[2],
-                    vmt.detail_blend_factor,
-                ],
+                fx_color: if is_refract_glass {
+                    [0.08, 0.12, 0.16, 0.0]
+                } else {
+                    [
+                        vmt.color_tint[0],
+                        vmt.color_tint[1],
+                        vmt.color_tint[2],
+                        vmt.detail_blend_factor,
+                    ]
+                },
                 fx_slots: [fx_slot_x, char_cm_slot, packed_tex, packed_flags_self],
             });
             id

@@ -180,6 +180,10 @@ pub struct PlayerEntityState {
     pub has_sim_tick: bool,
     /// `m_flModelScale` (default 1.0; >1.0 for MvM giant robots / bosses, scales combat text height!).
     pub model_scale: f32,
+    /// `DT_BasePlayer::m_iObserverMode` (0=None, 1=DeathCam, 2=FreezeCam, 3=Fixed, 4=InEye, 5=Chase, 6=Roaming).
+    pub observer_mode: u8,
+    /// Entity index extracted from `DT_BasePlayer::m_hObserverTarget` (`0` = none).
+    pub observer_target: u16,
 }
 
 impl Default for PlayerEntityState {
@@ -212,6 +216,8 @@ impl Default for PlayerEntityState {
             sim_tick: 0,
             has_sim_tick: false,
             model_scale: 1.0,
+            observer_mode: 0,
+            observer_target: 0,
         }
     }
 }
@@ -1862,6 +1868,17 @@ impl EntityWorld {
                 TrackSlot::AirDash => {
                     p.air_dash = hp.decoder.decode_i32(&mut br, cold)?.clamp(0, 255) as u8;
                 }
+                TrackSlot::ObserverMode => {
+                    p.observer_mode = hp.decoder.decode_i32(&mut br, cold)?.clamp(0, 255) as u8;
+                }
+                TrackSlot::ObserverTarget => {
+                    let h = hp.decoder.decode_i32(&mut br, cold)? as u32;
+                    p.observer_target = if h == 0 || h == 0x1F_FFFF {
+                        0
+                    } else {
+                        (h & 0x7FF) as u16
+                    };
+                }
                 TrackSlot::ModelScale => {
                     let s = hp.decoder.decode_f32(&mut br, cold)?;
                     if s > 0.05 && s < 20.0 {
@@ -1931,7 +1948,9 @@ impl EntityWorld {
                     };
                 }
                 TrackSlot::WeaponClip1 => {
-                    w.clip1 = hp.decoder.decode_i32(&mut br, cold)?.clamp(-1, 999) as i16;
+                    // Valve `SendPropIntWithMinusOneFlag` / `RecvProxy_IntSubOne`
+                    // (`basecombatweapon_shared.cpp:2837,2852`): wire encodes `clip + 1` (`0` => `-1`).
+                    w.clip1 = (hp.decoder.decode_i32(&mut br, cold)? - 1).clamp(-1, 999) as i16;
                 }
                 TrackSlot::WeaponState => {
                     w.weapon_state = hp.decoder.decode_i32(&mut br, cold)?.clamp(0, 255) as u8;
@@ -2441,6 +2460,17 @@ impl EntityWorld {
                     (TrackSlot::AirDash, DecodedValue::Int(ad)) => {
                         p.air_dash = ad.clamp(0, 255) as u8;
                     }
+                    (TrackSlot::ObserverMode, DecodedValue::Int(m)) => {
+                        p.observer_mode = m.clamp(0, 255) as u8;
+                    }
+                    (TrackSlot::ObserverTarget, DecodedValue::Int(h)) => {
+                        let hu = h as u32;
+                        p.observer_target = if hu == 0 || hu == 0x1F_FFFF {
+                            0
+                        } else {
+                            (hu & 0x7FF) as u16
+                        };
+                    }
                     (TrackSlot::ModelScale, DecodedValue::Float(s)) => {
                         if s > 0.05 && s < 20.0 {
                             p.model_scale = s;
@@ -2474,7 +2504,7 @@ impl EntityWorld {
                         self.weapons[eid].model_index = if mi > 0 { mi as u16 } else { 0 };
                     }
                     (TrackSlot::WeaponClip1, DecodedValue::Int(c)) => {
-                        self.weapons[eid].clip1 = c.clamp(-1, 999) as i16;
+                        self.weapons[eid].clip1 = (c - 1).clamp(-1, 999) as i16;
                     }
                     _ => {}
                 }
@@ -2489,7 +2519,7 @@ impl EntityWorld {
                         w.model_index = if mi > 0 { mi as u16 } else { 0 };
                     }
                     (TrackSlot::WeaponClip1, DecodedValue::Int(c)) => {
-                        w.clip1 = c.clamp(-1, 999) as i16;
+                        w.clip1 = (c - 1).clamp(-1, 999) as i16;
                     }
                     (TrackSlot::WeaponState, DecodedValue::Int(ws)) => {
                         w.weapon_state = ws.clamp(0, 255) as u8;
@@ -3629,5 +3659,118 @@ mod tests {
             .apply_packet_entities(14, true, 102, 0, false, 1, &dt, &st, &mut r4)
             .unwrap();
         assert!(!world.active_projectiles.contains(789));
+    }
+
+    #[test]
+    fn weapon_clip_applies_int_sub_one_and_player_decodes_observer_state() {
+        // Class 0: Weapon with `m_iClip1` (SendPropIntWithMinusOneFlag: wire = clip + 1)
+        let wep_props = vec![CompiledProp {
+            table_name: "DT_LocalWeaponData".into(),
+            prop_name: "m_iClip1".into(),
+            decoder: PropDecoder::Int {
+                bits: 8,
+                unsigned: true,
+                varint: false,
+            },
+            track: TrackSlot::WeaponClip1,
+        }];
+        let (wep_fast, wep_tracked) = CompiledClass::build_fast_tables(&wep_props, true);
+
+        // Class 1: Player with `m_iObserverMode` and `m_hObserverTarget`
+        let ply_props = vec![
+            CompiledProp {
+                table_name: "DT_BasePlayer".into(),
+                prop_name: "m_iObserverMode".into(),
+                decoder: PropDecoder::Int {
+                    bits: 3,
+                    unsigned: true,
+                    varint: false,
+                },
+                track: TrackSlot::ObserverMode,
+            },
+            CompiledProp {
+                table_name: "DT_BasePlayer".into(),
+                prop_name: "m_hObserverTarget".into(),
+                decoder: PropDecoder::Int {
+                    bits: 21,
+                    unsigned: true,
+                    varint: false,
+                },
+                track: TrackSlot::ObserverTarget,
+            },
+        ];
+        let (ply_fast, ply_tracked) = CompiledClass::build_fast_tables(&ply_props, true);
+
+        let dt = DataTables {
+            classes: vec![
+                CompiledClass {
+                    class_id: 0,
+                    class_name: "CTFRocketLauncher".into(),
+                    dt_name: "DT_WeaponRocketLauncher".into(),
+                    kind: ClassKind::Weapon,
+                    muzzle_style: MuzzleFlashStyle::None,
+                    tracer_style: BulletTracerStyle::None,
+                    is_straight_proj: false,
+                    is_fireball_proj: false,
+                    is_no_model_proj: false,
+                    fast_props: wep_fast,
+                    tracked_props: wep_tracked,
+                    props: wep_props,
+                },
+                CompiledClass {
+                    class_id: 1,
+                    class_name: "CTFPlayer".into(),
+                    dt_name: "DT_TFPlayer".into(),
+                    kind: ClassKind::Player,
+                    muzzle_style: MuzzleFlashStyle::None,
+                    tracer_style: BulletTracerStyle::None,
+                    is_straight_proj: false,
+                    is_fireball_proj: false,
+                    is_no_model_proj: false,
+                    fast_props: ply_fast,
+                    tracked_props: ply_tracked,
+                    props: ply_props,
+                },
+            ],
+            class_bits: 1,
+        };
+        let st = StringTableStore::default();
+        let mut world = EntityWorld::new();
+        world.set_server_tick(100);
+
+        let mut w = BitWriter::new();
+        // eid=5: Player observing eid=18 in OBS_MODE_IN_EYE (4)
+        w.write_entity_header(5, false, true);
+        w.write_bits(1, 1); // class 1 (Player)
+        w.write_bits(1, 10);
+        w.write_prop_delta(0);
+        w.write_bits(4, 3); // m_iObserverMode = 4
+        w.write_prop_delta(0);
+        w.write_bits((1 << 11) | 18, 21); // m_hObserverTarget = eid 18
+        w.write_prop_end();
+        // eid=200: Rocket launcher with wire m_iClip1 = 5 -> true clip = 4
+        w.write_entity_header(194, false, true);
+        w.write_bits(0, 1); // class 0 (Weapon)
+        w.write_bits(2, 10);
+        w.write_prop_delta(0);
+        w.write_bits(5, 8);
+        w.write_prop_end();
+        // eid=201: Melee weapon with wire m_iClip1 = 0 -> true clip = -1 (no clip)
+        w.write_entity_header(0, false, true);
+        w.write_bits(0, 1); // class 0 (Weapon)
+        w.write_bits(3, 10);
+        w.write_prop_delta(0);
+        w.write_bits(0, 8);
+        w.write_prop_end();
+        let buf = w.finish();
+        let mut r = buf.bit_reader();
+        world
+            .apply_packet_entities(10, false, -1, 0, false, 3, &dt, &st, &mut r)
+            .unwrap();
+
+        assert_eq!(world.players[5].observer_mode, 4);
+        assert_eq!(world.players[5].observer_target, 18);
+        assert_eq!(world.weapons[200].clip1, 4);
+        assert_eq!(world.weapons[201].clip1, -1);
     }
 }

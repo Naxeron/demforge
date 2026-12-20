@@ -404,6 +404,8 @@ pub struct TimelineTick {
     pub wearable_len: u16,
     pub beam_start: u32,
     pub beam_len: u16,
+    pub pov_obs_mode: u8,
+    pub pov_obs_target: u8,
     pub vm: PovViewModelSnapshot,
 }
 
@@ -435,6 +437,8 @@ pub struct SampledFrame {
     pub tick: i32,
     pub pov_origin: [f32; 3],
     pub pov_angles: [f32; 3],
+    pub pov_obs_mode: u8,
+    pub pov_obs_target: u8,
     pub pov_viewmodel: PovViewModelSnapshot,
     pub pov_bob: PovViewModelBob,
     pub players: Vec<PlayerSnapshot>,
@@ -1381,10 +1385,66 @@ impl DemoTimeline {
                     if !is_signon && saw_entities && tick >= 0 {
                         let mut pov_origin = cmd_info.active_origin();
                         let pov_angles = cmd_info.active_view_angles();
+                        let mut pov_obs_mode = 0u8;
+                        let mut pov_obs_target = 0u8;
                         if let Some(pov_eid) = pov_entity_id {
                             if let Some(p) = world.players.get(pov_eid as usize) {
-                                if p.in_pvs && p.life_state == 0 && pov_origin != [0.0; 3] {
-                                    pov_origin[2] += p.view_offset_z;
+                                if p.in_pvs && pov_origin != [0.0; 3] {
+                                    if p.life_state == 0 {
+                                        pov_origin[2] += p.view_offset_z;
+                                    } else {
+                                        pov_obs_mode = p.observer_mode;
+                                        let target_eid = p.observer_target as usize;
+                                        let target_player = if target_eid >= 1
+                                            && target_eid < world.players.len()
+                                            && target_eid != pov_eid as usize
+                                            && world.players[target_eid].in_pvs
+                                        {
+                                            Some((target_eid as u8, world.players[target_eid]))
+                                        } else {
+                                            None
+                                        };
+                                        match p.observer_mode {
+                                            4 | 5 => {
+                                                // `OBS_MODE_IN_EYE` (4) / `OBS_MODE_CHASE` (5):
+                                                // anchor to the observed player's eye position
+                                                // (`CalcInEyeCamView` / `CalcChaseCamView`) rather
+                                                // than the spectator's lagging feet-level `cmd_info`.
+                                                if let Some((teid, tp)) = target_player {
+                                                    pov_obs_target = teid;
+                                                    let vz = if tp.life_state == 0 {
+                                                        tp.view_offset_z.clamp(32.0, 78.0)
+                                                    } else {
+                                                        14.0
+                                                    };
+                                                    pov_origin = [
+                                                        tp.origin[0],
+                                                        tp.origin[1],
+                                                        tp.origin[2] + vz,
+                                                    ];
+                                                } else {
+                                                    pov_origin[2] += 14.0;
+                                                }
+                                            }
+                                            1 | 2 => {
+                                                // `OBS_MODE_DEATHCAM` / `OBS_MODE_FREEZECAM`:
+                                                // raise off the floor by `VEC_DEAD_VIEWHEIGHT` (14 HU).
+                                                pov_origin[2] += 14.0;
+                                            }
+                                            3 | 6 => {
+                                                // `OBS_MODE_FIXED` / `OBS_MODE_ROAMING`: `cmd_info`
+                                                // is already the exact camera position (`info_observer_point`).
+                                            }
+                                            _ => {
+                                                let dx = pov_origin[0] - p.origin[0];
+                                                let dy = pov_origin[1] - p.origin[1];
+                                                let dz = pov_origin[2] - p.origin[2];
+                                                if dx * dx + dy * dy + dz * dz <= 64.0 * 64.0 {
+                                                    pov_origin[2] += 14.0;
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -2301,6 +2361,8 @@ impl DemoTimeline {
                                     wearable_len,
                                     beam_start,
                                     beam_len,
+                                    pov_obs_mode,
+                                    pov_obs_target,
                                     vm: vm_snap,
                                 };
                                 continue;
@@ -2317,6 +2379,8 @@ impl DemoTimeline {
                             wearable_len,
                             beam_start,
                             beam_len,
+                            pov_obs_mode,
+                            pov_obs_target,
                             vm: vm_snap,
                         });
                     } else if !world.fired_weapons.is_empty() {
@@ -2582,8 +2646,13 @@ impl DemoTimeline {
             0.0
         };
 
-        // Guard against camera teleport interpolation
-        if dist3_sq(a.pov_origin, b.pov_origin) < 256.0 * 256.0 {
+        // Guard against camera teleport or observer mode/target switch interpolation
+        out.pov_obs_mode = a.pov_obs_mode;
+        out.pov_obs_target = a.pov_obs_target;
+        if a.pov_obs_mode == b.pov_obs_mode
+            && a.pov_obs_target == b.pov_obs_target
+            && dist3_sq(a.pov_origin, b.pov_origin) < 256.0 * 256.0
+        {
             out.pov_origin = lerp3(a.pov_origin, b.pov_origin, alpha);
             out.pov_angles = [
                 lerp_angle(a.pov_angles[0], b.pov_angles[0], alpha),
@@ -4102,6 +4171,8 @@ mod tests {
             wearable_len: 0,
             beam_start: 0,
             beam_len: 0,
+            pov_obs_mode: 0,
+            pov_obs_target: 0,
             vm: PovViewModelSnapshot::default(),
         }
     }

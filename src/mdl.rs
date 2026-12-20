@@ -19,6 +19,7 @@ const MSTUDIO_TEXTURE_SIZE: usize = 64;
 const MSTUDIO_BODYPART_SIZE: usize = 16;
 const MSTUDIO_MODEL_SIZE: usize = 148;
 const MSTUDIO_MESH_SIZE: usize = 116;
+const MSTUDIO_EYEBALL_SIZE: usize = 172;
 
 // Packed `OptimizedModel` (`.dx90.vtx`) struct sizes from `optimize.h` (`#pragma pack(1)`)
 const VTX_BODYPART_SIZE: usize = 8;
@@ -319,10 +320,14 @@ pub fn parse_mdl_buffers(mdl: &[u8], vvd: &[u8], vtx: &[u8]) -> Option<ParsedMdl
     }
 
     // 4. Parse `.vvd` vertex pool (applying LOD-0 fixup table when present)
-    let vvd_verts = parse_vvd_lod0(vvd)?;
+    let mut vvd_verts = parse_vvd_lod0(vvd)?;
     if vvd_verts.is_empty() {
         return None;
     }
+
+    let bones = parse_mdl_bones(mdl);
+    let attachments = parse_mdl_attachments(mdl);
+    let hitboxes = parse_mdl_hitboxes(mdl);
 
     // 5. Parse `.dx90.vtx` header & walk BodyParts -> Model[0] -> LOD[0] -> Meshes -> StripGroups -> Strips
     if vtx.len() < 36 || i32_le(vtx, 0) != 7 {
@@ -379,6 +384,8 @@ pub fn parse_mdl_buffers(mdl: &[u8], vvd: &[u8], vtx: &[u8]) -> Option<ParsedMdl
             let mdl_mesh_off = i32_le(mdl, mdl_mod + 76);
             let mdl_vert_byte_off = i32_le(mdl, mdl_mod + 84).max(0) as usize;
             let model_vert_base = mdl_vert_byte_off / MSTUDIO_VERTEX_SIZE;
+            let mdl_num_eyeballs = i32_le(mdl, mdl_mod + 100).max(0) as usize;
+            let mdl_eyeball_off = i32_le(mdl, mdl_mod + 104);
 
             let vtx_num_lods = i32_le(vtx, vtx_mod).max(0) as usize;
             let vtx_lod_off = i32_le(vtx, vtx_mod + 4);
@@ -415,8 +422,102 @@ pub fn parse_mdl_buffers(mdl: &[u8], vvd: &[u8], vtx: &[u8]) -> Option<ParsedMdl
                 };
 
                 let material_slot = i32_le(mdl, mdl_mesh).max(0) as usize;
+                let mesh_num_verts = i32_le(mdl, mdl_mesh + 8).max(0) as usize;
                 let mesh_vert_off = i32_le(mdl, mdl_mesh + 12).max(0) as usize;
+                let mesh_mat_type = i32_le(mdl, mdl_mesh + 24);
+                let mesh_mat_param = i32_le(mdl, mdl_mesh + 28);
                 let base_v = model_vert_base + mesh_vert_off;
+
+                // Exact Valve `CStudioRender::R_StudioEyeballPosition` (`r_studioflex.cpp:45-95`):
+                // `EyeRefract` eyeball meshes (`materialtype == 1`) store ambient-occlusion UVs
+                // in VVD; project the real straight-ahead iris UVs from `mstudioeyeball_t` using
+                // the head bone's `pose_to_bone` inverse bind matrix!
+                if mesh_mat_type == 1
+                    && mesh_mat_param >= 0
+                    && (mesh_mat_param as usize) < mdl_num_eyeballs
+                {
+                    if let Some(eb_off) = checked_rel(
+                        mdl_mod,
+                        mdl_eyeball_off + (mesh_mat_param as usize * MSTUDIO_EYEBALL_SIZE) as i32,
+                        mdl.len(),
+                        MSTUDIO_EYEBALL_SIZE,
+                    ) {
+                        let eb_bone = i32_le(mdl, eb_off + 4);
+                        if eb_bone >= 0 && (eb_bone as usize) < bones.len() {
+                            let org = [
+                                f32_le(mdl, eb_off + 8),
+                                f32_le(mdl, eb_off + 12),
+                                f32_le(mdl, eb_off + 16),
+                            ];
+                            let zoffset = f32_le(mdl, eb_off + 20);
+                            let up_raw = [
+                                f32_le(mdl, eb_off + 28),
+                                f32_le(mdl, eb_off + 32),
+                                f32_le(mdl, eb_off + 36),
+                            ];
+                            let fwd_raw = [
+                                -f32_le(mdl, eb_off + 40),
+                                -f32_le(mdl, eb_off + 44),
+                                -f32_le(mdl, eb_off + 48),
+                            ];
+                            let iris_scale = f32_le(mdl, eb_off + 60);
+                            if iris_scale.is_finite() && iris_scale > 0.05 {
+                                let norm3 = |v: [f32; 3]| -> [f32; 3] {
+                                    let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+                                    if l > 1e-8 {
+                                        [v[0] / l, v[1] / l, v[2] / l]
+                                    } else {
+                                        [0.0, 0.0, 1.0]
+                                    }
+                                };
+                                let cross3 = |a: [f32; 3], b: [f32; 3]| -> [f32; 3] {
+                                    [
+                                        a[1] * b[2] - a[2] * b[1],
+                                        a[2] * b[0] - a[0] * b[2],
+                                        a[0] * b[1] - a[1] * b[0],
+                                    ]
+                                };
+                                let up0 = norm3(up_raw);
+                                let fwd0 = norm3(fwd_raw);
+                                let right0 = norm3(cross3(fwd0, up0));
+                                let fwd1 = norm3([
+                                    fwd0[0] + 2.0 * zoffset * right0[0],
+                                    fwd0[1] + 2.0 * zoffset * right0[1],
+                                    fwd0[2] + 2.0 * zoffset * right0[2],
+                                ]);
+                                let right = norm3(cross3(fwd1, up0));
+                                let up = norm3(cross3(right, fwd1));
+                                let p2b = bones[eb_bone as usize].pose_to_bone;
+                                let v_end = (base_v + mesh_num_verts).min(vvd_verts.len());
+                                for v in &mut vvd_verts[base_v..v_end] {
+                                    let p = v.pos;
+                                    let bx = p2b[0][0] * p[0]
+                                        + p2b[0][1] * p[1]
+                                        + p2b[0][2] * p[2]
+                                        + p2b[0][3];
+                                    let by = p2b[1][0] * p[0]
+                                        + p2b[1][1] * p[1]
+                                        + p2b[1][2] * p[2]
+                                        + p2b[1][3];
+                                    let bz = p2b[2][0] * p[0]
+                                        + p2b[2][1] * p[1]
+                                        + p2b[2][2] * p[2]
+                                        + p2b[2][3];
+                                    let dx = bx - org[0];
+                                    let dy = by - org[1];
+                                    let dz = bz - org[2];
+                                    let u = -iris_scale
+                                        * (dx * right[0] + dy * right[1] + dz * right[2])
+                                        + 0.5;
+                                    let vv = -iris_scale
+                                        * (dx * up[0] + dy * up[1] + dz * up[2])
+                                        + 0.5;
+                                    v.uv = [u, vv];
+                                }
+                            }
+                        }
+                    }
+                }
 
                 let num_sg = i32_le(vtx, vtx_mesh).max(0) as usize;
                 let sg_off = i32_le(vtx, vtx_mesh + 4);
@@ -563,10 +664,6 @@ pub fn parse_mdl_buffers(mdl: &[u8], vvd: &[u8], vtx: &[u8]) -> Option<ParsedMdl
     if submeshes.is_empty() {
         return None;
     }
-
-    let bones = parse_mdl_bones(mdl);
-    let attachments = parse_mdl_attachments(mdl);
-    let hitboxes = parse_mdl_hitboxes(mdl);
 
     Some(ParsedMdl {
         checksum,

@@ -316,8 +316,10 @@ void main() {
     bool sine_alpha          = (extra_flags &  4096u) != 0u;
     bool has_selfillum_fresnel = (extra_flags &  8192u) != 0u;
     bool has_invuln_proxy      = (extra_flags & 16384u) != 0u;
-    bool has_anim_bump         = (extra_flags & 32768u) != 0u;
-    bool has_detail_add_si     = (extra_flags & 65536u) != 0u;
+    bool has_anim_bump         = (extra_flags &  32768u) != 0u;
+    bool has_detail_add_si     = (extra_flags &  65536u) != 0u;
+    bool clamp_uv              = (extra_flags & 131072u) != 0u;
+    bool is_refract_glass      = (extra_flags & 262144u) != 0u;
 
 #ifndef OPAQUE_ONLY
     // Exact Source Engine backface culling on blended passes (`$nocull 0` culls inward faces
@@ -416,7 +418,11 @@ void main() {
         return;
     }
 
-    vec4 albedo = texture(sampler2D(u_char_textures[nonuniformEXT(albedo_id)], u_world_sampler), uv1);
+    vec4 albedo = is_refract_glass
+        ? vec4(mat_col, 1.0)
+        : (clamp_uv
+            ? texture(sampler2D(u_char_textures[nonuniformEXT(albedo_id)], u_clamp_sampler), uv1)
+            : texture(sampler2D(u_char_textures[nonuniformEXT(albedo_id)], u_world_sampler), uv1));
 
 #ifndef OPAQUE_ONLY
     if (is_alphatest && !blend_tint_a && albedo.a < 0.35) {

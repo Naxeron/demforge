@@ -1804,7 +1804,7 @@ impl ViewerApp {
                 self.follow_entity = p.entity_id;
             }
         }
-        let (cam_pos, cam_pitch, cam_yaw, active_fov, pov_zoomed) = resolve_active_camera(
+        let (mut cam_pos, cam_pitch, cam_yaw, active_fov, pov_zoomed) = resolve_active_camera(
             self.cam_mode,
             &self.sampled,
             self.follow_entity,
@@ -1816,12 +1816,37 @@ impl ViewerApp {
             self.gui.fov_deg,
         );
 
+        // Compute exact camera basis for seamless far-plane skybox ray projection
+        let cam_fwd = source_angles_forward(cam_pitch, cam_yaw);
+
+        // In `OBS_MODE_CHASE` (5), `pov_origin` sits at the observed player's eye pivot; pull
+        // back along `-cam_fwd` by `CHASE_CAM_DISTANCE_MAX` (96 HU, `c_baseplayer.cpp:1590`)
+        // clamped against solid BSP brushes so third-person spectating never clips walls/floors.
+        if self.cam_mode == CameraMode::Pov
+            && self.sampled.pov_obs_mode == 5
+            && self.sampled.pov_obs_target != 0
+        {
+            const CHASE_DIST: f32 = 96.0;
+            let desired = [
+                cam_pos[0] - cam_fwd[0] * CHASE_DIST,
+                cam_pos[1] - cam_fwd[1] * CHASE_DIST,
+                cam_pos[2] - cam_fwd[2] * CHASE_DIST,
+            ];
+            let frac = renderer
+                .bsp_tree()
+                .trace_brush_ray(cam_pos, desired)
+                .map(|(t, _)| (t - 10.0 / CHASE_DIST).clamp(0.0, 1.0))
+                .unwrap_or(1.0);
+            cam_pos = [
+                cam_pos[0] - cam_fwd[0] * (CHASE_DIST * frac),
+                cam_pos[1] - cam_fwd[1] * (CHASE_DIST * frac),
+                cam_pos[2] - cam_fwd[2] * (CHASE_DIST * frac),
+            ];
+        }
+
         let view = Mat4::look_from_source_angles(cam_pos, cam_pitch, cam_yaw);
         let proj = Mat4::perspective_reverse_z_vk(active_fov, aspect, 4.0);
         let view_proj = proj.mul(view);
-
-        // Compute exact camera basis for seamless far-plane skybox ray projection
-        let cam_fwd = source_angles_forward(cam_pitch, cam_yaw);
         let mut cam_right = cross3(cam_fwd, [0.0, 0.0, 1.0]);
         let rlen = len3(cam_right);
         if rlen < 1e-5 {
@@ -1997,7 +2022,11 @@ impl ViewerApp {
                     continue;
                 }
                 if self.cam_mode == CameraMode::Pov {
-                    if p.is_pov() {
+                    if p.is_pov()
+                        || (self.sampled.pov_obs_mode == 4
+                            && self.sampled.pov_obs_target != 0
+                            && p.entity_id == self.sampled.pov_obs_target)
+                    {
                         continue;
                     }
                     // Hide teammates clipping directly inside the POV camera head in spawn
@@ -2679,11 +2708,10 @@ impl ViewerApp {
                                 bsp_tree,
                                 &bsp_env,
                             );
-                        let vm_skin_slot = if vm.skin == 0 || vm.skin == 1 {
-                            vm.skin as usize
-                        } else {
-                            pov_team_slot
-                        };
+                        // Exact Valve `CTFViewModel::GetSkin()` (`tf_viewmodel.cpp:362-401`):
+                        // `CTFViewModel::m_nSkin` stays `0` over the wire on BLU players; client
+                        // selects team skin `0 = RED / 1 = BLU` from `pPlayer->GetTeamNumber()`.
+                        let vm_skin_slot = pov_team_slot;
                         let arm_slice = arms.skins[vm_skin_slot];
                         if !arm_slice.is_empty() {
                             self.viewmodel_draws.push(ModelDraw {

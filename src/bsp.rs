@@ -83,7 +83,7 @@ const BRUSHSIDE_SKY_BIT: u32 = 1 << 31;
 const BRUSHSIDE_PLANE_MASK: u32 = !BRUSHSIDE_SKY_BIT;
 
 pub const MAX_WORLD_TEXTURES: usize = 4090;
-pub const MAX_CUBEMAPS: usize = 128;
+pub const MAX_CUBEMAPS: usize = 256;
 
 /// Bit flags packed into the upper 16 bits of `WorldVertex::blend_flags`.
 pub const WORLD_FLAG_ALPHATEST: u32 = 1 << 16;
@@ -1857,7 +1857,6 @@ struct TexData {
 #[derive(Clone, Copy)]
 struct Face {
     planenum: u16,
-    side: u8,
     firstedge: i32,
     numedges: i16,
     texinfo: i16,
@@ -3015,7 +3014,6 @@ where
         .chunks_exact(56)
         .map(|c| Face {
             planenum: u16_le(c, 0),
-            side: c[2],
             firstedge: i32_le(c, 4),
             numedges: i16_le(c, 8),
             texinfo: i16_le(c, 10),
@@ -3542,7 +3540,7 @@ where
                 queue_vtf(p, VtfJobKind::Srgb);
             }
         }
-        if has_albedo && !vmt.is_water {
+        if has_albedo || vmt.is_water {
             if let Some(p) = vmt.bumpmap.as_deref() {
                 if assets.has_file(p) {
                     queue_vtf(p, VtfJobKind::Linear);
@@ -3858,7 +3856,7 @@ where
             .as_deref()
             .and_then(|p| lookup_vtf(p, false))
             .unwrap_or(0);
-        let bump_slot = if albedo_slot != 0 && !vmt.is_water {
+        let bump_slot = if albedo_slot != 0 || vmt.is_water {
             vmt.bumpmap
                 .as_deref()
                 .and_then(|p| lookup_vtf(p, true))
@@ -4272,13 +4270,13 @@ where
             return;
         }
 
-        let mut normal = planes
+        // In Source VBSP (`writebsp.cpp:462-464`), `df->planenum = f->planenum` already selects
+        // the oriented plane whose normal points outward (`gl_rsurf.cpp:2532`); `face.side` is
+        // only `planenum & 1` relative to the parent BSP node's even splitting plane.
+        let normal = planes
             .get(face.planenum as usize)
             .map(|p| p.normal)
             .unwrap_or([0.0, 0.0, 1.0]);
-        if face.side != 0 {
-            normal = [-normal[0], -normal[1], -normal[2]];
-        }
         let world_normal = if let Some(m) = rot {
             norm3(mul_mat3(m, normal))
         } else {
@@ -5920,13 +5918,10 @@ where
             if face.dispinfo >= 0 || face.numedges < 3 {
                 continue;
             }
-            let mut fnrm = planes
+            let fnrm = planes
                 .get(face.planenum as usize)
                 .map(|p| p.normal)
                 .unwrap_or(basis_n);
-            if face.side != 0 {
-                fnrm = [-fnrm[0], -fnrm[1], -fnrm[2]];
-            }
             if dot3(fnrm, basis_n) < 0.05 {
                 continue;
             }

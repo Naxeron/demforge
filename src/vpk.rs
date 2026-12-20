@@ -250,17 +250,24 @@ pub fn decompress_lzma1(
 
 #[inline]
 fn normalize_path_cow(path: &str) -> Cow<'_, str> {
-    if !path.starts_with('/') && !path.bytes().any(|b| b == b'\\' || b.is_ascii_uppercase()) {
+    if !path.starts_with('/')
+        && !path.contains("//")
+        && !path.bytes().any(|b| b == b'\\' || b.is_ascii_uppercase())
+    {
         Cow::Borrowed(path)
     } else {
         let mut s = String::with_capacity(path.len());
-        let mut leading = true;
+        let mut prev_slash = true; // strips leading slashes and collapses consecutive `//`
         for b in path.bytes() {
             let c = if b == b'\\' { b'/' } else { b.to_ascii_lowercase() };
-            if leading && c == b'/' {
-                continue;
+            if c == b'/' {
+                if prev_slash {
+                    continue;
+                }
+                prev_slash = true;
+            } else {
+                prev_slash = false;
             }
-            leading = false;
             s.push(c as char);
         }
         Cow::Owned(s)
@@ -1048,6 +1055,7 @@ pub struct VmtInfo {
     pub unlit: bool,
     pub is_water: bool,
     pub is_refract: bool,
+    pub is_eye: bool,
     pub half_height_sky: bool,
     pub has_scroll: bool,
     /// `TextureScroll` proxy velocity `[du/dt, dv/dt]` for `$basetexturetransform`.
@@ -1235,6 +1243,7 @@ fn parse_vmt_text_into(text: &str, out: &mut VmtInfo) -> Option<String> {
     let mut include_target: Option<String> = None;
     let mut saw_shader = false;
     let mut water_fog_color: Option<[f32; 3]> = None;
+    let mut water_refract_tint: Option<[f32; 3]> = None;
 
     // Track nested block depth so DX8/Pyrovision/srgb fallback sub-blocks don't pollute DX9 keys!
     let mut depth_braces: i32 = 0;
@@ -1318,6 +1327,8 @@ fn parse_vmt_text_into(text: &str, out: &mut VmtInfo) -> Option<String> {
         } else if tok == "refract" {
             out.is_refract = true;
             out.translucent = true;
+        } else if tok == "eyerefract" || tok == "eyes" {
+            out.is_eye = true;
         } else if tok == "decalmodulate" {
             out.decal_modulate = true;
             out.translucent = true;
@@ -1604,6 +1615,9 @@ fn parse_vmt_text_into(text: &str, out: &mut VmtInfo) -> Option<String> {
                 "$basetexture" if out.basetexture.is_none() => {
                     out.basetexture = Some(normalize_vtf_path(v));
                 }
+                "$iris" if out.is_eye && out.basetexture.is_none() => {
+                    out.basetexture = Some(normalize_vtf_path(v));
+                }
                 "$hdrbasetexture" if out.hdr_basetexture.is_none() => {
                     out.hdr_basetexture = Some(normalize_vtf_path(v));
                 }
@@ -1619,7 +1633,7 @@ fn parse_vmt_text_into(text: &str, out: &mut VmtInfo) -> Option<String> {
                 "$blendmodulatetexture" if out.blendmodulatetexture.is_none() => {
                     out.blendmodulatetexture = Some(normalize_vtf_path(v));
                 }
-                "$bumpmap" if out.bumpmap.is_none() => {
+                "$bumpmap" | "$normalmap" if out.bumpmap.is_none() => {
                     out.bumpmap = Some(normalize_vtf_path(v));
                 }
                 "$detail" if out.detail.is_none() => {
@@ -1830,9 +1844,14 @@ fn parse_vmt_text_into(text: &str, out: &mut VmtInfo) -> Option<String> {
                         }
                     }
                 }
-                "$fogcolor" | "$refracttint" if water_fog_color.is_none() => {
+                "$fogcolor" if water_fog_color.is_none() => {
                     if let Some(c) = parse_vmt_color(v) {
                         water_fog_color = Some(c);
+                    }
+                }
+                "$refracttint" if water_refract_tint.is_none() => {
+                    if let Some(c) = parse_vmt_color(v) {
+                        water_refract_tint = Some(c);
                     }
                 }
                 "$basetexturetransform" => {
@@ -1854,8 +1873,17 @@ fn parse_vmt_text_into(text: &str, out: &mut VmtInfo) -> Option<String> {
         }
     }
 
+    if out.is_eye {
+        // Subtle glossy cornea reflection on TF2 `EyeRefract` eyeballs without chrome washout
+        out.phong = true;
+        out.phong_exponent = 64.0;
+        out.phong_boost = 0.55;
+        if out.envmap {
+            out.envmap_tint = [0.18, 0.18, 0.22];
+        }
+    }
     if out.is_water {
-        if let Some(wc) = water_fog_color {
+        if let Some(wc) = water_fog_color.or(water_refract_tint) {
             out.color_tint = wc;
         } else if out.color_tint == [1.0, 1.0, 1.0] {
             out.color_tint = [0.16, 0.34, 0.42];
@@ -1865,11 +1893,9 @@ fn parse_vmt_text_into(text: &str, out: &mut VmtInfo) -> Option<String> {
 }
 
 fn normalize_vtf_path(v: &str) -> String {
-    let s = v
-        .replace('\\', "/")
-        .trim_start_matches('/')
-        .to_ascii_lowercase();
-    let s = s.strip_prefix("materials/").unwrap_or(&s);
+    let norm = normalize_path_cow(v.trim());
+    let s = norm.as_ref();
+    let s = s.strip_prefix("materials/").unwrap_or(s);
     let s = s.strip_suffix(".vtf").unwrap_or(s);
     format!("materials/{s}.vtf")
 }
@@ -1923,14 +1949,9 @@ fn strip_bsp_patch_prefix(clean: &str) -> Option<String> {
 }
 
 fn normalize_mat_path(raw: &str) -> String {
-    let mut s = raw
-        .replace('\\', "/")
-        .trim_start_matches('/')
-        .to_ascii_lowercase();
-    if let Some(rest) = s.strip_prefix("materials/") {
-        s = rest.to_string();
-    }
-    s
+    let norm = normalize_path_cow(raw.trim());
+    let s = norm.as_ref();
+    s.strip_prefix("materials/").unwrap_or(s).to_string()
 }
 
 fn strip_vmt_comment(line: &str) -> &str {
@@ -2167,5 +2188,68 @@ mod tests {
         assert_eq!(info.rimlight_boost, 5.0);
         assert_eq!(info.sine_color, None);
         assert_eq!(info.sine_alpha, None);
+    }
+
+    #[test]
+    fn collapses_double_slashes_and_parses_eye_refract_and_water_vmts() {
+        assert_eq!(
+            normalize_vtf_path("models/props_japan//japanese_bridge01"),
+            "materials/models/props_japan/japanese_bridge01.vtf"
+        );
+        assert_eq!(
+            normalize_mat_path("materials\\models\\props_japan//japanese_bridge01"),
+            "models/props_japan/japanese_bridge01"
+        );
+
+        let eye = parse_vmt(
+            r#"
+"EyeRefract"
+{
+    "$Iris" "models/player/shared/eye-iris-blue"
+    "$CorneaTexture" "Engine/eye-cornea"
+    "$Envmap" "Engine/eye-reflection-cubemap-"
+}
+"#,
+        );
+        assert!(eye.is_eye);
+        assert_eq!(
+            eye.basetexture.as_deref(),
+            Some("materials/models/player/shared/eye-iris-blue.vtf")
+        );
+        assert!(eye.phong);
+
+        let lens = parse_vmt(
+            r#"
+"Refract"
+{
+    "$normalmap" "models/weapons/c_items/c_bazaar_sniper_scope_normal"
+    "$refractamount" ".05"
+}
+"#,
+        );
+        assert!(lens.is_refract);
+        assert!(lens.basetexture.is_none());
+        assert_eq!(
+            lens.bumpmap.as_deref(),
+            Some("materials/models/weapons/c_items/c_bazaar_sniper_scope_normal.vtf")
+        );
+
+        let water = parse_vmt(
+            r#"
+"Water"
+{
+    "$abovewater" 0
+    "$refracttint" "[0.95 1.0 0.97]"
+    "$normalmap" "water/tfwater001_normal"
+    "$fogcolor" "{24 38 53}"
+}
+"#,
+        );
+        assert!(water.is_water);
+        assert_eq!(
+            water.bumpmap.as_deref(),
+            Some("materials/water/tfwater001_normal.vtf")
+        );
+        assert!(water.color_tint[0] < 0.2 && water.color_tint[2] > water.color_tint[0]);
     }
 }

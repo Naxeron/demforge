@@ -120,9 +120,9 @@ impl PreloadedHudAssets {
                                             .min(255)
                                             as u8;
                                         let mask_a = 255u8.saturating_sub(lum);
-                                        px[0] = 6;
-                                        px[1] = 8;
-                                        px[2] = 12;
+                                        px[0] = 0;
+                                        px[1] = 0;
+                                        px[2] = 0;
                                         px[3] = mask_a;
                                     }
                                     (w, h, rgba)

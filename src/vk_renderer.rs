@@ -510,12 +510,16 @@ impl SceneUniforms {
         time_secs: f32,
     ) -> Self {
         let mut u = Self::from_env(env, None, sky3d_cam_pos, sky3d_vp, time_secs, &[], &[], 0);
+        // 3D skybox surfaces reflect the skybox directly (never an unrelated indoor `u_cubemaps[0]`)
+        // and carry bit 31 in `dlight_info[3]` so `world.frag` scales sky3d water cleanly.
+        u.dlight_info[2] = 0;
+        u.dlight_info[3] = 0x8000_0000;
         let inv_scale = 1.0 / sc.scale.max(1.0);
         if sc.fog_enable {
             let fog_start = sc.fog_start * inv_scale;
             let fog_end = sc.fog_end * inv_scale;
             u.sun_color_fog_start[3] = fog_start;
-            u.ambient_fog_end[3] = 1.0 / (fog_end - fog_start).max(500.0);
+            u.ambient_fog_end[3] = 1.0 / (fog_end - fog_start).max(500.0 * inv_scale);
             u.fog_color_density = [
                 sc.fog_color[0],
                 sc.fog_color[1],

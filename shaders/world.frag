@@ -96,7 +96,11 @@ vec3 sample_skybox(vec3 dir) {
     }
     uv.x = clamp(uv.x, 0.002, 0.998);
     uv.y = clamp(uv.y * v_scale, 0.002, 0.998);
-    return textureLod(sampler2D(u_textures[nonuniformEXT(tex_id)], u_clamp_sampler), uv, 0.0).rgb;
+    vec3 sky = textureLod(sampler2D(u_textures[nonuniformEXT(tex_id)], u_clamp_sampler), uv, 0.0).rgb;
+    if (u_scene.sun_dir_has_sky.w < 1.5) {
+        sky *= mix(1.0, u_scene.sky_vscale_1.w, 0.85);
+    }
+    return sky;
 }
 
 // Sample the nearest baked BSP `env_cubemap` probe around this world position (falls back to skybox if none).
@@ -105,7 +109,7 @@ vec3 sample_local_env(vec3 world_pos, vec3 refl_dir, float lod) {
         return sample_skybox(refl_dir);
     }
     uint count = min(u_scene.dlight_info.y, 16u);
-    uint best_slot = u_scene.dlight_info.w;
+    uint best_slot = u_scene.dlight_info.w & 0x7FFFFFFFu;
     float best_d2 = 1e30;
     for (uint i = 0u; i < count; ++i) {
         vec3 dp = world_pos - u_scene.cubemap_probes[i].xyz;
@@ -117,6 +121,59 @@ vec3 sample_local_env(vec3 world_pos, vec3 refl_dir, float lod) {
     }
     vec3 c = textureLod(samplerCube(u_cubemaps[nonuniformEXT(best_slot)], u_clamp_sampler), refl_dir, lod).rgb;
     return min(c, vec3(6.0));
+}
+
+// Seamless water reflection: smoothly blends the 2 nearest local cubemaps (eliminating hard
+// Voronoi seams across ponds/rivers) and transitions to the true skybox on open/distant ocean
+// and 3D skybox water.
+vec3 sample_water_env(vec3 world_pos, vec3 refl_dir, bool is_sky3d) {
+    vec3 sky_refl = sample_skybox(refl_dir);
+    if (is_sky3d || u_scene.dlight_info.z == 0u) {
+        return sky_refl;
+    }
+    uint count = min(u_scene.dlight_info.y, 16u);
+    if (count == 0u) {
+        return sky_refl;
+    }
+    uint best_slot = u_scene.dlight_info.w & 0x7FFFFFFFu;
+    uint second_slot = best_slot;
+    float best_d2 = 1e30;
+    float second_d2 = 1e30;
+    for (uint i = 0u; i < count; ++i) {
+        vec3 dp = world_pos - u_scene.cubemap_probes[i].xyz;
+        float d2 = dot(dp, dp);
+        uint slot = floatBitsToUint(u_scene.cubemap_probes[i].w);
+        if (d2 < best_d2) {
+            second_d2 = best_d2;
+            second_slot = best_slot;
+            best_d2 = d2;
+            best_slot = slot;
+        } else if (d2 < second_d2) {
+            second_d2 = d2;
+            second_slot = slot;
+        }
+    }
+    float d1 = sqrt(best_d2);
+    float sky_mix = smoothstep(500.0, 1400.0, d1);
+    if (sky_mix >= 0.999) {
+        return sky_refl;
+    }
+    vec3 local_refl = min(
+        textureLod(samplerCube(u_cubemaps[nonuniformEXT(best_slot)], u_clamp_sampler), refl_dir, 1.1).rgb,
+        vec3(2.5)
+    );
+    if (second_slot != best_slot && second_d2 < 1e29) {
+        float d2 = sqrt(second_d2);
+        float blend2 = smoothstep(0.55, 1.0, d1 / max(d2, 1.0)) * 0.5;
+        if (blend2 > 0.01) {
+            vec3 refl2 = min(
+                textureLod(samplerCube(u_cubemaps[nonuniformEXT(second_slot)], u_clamp_sampler), refl_dir, 1.1).rgb,
+                vec3(2.5)
+            );
+            local_refl = mix(local_refl, refl2, blend2);
+        }
+    }
+    return mix(local_refl, sky_refl, max(sky_mix, 0.30));
 }
 
 vec3 perturb_normal_from_uv(vec3 N, vec3 world_pos, vec2 uv, vec3 ts_n, float strength) {
@@ -328,8 +385,19 @@ void main() {
 #endif
 
     vec3 geo_n = normalize(v_normal);
+    vec3 to_cam = u_scene.cam_pos_pad.xyz - v_world_pos;
+    float cam_d2 = dot(to_cam, to_cam);
+    float inv_cam_d = inversesqrt(max(cam_d2, 1e-8));
+    float dist = cam_d2 * inv_cam_d;
+    vec3 view_dir = to_cam * inv_cam_d;
+
 #ifndef OPAQUE_ONLY
-    if ((is_nocull || is_translucent) && !gl_FrontFacing) {
+    // Single-sided water surfaces: prevents `$abovewater 0` (`*_beneath`) underside faces
+    // from double-blending on top of above-water surfaces while still rendering from underwater!
+    if (is_water && dot(geo_n, view_dir) <= 0.0) {
+        discard;
+    }
+    if ((is_nocull || (is_translucent && !is_water)) && !gl_FrontFacing) {
         geo_n = -geo_n;
     }
 #endif
@@ -359,11 +427,6 @@ void main() {
     vec3 sun_dir = u_scene.sun_dir_has_sky.xyz;
     vec3 sun_col = u_scene.sun_color_fog_start.rgb;
     vec3 amb_col = u_scene.ambient_fog_end.rgb;
-    vec3 to_cam = u_scene.cam_pos_pad.xyz - v_world_pos;
-    float cam_d2 = dot(to_cam, to_cam);
-    float inv_cam_d = inversesqrt(max(cam_d2, 1e-8));
-    float dist = cam_d2 * inv_cam_d;
-    vec3 view_dir = to_cam * inv_cam_d;
     float inv_exp = u_scene.sky_vscale_1.w;
 
     float mat_alpha = (albedo2_id == 0u) ? v_blend : 1.0;
@@ -373,21 +436,45 @@ void main() {
 
     if (is_water) {
 #ifndef OPAQUE_ONLY
-        // Stylized TF2 water: animated dual-frequency ripples + baked local cubemap / skybox reflection!
-        float w1 = sin(v_world_pos.x * 0.042 + v_world_pos.y * 0.028 + t_sec * 1.65) * 0.042;
-        float w2 = cos(v_world_pos.y * 0.056 - v_world_pos.x * 0.031 - t_sec * 1.35) * 0.034;
-        float w3 = sin((v_world_pos.x + v_world_pos.y) * 0.095 + t_sec * 2.4) * 0.018;
-        vec3 wn = normalize(geo_n + vec3(w1 + w3, w2 - w3 * 0.7, 0.0));
+        bool is_sky3d = (u_scene.dlight_info.w & 0x80000000u) != 0u;
+        // Scale world-space water ripple UVs consistently between playable world and 16x 3D skybox
+        // and attenuate ripple amplitude with distance to eliminate far-field checkerboard moire!
+        float ripple_world_scale = is_sky3d ? 16.0 : 1.0;
+        vec2 wpos_uv = v_world_pos.xy * (ripple_world_scale / 192.0);
+        float ripple_dist = dist * ripple_world_scale;
+        float ripple_fade = 1.0 - smoothstep(1400.0, 5200.0, ripple_dist);
+
+        vec3 wn = geo_n;
+        if (bump_id != 0u && ripple_fade > 0.01) {
+            vec2 uv_a = wpos_uv + vec2(t_sec * 0.045, t_sec * 0.028);
+            vec2 uv_b = vec2(wpos_uv.x * 0.63 - wpos_uv.y * 0.37, wpos_uv.x * 0.37 + wpos_uv.y * 0.63)
+                - vec2(t_sec * 0.031, t_sec * 0.042);
+            vec3 n_a = texture(sampler2D(u_textures[nonuniformEXT(bump_id)], u_world_sampler), uv_a).xyz * 2.0 - 1.0;
+            vec3 n_b = texture(sampler2D(u_textures[nonuniformEXT(bump_id)], u_world_sampler), uv_b).xyz * 2.0 - 1.0;
+            vec2 pert = (n_a.xy + n_b.xy) * (0.125 * ripple_fade);
+            wn = normalize(geo_n + vec3(pert.x, pert.y, 0.0));
+        } else if (ripple_fade > 0.01) {
+            vec2 wp = v_world_pos.xy * ripple_world_scale;
+            float w1 = sin(wp.x * 0.037 + wp.y * 0.023 + t_sec * 1.45) * 0.022;
+            float w2 = cos(wp.y * 0.051 - wp.x * 0.019 - t_sec * 1.15) * 0.018;
+            float w3 = sin((wp.x * 0.6 - wp.y * 0.8) * 0.073 + t_sec * 1.95) * 0.012;
+            wn = normalize(geo_n + vec3((w1 + w3) * ripple_fade, (w2 - w3 * 0.7) * ripple_fade, 0.0));
+        }
+
         float fresnel = pow(1.0 - max(dot(wn, view_dir), 0.0), 3.2);
         vec3 refl_dir = reflect(-view_dir, wn);
         refl_dir.z = max(refl_dir.z, 0.04);
-        vec3 env_refl = sample_local_env(v_world_pos, refl_dir, 0.5);
+        vec3 env_refl = sample_water_env(v_world_pos, refl_dir, is_sky3d);
         vec3 half_v = normalize(sun_dir + view_dir);
-        float spec = pow(max(dot(wn, half_v), 0.0), 64.0);
+        float spec = pow(max(dot(wn, half_v), 0.0), 64.0) * (0.35 + 0.65 * ripple_fade);
         vec3 deep = v_color * (amb_col * 0.65 + sun_col * 0.35 + dlight * 0.6);
-        lit = mix(deep, env_refl, clamp(0.18 + fresnel * 0.72, 0.0, 0.88))
-            + sun_col * (spec * 1.15) + dlight * 0.25;
-        out_alpha = clamp(0.72 + fresnel * 0.24, 0.60, 0.94);
+        lit = mix(deep, env_refl, clamp(0.22 + fresnel * 0.68, 0.0, 0.88))
+            + sun_col * (spec * 0.95) + dlight * 0.25;
+        // Deep 3D skybox ocean & distant world ocean become opaque so underlying skybox seabed
+        // brushes and world/skybox overlap edges never bleed through as bright rectangles!
+        out_alpha = is_sky3d
+            ? 1.0
+            : clamp(0.74 + fresnel * 0.24 + smoothstep(900.0, 2400.0, dist) * 0.26, 0.65, 1.0);
 #endif
     } else if (is_unlit) {
         lit = albedo.rgb * v_color * (has_scroll ? 0.82 : 0.96) * mix(1.0, inv_exp, 0.5);
