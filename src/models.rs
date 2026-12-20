@@ -8,7 +8,9 @@ use crate::anim::{
     IDENTITY_3X4,
 };
 use crate::fxhash::{FxHashMap, FxHashSet};
+use crate::items_game::{player_bodygroup_bit, ItemSchema};
 use crate::mdl::{load_mdl, MdlAttachment, MdlBone, MdlHitbox, MdlSubmesh, ParsedMdl};
+use crate::stringtable::resolve_model_path;
 use crate::timeline::{DemoTimeline, ModelStreamBatch, UsedDemoModels};
 use crate::vpk::{AssetStore, VmtInfo, ZipPak};
 use crate::vtf::{
@@ -52,6 +54,19 @@ pub const MAT_EXTRA_ANIM_BUMP: u32 = 1 << 15;
 pub const MAT_EXTRA_DETAIL_ADDITIVE_SELFILLUM: u32 = 1 << 16;
 pub const MAT_EXTRA_CLAMP_UV: u32 = 1 << 17;
 pub const MAT_EXTRA_REFRACT_GLASS: u32 = 1 << 18;
+/// Material has Valve's `ItemTintColor` proxy (or `$colortint_base`), so cosmetic paint overrides
+/// its tint color while unpainted submeshes (e.g. metal/eyes) keep their own VMT color.
+pub const MAT_EXTRA_ITEM_TINT: u32 = 1 << 19;
+
+#[inline]
+pub fn srgb_to_linear_ch(c: f32) -> f32 {
+    let c = c.max(0.0);
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
 
 /// Hardware Vulkan blend pass for a model submesh slice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -211,6 +226,8 @@ impl ModelSlices {
 #[derive(Debug, Clone)]
 pub struct BodyPartSlices {
     pub base: u32,
+    /// Canonical `items_game.txt` player bodygroup bit (`player_bodygroup_bit(&bp.name)`).
+    pub hide_bit: u32,
     /// Indexed by `variant = (body / base) % variants.len()`, then `[0 = RED, 1 = BLU, 2 = RED invuln, 3 = BLU invuln]`.
     pub variants: Vec<[MeshSlice; 4]>,
 }
@@ -228,12 +245,24 @@ pub struct WeaponMesh {
     pub muzzle_attachment: Option<MdlAttachment>,
 }
 
+/// One selectable `m_nBody` bodypart on a multi-variant cosmetic wearable
+/// (e.g. `id_badge.mdl` with 9 class variants, `pyro_pyromancers_mask.mdl`, `world_traveller_*.mdl`).
+#[derive(Debug, Clone)]
+pub struct WearableBodyPart {
+    pub name: String,
+    pub base: u32,
+    /// Indexed by `[variant][skin_idx]` (each skin list matches `WearableMesh::skins.len()`).
+    pub variants: Vec<Vec<ModelSlices>>,
+}
+
 /// Bone-merged TF2 player cosmetic / hat / coat / backpack / shield (`CTFWearable`).
 #[derive(Debug, Clone)]
 pub struct WearableMesh {
-    pub skins: [ModelSlices; 2], // 0 = RED/default, 1 = BLU
+    /// Default bodygroup (`m_nBody == 0`) slices per skin family (`0..num_skins`, at least 1).
+    pub skins: Vec<ModelSlices>,
+    /// Non-empty when the MDL defines multi-variant `m_nBody` bodyparts.
+    pub bodyparts: Vec<WearableBodyPart>,
     pub bones: Vec<MdlBone>,
-    pub default_tint: [f32; 3],
 }
 
 /// First-person POV viewmodel arms (`models/weapons/c_models/c_<class>_arms.mdl`) + sequence decoder.
@@ -309,10 +338,13 @@ pub struct ClassModelPack {
     pub class_default_weapons: [Option<WeaponMesh>; 10],
     /// Live active weapons indexed by demo `modelprecache` index.
     pub precache_weapons: FxHashMap<u16, WeaponMesh>,
-    /// Live player cosmetics / hats / shields indexed by demo `modelprecache` index.
+    /// Live player cosmetics / hats / shields indexed by unified model index
+    /// (`1..4096` precached, `4096..8192` networked `DynamicModels`).
     pub precache_wearables: FxHashMap<u16, WearableMesh>,
     /// Live dynamic props & projectiles indexed by `(model_index, skin)`.
     pub precache_props: FxHashMap<(u16, i32), DynamicModelEntry>,
+    /// Session-cached TF2 `scripts/items/items_game.txt` bodygroup/style/skin schema.
+    pub item_schema: Arc<ItemSchema>,
     /// Fallback rocket mesh when `model_index == 0`.
     pub rocket_mesh: MeshSlice,
     pub loaded_dynamic_models: usize,
@@ -505,7 +537,6 @@ struct BaseModelCache {
     materials: Vec<GpuModelMaterial>,
     vtf_cache: FxHashMap<String, u32>,
     mat_cache: FxHashMap<String, MatCacheEntry>,
-    colortint_cache: FxHashMap<String, [f32; 3]>,
     class_meshes: [[MeshSlice; 4]; 10],
     class_bodyparts: [Vec<BodyPartSlices>; 10],
     class_hitboxes: [Vec<MdlHitbox>; 10],
@@ -517,6 +548,7 @@ struct BaseModelCache {
     invuln_overlay_normal: Option<Arc<DecodedVtf>>,
     invuln_overlay_tint: Option<Arc<DecodedVtf>>,
     class_default_weapons: [Option<WeaponMesh>; 10],
+    item_schema: Arc<ItemSchema>,
     rocket_mesh: MeshSlice,
 }
 
@@ -550,6 +582,7 @@ impl BaseModelCache {
             Class(usize, &'static str),
             StockWeap(usize, &'static str),
             Rocket,
+            ItemSchema,
         }
 
         struct ClassLoaded {
@@ -573,7 +606,8 @@ impl BaseModelCache {
             skin0_mats: Vec<Option<String>>,
         }
 
-        let mut jobs: Vec<BaseJob> = Vec::with_capacity(19);
+        let mut jobs: Vec<BaseJob> = Vec::with_capacity(20);
+        jobs.push(BaseJob::ItemSchema);
         for &(cls_id, slug, _) in &CLASS_INFO {
             jobs.push(BaseJob::Class(cls_id, slug));
         }
@@ -585,6 +619,7 @@ impl BaseModelCache {
         let class_out: [Mutex<Option<ClassLoaded>>; 10] = std::array::from_fn(|_| Mutex::new(None));
         let weap_out: [Mutex<Option<WeaponLoaded>>; 10] = std::array::from_fn(|_| Mutex::new(None));
         let rocket_out: Mutex<Option<RocketLoaded>> = Mutex::new(None);
+        let schema_out: Mutex<Option<ItemSchema>> = Mutex::new(None);
         let next_job = AtomicUsize::new(0);
 
         std::thread::scope(|s| {
@@ -593,6 +628,7 @@ impl BaseModelCache {
             let class_out_ref = &class_out;
             let weap_out_ref = &weap_out;
             let rocket_out_ref = &rocket_out;
+            let schema_out_ref = &schema_out;
             let next_ref = &next_job;
             let workers = n_threads.min(jobs_ref.len()).max(1);
             for _ in 0..workers {
@@ -665,6 +701,10 @@ impl BaseModelCache {
                                 path,
                             });
                         }
+                        BaseJob::ItemSchema => {
+                            *schema_out_ref.lock().unwrap() =
+                                Some(ItemSchema::load_from_tf_dir(tf_dir));
+                        }
                         BaseJob::Rocket => {
                             if let Some(mut rocket) =
                                 load_mdl(assets_ref, "models/weapons/w_models/w_rocket.mdl")
@@ -692,6 +732,7 @@ impl BaseModelCache {
         let mut stock_weaps: [Option<WeaponLoaded>; 10] =
             std::array::from_fn(|i| weap_out[i].lock().unwrap().take());
         let rocket_loaded = rocket_out.into_inner().unwrap();
+        let item_schema = Arc::new(schema_out.into_inner().unwrap().unwrap_or_default());
 
         crate::prof::mark("models.base_stageA_mdls_anims", t_base);
         let t_base_b = std::time::Instant::now();
@@ -803,7 +844,6 @@ impl BaseModelCache {
         vtf_cache.reserve(192);
         let mut mat_cache: FxHashMap<String, MatCacheEntry> = FxHashMap::default();
         mat_cache.reserve(192);
-        let mut colortint_cache: FxHashMap<String, [f32; 3]> = FxHashMap::default();
 
         resolve_and_load_materials_parallel(
             &assets,
@@ -814,7 +854,6 @@ impl BaseModelCache {
             &mut materials,
             &mut vtf_cache,
             &mut mat_cache,
-            &mut colortint_cache,
             n_threads,
             None,
         );
@@ -906,6 +945,7 @@ impl BaseModelCache {
                     }
                     bp_slices.push(BodyPartSlices {
                         base: bp.base,
+                        hide_bit: player_bodygroup_bit(&bp.name),
                         variants,
                     });
                 }
@@ -947,7 +987,6 @@ impl BaseModelCache {
             materials,
             vtf_cache,
             mat_cache,
-            colortint_cache,
             class_meshes,
             class_bodyparts,
             class_hitboxes,
@@ -959,6 +998,7 @@ impl BaseModelCache {
             invuln_overlay_normal,
             invuln_overlay_tint,
             class_default_weapons,
+            item_schema,
             rocket_mesh,
         }
     }
@@ -972,7 +1012,6 @@ impl BaseModelCache {
             materials: vec![GpuModelMaterial::default()],
             vtf_cache: FxHashMap::default(),
             mat_cache: FxHashMap::default(),
-            colortint_cache: FxHashMap::default(),
             class_meshes: [[MeshSlice::default(); 4]; 10],
             class_bodyparts: std::array::from_fn(|_| Vec::new()),
             class_hitboxes: std::array::from_fn(|_| Vec::new()),
@@ -984,6 +1023,7 @@ impl BaseModelCache {
             invuln_overlay_normal: None,
             invuln_overlay_tint: None,
             class_default_weapons: std::array::from_fn(|_| None),
+            item_schema: Arc::new(ItemSchema::default()),
             rocket_mesh: MeshSlice::default(),
         }
     }
@@ -994,7 +1034,6 @@ impl BaseModelCache {
         ClassModelPack,
         FxHashMap<String, u32>,
         FxHashMap<String, MatCacheEntry>,
-        FxHashMap<String, [f32; 3]>,
     ) {
         let pack = ClassModelPack {
             vertices: self.vertices.clone(),
@@ -1018,16 +1057,12 @@ impl BaseModelCache {
             precache_weapons: FxHashMap::default(),
             precache_wearables: FxHashMap::default(),
             precache_props: FxHashMap::default(),
+            item_schema: Arc::clone(&self.item_schema),
             rocket_mesh: self.rocket_mesh,
             loaded_dynamic_models: 0,
             loaded_wearables: 0,
         };
-        (
-            pack,
-            self.vtf_cache.clone(),
-            self.mat_cache.clone(),
-            self.colortint_cache.clone(),
-        )
+        (pack, self.vtf_cache.clone(), self.mat_cache.clone())
     }
 }
 
@@ -1060,6 +1095,7 @@ impl ClassModelPack {
             precache_weapons: FxHashMap::default(),
             precache_wearables: FxHashMap::default(),
             precache_props: FxHashMap::default(),
+            item_schema: Arc::new(ItemSchema::default()),
             rocket_mesh: MeshSlice::default(),
             loaded_dynamic_models: 0,
             loaded_wearables: 0,
@@ -1099,23 +1135,30 @@ impl ClassModelPack {
         timeline: Option<&DemoTimeline>,
     ) -> Self {
         match timeline {
-            Some(tl) => Self::load_for_used_models(tf_dir, pak, &tl.model_precache, &tl.used_models),
+            Some(tl) => Self::load_for_used_models(
+                tf_dir,
+                pak,
+                &tl.model_precache,
+                &tl.dynamic_models,
+                &tl.used_models,
+            ),
             None => Self::load_from_tf_dir(tf_dir),
         }
     }
 
     /// Load the 9 animated TF2 classes + stock weapons + ALL live demo models directly from
-    /// `(model_precache, used_models)` so model loading can overlap with `smooth_player_trajectories`!
+    /// `(model_precache, dynamic_models, used_models)` so model loading can overlap with `smooth_player_trajectories`!
     pub fn load_for_used_models(
         tf_dir: &Path,
         pak: Option<Arc<ZipPak>>,
         model_precache: &[String],
+        dynamic_models: &[String],
         used_models: &UsedDemoModels,
     ) -> Self {
         let _mod_worker_guard = crate::sched::restrict_worker_off_critical(2);
         let t_dm = std::time::Instant::now();
         let base = BaseModelCache::get_or_build(tf_dir);
-        let (mut pack, mut vtf_cache, mut mat_cache, mut colortint_cache) = base.clone_into_pack();
+        let (mut pack, mut vtf_cache, mut mat_cache) = base.clone_into_pack();
         crate::prof::mark("models.demo_wait_base", t_dm);
 
         let assets = AssetStore::with_shared_pak(tf_dir, pak);
@@ -1136,7 +1179,7 @@ impl ClassModelPack {
         // 0. Viewmodel arms (`vm_seqs_by_arm_mi` + `pov_classes` fallbacks)
         let mut covered_vm_classes = [false; 10];
         for (arm_mi, seqs) in &used_models.vm_seqs_by_arm_mi {
-            let Some(path) = model_precache.get(*arm_mi as usize) else {
+            let Some(path) = resolve_model_path(model_precache, dynamic_models, *arm_mi) else {
                 continue;
             };
             let lower = path.to_ascii_lowercase();
@@ -1170,21 +1213,21 @@ impl ClassModelPack {
 
         // 1. Live active weapons
         for &weap_mi in &used_models.weapons {
-            let Some(path) = model_precache.get(weap_mi as usize) else {
+            let Some(path) = resolve_model_path(model_precache, dynamic_models, weap_mi) else {
                 continue;
             };
-            if !path.ends_with(".mdl") || path.starts_with('*') {
+            if !path.to_ascii_lowercase().ends_with(".mdl") || path.starts_with('*') {
                 continue;
             }
             jobs.push(DemoModelJob::Weapon {
                 mi: weap_mi,
-                path: path.clone(),
+                path: path.to_string(),
             });
         }
 
-        // 1b. Live cosmetics / wearables
+        // 1b. Live cosmetics / wearables (both precached & `DynamicModels` streamed cosmetics!)
         for &wr_mi in &used_models.wearables {
-            let Some(path) = model_precache.get(wr_mi as usize) else {
+            let Some(path) = resolve_model_path(model_precache, dynamic_models, wr_mi) else {
                 continue;
             };
             let lower = path.to_ascii_lowercase();
@@ -1197,7 +1240,7 @@ impl ClassModelPack {
             }
             jobs.push(DemoModelJob::Wearable {
                 mi: wr_mi,
-                path: path.clone(),
+                path: path.to_string(),
             });
         }
 
@@ -1213,10 +1256,10 @@ impl ClassModelPack {
         let mut pp_by_mi: FxHashMap<u16, usize> = FxHashMap::default();
 
         for &(mi, skin) in &used_models.projs {
-            let Some(path) = model_precache.get(mi as usize) else {
+            let Some(path) = resolve_model_path(model_precache, dynamic_models, mi) else {
                 continue;
             };
-            if !path.ends_with(".mdl") || path.starts_with('*') {
+            if !path.to_ascii_lowercase().ends_with(".mdl") || path.starts_with('*') {
                 continue;
             }
             if let Some(&idx) = pp_by_mi.get(&mi) {
@@ -1228,7 +1271,7 @@ impl ClassModelPack {
                 pp_by_mi.insert(mi, idx);
                 pp_specs.push(ProjPropSpec {
                     mi,
-                    path: path.clone(),
+                    path: path.to_string(),
                     is_proj: true,
                     proj_skins: vec![skin],
                     prop_skins: Vec::new(),
@@ -1236,13 +1279,13 @@ impl ClassModelPack {
             }
         }
         for &(mi, skin) in &used_models.props {
-            let Some(path) = model_precache.get(mi as usize) else {
+            let Some(path) = resolve_model_path(model_precache, dynamic_models, mi) else {
                 continue;
             };
-            if !path.ends_with(".mdl") || path.starts_with('*') {
+            let lower = path.to_ascii_lowercase();
+            if !lower.ends_with(".mdl") || lower.starts_with('*') {
                 continue;
             }
-            let lower = path.to_ascii_lowercase();
             if lower.contains("models/player/") || lower.contains("v_models/") {
                 continue;
             }
@@ -1256,7 +1299,7 @@ impl ClassModelPack {
                 pp_by_mi.insert(mi, idx);
                 pp_specs.push(ProjPropSpec {
                     mi,
-                    path: path.clone(),
+                    path: path.to_string(),
                     is_proj: false,
                     proj_skins: Vec::new(),
                     prop_skins: vec![skin],
@@ -1280,7 +1323,6 @@ impl ClassModelPack {
             &mut pack,
             &mut vtf_cache,
             &mut mat_cache,
-            &mut colortint_cache,
             n_threads,
             true,
             None,
@@ -1326,7 +1368,7 @@ impl ClassModelPack {
         let _mod_worker_guard = crate::sched::restrict_worker_live();
         let t_stream = std::time::Instant::now();
         let base = BaseModelCache::get_or_build(tf_dir);
-        let (mut pack, mut vtf_cache, mut mat_cache, mut colortint_cache) = base.clone_into_pack();
+        let (mut pack, mut vtf_cache, mut mat_cache) = base.clone_into_pack();
         crate::prof::mark("models.stream_base_ready", t_stream);
 
         let mut sent_tex = 0usize;
@@ -1345,6 +1387,8 @@ impl ClassModelPack {
         let stock_cache = StockAssetCache::for_tf_dir(tf_dir);
 
         let mut model_precache: Vec<String> = Vec::new();
+        let mut dynamic_models: Vec<String> = Vec::new();
+        let mut deferred_wearables: Vec<u16> = Vec::new();
         let mut seen_weapons: FxHashSet<u16> = FxHashSet::default();
         let mut seen_wearables: FxHashSet<u16> = FxHashSet::default();
         let mut seen_proj_skins: FxHashSet<(u16, i32)> = FxHashSet::default();
@@ -1357,6 +1401,8 @@ impl ClassModelPack {
 
         let mut ingest_batch = |b: ModelStreamBatch,
                                 model_precache: &mut Vec<String>,
+                                dynamic_models: &mut Vec<String>,
+                                deferred_wearables: &mut Vec<u16>,
                                 batch_jobs: &mut Vec<DemoModelJob>,
                                 pp_batch_idx: &mut FxHashMap<u16, usize>,
                                 vm_seqs_by_arm_mi: &mut FxHashMap<u16, Vec<u16>>,
@@ -1365,6 +1411,12 @@ impl ClassModelPack {
             if let Some(mp) = b.model_precache {
                 *model_precache = mp;
             }
+            let dyn_updated = if let Some(dm) = b.dynamic_models {
+                *dynamic_models = dm;
+                true
+            } else {
+                false
+            };
             for cls in 1..=9 {
                 if b.pov_classes[cls] {
                     pov_classes[cls] = true;
@@ -1380,23 +1432,48 @@ impl ClassModelPack {
                 }
             }
             for weap_mi in b.weapons {
+                let Some(path) = resolve_model_path(model_precache, dynamic_models, weap_mi) else {
+                    continue;
+                };
                 if !seen_weapons.insert(weap_mi) {
                     continue;
                 }
-                if let Some(path) = model_precache.get(weap_mi as usize) {
-                    if path.ends_with(".mdl") && !path.starts_with('*') {
-                        batch_jobs.push(DemoModelJob::Weapon {
-                            mi: weap_mi,
-                            path: path.clone(),
-                        });
-                    }
+                if path.to_ascii_lowercase().ends_with(".mdl") && !path.starts_with('*') {
+                    batch_jobs.push(DemoModelJob::Weapon {
+                        mi: weap_mi,
+                        path: path.to_string(),
+                    });
                 }
             }
+            if dyn_updated && !deferred_wearables.is_empty() {
+                let mut still_deferred = Vec::new();
+                for wr_mi in deferred_wearables.drain(..) {
+                    if let Some(path) = resolve_model_path(model_precache, dynamic_models, wr_mi) {
+                        if seen_wearables.insert(wr_mi) {
+                            let lower = path.to_ascii_lowercase();
+                            if lower.ends_with(".mdl")
+                                && !lower.starts_with('*')
+                                && !lower.contains("v_models/")
+                                && !lower.contains("/gibs/")
+                            {
+                                batch_jobs.push(DemoModelJob::Wearable {
+                                    mi: wr_mi,
+                                    path: path.to_string(),
+                                });
+                            }
+                        }
+                    } else {
+                        still_deferred.push(wr_mi);
+                    }
+                }
+                *deferred_wearables = still_deferred;
+            }
             for wr_mi in b.wearables {
-                if !seen_wearables.insert(wr_mi) {
+                if seen_wearables.contains(&wr_mi) {
                     continue;
                 }
-                if let Some(path) = model_precache.get(wr_mi as usize) {
+                if let Some(path) = resolve_model_path(model_precache, dynamic_models, wr_mi) {
+                    seen_wearables.insert(wr_mi);
                     let lower = path.to_ascii_lowercase();
                     if lower.ends_with(".mdl")
                         && !lower.starts_with('*')
@@ -1405,19 +1482,21 @@ impl ClassModelPack {
                     {
                         batch_jobs.push(DemoModelJob::Wearable {
                             mi: wr_mi,
-                            path: path.clone(),
+                            path: path.to_string(),
                         });
                     }
+                } else if !deferred_wearables.contains(&wr_mi) {
+                    deferred_wearables.push(wr_mi);
                 }
             }
             for (mi, skin) in b.projs {
+                let Some(path) = resolve_model_path(model_precache, dynamic_models, mi) else {
+                    continue;
+                };
                 if !seen_proj_skins.insert((mi, skin)) {
                     continue;
                 }
-                let Some(path) = model_precache.get(mi as usize) else {
-                    continue;
-                };
-                if !path.ends_with(".mdl") || path.starts_with('*') {
+                if !path.to_ascii_lowercase().ends_with(".mdl") || path.starts_with('*') {
                     continue;
                 }
                 pp_is_proj.insert(mi, true);
@@ -1438,7 +1517,7 @@ impl ClassModelPack {
                     pp_batch_idx.insert(mi, ji);
                     batch_jobs.push(DemoModelJob::ProjOrProp {
                         mi,
-                        path: path.clone(),
+                        path: path.to_string(),
                         is_proj: true,
                         proj_skins: vec![skin],
                         prop_skins: Vec::new(),
@@ -1446,16 +1525,16 @@ impl ClassModelPack {
                 }
             }
             for (mi, skin) in b.props {
+                let Some(path) = resolve_model_path(model_precache, dynamic_models, mi) else {
+                    continue;
+                };
                 if seen_proj_skins.contains(&(mi, skin)) || !seen_prop_skins.insert((mi, skin)) {
                     continue;
                 }
-                let Some(path) = model_precache.get(mi as usize) else {
-                    continue;
-                };
-                if !path.ends_with(".mdl") || path.starts_with('*') {
+                let lower = path.to_ascii_lowercase();
+                if !lower.ends_with(".mdl") || lower.starts_with('*') {
                     continue;
                 }
-                let lower = path.to_ascii_lowercase();
                 if lower.contains("models/player/") || lower.contains("v_models/") {
                     continue;
                 }
@@ -1476,7 +1555,7 @@ impl ClassModelPack {
                     pp_batch_idx.insert(mi, ji);
                     batch_jobs.push(DemoModelJob::ProjOrProp {
                         mi,
-                        path: path.clone(),
+                        path: path.to_string(),
                         is_proj: already_proj,
                         proj_skins: Vec::new(),
                         prop_skins: vec![skin],
@@ -1486,13 +1565,14 @@ impl ClassModelPack {
         };
 
         let push_vm_jobs = |model_precache: &[String],
+                            dynamic_models: &[String],
                             vm_arm_order: &mut Vec<u16>,
                             vm_seqs_by_arm_mi: &mut FxHashMap<u16, Vec<u16>>,
                             pov_classes: &[bool; 10],
                             dst: &mut Vec<DemoModelJob>| {
             let mut covered_vm_classes = [false; 10];
             for arm_mi in vm_arm_order.drain(..) {
-                let Some(path) = model_precache.get(arm_mi as usize) else {
+                let Some(path) = resolve_model_path(model_precache, dynamic_models, arm_mi) else {
                     continue;
                 };
                 let lower = path.to_ascii_lowercase();
@@ -1539,6 +1619,8 @@ impl ClassModelPack {
             ingest_batch(
                 first,
                 &mut model_precache,
+                &mut dynamic_models,
+                &mut deferred_wearables,
                 &mut batch_jobs,
                 &mut pp_batch_idx,
                 &mut vm_seqs_by_arm_mi,
@@ -1551,6 +1633,8 @@ impl ClassModelPack {
                         ingest_batch(
                             more,
                             &mut model_precache,
+                            &mut dynamic_models,
+                            &mut deferred_wearables,
                             &mut batch_jobs,
                             &mut pp_batch_idx,
                             &mut vm_seqs_by_arm_mi,
@@ -1572,6 +1656,7 @@ impl ClassModelPack {
                 vm_jobs_enqueued = true;
                 push_vm_jobs(
                     &model_precache,
+                    &dynamic_models,
                     &mut vm_arm_order,
                     &mut vm_seqs_by_arm_mi,
                     &pov_classes,
@@ -1597,6 +1682,8 @@ impl ClassModelPack {
                                 ingest_batch(
                                     more,
                                     &mut model_precache,
+                                    &mut dynamic_models,
+                                    &mut deferred_wearables,
                                     &mut batch_jobs,
                                     &mut pp_batch_idx,
                                     &mut vm_seqs_by_arm_mi,
@@ -1615,6 +1702,7 @@ impl ClassModelPack {
                         vm_jobs_enqueued = true;
                         push_vm_jobs(
                             &model_precache,
+                            &dynamic_models,
                             &mut vm_arm_order,
                             &mut vm_seqs_by_arm_mi,
                             &pov_classes,
@@ -1648,7 +1736,6 @@ impl ClassModelPack {
                     &mut pack,
                     &mut vtf_cache,
                     &mut mat_cache,
-                    &mut colortint_cache,
                     n_threads_bc,
                     false,
                     stream_ctx.as_mut(),
@@ -1681,6 +1768,7 @@ impl ClassModelPack {
             let mut vm_jobs: Vec<DemoModelJob> = Vec::with_capacity(vm_arm_order.len() + 2);
             push_vm_jobs(
                 &model_precache,
+                &dynamic_models,
                 &mut vm_arm_order,
                 &mut vm_seqs_by_arm_mi,
                 &pov_classes,
@@ -1702,7 +1790,6 @@ impl ClassModelPack {
                     &mut pack,
                     &mut vtf_cache,
                     &mut mat_cache,
-                    &mut colortint_cache,
                     n_threads,
                     false,
                     stream_ctx.as_mut(),
@@ -1769,8 +1856,10 @@ enum LoadedDemoModel {
     Wearable {
         mi: u16,
         parsed: Arc<ParsedMdl>,
-        skin_mats: [Vec<Option<String>>; 2],
-        has_skin1: bool,
+        /// Resolved material paths per skin (`0..num_skins`, up to 16).
+        skin_mats: Vec<Vec<Option<String>>>,
+        /// Optional multi-variant bodypart materials `[skin][bp][var][sub]`.
+        bp_mats: Option<Vec<Vec<Vec<Vec<Option<String>>>>>>,
     },
     ProjOrProp {
         mi: u16,
@@ -1856,19 +1945,42 @@ fn stage_a_load_demo_models(
                             if parsed.bones.is_empty() {
                                 return None;
                             }
-                            let raw_has_skin1 = parsed.num_skinfamilies > 1;
-                            let s0 = resolve_submesh_mats(assets, &parsed, &parsed.submeshes, 0);
-                            let s1 = if raw_has_skin1 {
-                                resolve_submesh_mats(assets, &parsed, &parsed.submeshes, 1)
+                            let num_skins = parsed.num_skinfamilies.clamp(1, 16);
+                            let mut skin_mats = Vec::with_capacity(num_skins);
+                            for sk in 0..num_skins {
+                                skin_mats.push(resolve_submesh_mats(
+                                    assets,
+                                    &parsed,
+                                    &parsed.submeshes,
+                                    sk as i32,
+                                ));
+                            }
+                            let has_multi_bp =
+                                parsed.bodyparts.iter().any(|bp| bp.variants.len() > 1);
+                            let bp_mats = if has_multi_bp {
+                                let mut all_sk = Vec::with_capacity(num_skins);
+                                for sk in 0..num_skins {
+                                    let mut sk_bps = Vec::with_capacity(parsed.bodyparts.len());
+                                    for bp in &parsed.bodyparts {
+                                        let mut vars = Vec::with_capacity(bp.variants.len());
+                                        for var_subs in &bp.variants {
+                                            vars.push(resolve_submesh_mats(
+                                                assets, &parsed, var_subs, sk as i32,
+                                            ));
+                                        }
+                                        sk_bps.push(vars);
+                                    }
+                                    all_sk.push(sk_bps);
+                                }
+                                Some(all_sk)
                             } else {
-                                Vec::new()
+                                None
                             };
-                            let has_skin1 = raw_has_skin1 && s1 != s0;
                             Some(LoadedDemoModel::Wearable {
                                 mi: *mi,
                                 parsed,
-                                skin_mats: [s0, s1],
-                                has_skin1,
+                                skin_mats,
+                                bp_mats,
                             })
                         })
                     }
@@ -1959,7 +2071,6 @@ fn process_demo_model_jobs(
     pack: &mut ClassModelPack,
     vtf_cache: &mut FxHashMap<String, u32>,
     mat_cache: &mut FxHashMap<String, MatCacheEntry>,
-    colortint_cache: &mut FxHashMap<String, [f32; 3]>,
     n_threads: usize,
     log_prof: bool,
     tex_stream: Option<&mut TexStreamCtx<'_>>,
@@ -1979,7 +2090,6 @@ fn process_demo_model_jobs(
         pack,
         vtf_cache,
         mat_cache,
-        colortint_cache,
         n_threads,
         log_prof,
         tex_stream,
@@ -1994,7 +2104,6 @@ fn finish_demo_models_stage_bc(
     pack: &mut ClassModelPack,
     vtf_cache: &mut FxHashMap<String, u32>,
     mat_cache: &mut FxHashMap<String, MatCacheEntry>,
-    colortint_cache: &mut FxHashMap<String, [f32; 3]>,
     n_threads: usize,
     log_prof: bool,
     tex_stream: Option<&mut TexStreamCtx<'_>>,
@@ -2017,10 +2126,27 @@ fn finish_demo_models_stage_bc(
     for m in &loaded_models {
         match m {
             LoadedDemoModel::VmArm { skin_mats, .. }
-            | LoadedDemoModel::Weapon { skin_mats, .. }
-            | LoadedDemoModel::Wearable { skin_mats, .. } => {
+            | LoadedDemoModel::Weapon { skin_mats, .. } => {
                 collect_mats(&skin_mats[0]);
                 collect_mats(&skin_mats[1]);
+            }
+            LoadedDemoModel::Wearable {
+                skin_mats,
+                bp_mats,
+                ..
+            } => {
+                for sm in skin_mats {
+                    collect_mats(sm);
+                }
+                if let Some(all_sk) = bp_mats {
+                    for sk_bps in all_sk {
+                        for bp in sk_bps {
+                            for var_mats in bp {
+                                collect_mats(var_mats);
+                            }
+                        }
+                    }
+                }
             }
             LoadedDemoModel::ProjOrProp { skin_entries, .. } => {
                 for (_, _, mats, bp_mats) in skin_entries {
@@ -2046,7 +2172,6 @@ fn finish_demo_models_stage_bc(
         &mut pack.materials,
         vtf_cache,
         mat_cache,
-        colortint_cache,
         n_threads,
         tex_stream,
     );
@@ -2092,7 +2217,6 @@ fn finish_demo_models_stage_bc(
         let loaded_ref = &loaded_slots;
         let packed_ref = &packed_slots;
         let mat_cache_ref = &*mat_cache;
-        let ct_ref = &*colortint_cache;
         let next_ref = &next_pack;
         let workers = n_threads.min(loaded_ref.len()).max(1);
         for _ in 0..workers {
@@ -2176,45 +2300,95 @@ fn finish_demo_models_stage_bc(
                             mi,
                             parsed,
                             skin_mats,
-                            has_skin1,
+                            bp_mats,
                         } => {
-                            let default_tint = skin_mats[0]
-                                .first()
-                                .and_then(|o| o.as_ref())
-                                .and_then(|mp| ct_ref.get(mp).copied())
-                                .unwrap_or([1.0, 1.0, 1.0]);
-                            let s0 = append_submeshes_by_pass(
-                                &parsed,
-                                &parsed.submeshes,
-                                &skin_mats[0],
-                                mat_cache_ref,
-                                &mut lv,
-                                &mut li,
-                                &mut remap,
-                            );
-                            if s0.is_empty() {
-                                None
-                            } else {
-                                let s1 = if has_skin1 {
-                                    let s = append_submeshes_by_pass(
+                            let num_skins = skin_mats.len().max(1);
+                            let mut skins: Vec<ModelSlices> = Vec::with_capacity(num_skins);
+                            let mut emitted_skins: Vec<(&[Option<String>], ModelSlices)> =
+                                Vec::with_capacity(num_skins);
+                            for sm in &skin_mats {
+                                let sl = if let Some((_, existing)) =
+                                    emitted_skins.iter().find(|(m, _)| *m == sm.as_slice())
+                                {
+                                    *existing
+                                } else {
+                                    let built = append_submeshes_by_pass(
                                         &parsed,
                                         &parsed.submeshes,
-                                        &skin_mats[1],
+                                        sm,
                                         mat_cache_ref,
                                         &mut lv,
                                         &mut li,
                                         &mut remap,
                                     );
-                                    if s.is_empty() { s0 } else { s }
-                                } else {
-                                    s0
+                                    emitted_skins.push((sm.as_slice(), built));
+                                    built
                                 };
+                                skins.push(sl);
+                            }
+
+                            let mut bodyparts: Vec<WearableBodyPart> = Vec::new();
+                            if let Some(ref all_sk_bps) = bp_mats {
+                                for (bpi, bp) in parsed.bodyparts.iter().enumerate() {
+                                    let mut variants: Vec<Vec<ModelSlices>> =
+                                        Vec::with_capacity(bp.variants.len());
+                                    for (vi, var_subs) in bp.variants.iter().enumerate() {
+                                        let mut var_skins: Vec<ModelSlices> =
+                                            Vec::with_capacity(num_skins);
+                                        if var_subs.is_empty() {
+                                            var_skins.resize(num_skins, ModelSlices::default());
+                                        } else {
+                                            let mut emitted_var: Vec<
+                                                (&[Option<String>], ModelSlices),
+                                            > = Vec::with_capacity(num_skins);
+                                            for sk in 0..num_skins {
+                                                let vmats = &all_sk_bps[sk][bpi][vi];
+                                                let sl = if let Some((_, ex)) = emitted_var
+                                                    .iter()
+                                                    .find(|(m, _)| *m == vmats.as_slice())
+                                                {
+                                                    *ex
+                                                } else {
+                                                    let built = append_submeshes_by_pass(
+                                                        &parsed,
+                                                        var_subs,
+                                                        vmats,
+                                                        mat_cache_ref,
+                                                        &mut lv,
+                                                        &mut li,
+                                                        &mut remap,
+                                                    );
+                                                    emitted_var.push((vmats.as_slice(), built));
+                                                    built
+                                                };
+                                                var_skins.push(sl);
+                                            }
+                                        }
+                                        variants.push(var_skins);
+                                    }
+                                    bodyparts.push(WearableBodyPart {
+                                        name: bp.name.clone(),
+                                        base: bp.base,
+                                        variants,
+                                    });
+                                }
+                            }
+
+                            let has_any = skins.iter().any(|s| !s.is_empty())
+                                || bodyparts.iter().any(|bp| {
+                                    bp.variants
+                                        .iter()
+                                        .any(|vs| vs.iter().any(|s| !s.is_empty()))
+                                });
+                            if !has_any {
+                                None
+                            } else {
                                 Some(PackedModelMeta::Wearable {
                                     mi,
                                     wm: WearableMesh {
-                                        skins: [s0, s1],
+                                        skins,
+                                        bodyparts,
                                         bones: parsed.bones.clone(),
-                                        default_tint,
                                     },
                                 })
                             }
@@ -2379,8 +2553,16 @@ fn finish_demo_models_stage_bc(
                 pack.loaded_dynamic_models += 1;
             }
             PackedModelMeta::Wearable { mi, mut wm } => {
-                wm.skins[0] = wm.skins[0].shifted(idx_off);
-                wm.skins[1] = wm.skins[1].shifted(idx_off);
+                for sk in &mut wm.skins {
+                    *sk = sk.shifted(idx_off);
+                }
+                for bp in &mut wm.bodyparts {
+                    for var_skins in &mut bp.variants {
+                        for sk in var_skins {
+                            *sk = sk.shifted(idx_off);
+                        }
+                    }
+                }
                 pack.precache_wearables.insert(mi, wm);
                 pack.loaded_wearables += 1;
             }
@@ -2430,7 +2612,6 @@ fn resolve_and_load_materials_parallel(
     materials: &mut Vec<GpuModelMaterial>,
     vtf_cache: &mut FxHashMap<String, u32>,
     mat_cache: &mut FxHashMap<String, MatCacheEntry>,
-    colortint_cache: &mut FxHashMap<String, [f32; 3]>,
     n_threads: usize,
     tex_stream: Option<&mut TexStreamCtx<'_>>,
 ) {
@@ -2615,9 +2796,6 @@ fn resolve_and_load_materials_parallel(
     };
 
     for (mat_path, vmt) in new_mats.iter().zip(resolved_vmts.into_iter()) {
-        if let Some(ct) = vmt.colortint_base {
-            colortint_cache.insert(mat_path.clone(), ct);
-        }
         let albedo_slot = lookup_vtf(vtf_cache, vmt.basetexture.as_deref(), vmt.is_modulate);
         let tex2_slot = lookup_vtf(vtf_cache, vmt.texture2.as_deref(), false);
         let uses_water_anim_bump = special.water_bump_tex_id != 0
@@ -2694,6 +2872,12 @@ fn resolve_and_load_materials_parallel(
         if is_refract_glass {
             extra |= MAT_EXTRA_REFRACT_GLASS;
         }
+        let uses_item_tint = vmt.has_item_tint_proxy || vmt.colortint_base.is_some();
+        if uses_item_tint {
+            extra |= MAT_EXTRA_ITEM_TINT;
+        }
+        let overbase_q8 = (vmt.blend_tint_color_over_base.clamp(0.0, 1.0) * 255.0).round() as u32;
+        extra |= (overbase_q8 & 0xFF) << 24;
         if vmt.halflambert || lightwarp_slot != 0 {
             extra |= MAT_EXTRA_HALFLAMBERT;
         }
@@ -2820,6 +3004,19 @@ fn resolve_and_load_materials_parallel(
                 fx_params,
                 fx_color: if is_refract_glass {
                     [0.08, 0.12, 0.16, 0.0]
+                } else if !vmt.is_modulate
+                    && !vmt.unlit
+                    && (uses_item_tint || vmt.blend_tint_by_base_alpha)
+                {
+                    // Valve `SetModulationPixelShaderDynamicState_LinearColorSpace`:
+                    // `$colortint_base` / `$color2` is authored in sRGB and linearized into shader space!
+                    let c = vmt.colortint_base.unwrap_or(vmt.color_tint);
+                    [
+                        srgb_to_linear_ch(c[0]),
+                        srgb_to_linear_ch(c[1]),
+                        srgb_to_linear_ch(c[2]),
+                        vmt.detail_blend_factor,
+                    ]
                 } else {
                     [
                         vmt.color_tint[0],

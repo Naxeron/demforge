@@ -86,6 +86,7 @@ pub struct MdlSubmesh {
 /// selectable `m_nBody` model variants (`variant = (body / base) % variants.len()`).
 #[derive(Debug, Clone)]
 pub struct MdlBodyPart {
+    pub name: String,
     pub base: u32,
     pub variants: Vec<Vec<MdlSubmesh>>,
 }
@@ -347,6 +348,7 @@ pub fn parse_mdl_buffers(mdl: &[u8], vvd: &[u8], vtx: &[u8]) -> Option<ParsedMdl
         if mdl_bp + MSTUDIO_BODYPART_SIZE > mdl.len() || vtx_bp + VTX_BODYPART_SIZE > vtx.len() {
             break;
         }
+        let bp_name = read_cstr_rel(mdl, mdl_bp, i32_le(mdl, mdl_bp)).unwrap_or_default();
         let mdl_num_models = i32_le(mdl, mdl_bp + 4).max(0) as usize;
         let bp_base = i32_le(mdl, mdl_bp + 8).max(1) as u32;
         let mdl_model_off = i32_le(mdl, mdl_bp + 12);
@@ -656,12 +658,16 @@ pub fn parse_mdl_buffers(mdl: &[u8], vvd: &[u8], vtx: &[u8]) -> Option<ParsedMdl
         }
 
         bodyparts.push(MdlBodyPart {
+            name: bp_name,
             base: bp_base,
             variants: bp_variants,
         });
     }
 
-    if submeshes.is_empty() {
+    let has_any_bp_mesh = bodyparts
+        .iter()
+        .any(|bp| bp.variants.iter().any(|v| !v.is_empty()));
+    if submeshes.is_empty() && !has_any_bp_mesh {
         return None;
     }
 

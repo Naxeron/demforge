@@ -177,7 +177,30 @@ pub struct WearableSnapshot {
     pub owner_entity: u8,
     pub team: u8,
     pub skin: i8,
+    pub item_style: u8,
     pub model_index: u16,
+    pub item_def_index: u16,
+    pub body: u16,
+    /// Resolved paint color `0x00RRGGBB` for this wearable's team (`0` = unpainted).
+    pub paint_rgb: u32,
+}
+
+/// Resolve TF2 cosmetic paint color matching `CEconItemView::GetModifiedRGBValue(bAltColor)`
+/// (`econ_item_view.cpp:1565-1635`): attr 142 (`set item tint RGB`), attr 261 (`set item tint RGB 2`),
+/// plus `kPaintConstant_OldTeamColor == 1` -> Team Spirit (`0xB8383B` RED / `0x5885A2` BLU).
+#[inline]
+fn resolve_wearable_paint(paint_rgb: u32, paint_rgb2: u32, team: u8) -> u32 {
+    const OLD_TEAM_COLOR: u32 = 1;
+    const RGB_INT_RED: u32 = 0x00B8_383B;
+    const RGB_INT_BLUE: u32 = 0x0058_85A2;
+    let is_blu = team == 3;
+    if paint_rgb == OLD_TEAM_COLOR {
+        if is_blu { RGB_INT_BLUE } else { RGB_INT_RED }
+    } else if is_blu && paint_rgb2 != 0 {
+        paint_rgb2
+    } else {
+        paint_rgb
+    }
 }
 
 /// `MediBeamSnapshot::flags` bitmask matching live TF2 `CWeaponMedigun::UpdateEffects` & `ManageChargeEffect`.
@@ -459,6 +482,8 @@ pub struct SampledFrame {
 pub struct ModelStreamBatch {
     /// Populated on the first batch (and again only if `model_precache` grows later in the demo).
     pub model_precache: Option<Vec<String>>,
+    /// Populated whenever Valve's `DynamicModels` string table adds or updates streamed cosmetic paths.
+    pub dynamic_models: Option<Vec<String>>,
     pub weapons: Vec<u16>,
     pub wearables: Vec<u16>,
     pub projs: Vec<(u16, i32)>,
@@ -471,6 +496,7 @@ impl ModelStreamBatch {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.model_precache.is_none()
+            && self.dynamic_models.is_none()
             && self.weapons.is_empty()
             && self.wearables.is_empty()
             && self.projs.is_empty()
@@ -498,7 +524,8 @@ pub struct DemoTimeline {
     pub is_stv: bool,
     pub pov_entity_id: Option<u16>,
     pub player_names: Vec<String>,   // indexed by entity_id (0..128)
-    pub model_precache: Vec<String>, // indexed by m_nModelIndex
+    pub model_precache: Vec<String>, // indexed by m_nModelIndex (1..4096)
+    pub dynamic_models: Vec<String>, // indexed by unified mi - DYNAMIC_MODEL_INDEX_BASE (4096..8192)
     pub ticks: Vec<TimelineTick>,
     pub pov_bob_keys: Vec<PovBobKey>,
     pub player_tracks: Vec<PlayerTrack>,
@@ -604,9 +631,9 @@ impl PlayerTrackBuilder {
 }
 
 #[inline(always)]
-fn bit4096_test_and_set(bits: &mut [u64; 64], idx: u16) -> bool {
+fn bit8192_test_and_set(bits: &mut [u64; 128], idx: u16) -> bool {
     let i = idx as usize;
-    if i >= 4096 {
+    if i >= 8192 {
         return false;
     }
     let w = &mut bits[i >> 6];
@@ -622,10 +649,10 @@ fn bit4096_test_and_set(bits: &mut [u64; 64], idx: u16) -> bool {
 impl DemoTimeline {
     /// Load and index a `.dem` file into a random-access in-memory timeline in a single pass.
     pub fn load(path: &Path, pov_only_highlights: bool) -> Result<Self, DemoError> {
-        Self::load_inner(path, pov_only_highlights, None, |_| {}, |_, _| {})
+        Self::load_inner(path, pov_only_highlights, None, |_| {}, |_, _, _| {})
     }
 
-    /// Same as `DemoTimeline::load`, but invokes `on_models_ready(model_precache, used_models)`
+    /// Same as `DemoTimeline::load`, but invokes `on_models_ready(model_precache, dynamic_models, used_models)`
     /// immediately after the frame loop finishes — BEFORE highlight finalization and trajectory
     /// smoothing — so callers can kick off `ClassModelPack::load_for_used_models` in parallel!
     pub fn load_with_models_hook<F>(
@@ -634,7 +661,7 @@ impl DemoTimeline {
         on_models_ready: F,
     ) -> Result<Self, DemoError>
     where
-        F: FnOnce(Vec<String>, UsedDemoModels),
+        F: FnOnce(Vec<String>, Vec<String>, UsedDemoModels),
     {
         Self::load_inner(path, pov_only_highlights, None, |_| {}, on_models_ready)
     }
@@ -652,7 +679,7 @@ impl DemoTimeline {
         B: FnMut(ModelStreamBatch),
         D: FnOnce(),
     {
-        Self::load_inner(path, pov_only_highlights, None, on_batch, |_, _| on_stream_done())
+        Self::load_inner(path, pov_only_highlights, None, on_batch, |_, _, _| on_stream_done())
     }
 
     /// Same as `load_with_model_stream`, accepting a pre-reserved critical core slot 1 lease.
@@ -667,7 +694,7 @@ impl DemoTimeline {
         B: FnMut(ModelStreamBatch),
         D: FnOnce(),
     {
-        Self::load_inner(path, pov_only_highlights, tl_lease, on_batch, |_, _| on_stream_done())
+        Self::load_inner(path, pov_only_highlights, tl_lease, on_batch, |_, _, _| on_stream_done())
     }
 
     fn load_inner<B, F>(
@@ -679,7 +706,7 @@ impl DemoTimeline {
     ) -> Result<Self, DemoError>
     where
         B: FnMut(ModelStreamBatch),
-        F: FnOnce(Vec<String>, UsedDemoModels),
+        F: FnOnce(Vec<String>, Vec<String>, UsedDemoModels),
     {
         let _tl_pin = match tl_lease {
             Some(lease) => lease.pin(),
@@ -755,17 +782,19 @@ impl DemoTimeline {
         let mut pending_batch = ModelStreamBatch::default();
         let mut pending_has_new = false;
         let mut sent_precache_len = 0usize;
+        let mut sent_dynamic_rev = 0u32;
         let mut known_team = [0u8; 128];
-        let mut weapon_seen = [0u64; 64];
-        let mut wearable_seen = [0u64; 64];
-        let mut proj_seen_s0 = [0u64; 64];
-        let mut proj_seen_s1 = [0u64; 64];
-        let mut prop_seen_s0 = [0u64; 64];
-        let mut prop_seen_s1 = [0u64; 64];
+        let mut weapon_seen = [0u64; 128];
+        let mut wearable_seen = [0u64; 128];
+        let mut proj_seen_s0 = [0u64; 128];
+        let mut proj_seen_s1 = [0u64; 128];
+        let mut prop_seen_s0 = [0u64; 128];
+        let mut prop_seen_s1 = [0u64; 128];
         let mut prop_other_skins: Vec<(u16, i32)> = Vec::new();
         let mut uber_by_owner = [0u8; 128];
         let mut last_wearable_slice: (u32, u16) = (0, 0);
-        let mut last_wearable_player_sig: (u64, u64, u64, u64, u64, u64) = (0, 0, 0, 0, 0, 0);
+        let mut last_wearable_player_sig: (u64, u64, u64, u64, u64, u64, u64) =
+            (0, 0, 0, 0, 0, 0, 0);
         let mut has_wearable_slice = false;
 
         while let Some(frame) = iter.next_frame()? {
@@ -1538,9 +1567,14 @@ impl DemoTimeline {
                         let mut cur_t0_hi = 0u64;
                         let mut cur_t1_lo = 0u64;
                         let mut cur_t1_hi = 0u64;
+                        let mut cur_weap_hash = 0u64;
                         for eid in iter_u128_ones(world.active_players & !1u128) {
                             let p = &world.players[eid];
                             if p.in_pvs && p.life_state == 0 {
+                                let aw = (p.active_weapon_ehandle & 0x7FF) as u64;
+                                cur_weap_hash = cur_weap_hash
+                                    .rotate_left(7)
+                                    ^ (((eid as u64) << 16) | aw).wrapping_mul(0x9E37_79B9_7F4A_7C15);
                                 if eid < 64 {
                                     let bit = 1u64 << eid;
                                     cur_alive_lo |= bit;
@@ -1695,7 +1729,7 @@ impl DemoTimeline {
                             }
                             prev_weapon_state[eid] = if p.life_state == 0 { w_state } else { 0 };
                             if weapon_model_index != 0
-                                && bit4096_test_and_set(&mut weapon_seen, weapon_model_index)
+                                && bit8192_test_and_set(&mut weapon_seen, weapon_model_index)
                             {
                                 used_models.weapons.push(weapon_model_index);
                                 pending_batch.weapons.push(weapon_model_index);
@@ -1803,13 +1837,13 @@ impl DemoTimeline {
                                     .unwrap_or(0)
                             };
                             if pr.model_index != 0 {
-                                if bit4096_test_and_set(&mut proj_seen_s0, pr.model_index) {
+                                if bit8192_test_and_set(&mut proj_seen_s0, pr.model_index) {
                                     used_models.projs.push((pr.model_index, 0));
                                     pending_batch.projs.push((pr.model_index, 0));
                                     pending_has_new = true;
                                 }
                                 if owner_team == 3
-                                    && bit4096_test_and_set(&mut proj_seen_s1, pr.model_index)
+                                    && bit8192_test_and_set(&mut proj_seen_s1, pr.model_index)
                                 {
                                     used_models.projs.push((pr.model_index, 1));
                                     pending_batch.projs.push((pr.model_index, 1));
@@ -1930,13 +1964,13 @@ impl DemoTimeline {
                                     let mi = snap.model_index;
                                     let sk = snap.skin as i32;
                                     if sk == 0 {
-                                        if bit4096_test_and_set(&mut prop_seen_s0, mi) {
+                                        if bit8192_test_and_set(&mut prop_seen_s0, mi) {
                                             used_models.props.push((mi, 0));
                                             pending_batch.props.push((mi, 0));
                                             pending_has_new = true;
                                         }
                                     } else if sk == 1 {
-                                        if bit4096_test_and_set(&mut prop_seen_s1, mi) {
+                                        if bit8192_test_and_set(&mut prop_seen_s1, mi) {
                                             used_models.props.push((mi, 1));
                                             pending_batch.props.push((mi, 1));
                                             pending_has_new = true;
@@ -1961,6 +1995,7 @@ impl DemoTimeline {
                             cur_t0_hi,
                             cur_t1_lo,
                             cur_t1_hi,
+                            cur_weap_hash,
                         );
                         let (wearable_start, wearable_len) = if has_wearable_slice
                             && !world.wearables_dirty
@@ -1972,7 +2007,7 @@ impl DemoTimeline {
                             for eid in world.active_wearables.iter_ones() {
                                 let wr = &world.wearables[eid];
                                 if !wr.active
-                                    || wr.model_index == 0
+                                    || (wr.model_index == 0 && wr.item_def_index == 0)
                                     || wr.disguise_wearable
                                     || (wr.effects & EF_NODRAW) != 0
                                 {
@@ -1993,8 +2028,25 @@ impl DemoTimeline {
                                 if !pl.in_pvs || pl.life_state != 0 {
                                     continue;
                                 }
+                                // Exact Valve `CTFWearable::ShouldDraw` (`tf_item_wearable.cpp:378`):
+                                // weapon-attached wearables (botkiller skulls, festivizers) only draw
+                                // while their associated weapon is the owner's active weapon.
+                                if wr.weapon_assoc != 0 {
+                                    let active_weap = if pl.active_weapon_ehandle == 0
+                                        || pl.active_weapon_ehandle == 0x1F_FFFF
+                                    {
+                                        0u16
+                                    } else {
+                                        (pl.active_weapon_ehandle & 0x7FF) as u16
+                                    };
+                                    if active_weap != wr.weapon_assoc {
+                                        continue;
+                                    }
+                                }
                                 let team = if wr.team != 0 { wr.team } else { pl.team as u8 };
-                                if bit4096_test_and_set(&mut wearable_seen, wr.model_index) {
+                                if wr.model_index != 0
+                                    && bit8192_test_and_set(&mut wearable_seen, wr.model_index)
+                                {
                                     used_models.wearables.push(wr.model_index);
                                     pending_batch.wearables.push(wr.model_index);
                                     pending_has_new = true;
@@ -2003,7 +2055,15 @@ impl DemoTimeline {
                                     owner_entity: owner as u8,
                                     team,
                                     skin: wr.skin,
+                                    item_style: wr.item_style,
                                     model_index: wr.model_index,
+                                    item_def_index: wr.item_def_index,
+                                    body: wr.body,
+                                    paint_rgb: resolve_wearable_paint(
+                                        wr.paint_rgb,
+                                        wr.paint_rgb2,
+                                        team,
+                                    ),
                                 });
                             }
                             let wl = (wearables_flat.len() as u32 - ws) as u16;
@@ -2242,7 +2302,7 @@ impl DemoTimeline {
                                 }
                             }
                             if vm_snap.weapon_model_index != 0
-                                && bit4096_test_and_set(&mut weapon_seen, vm_snap.weapon_model_index)
+                                && bit8192_test_and_set(&mut weapon_seen, vm_snap.weapon_model_index)
                             {
                                 used_models.weapons.push(vm_snap.weapon_model_index);
                                 pending_batch.weapons.push(vm_snap.weapon_model_index);
@@ -2335,7 +2395,7 @@ impl DemoTimeline {
                         }
 
                         // Stream newly discovered models to `ClassModelPack` incrementally while parsing!
-                        if pending_has_new
+                        if (pending_has_new || st.dynamic_models_rev != sent_dynamic_rev)
                             && !st.model_precache.is_empty()
                             && (sent_precache_len == 0
                                 || ticks.len() <= 32
@@ -2344,6 +2404,10 @@ impl DemoTimeline {
                             if st.model_precache.len() > sent_precache_len {
                                 pending_batch.model_precache = Some(st.model_precache.clone());
                                 sent_precache_len = st.model_precache.len();
+                            }
+                            if st.dynamic_models_rev != sent_dynamic_rev {
+                                pending_batch.dynamic_models = Some(st.dynamic_models.clone());
+                                sent_dynamic_rev = st.dynamic_models_rev;
                             }
                             on_batch(std::mem::take(&mut pending_batch));
                             pending_has_new = false;
@@ -2395,16 +2459,26 @@ impl DemoTimeline {
         drop(_tl_pin);
         let t_post = std::time::Instant::now();
         // Flush any final incremental batch of discovered models & notify callers before smoothing!
-        if pending_has_new || st.model_precache.len() > sent_precache_len {
+        if pending_has_new
+            || st.model_precache.len() > sent_precache_len
+            || st.dynamic_models_rev != sent_dynamic_rev
+        {
             if st.model_precache.len() > sent_precache_len {
                 pending_batch.model_precache = Some(st.model_precache.clone());
+            }
+            if st.dynamic_models_rev != sent_dynamic_rev {
+                pending_batch.dynamic_models = Some(st.dynamic_models.clone());
             }
             if !pending_batch.is_empty() {
                 on_batch(std::mem::take(&mut pending_batch));
             }
         }
         drop(on_batch);
-        on_models_ready(st.model_precache.clone(), used_models.clone());
+        on_models_ready(
+            st.model_precache.clone(),
+            st.dynamic_models.clone(),
+            used_models.clone(),
+        );
 
         let (_total_kills, _player_stats, highlights, clips) = tracker.finish(pov_entity_id, &st);
         crate::prof::mark("tl.tracker_finish", t_post);
@@ -2566,6 +2640,7 @@ impl DemoTimeline {
             pov_entity_id,
             player_names,
             model_precache: st.model_precache,
+            dynamic_models: st.dynamic_models,
             ticks,
             pov_bob_keys,
             player_tracks,
@@ -4495,6 +4570,7 @@ mod tests {
             pov_entity_id: Some(1),
             player_names: Vec::new(),
             model_precache: Vec::new(),
+            dynamic_models: Vec::new(),
             ticks: vec![mk_tick(10), mk_tick(11), mk_tick(12), mk_tick(13)],
             pov_bob_keys: Vec::new(),
             player_tracks: vec![mk_track(
@@ -4726,6 +4802,7 @@ mod tests {
             pov_entity_id: Some(1),
             player_names: Vec::new(),
             model_precache: Vec::new(),
+            dynamic_models: Vec::new(),
             ticks,
             pov_bob_keys,
             player_tracks,
@@ -4945,6 +5022,7 @@ mod tests {
             pov_entity_id: None,
             player_names: Vec::new(),
             model_precache: Vec::new(),
+            dynamic_models: Vec::new(),
             ticks,
             pov_bob_keys: Vec::new(),
             player_tracks: Vec::new(),

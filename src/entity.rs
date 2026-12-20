@@ -9,7 +9,7 @@ use crate::datatable::{
     TrackSlot,
 };
 use crate::demo::DemoError;
-use crate::stringtable::StringTableStore;
+use crate::stringtable::{encode_model_index, StringTableStore};
 
 pub const MAX_EDICTS: usize = 2048;
 /// Power-of-two ring size matching Valve's `CClientFrameManager` (`MAX_CLIENT_FRAMES = 64`, with 2x loss headroom).
@@ -276,6 +276,7 @@ pub struct WeaponState {
     pub world_model_index: u16,
     pub model_index: u16,
     pub owner_entity: u16,
+    pub item_def_index: u16,
     pub clip1: i16,
     /// `CTFWeaponFlameThrower::m_iWeaponState` / `CTFMinigun::m_iWeaponState` (2=firing, 3=airblast/spun).
     pub weapon_state: u8,
@@ -292,6 +293,7 @@ impl Default for WeaponState {
             world_model_index: 0,
             model_index: 0,
             owner_entity: 0,
+            item_def_index: 0,
             clip1: -1,
             weapon_state: 0,
             muzzle_style: MuzzleFlashStyle::None,
@@ -381,11 +383,19 @@ pub struct WearableState {
     pub active: bool,
     pub owner_entity: u16,
     pub move_parent: u16,
+    pub weapon_assoc: u16,
     pub model_index: u16,
+    pub item_def_index: u16,
+    pub body: u16,
     pub skin: i8,
     pub team: u8,
     pub effects: u16,
+    pub item_style: u8,
     pub disguise_wearable: bool,
+    /// TF2 `set item tint RGB` (attr 142, `0x00RRGGBB`, `1` = old Team Spirit, `0` = unpainted).
+    pub paint_rgb: u32,
+    /// TF2 `set item tint RGB 2` (attr 261, BLU team paint `0x00RRGGBB`, `0` = none).
+    pub paint_rgb2: u32,
 }
 
 /// Tracked first-person POV viewmodel (`CTFViewModel` — arms + active animation sequence).
@@ -1068,6 +1078,13 @@ impl EntityWorld {
                         }
                         // Decode delta props on top of baseline
                         self.decode_entity_props(eid, class, tick, r)?;
+                        if class.kind == ClassKind::Wearable
+                            && self.wearables[eid].item_def_index == 0
+                            && class.class_name == "CTFWearableRobotArm"
+                        {
+                            // `CTFRobotArm::Equip` spawns `CTFWearableRobotArm` with no item_def to hide `rightarm`
+                            self.wearables[eid].item_def_index = 142;
+                        }
                     } else {
                         self.skip_prop_list(class, tick, r)?;
                     }
@@ -1933,11 +1950,15 @@ impl EntityWorld {
             match hp.track {
                 TrackSlot::WorldModelIndex => {
                     let mi = hp.decoder.decode_i32(&mut br, cold)?;
-                    w.world_model_index = if mi > 0 { mi as u16 } else { 0 };
+                    w.world_model_index = encode_model_index(mi);
                 }
                 TrackSlot::ModelIndex => {
                     let mi = hp.decoder.decode_i32(&mut br, cold)?;
-                    w.model_index = if mi > 0 { mi as u16 } else { 0 };
+                    w.model_index = encode_model_index(mi);
+                }
+                TrackSlot::ItemDefIndex => {
+                    let id = hp.decoder.decode_i32(&mut br, cold)?;
+                    w.item_def_index = id.clamp(0, u16::MAX as i32) as u16;
                 }
                 TrackSlot::OwnerEntity => {
                     let h = hp.decoder.decode_i32(&mut br, cold)? as u32;
@@ -2042,7 +2063,7 @@ impl EntityWorld {
                 }
                 TrackSlot::ModelIndex => {
                     let mi = hp.decoder.decode_i32(&mut br, cold)?;
-                    let v = if mi > 0 { mi as u16 } else { 0 };
+                    let v = encode_model_index(mi);
                     if dp.model_index != v {
                         dp.model_index = v;
                         changed = true;
@@ -2226,7 +2247,7 @@ impl EntityWorld {
                 }
                 TrackSlot::ModelIndex => {
                     let mi = hp.decoder.decode_i32(&mut br, cold)?;
-                    pr.model_index = if mi > 0 { mi as u16 } else { 0 };
+                    pr.model_index = encode_model_index(mi);
                 }
                 TrackSlot::Angles => pr.angles = hp.decoder.decode_vec3(&mut br, cold)?,
                 TrackSlot::TeamNum => {
@@ -2259,6 +2280,7 @@ impl EntityWorld {
         let wr = &mut self.wearables[eid];
         let mut count = 0u64;
         let mut changed = false;
+        let mut pending_attr: (i32, u16) = (-1, 0);
 
         while let Some(diff) = br.read_prop_index_delta()? {
             prop_idx += 1 + diff as i32;
@@ -2276,7 +2298,7 @@ impl EntityWorld {
             match hp.track {
                 TrackSlot::ModelIndex => {
                     let mi = hp.decoder.decode_i32(&mut br, cold)?;
-                    let v = if mi > 0 { mi as u16 } else { 0 };
+                    let v = encode_model_index(mi);
                     if wr.model_index != v {
                         wr.model_index = v;
                         changed = true;
@@ -2286,6 +2308,13 @@ impl EntityWorld {
                     let v = hp.decoder.decode_i32(&mut br, cold)?.clamp(-128, 127) as i8;
                     if wr.skin != v {
                         wr.skin = v;
+                        changed = true;
+                    }
+                }
+                TrackSlot::Body => {
+                    let v = hp.decoder.decode_i32(&mut br, cold)?.clamp(0, u16::MAX as i32) as u16;
+                    if wr.body != v {
+                        wr.body = v;
                         changed = true;
                     }
                 }
@@ -2318,6 +2347,66 @@ impl EntityWorld {
                     if wr.move_parent != v {
                         wr.move_parent = v;
                         changed = true;
+                    }
+                }
+                TrackSlot::WeaponAssociatedWith => {
+                    let u = hp.decoder.decode_i32(&mut br, cold)? as u32;
+                    let v = if u == 0 || u == 0x1F_FFFF || (u & 0x7FF) == 0x7FF {
+                        0
+                    } else {
+                        (u & 0x7FF) as u16
+                    };
+                    if wr.weapon_assoc != v {
+                        wr.weapon_assoc = v;
+                        changed = true;
+                    }
+                }
+                TrackSlot::ItemDefIndex => {
+                    let v = hp.decoder.decode_i32(&mut br, cold)?.clamp(0, u16::MAX as i32) as u16;
+                    if wr.item_def_index != v {
+                        wr.item_def_index = v;
+                        changed = true;
+                    }
+                }
+                TrackSlot::AttrDefIndex => {
+                    let def_id = hp.decoder.decode_i32(&mut br, cold)?;
+                    if def_id == 142 || def_id == 261 || def_id == 542 {
+                        pending_attr = (prop_idx + 1, def_id as u16);
+                    } else {
+                        pending_attr = (-1, 0);
+                    }
+                }
+                TrackSlot::AttrRawVal => {
+                    let raw = hp.decoder.decode_i32(&mut br, cold)? as u32;
+                    if prop_idx == pending_attr.0 {
+                        let f = f32::from_bits(raw);
+                        if f.is_finite() && f >= 0.0 {
+                            match pending_attr.1 {
+                                142 => {
+                                    let v = (f as u32) & 0x00FF_FFFF;
+                                    if wr.paint_rgb != v {
+                                        wr.paint_rgb = v;
+                                        changed = true;
+                                    }
+                                }
+                                261 => {
+                                    let v = (f as u32) & 0x00FF_FFFF;
+                                    if wr.paint_rgb2 != v {
+                                        wr.paint_rgb2 = v;
+                                        changed = true;
+                                    }
+                                }
+                                542 => {
+                                    let v = (f as u32).min(255) as u8;
+                                    if wr.item_style != v {
+                                        wr.item_style = v;
+                                        changed = true;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        pending_attr = (-1, 0);
                     }
                 }
                 TrackSlot::TeamNum => {
@@ -2498,10 +2587,10 @@ impl EntityWorld {
                         m.healing_target = (h as u32 & 0x7FF) as u16;
                     }
                     (TrackSlot::WorldModelIndex, DecodedValue::Int(mi)) => {
-                        self.weapons[eid].world_model_index = if mi > 0 { mi as u16 } else { 0 };
+                        self.weapons[eid].world_model_index = encode_model_index(mi);
                     }
                     (TrackSlot::ModelIndex, DecodedValue::Int(mi)) => {
-                        self.weapons[eid].model_index = if mi > 0 { mi as u16 } else { 0 };
+                        self.weapons[eid].model_index = encode_model_index(mi);
                     }
                     (TrackSlot::WeaponClip1, DecodedValue::Int(c)) => {
                         self.weapons[eid].clip1 = (c - 1).clamp(-1, 999) as i16;
@@ -2513,10 +2602,13 @@ impl EntityWorld {
                 let w = &mut self.weapons[eid];
                 match (slot, val) {
                     (TrackSlot::WorldModelIndex, DecodedValue::Int(mi)) => {
-                        w.world_model_index = if mi > 0 { mi as u16 } else { 0 };
+                        w.world_model_index = encode_model_index(mi);
                     }
                     (TrackSlot::ModelIndex, DecodedValue::Int(mi)) => {
-                        w.model_index = if mi > 0 { mi as u16 } else { 0 };
+                        w.model_index = encode_model_index(mi);
+                    }
+                    (TrackSlot::ItemDefIndex, DecodedValue::Int(id)) => {
+                        w.item_def_index = id.clamp(0, u16::MAX as i32) as u16;
                     }
                     (TrackSlot::WeaponClip1, DecodedValue::Int(c)) => {
                         w.clip1 = (c - 1).clamp(-1, 999) as i16;
@@ -2575,7 +2667,7 @@ impl EntityWorld {
                         pr.effects = (ef as u32 & 0xFFFF) as u16;
                     }
                     (TrackSlot::ModelIndex, DecodedValue::Int(mi)) => {
-                        pr.model_index = if mi > 0 { mi as u16 } else { 0 };
+                        pr.model_index = encode_model_index(mi);
                     }
                     (TrackSlot::Angles, DecodedValue::Vec3(a)) => pr.angles = a,
                     (TrackSlot::TeamNum, DecodedValue::Int(t)) => pr.team = t.clamp(0, 255) as u8,
@@ -2612,7 +2704,7 @@ impl EntityWorld {
                         }
                     }
                     (TrackSlot::ModelIndex, DecodedValue::Int(mi)) => {
-                        let v = if mi > 0 { mi as u16 } else { 0 };
+                        let v = encode_model_index(mi);
                         if dp.model_index != v {
                             dp.model_index = v;
                             changed = true;
@@ -2726,9 +2818,23 @@ impl EntityWorld {
                 let mut changed = false;
                 match (slot, val) {
                     (TrackSlot::ModelIndex, DecodedValue::Int(mi)) => {
-                        let v = if mi > 0 { mi as u16 } else { 0 };
+                        let v = encode_model_index(mi);
                         if wr.model_index != v {
                             wr.model_index = v;
+                            changed = true;
+                        }
+                    }
+                    (TrackSlot::Body, DecodedValue::Int(b)) => {
+                        let v = b.clamp(0, u16::MAX as i32) as u16;
+                        if wr.body != v {
+                            wr.body = v;
+                            changed = true;
+                        }
+                    }
+                    (TrackSlot::ItemDefIndex, DecodedValue::Int(id)) => {
+                        let v = id.clamp(0, u16::MAX as i32) as u16;
+                        if wr.item_def_index != v {
+                            wr.item_def_index = v;
                             changed = true;
                         }
                     }
@@ -2794,7 +2900,7 @@ impl EntityWorld {
                 let vm = &mut self.viewmodels[eid];
                 match (slot, val) {
                     (TrackSlot::ModelIndex, DecodedValue::Int(mi)) => {
-                        vm.model_index = if mi > 0 { mi as u16 } else { 0 };
+                        vm.model_index = encode_model_index(mi);
                     }
                     (TrackSlot::Skin, DecodedValue::Int(s)) => {
                         vm.skin = s.clamp(-128, 127) as i8;
@@ -2859,7 +2965,7 @@ impl EntityWorld {
                 let wvm = &mut self.wearable_vms[eid];
                 match (slot, val) {
                     (TrackSlot::ModelIndex, DecodedValue::Int(mi)) => {
-                        wvm.model_index = if mi > 0 { mi as u16 } else { 0 };
+                        wvm.model_index = encode_model_index(mi);
                     }
                     (TrackSlot::Skin, DecodedValue::Int(s)) => {
                         wvm.skin = s.clamp(-128, 127) as i8;

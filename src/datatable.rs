@@ -379,9 +379,12 @@ pub enum TrackSlot {
     ClientSideAnim,   // DT_BaseAnimating::m_bClientSideAnimation
     ServerCycle,      // DT_ServerAnimationData::m_flCycle
     MuzzleFlashParity,// m_nMuzzleFlashParity (DT_BaseAnimating / DT_BaseViewModel)
-    ViewModelIndex,   // m_nViewModelIndex
-    ViewModelWeapon,  // m_hWeapon
-    DisguiseWearable, // m_bDisguiseWearable
+    ViewModelIndex,       // m_nViewModelIndex
+    ViewModelWeapon,      // m_hWeapon
+    DisguiseWearable,     // m_bDisguiseWearable
+    WeaponAssociatedWith, // CTFWearable::m_hWeaponAssociatedWith (EHandle)
+    AttrDefIndex,         // DT_ScriptCreatedAttribute::m_iAttributeDefinitionIndex
+    AttrRawVal,           // DT_ScriptCreatedAttribute::m_iRawValue32
     // TempEntity fields (`CTEPlayerAnimEvent` / `CTEFireBullets` / `CTETFExplosion` / `CTETFParticleEffect`)
     TePlayer,         // m_hPlayer (EHandle) or m_iPlayer (0-based slot)
     TeEvent,          // m_iEvent (`PlayerAnimEvent_t`)
@@ -1507,6 +1510,7 @@ fn classify_track_slot(
             "m_iWorldModelIndex" => TrackSlot::WorldModelIndex,
             "m_nModelIndex" => TrackSlot::ModelIndex,
             "m_hOwnerEntity" | "m_hOwner" => TrackSlot::OwnerEntity,
+            "m_iItemDefinitionIndex" if track_scene => TrackSlot::ItemDefIndex,
             "m_iClip1" if track_scene => TrackSlot::WeaponClip1,
             "m_iWeaponState" if track_scene => TrackSlot::WeaponState,
             "m_nMuzzleFlashParity" if track_scene => TrackSlot::MuzzleFlashParity,
@@ -1557,11 +1561,16 @@ fn classify_track_slot(
         ClassKind::Wearable => match prop {
             "m_nModelIndex" => TrackSlot::ModelIndex,
             "m_nSkin" => TrackSlot::Skin,
+            "m_nBody" => TrackSlot::Body,
             "m_fEffects" => TrackSlot::Effects,
             "m_hOwnerEntity" | "m_hOwner" => TrackSlot::OwnerEntity,
             "moveparent" => TrackSlot::MoveParent,
             "m_iTeamNum" => TrackSlot::TeamNum,
             "m_bDisguiseWearable" => TrackSlot::DisguiseWearable,
+            "m_hWeaponAssociatedWith" => TrackSlot::WeaponAssociatedWith,
+            "m_iItemDefinitionIndex" => TrackSlot::ItemDefIndex,
+            "m_iAttributeDefinitionIndex" => TrackSlot::AttrDefIndex,
+            "m_iRawValue32" => TrackSlot::AttrRawVal,
             _ => TrackSlot::None,
         },
         ClassKind::ViewModel => match prop {

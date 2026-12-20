@@ -1067,6 +1067,8 @@ pub struct VmtInfo {
     /// `Sine` proxy `[period_secs, min, max]` targeting `$alpha`.
     pub sine_alpha: Option<[f32; 3]>,
     pub blend_tint_by_base_alpha: bool,
+    pub blend_tint_color_over_base: f32,
+    pub has_item_tint_proxy: bool,
     pub colortint_base: Option<[f32; 3]>,
     pub color_tint: [f32; 3],
     pub alpha: f32,
@@ -1429,6 +1431,8 @@ fn parse_vmt_text_into(text: &str, out: &mut VmtInfo) -> Option<String> {
                 } else {
                     if tok == "invulnlevel" {
                         out.has_invuln_proxy = true;
+                    } else if tok == "itemtintcolor" {
+                        out.has_item_tint_proxy = true;
                     }
                     pending_proxy = ProxyKind::None;
                 }
@@ -1503,6 +1507,8 @@ fn parse_vmt_text_into(text: &str, out: &mut VmtInfo) -> Option<String> {
                     continue;
                 } else if tok == "invulnlevel" {
                     out.has_invuln_proxy = true;
+                } else if tok == "itemtintcolor" {
+                    out.has_item_tint_proxy = true;
                 }
             }
             depth_braces = (depth_braces + opens - closes).max(0);
@@ -1772,8 +1778,15 @@ fn parse_vmt_text_into(text: &str, out: &mut VmtInfo) -> Option<String> {
                         out.blend_tint_by_base_alpha = true;
                     }
                 }
+                "$blendtintcoloroverbase" => {
+                    if let Ok(f) = v.trim().parse::<f32>() {
+                        if f.is_finite() {
+                            out.blend_tint_color_over_base = f.clamp(0.0, 1.0);
+                        }
+                    }
+                }
                 "$colortint_base" => {
-                    if let Some(c) = parse_vmt_color(v) {
+                    if let Some(c) = parse_vmt_color_raw(v, 0.0, 1.5) {
                         out.colortint_base = Some(c);
                     }
                 }

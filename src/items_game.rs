@@ -1,0 +1,680 @@
+//! Fast streaming KeyValues parser for TF2's `scripts/items/items_game.txt`.
+//!
+//! Extracts per-item `player_bodygroups` hiding masks (with full recursive `prefab`
+//! inheritance and child `"0"` override clearing), per-team/per-style skin overrides,
+//! and style `additional_hidden_bodygroups` / model bodygroup overrides — matching Valve's
+//! `CEconEntity::UpdateBodygroups` and `CEconItemView::GetSkin`.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+/// Map a TF2 player StudioMDL bodygroup name (case-insensitive) to a canonical bit flag.
+/// Covers every selectable bodygroup across all 9 TF2 mercenary models.
+#[inline]
+pub fn player_bodygroup_bit(name: &str) -> u32 {
+    if name.eq_ignore_ascii_case("hat") {
+        1 << 0
+    } else if name.eq_ignore_ascii_case("headphones") {
+        1 << 1
+    } else if name.eq_ignore_ascii_case("shoes_socks") {
+        1 << 2
+    } else if name.eq_ignore_ascii_case("dogtags") {
+        1 << 3
+    } else if name.eq_ignore_ascii_case("arrows") {
+        1 << 4
+    } else if name.eq_ignore_ascii_case("bullets") {
+        1 << 5
+    } else if name.eq_ignore_ascii_case("darts") {
+        1 << 6
+    } else if name.eq_ignore_ascii_case("medal") {
+        1 << 7
+    } else if name.eq_ignore_ascii_case("grenades") {
+        1 << 8
+    } else if name.eq_ignore_ascii_case("shoes") {
+        1 << 9
+    } else if name.eq_ignore_ascii_case("medic_backpack") {
+        1 << 10
+    } else if name.eq_ignore_ascii_case("hands") {
+        1 << 11
+    } else if name.eq_ignore_ascii_case("head") {
+        1 << 12
+    } else if name.eq_ignore_ascii_case("backpack") {
+        1 << 13
+    } else if name.eq_ignore_ascii_case("rightarm") {
+        1 << 14
+    } else if name.eq_ignore_ascii_case("righthand") {
+        1 << 15
+    } else if name.eq_ignore_ascii_case("rocket") {
+        1 << 16
+    } else if name.eq_ignore_ascii_case("smile") {
+        1 << 17
+    } else if name.eq_ignore_ascii_case("spymask") {
+        1 << 18
+    } else {
+        0
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ItemStyleInfo {
+    pub skin_red: Option<i8>,
+    pub skin_blu: Option<i8>,
+    pub extra_hide_bg: u32,
+    pub bodygroup_name: Option<String>,
+    pub bodygroup_submodel: u16,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ItemCosmeticInfo {
+    /// Bitmask of player StudioMDL bodygroups to hide (`SetBodygroup(bg, 1)`) when equipped.
+    pub hide_bg_mask: u32,
+    /// Optional default RED/BLU skin override from `visuals` / `visuals_red` / `visuals_blu`.
+    pub skin_red: Option<i8>,
+    pub skin_blu: Option<i8>,
+    /// Optional per-style overrides indexed by `style` (`item style override` attr 542).
+    pub styles: Vec<ItemStyleInfo>,
+}
+
+/// Session-cached cosmetic bodygroup/skin/style schema parsed from `tf/scripts/items/items_game.txt`.
+#[derive(Debug, Clone, Default)]
+pub struct ItemSchema {
+    pub items: HashMap<u16, ItemCosmeticInfo>,
+}
+
+impl ItemSchema {
+    pub fn load_from_tf_dir(tf_dir: &Path) -> Self {
+        let path = tf_dir.join("scripts/items/items_game.txt");
+        let Ok(bytes) = std::fs::read(&path) else {
+            return Self::default();
+        };
+        Self::parse_bytes(&bytes)
+    }
+
+    pub fn parse_str(text: &str) -> Self {
+        Self::parse_bytes(text.as_bytes())
+    }
+
+    pub fn parse_bytes(bytes: &[u8]) -> Self {
+        let mut p = KvCursor::new(bytes);
+        let mut prefabs: HashMap<String, RawItemEntry> = HashMap::with_capacity(512);
+        let mut raw_items: Vec<(u16, RawItemEntry)> = Vec::with_capacity(4096);
+
+        // Expect outer `"items_game" { ... }`
+        let Some(_root_key) = p.next_token() else {
+            return Self::default();
+        };
+        if !p.expect_open_brace() {
+            return Self::default();
+        }
+
+        let mut got_prefabs = false;
+        let mut got_items = false;
+        while let Some(section) = p.next_token_or_close() {
+            if !p.expect_open_brace() {
+                // Skip stray value token if any
+                continue;
+            }
+            if section.eq_ignore_ascii_case("prefabs") {
+                parse_entry_map(&mut p, |name, entry| {
+                    prefabs.insert(name.to_ascii_lowercase(), entry);
+                });
+                got_prefabs = true;
+            } else if section.eq_ignore_ascii_case("items") {
+                parse_entry_map(&mut p, |name, entry| {
+                    if let Ok(def_id) = name.parse::<u16>() {
+                        raw_items.push((def_id, entry));
+                    }
+                });
+                got_items = true;
+                if got_prefabs {
+                    break;
+                }
+            } else {
+                p.skip_rest_of_block();
+            }
+        }
+        let _ = got_items;
+
+        let mut resolved_prefabs: HashMap<String, ResolvedRaw> =
+            HashMap::with_capacity(prefabs.len());
+        let mut items = HashMap::with_capacity(raw_items.len());
+        for (def_id, raw) in raw_items {
+            let mut acc = ResolvedRaw::default();
+            for pname in raw.prefabs.split_ascii_whitespace() {
+                let pr = resolve_prefab(pname, &prefabs, &mut resolved_prefabs, 0);
+                acc.apply(&pr);
+            }
+            acc.apply_raw(&raw);
+            if acc.hide_bg_mask != 0
+                || acc.skin_red.is_some()
+                || acc.skin_blu.is_some()
+                || !acc.styles.is_empty()
+            {
+                items.insert(
+                    def_id,
+                    ItemCosmeticInfo {
+                        hide_bg_mask: acc.hide_bg_mask,
+                        skin_red: acc.skin_red,
+                        skin_blu: acc.skin_blu,
+                        styles: acc.styles,
+                    },
+                );
+            }
+        }
+
+        Self { items }
+    }
+
+    /// Bitmask of player StudioMDL bodygroups hidden by `(item_def_index, style)`.
+    #[inline]
+    pub fn hidden_player_bodygroups(&self, item_def_index: u16, style: u8) -> u32 {
+        let Some(info) = self.items.get(&item_def_index) else {
+            return 0;
+        };
+        let extra = info
+            .styles
+            .get(style as usize)
+            .or_else(|| info.styles.first())
+            .map(|s| s.extra_hide_bg)
+            .unwrap_or(0);
+        info.hide_bg_mask | extra
+    }
+
+    /// Resolve Valve `CEconItemView::GetSkin(team)` (`econ_item_view.cpp:975`):
+    /// returns `Some(skin_idx)` when `items_game.txt` explicitly overrides the skin for this
+    /// item/style/team, or `None` to fall back to the networked `m_nSkin` / team skin.
+    #[inline]
+    pub fn resolve_skin(&self, item_def_index: u16, style: u8, team: u8) -> Option<usize> {
+        let info = self.items.get(&item_def_index)?;
+        let is_blu = team == 3;
+        if !info.styles.is_empty() {
+            if let Some(st) = info.styles.get(style as usize).or_else(|| info.styles.first()) {
+                let sk = if is_blu {
+                    st.skin_blu.or(st.skin_red)
+                } else {
+                    st.skin_red
+                };
+                if let Some(s) = sk {
+                    if s >= 0 {
+                        return Some(s as usize);
+                    }
+                }
+            }
+        }
+        let sk = if is_blu {
+            info.skin_blu.or(info.skin_red)
+        } else {
+            info.skin_red
+        };
+        sk.filter(|&s| s >= 0).map(|s| s as usize)
+    }
+
+    /// Optional per-style wearable bodygroup override (`CEconEntity::UpdateBodygroups`,
+    /// `econ_entity.cpp:2074`).
+    #[inline]
+    pub fn style_bodygroup_override(&self, item_def_index: u16, style: u8) -> Option<(&str, u16)> {
+        let info = self.items.get(&item_def_index)?;
+        let st = info
+            .styles
+            .get(style as usize)
+            .or_else(|| info.styles.first())?;
+        st.bodygroup_name
+            .as_deref()
+            .map(|n| (n, st.bodygroup_submodel))
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct RawItemEntry {
+    prefabs: String,
+    bg_set: u32,
+    bg_clear: u32,
+    skin_red: Option<i8>,
+    skin_blu: Option<i8>,
+    styles: Vec<ItemStyleInfo>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ResolvedRaw {
+    hide_bg_mask: u32,
+    bg_clear: u32,
+    skin_red: Option<i8>,
+    skin_blu: Option<i8>,
+    styles: Vec<ItemStyleInfo>,
+}
+
+impl ResolvedRaw {
+    fn apply(&mut self, parent: &ResolvedRaw) {
+        self.hide_bg_mask = (self.hide_bg_mask | parent.hide_bg_mask) & !parent.bg_clear;
+        self.bg_clear = (self.bg_clear | parent.bg_clear) & !parent.hide_bg_mask;
+        if parent.skin_red.is_some() {
+            self.skin_red = parent.skin_red;
+        }
+        if parent.skin_blu.is_some() {
+            self.skin_blu = parent.skin_blu;
+        }
+        if !parent.styles.is_empty() {
+            self.styles = parent.styles.clone();
+        }
+    }
+
+    fn apply_raw(&mut self, raw: &RawItemEntry) {
+        self.hide_bg_mask = (self.hide_bg_mask | raw.bg_set) & !raw.bg_clear;
+        self.bg_clear = (self.bg_clear | raw.bg_clear) & !raw.bg_set;
+        if raw.skin_red.is_some() {
+            self.skin_red = raw.skin_red;
+        }
+        if raw.skin_blu.is_some() {
+            self.skin_blu = raw.skin_blu;
+        }
+        if !raw.styles.is_empty() {
+            self.styles = raw.styles.clone();
+        }
+    }
+}
+
+fn resolve_prefab(
+    name: &str,
+    prefabs: &HashMap<String, RawItemEntry>,
+    cache: &mut HashMap<String, ResolvedRaw>,
+    depth: u8,
+) -> ResolvedRaw {
+    if depth >= 8 {
+        return ResolvedRaw::default();
+    }
+    let key = name.to_ascii_lowercase();
+    if let Some(hit) = cache.get(&key) {
+        return hit.clone();
+    }
+    let mut out = ResolvedRaw::default();
+    if let Some(raw) = prefabs.get(&key) {
+        for pname in raw.prefabs.split_ascii_whitespace() {
+            let parent = resolve_prefab(pname, prefabs, cache, depth + 1);
+            out.apply(&parent);
+        }
+        out.apply_raw(raw);
+    }
+    cache.insert(key, out.clone());
+    out
+}
+
+fn parse_entry_map<F: FnMut(&str, RawItemEntry)>(p: &mut KvCursor<'_>, mut on_entry: F) {
+    while let Some(key) = p.next_token_or_close() {
+        if !p.expect_open_brace() {
+            continue;
+        }
+        let mut entry = RawItemEntry::default();
+        parse_item_body(p, &mut entry);
+        on_entry(key, entry);
+    }
+}
+
+fn parse_item_body(p: &mut KvCursor<'_>, out: &mut RawItemEntry) {
+    while let Some(key) = p.next_token_or_close() {
+        if p.peek_is_open_brace() {
+            p.expect_open_brace();
+            if key.eq_ignore_ascii_case("visuals") {
+                parse_visuals_block(p, out, VisualTeam::Both);
+            } else if key.eq_ignore_ascii_case("visuals_red") {
+                parse_visuals_block(p, out, VisualTeam::Red);
+            } else if key.eq_ignore_ascii_case("visuals_blu") {
+                parse_visuals_block(p, out, VisualTeam::Blu);
+            } else {
+                p.skip_rest_of_block();
+            }
+        } else if let Some(val) = p.next_token() {
+            if key.eq_ignore_ascii_case("prefab") {
+                out.prefabs = val.to_string();
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum VisualTeam {
+    Both,
+    Red,
+    Blu,
+}
+
+fn parse_visuals_block(p: &mut KvCursor<'_>, out: &mut RawItemEntry, team: VisualTeam) {
+    while let Some(key) = p.next_token_or_close() {
+        if p.peek_is_open_brace() {
+            p.expect_open_brace();
+            if key.eq_ignore_ascii_case("player_bodygroups") {
+                while let Some(bg_name) = p.next_token_or_close() {
+                    if p.peek_is_open_brace() {
+                        p.expect_open_brace();
+                        p.skip_rest_of_block();
+                    } else if let Some(val) = p.next_token() {
+                        let bit = player_bodygroup_bit(bg_name);
+                        if bit != 0 {
+                            if val.trim() == "0" {
+                                out.bg_clear |= bit;
+                                out.bg_set &= !bit;
+                            } else {
+                                out.bg_set |= bit;
+                                out.bg_clear &= !bit;
+                            }
+                        }
+                    }
+                }
+            } else if key.eq_ignore_ascii_case("styles") {
+                parse_styles_block(p, &mut out.styles);
+            } else {
+                p.skip_rest_of_block();
+            }
+        } else if let Some(val) = p.next_token() {
+            if key.eq_ignore_ascii_case("skin") {
+                if let Ok(sk) = val.trim().parse::<i32>() {
+                    let s = sk.clamp(-1, 127) as i8;
+                    match team {
+                        VisualTeam::Both => {
+                            out.skin_red = Some(s);
+                            out.skin_blu = Some(s);
+                        }
+                        VisualTeam::Red => out.skin_red = Some(s),
+                        VisualTeam::Blu => out.skin_blu = Some(s),
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn parse_styles_block(p: &mut KvCursor<'_>, styles: &mut Vec<ItemStyleInfo>) {
+    while let Some(idx_tok) = p.next_token_or_close() {
+        if !p.expect_open_brace() {
+            continue;
+        }
+        let Ok(si) = idx_tok.trim().parse::<usize>() else {
+            p.skip_rest_of_block();
+            continue;
+        };
+        if si >= 64 {
+            p.skip_rest_of_block();
+            continue;
+        }
+        if styles.len() <= si {
+            styles.resize_with(si + 1, ItemStyleInfo::default);
+        }
+        let st = &mut styles[si];
+        while let Some(key) = p.next_token_or_close() {
+            if p.peek_is_open_brace() {
+                p.expect_open_brace();
+                if key.eq_ignore_ascii_case("additional_hidden_bodygroups") {
+                    while let Some(bg_name) = p.next_token_or_close() {
+                        if p.peek_is_open_brace() {
+                            p.expect_open_brace();
+                            p.skip_rest_of_block();
+                        } else if let Some(val) = p.next_token() {
+                            if val.trim() != "0" {
+                                st.extra_hide_bg |= player_bodygroup_bit(bg_name);
+                            }
+                        }
+                    }
+                } else {
+                    p.skip_rest_of_block();
+                }
+            } else if let Some(val) = p.next_token() {
+                if key.eq_ignore_ascii_case("skin") {
+                    if let Ok(sk) = val.trim().parse::<i32>() {
+                        let s = sk.clamp(-1, 127) as i8;
+                        st.skin_red.get_or_insert(s);
+                        st.skin_blu.get_or_insert(s);
+                    }
+                } else if key.eq_ignore_ascii_case("skin_red") {
+                    if let Ok(sk) = val.trim().parse::<i32>() {
+                        st.skin_red = Some(sk.clamp(-1, 127) as i8);
+                    }
+                } else if key.eq_ignore_ascii_case("skin_blu") {
+                    if let Ok(sk) = val.trim().parse::<i32>() {
+                        st.skin_blu = Some(sk.clamp(-1, 127) as i8);
+                    }
+                } else if key.eq_ignore_ascii_case("bodygroup_name") {
+                    st.bodygroup_name = Some(val.to_string());
+                } else if key.eq_ignore_ascii_case("bodygroup_submodel_index") {
+                    if let Ok(idx) = val.trim().parse::<u16>() {
+                        st.bodygroup_submodel = idx;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Zero-allocation KeyValues byte cursor for Valve `.txt` files.
+struct KvCursor<'a> {
+    b: &'a [u8],
+    i: usize,
+}
+
+impl<'a> KvCursor<'a> {
+    #[inline]
+    fn new(b: &'a [u8]) -> Self {
+        // Skip optional UTF-8 BOM
+        let i = if b.starts_with(&[0xEF, 0xBB, 0xBF]) {
+            3
+        } else {
+            0
+        };
+        Self { b, i }
+    }
+
+    #[inline]
+    fn skip_ws_and_comments(&mut self) {
+        let b = self.b;
+        let n = b.len();
+        let mut i = self.i;
+        while i < n {
+            let c = b[i];
+            if c.is_ascii_whitespace() {
+                i += 1;
+            } else if c == b'/' && i + 1 < n && b[i + 1] == b'/' {
+                i += 2;
+                while i < n && b[i] != b'\n' {
+                    i += 1;
+                }
+            } else {
+                break;
+            }
+        }
+        self.i = i;
+    }
+
+    #[inline]
+    fn peek_is_open_brace(&mut self) -> bool {
+        self.skip_ws_and_comments();
+        self.i < self.b.len() && self.b[self.i] == b'{'
+    }
+
+    #[inline]
+    fn expect_open_brace(&mut self) -> bool {
+        self.skip_ws_and_comments();
+        if self.i < self.b.len() && self.b[self.i] == b'{' {
+            self.i += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Read next key/value token, or consume `}` and return `None` at end of block.
+    #[inline]
+    fn next_token_or_close(&mut self) -> Option<&'a str> {
+        self.skip_ws_and_comments();
+        if self.i >= self.b.len() {
+            return None;
+        }
+        if self.b[self.i] == b'}' {
+            self.i += 1;
+            return None;
+        }
+        self.next_token()
+    }
+
+    #[inline]
+    fn next_token(&mut self) -> Option<&'a str> {
+        self.skip_ws_and_comments();
+        let b = self.b;
+        let n = b.len();
+        if self.i >= n {
+            return None;
+        }
+        let c = b[self.i];
+        if c == b'{' || c == b'}' {
+            return None;
+        }
+        if c == b'"' {
+            self.i += 1;
+            let start = self.i;
+            while self.i < n {
+                let ch = b[self.i];
+                if ch == b'\\' && self.i + 1 < n {
+                    self.i += 2;
+                    continue;
+                }
+                if ch == b'"' {
+                    let end = self.i;
+                    self.i += 1;
+                    return std::str::from_utf8(&b[start..end]).ok();
+                }
+                self.i += 1;
+            }
+            return std::str::from_utf8(&b[start..n]).ok();
+        }
+        let start = self.i;
+        while self.i < n {
+            let ch = b[self.i];
+            if ch.is_ascii_whitespace() || ch == b'{' || ch == b'}' || ch == b'"' {
+                break;
+            }
+            self.i += 1;
+        }
+        std::str::from_utf8(&b[start..self.i]).ok()
+    }
+
+    /// Fast brace-counting skip of the rest of the current `{ ... }` block (after `{` was consumed).
+    #[inline]
+    fn skip_rest_of_block(&mut self) {
+        let b = self.b;
+        let n = b.len();
+        let mut i = self.i;
+        let mut depth = 1u32;
+        while i < n && depth > 0 {
+            let c = b[i];
+            if c == b'"' {
+                i += 1;
+                while i < n {
+                    let ch = b[i];
+                    if ch == b'\\' && i + 1 < n {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    if ch == b'"' {
+                        break;
+                    }
+                }
+            } else if c == b'/' && i + 1 < n && b[i + 1] == b'/' {
+                i += 2;
+                while i < n && b[i] != b'\n' {
+                    i += 1;
+                }
+            } else if c == b'{' {
+                depth += 1;
+                i += 1;
+            } else if c == b'}' {
+                depth -= 1;
+                i += 1;
+            } else {
+                i += 1;
+            }
+        }
+        self.i = i;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_prefab_inheritance_zero_override_and_styles() {
+        let sample = r#"
+        "items_game"
+        {
+            "game_info" { "first_valid_class" "1" }
+            "prefabs"
+            {
+                "base_hat"
+                {
+                    "visuals"
+                    {
+                        "player_bodygroups"
+                        {
+                            "hat" "1"
+                        }
+                    }
+                }
+                "valve_hat"
+                {
+                    "prefab" "base_hat"
+                    "visuals"
+                    {
+                        "player_bodygroups"
+                        {
+                            "headphones" "1"
+                        }
+                    }
+                }
+            }
+            "items"
+            {
+                "100"
+                {
+                    "prefab" "valve_hat"
+                    "visuals"
+                    {
+                        "player_bodygroups"
+                        {
+                            "headphones" "0"
+                        }
+                        "styles"
+                        {
+                            "0"
+                            {
+                                "skin_red" "0"
+                                "skin_blu" "1"
+                            }
+                            "1"
+                            {
+                                "skin_red" "2"
+                                "skin_blu" "3"
+                                "additional_hidden_bodygroups"
+                                {
+                                    "head" "1"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "attributes" { "1" { "name" "ignored" } }
+        }
+        "#;
+        let schema = ItemSchema::parse_str(sample);
+        assert_eq!(
+            schema.hidden_player_bodygroups(100, 0),
+            player_bodygroup_bit("hat")
+        );
+        assert_eq!(
+            schema.hidden_player_bodygroups(100, 1),
+            player_bodygroup_bit("hat") | player_bodygroup_bit("head")
+        );
+        assert_eq!(schema.resolve_skin(100, 0, 2), Some(0));
+        assert_eq!(schema.resolve_skin(100, 0, 3), Some(1));
+        assert_eq!(schema.resolve_skin(100, 1, 2), Some(2));
+        assert_eq!(schema.resolve_skin(100, 1, 3), Some(3));
+    }
+}

@@ -6,6 +6,66 @@ use crate::bitreader::{BitReader, PaddedBuf};
 use crate::demo::DemoError;
 use std::collections::HashMap;
 
+/// Base offset inside unified `u16` model indices for Valve's networked `DynamicModels`
+/// string table (`m_nModelIndex <= -2` and even: `netidx = (-2 - raw) >> 1`).
+/// - `0` => invalid / no model
+/// - `1..4096` => `modelprecache[mi]`
+/// - `4096..8192` => `dynamic_models[mi - 4096]`
+pub const DYNAMIC_MODEL_INDEX_BASE: u16 = 4096;
+
+/// Encode a signed Source Engine `m_nModelIndex` / `m_iWorldModelIndex` into our
+/// unified `u16` index space (`1..4096` precached, `4096..8192` networked dynamic).
+/// Mirrors Valve `IVModelInfo` `MODEL_TO_NETDYNAMIC` (`ivmodelinfo.h:98`, `ModelInfo.cpp:181`).
+#[inline(always)]
+pub fn encode_model_index(raw: i32) -> u16 {
+    if raw > 0 && raw < DYNAMIC_MODEL_INDEX_BASE as i32 {
+        raw as u16
+    } else if raw <= -2 && (raw & 1) == 0 {
+        let netidx = (-2 - raw) >> 1;
+        if netidx >= 0 && netidx < 4096 {
+            DYNAMIC_MODEL_INDEX_BASE + netidx as u16
+        } else {
+            0
+        }
+    } else {
+        0
+    }
+}
+
+/// Resolve a unified `u16` model index against `model_precache` (`1..4096`)
+/// and `dynamic_models` (`4096..8192`).
+#[inline]
+pub fn resolve_model_path<'a>(
+    model_precache: &'a [String],
+    dynamic_models: &'a [String],
+    mi: u16,
+) -> Option<&'a str> {
+    if mi == 0 {
+        return None;
+    }
+    let s = if mi >= DYNAMIC_MODEL_INDEX_BASE {
+        dynamic_models.get((mi - DYNAMIC_MODEL_INDEX_BASE) as usize)?
+    } else {
+        model_precache.get(mi as usize)?
+    };
+    if s.is_empty() {
+        None
+    } else {
+        Some(s.as_str())
+    }
+}
+
+#[inline]
+fn normalize_dynamic_model_path(raw: &str) -> String {
+    if raw.len() >= 7 && raw[..7].eq_ignore_ascii_case("models/") {
+        raw.to_string()
+    } else if raw.len() >= 4 && raw[raw.len() - 4..].eq_ignore_ascii_case(".mdl") {
+        format!("models/{raw}")
+    } else {
+        raw.to_string()
+    }
+}
+
 /// Decoded TF2 `player_info_t` from the `userinfo` stringtable.
 /// Matches `src/public/cdll_int.h` (`MAX_PLAYER_NAME_LENGTH = 32`, `SIGNED_GUID_LEN = 32`).
 #[derive(Debug, Clone)]
@@ -44,6 +104,11 @@ pub struct StringTableStore {
     /// Precomputed flag per `model_precache` index indicating a Pyro flamethrower weapon model
     /// (eliminates millions of per-player per-tick `to_ascii_lowercase()` allocations in `timeline.rs`).
     pub model_is_flamethrower: Vec<bool>,
+    /// `DynamicModels` streamed cosmetic/item model paths indexed by `(-2 - m_nModelIndex) >> 1`
+    /// (stored at unified index `DYNAMIC_MODEL_INDEX_BASE + slot`).
+    pub dynamic_models: Vec<String>,
+    /// Monotonic revision bumped whenever any `dynamic_models` string entry is inserted or updated.
+    pub dynamic_models_rev: u32,
     /// `ParticleEffectNames` particle system names indexed by `m_iParticleSystemIndex`.
     pub particle_effect_names: Vec<String>,
 }
@@ -74,8 +139,16 @@ impl StringTableStore {
             let is_userinfo = name == "userinfo";
             let is_baseline = name == "instancebaseline";
             let is_models = name == "modelprecache";
+            let is_dynamic_models = name.eq_ignore_ascii_case("DynamicModels");
             let is_particles = name == "ParticleEffectNames";
-            let keep = is_userinfo || is_baseline || is_models || is_particles;
+            let keep = is_userinfo || is_baseline || is_models || is_dynamic_models || is_particles;
+            let existing_tid = if keep {
+                self.tables
+                    .iter()
+                    .position(|t| t.name.eq_ignore_ascii_case(&name))
+            } else {
+                None
+            };
             let num_entries = r.read_u16()? as usize;
             let mut entries = if keep {
                 Vec::with_capacity(num_entries)
@@ -103,6 +176,18 @@ impl StringTableStore {
                 } else {
                     Vec::new()
                 };
+                if let Some(tid) = existing_tid {
+                    if !key.is_empty() {
+                        let tbl = &mut self.tables[tid];
+                        if slot >= tbl.entries.len() {
+                            tbl.entries.resize(slot + 1, (String::new(), Vec::new()));
+                        }
+                        tbl.entries[slot].0 = key.clone();
+                        if !data.is_empty() {
+                            tbl.entries[slot].1 = data.clone();
+                        }
+                    }
+                }
                 if is_userinfo && !data.is_empty() {
                     self.ingest_userinfo(slot, &data);
                 } else if is_baseline && !data.is_empty() {
@@ -116,6 +201,15 @@ impl StringTableStore {
                     }
                     self.model_is_flamethrower[slot] = is_flamethrower_model_path(&key);
                     self.model_precache[slot] = key.clone();
+                } else if is_dynamic_models && !key.is_empty() {
+                    let norm = normalize_dynamic_model_path(&key);
+                    if slot >= self.dynamic_models.len() {
+                        self.dynamic_models.resize(slot + 1, String::new());
+                    }
+                    if self.dynamic_models[slot] != norm {
+                        self.dynamic_models[slot] = norm;
+                        self.dynamic_models_rev = self.dynamic_models_rev.wrapping_add(1);
+                    }
                 } else if is_particles {
                     if slot >= self.particle_effect_names.len() {
                         self.particle_effect_names.resize(slot + 1, String::new());
@@ -163,6 +257,7 @@ impl StringTableStore {
         let track = name == "userinfo"
             || name == "instancebaseline"
             || name == "modelprecache"
+            || name.eq_ignore_ascii_case("DynamicModels")
             || name == "ParticleEffectNames";
         let table_id = self.tables.len();
         self.tables.push(StringTable {
@@ -201,6 +296,7 @@ impl StringTableStore {
         if table.name != "userinfo"
             && table.name != "instancebaseline"
             && table.name != "modelprecache"
+            && !table.name.eq_ignore_ascii_case("DynamicModels")
             && table.name != "ParticleEffectNames"
         {
             return Ok(());
@@ -224,7 +320,16 @@ impl StringTableStore {
         num_entries: usize,
         r: &mut BitReader<'_>,
     ) -> Result<(), DemoError> {
-        let (max_entries, fixed, fixed_size_bits, is_userinfo, is_baseline, is_models, is_particles) = {
+        let (
+            max_entries,
+            fixed,
+            fixed_size_bits,
+            is_userinfo,
+            is_baseline,
+            is_models,
+            is_dynamic_models,
+            is_particles,
+        ) = {
             let t = &self.tables[table_id];
             (
                 t.max_entries,
@@ -233,6 +338,7 @@ impl StringTableStore {
                 t.name == "userinfo",
                 t.name == "instancebaseline",
                 t.name == "modelprecache",
+                t.name.eq_ignore_ascii_case("DynamicModels"),
                 t.name == "ParticleEffectNames",
             )
         };
@@ -262,7 +368,8 @@ impl StringTableStore {
                     let bytes_to_copy = r.read_u32(5)? as usize;
                     let suffix = r.read_cstring()?;
                     if let Some(prev) = history.get(hist_idx) {
-                        let prefix: String = prev.bytes().take(bytes_to_copy).map(|b| b as char).collect();
+                        let prefix: String =
+                            prev.bytes().take(bytes_to_copy).map(|b| b as char).collect();
                         format!("{prefix}{suffix}")
                     } else {
                         suffix
@@ -270,10 +377,6 @@ impl StringTableStore {
                 } else {
                     r.read_cstring()?
                 };
-                if history.len() >= 32 {
-                    history.remove(0);
-                }
-                history.push(s.clone());
                 Some(s)
             } else {
                 None
@@ -315,6 +418,13 @@ impl StringTableStore {
             }
             let entry_key = table.entries[idx].0.clone();
             let entry_data = table.entries[idx].1.clone();
+            // Exact Valve `CNetworkStringTable::ParseUpdate` (`networkstringtable.cpp:693-719`):
+            // EVERY updated entry pushes its resolved string into the 32-entry substring history,
+            // including user-data-only updates where `key` was omitted on the wire!
+            if history.len() >= 32 {
+                history.remove(0);
+            }
+            history.push(entry_key.clone());
 
             if is_userinfo && !entry_data.is_empty() {
                 self.ingest_userinfo(idx, &entry_data);
@@ -329,6 +439,15 @@ impl StringTableStore {
                 }
                 self.model_is_flamethrower[idx] = is_flamethrower_model_path(&entry_key);
                 self.model_precache[idx] = entry_key;
+            } else if is_dynamic_models && !entry_key.is_empty() {
+                let norm = normalize_dynamic_model_path(&entry_key);
+                if idx >= self.dynamic_models.len() {
+                    self.dynamic_models.resize(idx + 1, String::new());
+                }
+                if self.dynamic_models[idx] != norm {
+                    self.dynamic_models[idx] = norm;
+                    self.dynamic_models_rev = self.dynamic_models_rev.wrapping_add(1);
+                }
             } else if is_particles && !entry_key.is_empty() {
                 if idx >= self.particle_effect_names.len() {
                     self.particle_effect_names.resize(idx + 1, String::new());
@@ -596,4 +715,123 @@ pub fn decompress_lzss(src: &[u8], expected_len: usize) -> Result<Vec<u8>, DemoE
         cmd_byte >>= 1;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct BitWriter {
+        bytes: Vec<u8>,
+        bit_pos: usize,
+    }
+
+    impl BitWriter {
+        fn new() -> Self {
+            Self {
+                bytes: Vec::new(),
+                bit_pos: 0,
+            }
+        }
+
+        fn write_bits(&mut self, val: u32, n: usize) {
+            for i in 0..n {
+                let byte_i = self.bit_pos >> 3;
+                let bit_i = self.bit_pos & 7;
+                if byte_i >= self.bytes.len() {
+                    self.bytes.push(0);
+                }
+                if ((val >> i) & 1) != 0 {
+                    self.bytes[byte_i] |= 1u8 << bit_i;
+                }
+                self.bit_pos += 1;
+            }
+        }
+
+        fn write_cstring(&mut self, s: &str) {
+            for b in s.as_bytes() {
+                self.write_bits(*b as u32, 8);
+            }
+            self.write_bits(0, 8);
+        }
+
+        fn finish(self) -> PaddedBuf {
+            PaddedBuf::from_vec(self.bytes)
+        }
+    }
+
+    #[test]
+    fn encode_and_resolve_dynamic_model_indices() {
+        assert_eq!(encode_model_index(0), 0);
+        assert_eq!(encode_model_index(-1), 0);
+        assert_eq!(encode_model_index(-3), 0); // client-only odd index
+        assert_eq!(encode_model_index(42), 42);
+        assert_eq!(encode_model_index(-2), DYNAMIC_MODEL_INDEX_BASE);
+        assert_eq!(encode_model_index(-4), DYNAMIC_MODEL_INDEX_BASE + 1);
+        assert_eq!(encode_model_index(-200), DYNAMIC_MODEL_INDEX_BASE + 99);
+        assert_eq!(encode_model_index(-4096), DYNAMIC_MODEL_INDEX_BASE + 2047);
+
+        let pre = vec![String::new(), "models/weapons/c_models/c_targe.mdl".into()];
+        let dynm = vec!["models/player/items/all_class/xms_antlers_Scout.mdl".into()];
+        assert_eq!(resolve_model_path(&pre, &dynm, 0), None);
+        assert_eq!(
+            resolve_model_path(&pre, &dynm, 1),
+            Some("models/weapons/c_models/c_targe.mdl")
+        );
+        assert_eq!(
+            resolve_model_path(&pre, &dynm, encode_model_index(-2)),
+            Some("models/player/items/all_class/xms_antlers_Scout.mdl")
+        );
+    }
+
+    #[test]
+    fn parse_update_tracks_history_for_userdata_only_entries() {
+        let mut store = StringTableStore::default();
+        // Create `DynamicModels` (max_entries = 2048 -> 11 entry bits, fixed 1-bit userdata)
+        let mut init = BitWriter::new();
+        init.write_bits(1, 1); // sequential idx = 0
+        init.write_bits(1, 1); // has_string = true
+        init.write_bits(0, 1); // substring = false
+        init.write_cstring("models/player/items/all_class/ghostly_gibus_Scout.mdl");
+        init.write_bits(1, 1); // has_userdata = true
+        init.write_bits(0, 1); // nIsLoaded = 0
+        let init_buf = init.finish();
+        store
+            .handle_create(
+                "DynamicModels".into(),
+                2048,
+                1,
+                true,
+                1,
+                1,
+                false,
+                init_buf.bit_reader(),
+            )
+            .unwrap();
+
+        // Now send a 2-entry update:
+        // Entry 0: idx = 0, userdata-only update (`has_string = false`, flipping nIsLoaded -> 1)
+        // Entry 1: idx = 1, `has_string = true`, `substring = true`, referencing history[0][0..31]
+        let mut upd = BitWriter::new();
+        upd.write_bits(1, 1); // sequential idx = 0
+        upd.write_bits(0, 1); // has_string = false (existing entry string MUST still enter history!)
+        upd.write_bits(1, 1); // has_userdata = true
+        upd.write_bits(1, 1); // nIsLoaded = 1
+
+        upd.write_bits(1, 1); // sequential idx = 1
+        upd.write_bits(1, 1); // has_string = true
+        upd.write_bits(1, 1); // substring = true
+        upd.write_bits(0, 5); // hist_idx = 0
+        upd.write_bits(31, 5); // bytes_to_copy = 31 ("models/player/items/all_class/g")
+        upd.write_cstring("hostly_gibus_demo.mdl");
+        upd.write_bits(1, 1); // has_userdata = true
+        upd.write_bits(0, 1); // nIsLoaded = 0
+        let upd_buf = upd.finish();
+        store.handle_update(0, 2, upd_buf.bit_reader()).unwrap();
+
+        assert_eq!(
+            store.dynamic_models.get(1).map(|s| s.as_str()),
+            Some("models/player/items/all_class/ghostly_gibus_demo.mdl")
+        );
+    }
 }

@@ -161,6 +161,9 @@ pub struct ModelDraw {
     pub cubemap_id: u32,   // nearest baked BSP env_cubemap slot
     pub override_mat_id: u16, // 0 = per-vertex material, >0 = Valve ForcedMaterialOverride (`invulnfx_*`)
     pub invuln_state: u8,  // 0 = normal, 1 = steady invuln (`InvulnLevel=1`), 2 = wearing off (`InvulnLevel=0`)
+    /// True when `tint` carries a painted TF2 cosmetic RGB color (`set item tint RGB`), which
+    /// overrides only submesh materials with `ItemTintColor` / `$blendtintbybasealpha`.
+    pub has_item_paint: bool,
 }
 
 /// Dynamic 3D combat FX & Source Engine `SpriteCard` particle vertex (64B, 1 cache line).
@@ -356,10 +359,11 @@ struct ModelPush {
 }
 
 #[inline]
-fn pack_burn_info(burn_tex_id: u32, burn_meta: u32) -> u32 {
+fn pack_burn_info(burn_tex_id: u32, burn_meta: u32, has_item_paint: bool) -> u32 {
     let cols = (burn_meta >> 16) & 0x3F;
     let frames = burn_meta & 0xFF;
-    (burn_tex_id & 0xFFF) | (cols << 12) | (frames << 18)
+    let paint_bit = if has_item_paint { 1u32 << 26 } else { 0 };
+    (burn_tex_id & 0xFFF) | (cols << 12) | (frames << 18) | paint_bit
 }
 
 #[repr(C)]
@@ -4391,6 +4395,7 @@ impl VkRenderer {
                                     burn_packed: pack_burn_info(
                                         self.burn_detail_tex_id,
                                         self.burn_detail_meta,
+                                        md.has_item_paint,
                                     ),
                                     override_invuln: (md.override_mat_id as u32)
                                         | ((md.invuln_state as u32) << 16)
@@ -4576,6 +4581,7 @@ impl VkRenderer {
                                     burn_packed: pack_burn_info(
                                         self.burn_detail_tex_id,
                                         self.burn_detail_meta,
+                                        md.has_item_paint,
                                     ),
                                     override_invuln: (md.override_mat_id as u32)
                                         | ((md.invuln_state as u32) << 16)
@@ -4741,6 +4747,7 @@ impl VkRenderer {
                                     burn_packed: pack_burn_info(
                                         self.burn_detail_tex_id,
                                         self.burn_detail_meta,
+                                        md.has_item_paint,
                                     ),
                                     override_invuln: (md.override_mat_id as u32)
                                         | ((md.invuln_state as u32) << 16)

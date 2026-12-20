@@ -320,6 +320,8 @@ void main() {
     bool has_detail_add_si     = (extra_flags &  65536u) != 0u;
     bool clamp_uv              = (extra_flags & 131072u) != 0u;
     bool is_refract_glass      = (extra_flags & 262144u) != 0u;
+    bool has_item_tint         = (extra_flags & 524288u) != 0u;
+    bool has_item_paint        = (burn_packed & 0x04000000u) != 0u;
 
 #ifndef OPAQUE_ONLY
     // Exact Source Engine backface culling on blended passes (`$nocull 0` culls inward faces
@@ -379,7 +381,10 @@ void main() {
     // Exact Valve `UnlitGeneric` / `UnLitTwoTexture` shader (`unlittwotexture_dx9.cpp` + `unlittwotexture_ps2x.fxc`)!
     if (is_unlit) {
         vec4 t0 = texture(sampler2D(u_char_textures[nonuniformEXT(albedo_id)], u_world_sampler), uv1);
-        vec3 rgb = t0.rgb * mat_col * v_tint_uber.rgb;
+        vec3 unlit_tint = has_item_paint
+            ? ((has_item_tint || blend_tint_a) ? v_tint_uber.rgb : mat_col)
+            : (mat_col * v_tint_uber.rgb);
+        vec3 rgb = t0.rgb * unlit_tint;
         float a = t0.a * mat_alpha;
         if (is_two_texture) {
             uint tex2_id = mat.fx_slots.x;
@@ -495,10 +500,27 @@ void main() {
         }
     }
 
-    // Paintable TF2 hats (`$blendtintbybasealpha`) tint only where albedo.a > 0!
-    vec3 base_rgb = blend_tint_a
-        ? mix(albedo.rgb, albedo.rgb * v_tint_uber.rgb, albedo.a)
-        : (albedo.rgb * v_tint_uber.rgb);
+    // Exact Valve `ItemTintColor` + `SelectFirstIfNonZero` + `$blendtintbybasealpha` +
+    // `$blendtintcoloroverbase` (`econ_wearable.cpp:465`, `vertexlit_and_unlit_generic_ps2x.fxc:340-350`)!
+    vec3 eff_tint;
+    if (has_item_paint) {
+        // Painted cosmetic: override ONLY materials with `ItemTintColor` proxy or `$blendtintbybasealpha`.
+        // Non-paintable submeshes (metal clasps, lenses, glowing eyes) keep their own VMT color!
+        eff_tint = (has_item_tint || blend_tint_a) ? v_tint_uber.rgb : vec3(1.0);
+    } else {
+        // Unpainted / normal: apply per-material linearized `$colortint_base`/`$color2` on tintable
+        // cosmetics (including per-skin RED/BLU tints) multiplied by draw tint (`1.0` or crit tint).
+        vec3 base_mat_tint = (has_item_tint || blend_tint_a) ? mat_col : vec3(1.0);
+        eff_tint = base_mat_tint * v_tint_uber.rgb;
+    }
+    vec3 base_rgb;
+    if (blend_tint_a) {
+        float over_base = float((extra_flags >> 24u) & 0xFFu) * (1.0 / 255.0);
+        vec3 tinted = mix(albedo.rgb * eff_tint, eff_tint, over_base);
+        base_rgb = mix(albedo.rgb, tinted, albedo.a);
+    } else {
+        base_rgb = albedo.rgb * eff_tint;
+    }
 
     vec3 sun_dir = u_scene.sun_dir_has_sky.xyz;
     float ndotv = max(dot(n, view_dir), 0.0);
@@ -705,7 +727,9 @@ void main() {
         }
         out_color = vec4(add_rgb, 1.0);
     } else if (is_translucent) {
-        float out_a = clamp(albedo.a * mat_alpha, 0.0, 1.0);
+        // Valve `vertexlit_and_unlit_generic_ps2x.fxc:353`: `$blendtintbybasealpha` uses
+        // `baseColor.a` as the paint mask, NOT translucency alpha!
+        float out_a = blend_tint_a ? clamp(mat_alpha, 0.0, 1.0) : clamp(albedo.a * mat_alpha, 0.0, 1.0);
         if (out_a < 0.01) {
             discard;
         }

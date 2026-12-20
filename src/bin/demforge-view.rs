@@ -20,11 +20,12 @@ use demforge::gui::{
 };
 use demforge::hud_assets::{PreloadedHudAssets, Tf2HudAssets};
 use demforge::math::{cross3, len3, source_angles_forward, source_angles_right, Mat4};
-use demforge::models::{ClassModelPack, ModelBlendPass, ModelSlices};
+use demforge::models::{srgb_to_linear_ch, ClassModelPack, ModelBlendPass, ModelSlices};
 use demforge::pcf::{
     ControlPoint0, EffectKey, EmittedSpriteQuad, FlameHistorySample, HitboxWorldPose,
     ModelHitboxSet, ParticleBank, ParticleWorldManager,
 };
+use demforge::stringtable::resolve_model_path;
 use demforge::timeline::{
     add_tf2_viewmodel_bob, CombatTextKind, DemoTimeline, ExplosionKind, ModelStreamBatch,
     PlayerAnimEventKind, SampledFrame,
@@ -2005,8 +2006,8 @@ impl ViewerApp {
             // Bucket `sampled.wearables` by `owner_entity` in O(W) stack arrays so each player
             // visits only its own 0..3 wearables instead of scanning all wearables O(P * W).
             let mut wearable_head = [u16::MAX; 128];
-            let mut wearable_next = [u16::MAX; 256];
-            let wearable_bucketed = self.gui.show_wearables && self.sampled.wearables.len() <= 256;
+            let mut wearable_next = [u16::MAX; 512];
+            let wearable_bucketed = self.gui.show_wearables && self.sampled.wearables.len() <= 512;
             if wearable_bucketed {
                 for (wi, wr) in self.sampled.wearables.iter().enumerate().rev() {
                     let oe = wr.owner_entity as usize;
@@ -2117,7 +2118,35 @@ impl ViewerApp {
                         .map(|wm| wm.stance_by_class[cid])
                         .unwrap_or(WeaponStance::Primary);
 
-                    // Helper closure: emit player body using live `m_nBody` bodygroup variants
+                    // Exact Valve `CTFPlayerShared::RecalculatePlayerBodygroups` (`tf_player_shared.cpp:13695`):
+                    // `CTFPlayer` excludes `m_nBody` from networking (`SendPropExclude`), so default hats,
+                    // headphones, backpacks, grenades, shoes, Pyro gas mask, & Engineer Gunslinger arm
+                    // are hidden client-side from `items_game.txt` via equipped wearables!
+                    let mut hidden_bg_mask = 0u32;
+                    if self.gui.show_wearables {
+                        if wearable_bucketed && (p.entity_id as usize) < 128 {
+                            let mut wi = wearable_head[p.entity_id as usize];
+                            while wi != u16::MAX {
+                                let wr = &self.sampled.wearables[wi as usize];
+                                hidden_bg_mask |= self
+                                    .model_pack
+                                    .item_schema
+                                    .hidden_player_bodygroups(wr.item_def_index, wr.item_style);
+                                wi = wearable_next[wi as usize];
+                            }
+                        } else {
+                            for wr in &self.sampled.wearables {
+                                if wr.owner_entity == p.entity_id {
+                                    hidden_bg_mask |= self
+                                        .model_pack
+                                        .item_schema
+                                        .hidden_player_bodygroups(wr.item_def_index, wr.item_style);
+                                }
+                            }
+                        }
+                    }
+
+                    // Helper closure: emit player body using live `m_nBody` + `items_game.txt` bodygroups
                     // (hiding default helmets/hats/Pyro gas mask under cosmetics, Gunslinger arm, etc.!)
                     let bodyparts = &self.model_pack.class_bodyparts[cid];
                     let push_player_body = |draws: &mut Vec<ModelDraw>, boff: u32, m4: [[f32; 4]; 4]| {
@@ -2126,8 +2155,14 @@ impl ViewerApp {
                                 if bp.variants.is_empty() {
                                     continue;
                                 }
-                                let var_idx =
+                                let mut var_idx =
                                     ((p.body as usize) / (bp.base as usize).max(1)) % bp.variants.len();
+                                if bp.hide_bit != 0
+                                    && (hidden_bg_mask & bp.hide_bit) != 0
+                                    && bp.variants.len() > 1
+                                {
+                                    var_idx = 1;
+                                }
                                 let sl = bp.variants[var_idx][skin_slot];
                                 if sl.index_count > 0 {
                                     draws.push(ModelDraw {
@@ -2144,6 +2179,7 @@ impl ViewerApp {
                                         cubemap_id: p_cubemap_id,
                                         override_mat_id: 0,
                                         invuln_state,
+                                        has_item_paint: false,
                                     });
                                 }
                             }
@@ -2162,6 +2198,7 @@ impl ViewerApp {
                                 cubemap_id: p_cubemap_id,
                                 override_mat_id: 0,
                                 invuln_state,
+                                has_item_paint: false,
                             });
                         }
                     };
@@ -2375,6 +2412,7 @@ impl ViewerApp {
                                                 cubemap_id: p_cubemap_id,
                                                 override_mat_id: invuln_override_mat,
                                                 invuln_state,
+                                                has_item_paint: false,
                                             });
                                         });
                                         if let Some(m_local) = att_local {
@@ -2418,6 +2456,7 @@ impl ViewerApp {
                                                     cubemap_id: p_cubemap_id,
                                                     override_mat_id: invuln_override_mat,
                                                     invuln_state,
+                                                    has_item_paint: false,
                                                 });
                                             });
                                         }
@@ -2446,20 +2485,80 @@ impl ViewerApp {
                             // True Valve multi-bone Bone-Merge for all equipped player cosmetics & hats (`CTFWearable`)!
                             if self.gui.show_wearables {
                                 let mut emit_wearable = |wr: &demforge::timeline::WearableSnapshot| {
+                                    if wr.model_index == 0 {
+                                        return;
+                                    }
                                     let Some(wmesh) =
                                         self.model_pack.precache_wearables.get(&wr.model_index)
                                     else {
                                         return;
                                     };
-                                    let wr_slot = if wr.skin == 0 || wr.skin == 1 {
-                                        wr.skin as usize
-                                    } else {
-                                        team_slot
-                                    };
-                                    let wr_slice = wmesh.skins[wr_slot];
-                                    if wr_slice.is_empty() {
+                                    if wmesh.skins.is_empty() {
                                         return;
                                     }
+                                    let raw_skin = self
+                                        .model_pack
+                                        .item_schema
+                                        .resolve_skin(wr.item_def_index, wr.item_style, wr.team)
+                                        .unwrap_or_else(|| {
+                                            if wr.skin >= 0 && (wr.skin as usize) < wmesh.skins.len() {
+                                                wr.skin as usize
+                                            } else if team_slot < wmesh.skins.len() {
+                                                team_slot
+                                            } else {
+                                                0
+                                            }
+                                        });
+                                    let wr_skin = raw_skin.min(wmesh.skins.len() - 1);
+                                    let style_bg_ov = self
+                                        .model_pack
+                                        .item_schema
+                                        .style_bodygroup_override(wr.item_def_index, wr.item_style);
+
+                                    let has_draw_geo = if !wmesh.bodyparts.is_empty() {
+                                        wmesh.bodyparts.iter().any(|bp| {
+                                            if bp.variants.is_empty() {
+                                                return false;
+                                            }
+                                            let vi = if let Some((ov_name, ov_sub)) = style_bg_ov {
+                                                if bp.name.eq_ignore_ascii_case(ov_name) {
+                                                    (ov_sub as usize) % bp.variants.len()
+                                                } else {
+                                                    ((wr.body as usize) / (bp.base as usize).max(1))
+                                                        % bp.variants.len()
+                                                }
+                                            } else {
+                                                ((wr.body as usize) / (bp.base as usize).max(1))
+                                                    % bp.variants.len()
+                                            };
+                                            bp.variants[vi]
+                                                .get(wr_skin)
+                                                .is_some_and(|s| !s.is_empty())
+                                        })
+                                    } else {
+                                        !wmesh.skins[wr_skin].is_empty()
+                                    };
+                                    if !has_draw_geo {
+                                        return;
+                                    }
+
+                                    let (has_item_paint, wr_tint) =
+                                        if invuln_override_mat != 0 || wr.paint_rgb == 0 {
+                                            (false, [1.0, 1.0, 1.0])
+                                        } else {
+                                            let r = ((wr.paint_rgb >> 16) & 0xFF) as f32 * (1.0 / 255.0);
+                                            let g = ((wr.paint_rgb >> 8) & 0xFF) as f32 * (1.0 / 255.0);
+                                            let b = (wr.paint_rgb & 0xFF) as f32 * (1.0 / 255.0);
+                                            (
+                                                true,
+                                                [
+                                                    srgb_to_linear_ch(r),
+                                                    srgb_to_linear_ch(g),
+                                                    srgb_to_linear_ch(b),
+                                                ],
+                                            )
+                                        };
+
                                     if let Some(bm) = bonemerge_onto_skeleton(
                                         &self.player_globals,
                                         &anim.bone_name_to_idx,
@@ -2478,34 +2577,57 @@ impl ViewerApp {
                                             ),
                                             BoneMergeResult::Skinned(bo) => (world_p_mat4, bo),
                                         };
-                                        wr_slice.for_each_non_empty(|slice, blend| {
-                                            self.model_draws.push(ModelDraw {
-                                                slice,
-                                                blend: if invuln_override_mat != 0 {
-                                                    ModelBlendPass::Opaque
-                                                } else {
-                                                    blend
-                                                },
-                                                model_mat: m4,
-                                                tint: if invuln_override_mat != 0 {
-                                                    [1.0, 1.0, 1.0]
-                                                } else {
-                                                    wmesh.default_tint
-                                                },
-                                                uber_glow,
-                                                // Exact Valve `CProxyBurnLevel::OnBind` (`c_tf_player.cpp:1848-1865`):
-                                                // only `C_TFPlayer` (including stock bodygroup hats) and `C_TFRagdoll`
-                                                // receive the burning skin `$detail` — separate `CTFWearable` entities do not!
-                                                burn_level: 0.0,
-                                                amb_top,
-                                                sun_vis,
-                                                amb_bot,
-                                                bone_offset: boff,
-                                                cubemap_id: p_cubemap_id,
-                                                override_mat_id: invuln_override_mat,
-                                                invuln_state,
+                                        let mut push_wr_slices = |wr_slice: ModelSlices| {
+                                            wr_slice.for_each_non_empty(|slice, blend| {
+                                                self.model_draws.push(ModelDraw {
+                                                    slice,
+                                                    blend: if invuln_override_mat != 0 {
+                                                        ModelBlendPass::Opaque
+                                                    } else {
+                                                        blend
+                                                    },
+                                                    model_mat: m4,
+                                                    tint: wr_tint,
+                                                    uber_glow,
+                                                    // Exact Valve `CProxyBurnLevel::OnBind` (`c_tf_player.cpp:1848-1865`):
+                                                    // only `C_TFPlayer` (including stock bodygroup hats) and `C_TFRagdoll`
+                                                    // receive the burning skin `$detail` — separate `CTFWearable` entities do not!
+                                                    burn_level: 0.0,
+                                                    amb_top,
+                                                    sun_vis,
+                                                    amb_bot,
+                                                    bone_offset: boff,
+                                                    cubemap_id: p_cubemap_id,
+                                                    override_mat_id: invuln_override_mat,
+                                                    invuln_state,
+                                                    has_item_paint,
+                                                });
                                             });
-                                        });
+                                        };
+                                        if !wmesh.bodyparts.is_empty() {
+                                            for bp in &wmesh.bodyparts {
+                                                if bp.variants.is_empty() {
+                                                    continue;
+                                                }
+                                                let vi = if let Some((ov_name, ov_sub)) = style_bg_ov {
+                                                    if bp.name.eq_ignore_ascii_case(ov_name) {
+                                                        (ov_sub as usize) % bp.variants.len()
+                                                    } else {
+                                                        ((wr.body as usize)
+                                                            / (bp.base as usize).max(1))
+                                                            % bp.variants.len()
+                                                    }
+                                                } else {
+                                                    ((wr.body as usize) / (bp.base as usize).max(1))
+                                                        % bp.variants.len()
+                                                };
+                                                if let Some(&sl) = bp.variants[vi].get(wr_skin) {
+                                                    push_wr_slices(sl);
+                                                }
+                                            }
+                                        } else {
+                                            push_wr_slices(wmesh.skins[wr_skin]);
+                                        }
                                     }
                                 };
                                 if wearable_bucketed && (p.entity_id as usize) < 128 {
@@ -2728,6 +2850,7 @@ impl ViewerApp {
                                 cubemap_id: vm_cubemap_id,
                                 override_mat_id: pov_invuln_override,
                                 invuln_state: pov_invuln_state,
+                                has_item_paint: false,
                             });
                         }
 
@@ -2829,6 +2952,7 @@ impl ViewerApp {
                                             cubemap_id: vm_cubemap_id,
                                             override_mat_id: pov_invuln_override,
                                             invuln_state: pov_invuln_state,
+                                            has_item_paint: false,
                                         });
                                     });
                                     if let Some(m_local) = att_local {
@@ -3121,6 +3245,7 @@ impl ViewerApp {
                             cubemap_id: pr_cubemap_id,
                             override_mat_id: 0,
                             invuln_state: 0,
+                            has_item_paint: false,
                         });
                     });
                 } else {
@@ -3150,7 +3275,9 @@ impl ViewerApp {
             if let Some(tl) = &self.timeline {
                 let t_dp_all = if prof_frame { Some(Instant::now()) } else { None };
                 for dp in &self.sampled.dynamic_props {
-                    let Some(mpath) = tl.model_precache.get(dp.model_index as usize) else {
+                    let Some(mpath) =
+                        resolve_model_path(&tl.model_precache, &tl.dynamic_models, dp.model_index)
+                    else {
                         continue;
                     };
                     if let Some(sub_str) = mpath.strip_prefix('*') {
@@ -3230,6 +3357,7 @@ impl ViewerApp {
                                             cubemap_id: dp_cubemap_id,
                                             override_mat_id: 0,
                                             invuln_state: 0,
+                                            has_item_paint: false,
                                         });
                                     });
                                 };
@@ -4713,10 +4841,7 @@ fn emit_combat_fx(
 
     // 3. Live Projectiles: authentic `rockettrail` + `critical_rocket_*` + Dragon's Fury `projectile_fireball`!
     for pr in &sampled.projectiles {
-        let mpath = tl
-            .model_precache
-            .get(pr.model_index as usize)
-            .map(|s| s.as_str())
+        let mpath = resolve_model_path(&tl.model_precache, &tl.dynamic_models, pr.model_index)
             .unwrap_or("");
         let is_fireball =
             pr.is_fireball() || mpath.contains("balloffire") || mpath.contains("fireball");
