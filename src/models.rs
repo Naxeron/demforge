@@ -343,6 +343,8 @@ pub struct ClassModelPack {
     pub precache_wearables: FxHashMap<u16, WearableMesh>,
     /// Live dynamic props & projectiles indexed by `(model_index, skin)`.
     pub precache_props: FxHashMap<(u16, i32), DynamicModelEntry>,
+    /// BSP-seeded dynamic props (and shared prop entries) indexed by normalized lowercase model path -> `[(skin, entry)]`.
+    pub path_props: FxHashMap<String, Vec<(i32, DynamicModelEntry)>>,
     /// Session-cached TF2 `scripts/items/items_game.txt` bodygroup/style/skin schema.
     pub item_schema: Arc<ItemSchema>,
     /// Fallback rocket mesh when `model_index == 0`.
@@ -1057,6 +1059,7 @@ impl BaseModelCache {
             precache_weapons: FxHashMap::default(),
             precache_wearables: FxHashMap::default(),
             precache_props: FxHashMap::default(),
+            path_props: FxHashMap::default(),
             item_schema: Arc::clone(&self.item_schema),
             rocket_mesh: self.rocket_mesh,
             loaded_dynamic_models: 0,
@@ -1095,6 +1098,7 @@ impl ClassModelPack {
             precache_weapons: FxHashMap::default(),
             precache_wearables: FxHashMap::default(),
             precache_props: FxHashMap::default(),
+            path_props: FxHashMap::default(),
             item_schema: Arc::new(ItemSchema::default()),
             rocket_mesh: MeshSlice::default(),
             loaded_dynamic_models: 0,
@@ -1104,6 +1108,40 @@ impl ClassModelPack {
 
     pub fn has_models(&self) -> bool {
         !self.indices.is_empty()
+    }
+
+    /// Zero-allocation lookup of a BSP-seeded or shared dynamic prop entry by normalized
+    /// lowercase model path and `skin` (falling back to skin `0` if the exact skin isn't packed).
+    #[inline]
+    pub fn get_path_prop(&self, path_lower: &str, skin: i32) -> Option<&DynamicModelEntry> {
+        let skins = self.path_props.get(path_lower)?;
+        skins
+            .iter()
+            .find(|(sk, _)| *sk == skin)
+            .or_else(|| skins.iter().find(|(sk, _)| *sk == 0))
+            .or_else(|| skins.first())
+            .map(|(_, e)| e)
+    }
+
+    /// Exact-skin lookup in `path_props` (no fallback to skin `0`), used while streaming batches
+    /// so skin-1 aliases wait for skin-1 to finish packing instead of prematurely binding skin-0.
+    #[inline]
+    fn get_path_prop_exact(&self, path_lower: &str, skin: i32) -> Option<&DynamicModelEntry> {
+        self.path_props
+            .get(path_lower)?
+            .iter()
+            .find(|(sk, _)| *sk == skin)
+            .map(|(_, e)| e)
+    }
+
+    /// Insert a `(path_lower, skin)` entry into `path_props` if that exact skin isn't already present.
+    fn insert_path_prop(&mut self, path_lower: String, skin: i32, entry: DynamicModelEntry) -> bool {
+        let list = self.path_props.entry(path_lower).or_default();
+        if list.iter().any(|(sk, _)| *sk == skin) {
+            return false;
+        }
+        list.push((skin, entry));
+        true
     }
 
     /// Warm the process-wide cached 9 base TF2 classes + stock weapons + rocket cache.
@@ -1393,6 +1431,8 @@ impl ClassModelPack {
         let mut seen_wearables: FxHashSet<u16> = FxHashSet::default();
         let mut seen_proj_skins: FxHashSet<(u16, i32)> = FxHashSet::default();
         let mut seen_prop_skins: FxHashSet<(u16, i32)> = FxHashSet::default();
+        let mut seen_path_props: FxHashSet<(String, i32)> = FxHashSet::default();
+        let mut deferred_prop_aliases: Vec<(u16, String, i32)> = Vec::new();
         let mut pp_is_proj: FxHashMap<u16, bool> = FxHashMap::default();
         let mut vm_seqs_by_arm_mi: FxHashMap<u16, Vec<u16>> = FxHashMap::default();
         let mut vm_arm_order: Vec<u16> = Vec::new();
@@ -1403,8 +1443,10 @@ impl ClassModelPack {
                                 model_precache: &mut Vec<String>,
                                 dynamic_models: &mut Vec<String>,
                                 deferred_wearables: &mut Vec<u16>,
+                                deferred_prop_aliases: &mut Vec<(u16, String, i32)>,
                                 batch_jobs: &mut Vec<DemoModelJob>,
                                 pp_batch_idx: &mut FxHashMap<u16, usize>,
+                                seed_batch_idx: &mut FxHashMap<String, usize>,
                                 vm_seqs_by_arm_mi: &mut FxHashMap<u16, Vec<u16>>,
                                 vm_arm_order: &mut Vec<u16>,
                                 pov_classes: &mut [bool; 10]| {
@@ -1531,7 +1573,7 @@ impl ClassModelPack {
                 if seen_proj_skins.contains(&(mi, skin)) || !seen_prop_skins.insert((mi, skin)) {
                     continue;
                 }
-                let lower = path.to_ascii_lowercase();
+                let lower = path.trim().replace('\\', "/").to_ascii_lowercase();
                 if !lower.ends_with(".mdl") || lower.starts_with('*') {
                     continue;
                 }
@@ -1539,6 +1581,12 @@ impl ClassModelPack {
                     continue;
                 }
                 let already_proj = pp_is_proj.get(&mi).copied().unwrap_or(false);
+                if !already_proj && !seen_path_props.insert((lower.clone(), skin)) {
+                    // Already decoded or queued by a BSP seed batch (or duplicate model_index);
+                    // alias `(mi, skin)` to `pack.path_props[(lower, skin)]` without re-decoding!
+                    deferred_prop_aliases.push((mi, lower, skin));
+                    continue;
+                }
                 if let Some(&ji) = pp_batch_idx.get(&mi) {
                     if let DemoModelJob::ProjOrProp {
                         proj_skins,
@@ -1557,6 +1605,36 @@ impl ClassModelPack {
                         mi,
                         path: path.to_string(),
                         is_proj: already_proj,
+                        proj_skins: Vec::new(),
+                        prop_skins: vec![skin],
+                    });
+                }
+            }
+            for (raw_path, skin) in b.seed_props {
+                let lower = raw_path.trim().replace('\\', "/").to_ascii_lowercase();
+                if !lower.ends_with(".mdl")
+                    || lower.starts_with('*')
+                    || lower.contains("models/player/")
+                    || lower.contains("v_models/")
+                {
+                    continue;
+                }
+                if !seen_path_props.insert((lower.clone(), skin)) {
+                    continue;
+                }
+                if let Some(&ji) = seed_batch_idx.get(&lower) {
+                    if let DemoModelJob::ProjOrProp { prop_skins, .. } = &mut batch_jobs[ji] {
+                        if !prop_skins.contains(&skin) {
+                            prop_skins.push(skin);
+                        }
+                    }
+                } else {
+                    let ji = batch_jobs.len();
+                    seed_batch_idx.insert(lower.clone(), ji);
+                    batch_jobs.push(DemoModelJob::ProjOrProp {
+                        mi: 0,
+                        path: lower,
+                        is_proj: false,
                         proj_skins: Vec::new(),
                         prop_skins: vec![skin],
                     });
@@ -1609,6 +1687,7 @@ impl ClassModelPack {
         let mut vm_jobs_enqueued = false;
         let mut channel_closed = false;
         let mut pp_batch_idx: FxHashMap<u16, usize> = FxHashMap::default();
+        let mut seed_batch_idx: FxHashMap<String, usize> = FxHashMap::default();
         while !channel_closed {
             let first = match batch_rx.recv() {
                 Ok(b) => b,
@@ -1616,13 +1695,16 @@ impl ClassModelPack {
             };
             batch_jobs.clear();
             pp_batch_idx.clear();
+            seed_batch_idx.clear();
             ingest_batch(
                 first,
                 &mut model_precache,
                 &mut dynamic_models,
                 &mut deferred_wearables,
+                &mut deferred_prop_aliases,
                 &mut batch_jobs,
                 &mut pp_batch_idx,
+                &mut seed_batch_idx,
                 &mut vm_seqs_by_arm_mi,
                 &mut vm_arm_order,
                 &mut pov_classes,
@@ -1635,8 +1717,10 @@ impl ClassModelPack {
                             &mut model_precache,
                             &mut dynamic_models,
                             &mut deferred_wearables,
+                            &mut deferred_prop_aliases,
                             &mut batch_jobs,
                             &mut pp_batch_idx,
+                            &mut seed_batch_idx,
                             &mut vm_seqs_by_arm_mi,
                             &mut vm_arm_order,
                             &mut pov_classes,
@@ -1676,6 +1760,7 @@ impl ClassModelPack {
                 if !channel_closed {
                     batch_jobs.clear();
                     pp_batch_idx.clear();
+                    seed_batch_idx.clear();
                     loop {
                         match batch_rx.try_recv() {
                             Ok(more) => {
@@ -1684,8 +1769,10 @@ impl ClassModelPack {
                                     &mut model_precache,
                                     &mut dynamic_models,
                                     &mut deferred_wearables,
+                                    &mut deferred_prop_aliases,
                                     &mut batch_jobs,
                                     &mut pp_batch_idx,
+                                    &mut seed_batch_idx,
                                     &mut vm_seqs_by_arm_mi,
                                     &mut vm_arm_order,
                                     &mut pov_classes,
@@ -1740,6 +1827,16 @@ impl ClassModelPack {
                     false,
                     stream_ctx.as_mut(),
                 );
+                if !deferred_prop_aliases.is_empty() {
+                    deferred_prop_aliases.retain(|(mi, lower, skin)| {
+                        if let Some(entry) = pack.get_path_prop_exact(lower, *skin).cloned() {
+                            pack.precache_props.entry((*mi, *skin)).or_insert(entry);
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                }
                 if let Some(ref mut cb) = on_tex_chunk {
                     let new_cnt = pack.textures.len() - sent_tex;
                     if new_cnt > 0 {
@@ -1752,6 +1849,13 @@ impl ClassModelPack {
                             sent_tex = pack.textures.len();
                         }
                     }
+                }
+            }
+        }
+        if !deferred_prop_aliases.is_empty() {
+            for (mi, lower, skin) in deferred_prop_aliases.drain(..) {
+                if let Some(entry) = pack.get_path_prop(&lower, skin).cloned() {
+                    pack.precache_props.entry((mi, skin)).or_insert(entry);
                 }
             }
         }
@@ -1863,6 +1967,7 @@ enum LoadedDemoModel {
     },
     ProjOrProp {
         mi: u16,
+        path_lower: String,
         parsed: Arc<ParsedMdl>,
         y_aligned: bool,
         prop_anim: Option<Arc<PropAnimSet>>,
@@ -2044,6 +2149,7 @@ fn stage_a_load_demo_models(
                         }
                         LoadedDemoModel::ProjOrProp {
                             mi: *mi,
+                            path_lower: path.trim().replace('\\', "/").to_ascii_lowercase(),
                             parsed,
                             y_aligned,
                             prop_anim,
@@ -2198,6 +2304,7 @@ fn finish_demo_models_stage_bc(
         },
         ProjOrProp {
             mi: u16,
+            path_lower: String,
             entries: Vec<(i32, DynamicModelEntry)>,
         },
     }
@@ -2395,6 +2502,7 @@ fn finish_demo_models_stage_bc(
                         }
                         LoadedDemoModel::ProjOrProp {
                             mi,
+                            path_lower,
                             parsed,
                             y_aligned,
                             prop_anim,
@@ -2482,7 +2590,11 @@ fn finish_demo_models_stage_bc(
                             if entries.is_empty() {
                                 None
                             } else {
-                                Some(PackedModelMeta::ProjOrProp { mi, entries })
+                                Some(PackedModelMeta::ProjOrProp {
+                                    mi,
+                                    path_lower,
+                                    entries,
+                                })
                             }
                         }
                     };
@@ -2566,19 +2678,31 @@ fn finish_demo_models_stage_bc(
                 pack.precache_wearables.insert(mi, wm);
                 pack.loaded_wearables += 1;
             }
-            PackedModelMeta::ProjOrProp { mi, entries } => {
+            PackedModelMeta::ProjOrProp {
+                mi,
+                path_lower,
+                entries,
+            } => {
                 for (skin, mut entry) in entries {
-                    if pack.precache_props.contains_key(&(mi, skin)) {
-                        continue;
-                    }
                     entry.slices = entry.slices.shifted(idx_off);
                     for bp in &mut entry.bodyparts {
                         for var in &mut bp.variants {
                             *var = var.shifted(idx_off);
                         }
                     }
-                    pack.precache_props.insert((mi, skin), entry);
-                    pack.loaded_dynamic_models += 1;
+                    if mi == 0 {
+                        if pack.insert_path_prop(path_lower.clone(), skin, entry) {
+                            pack.loaded_dynamic_models += 1;
+                        }
+                    } else {
+                        if !entry.is_y_aligned_proj {
+                            pack.insert_path_prop(path_lower.clone(), skin, entry.clone());
+                        }
+                        if !pack.precache_props.contains_key(&(mi, skin)) {
+                            pack.precache_props.insert((mi, skin), entry);
+                            pack.loaded_dynamic_models += 1;
+                        }
+                    }
                 }
             }
         }

@@ -410,3 +410,32 @@ pub fn parse_building_healed(
     }
     ev
 }
+
+/// Extract the destroyed building entity index (`index`) from an `object_destroyed` event.
+pub fn parse_object_destroyed_index(
+    desc: &EventDescriptor,
+    values: &[EventValue],
+) -> Option<u16> {
+    for (f, v) in desc.fields.iter().zip(values.iter()) {
+        if f.name == "index" {
+            let idx = v.as_i32().unwrap_or(0);
+            if idx > 0 && idx < 2048 {
+                return Some(idx as u16);
+            }
+        }
+    }
+    None
+}
+
+/// Extract `full_reset` flag from a `teamplay_round_start` event (defaults true when absent).
+pub fn parse_round_start_full_reset(
+    desc: &EventDescriptor,
+    values: &[EventValue],
+) -> bool {
+    for (f, v) in desc.fields.iter().zip(values.iter()) {
+        if f.name == "full_reset" {
+            return v.as_bool().unwrap_or(true);
+        }
+    }
+    true
+}

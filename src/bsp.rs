@@ -433,6 +433,42 @@ struct ParsedWorldLights {
     skyambient: Option<[f32; 3]>,
 }
 
+/// Map-owned dynamic brush submodel (`func_door*`, `func_movelinear`, `func_rotating`)
+/// seeded from BSP `LUMP_ENTITIES` so out-of-PVS doors/gates remain loaded in their
+/// default pose until their live networked edict enters PVS.
+#[derive(Debug, Clone, Copy)]
+pub struct BspSeedSubmodel {
+    pub model_idx: usize,
+    pub origin: [f32; 3],
+    pub angles: [f32; 3],
+    pub stage: i16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BspSeedKind {
+    PropDynamic,
+    DoorParentedProp,
+    Pickup,
+    ControlPoint { cp_index: u8, default_owner: u8 },
+}
+
+/// Map-owned dynamic StudioMDL entity (`prop_dynamic*`, `item_healthkit_*`, `item_ammopack_*`,
+/// `team_control_point`) seeded from BSP `LUMP_ENTITIES` so out-of-PVS map props, pickups,
+/// and control point holograms stay rendered before the POV player visits their PVS.
+#[derive(Debug, Clone)]
+pub struct BspSeedProp {
+    pub model: String,
+    pub origin: [f32; 3],
+    pub angles: [f32; 3],
+    pub skin: i8,
+    pub body: u16,
+    pub scale: f32,
+    pub stage: i16,
+    pub kind: BspSeedKind,
+    /// Optional per-team model overrides `[neutral, red, blu]` for `team_control_point`.
+    pub cp_models: Option<[String; 3]>,
+}
+
 /// Compact BSP tree for O(depth ~15) point-to-leaf, PVS-stage, VRAD ambient cube, worldlights,
 /// sky-visibility brush raytracing, & cubemap lookups.
 #[derive(Debug, Clone, Default)]
@@ -461,10 +497,61 @@ pub struct BspTree {
     /// (`info_lighting` / `info_target`), so doorway & embedded `prop_dynamic`s sample lighting
     /// from the map author's intended room instead of solid walls or outdoor thresholds.
     pub prop_lighting_origins: Vec<([f32; 3], [f32; 3])>,
+    /// Map-owned dynamic brush submodels (`func_door*`, `func_movelinear`, `func_rotating`) seeded from `LUMP_ENTITIES`.
+    pub seed_submodels: Vec<BspSeedSubmodel>,
+    /// Map-owned dynamic `.mdl` entities (`prop_dynamic*`, pickups, control point holograms) seeded from `LUMP_ENTITIES`.
+    pub seed_props: Vec<BspSeedProp>,
     wl_grid: WorldLightGrid,
 }
 
 impl BspTree {
+    /// Collect deduplicated `(model_path_lower, skin)` pairs required to render all BSP-seeded
+    /// dynamic props (including skins 0/1/2 for control point holograms so live team flips work).
+    pub fn collect_seed_model_requests(&self) -> Vec<(String, i32)> {
+        let mut seen: FxHashMap<(String, i32), ()> = FxHashMap::default();
+        let mut out = Vec::with_capacity(self.seed_props.len());
+        let mut push_req = |model: &str, skin: i32| {
+            if model.is_empty() || !model.ends_with(".mdl") {
+                return;
+            }
+            let key = (model.to_string(), skin);
+            if seen.insert(key.clone(), ()).is_none() {
+                out.push(key);
+            }
+        };
+        for sp in &self.seed_props {
+            if let Some(ref cp_models) = sp.cp_models {
+                for m in cp_models {
+                    for sk in 0..=2 {
+                        push_req(m, sk);
+                    }
+                }
+            } else {
+                push_req(&sp.model, sp.skin as i32);
+            }
+        }
+        out
+    }
+
+    /// Look up the `team_control_point` `point_index` (`0..8`) nearest to `origin` (within 24 HU),
+    /// enabling out-of-PVS control point holograms to stay synced to `CTFObjectiveResource`.
+    #[inline]
+    pub fn cp_index_at(&self, origin: [f32; 3]) -> Option<u8> {
+        let mut best: Option<(f32, u8)> = None;
+        for sp in &self.seed_props {
+            if let BspSeedKind::ControlPoint { cp_index, .. } = sp.kind {
+                let dx = origin[0] - sp.origin[0];
+                let dy = origin[1] - sp.origin[1];
+                let dz = origin[2] - sp.origin[2];
+                let d2 = dx * dx + dy * dy + dz * dz;
+                if d2 <= 24.0 * 24.0 && best.map_or(true, |(bd, _)| d2 < bd) {
+                    best = Some((d2, cp_index));
+                }
+            }
+        }
+        best.map(|(_, idx)| idx)
+    }
+
     /// Resolve a BSP `LightingOrigin` override for a dynamic prop at `origin` (within 2 HU).
     #[inline]
     pub fn resolve_prop_lighting_origin(&self, origin: [f32; 3]) -> Option<[f32; 3]> {
@@ -753,7 +840,7 @@ impl BspTree {
 
     /// Fallback stage assignment for geometry embedded strictly inside solid BSP leaves:
     /// picks the stage (or 3D skybox) whose 3D leaf AABB is closest to `pos`.
-    fn nearest_stage_for_pos(&self, pos: [f32; 3]) -> i16 {
+    pub fn nearest_stage_for_pos(&self, pos: [f32; 3]) -> i16 {
         let mut best_st: i16 = 0;
         let mut best_d2 = f32::MAX;
         for (si, &(mn, mx)) in self.stage_bounds.iter().enumerate() {
@@ -1937,6 +2024,8 @@ struct ParsedEntities {
     env: BspEnvironment,
     sky_cameras: Vec<(String, SkyCameraInfo)>,
     brush_entities: Vec<BrushEntityInstance>,
+    seed_submodels: Vec<BrushEntityInstance>,
+    seed_props: Vec<BspSeedProp>,
     color_lut_file: Option<(String, f32)>,
     prop_lighting_origins: Vec<([f32; 3], [f32; 3])>,
 }
@@ -2554,6 +2643,39 @@ pub fn load_bsp_streaming_full<Fp, Ft, Fw, Fl>(
 ) -> Result<Option<Arc<ZipPak>>, String>
 where
     Fp: FnOnce(Option<Arc<ZipPak>>) + Send,
+    Ft: FnMut(Vec<DecodedVtf>) + Send,
+    Fw: FnOnce(BspWorld),
+    Fl: FnOnce(ReadyLightmap),
+{
+    load_bsp_streaming_ex(
+        bsp_path,
+        tf_dir,
+        lit_lease,
+        on_pak_ready,
+        None::<fn(Vec<(String, i32)>)>,
+        on_world_tex_chunk,
+        on_world_ready,
+        on_lightmap_ready,
+    )
+}
+
+/// Extended pipelined BSP loader that also emits `on_seed_models` right after Stage 2 PVS
+/// partitioning so `ClassModelPack` can decode BSP-seeded dynamic props in parallel with
+/// Stage 3 textures, geometry baking, lightmap LZMA, and demo parsing.
+#[allow(clippy::too_many_arguments)]
+pub fn load_bsp_streaming_ex<Fp, Fs, Ft, Fw, Fl>(
+    bsp_path: &Path,
+    tf_dir: &Path,
+    lit_lease: Option<CriticalSlotLease>,
+    on_pak_ready: Fp,
+    on_seed_models: Option<Fs>,
+    on_world_tex_chunk: Option<Ft>,
+    on_world_ready: Fw,
+    on_lightmap_ready: Fl,
+) -> Result<Option<Arc<ZipPak>>, String>
+where
+    Fp: FnOnce(Option<Arc<ZipPak>>) + Send,
+    Fs: FnOnce(Vec<(String, i32)>) + Send,
     Ft: FnMut(Vec<DecodedVtf>) + Send,
     Fw: FnOnce(BspWorld),
     Fl: FnOnce(ReadyLightmap),
@@ -3295,6 +3417,118 @@ where
 
     let (mut bsp_tree, num_stages, face_stage, primary_sky_camera) =
         pvs_out.into_inner().unwrap().unwrap();
+
+    // Assign playable PVS stages to BSP-seeded dynamic submodels & StudioMDL props
+    // (dropping off-map utility rooms and 3D skybox props) and immediately stream their
+    // model requests to `ClassModelPack` so they load in parallel with Stage 3!
+    {
+        let mut seed_submodels = Vec::with_capacity(parsed_ents.seed_submodels.len());
+        for ent in &parsed_ents.seed_submodels {
+            let Some(bm) = bsp_models.get(ent.model_idx) else {
+                continue;
+            };
+            let rot = if ent.angles == [0.0; 3] {
+                None
+            } else {
+                Some(angle_matrix(ent.angles))
+            };
+            let (bmin, bmax) = if let Some(m) = rot {
+                let mut mn = [f32::MAX; 3];
+                let mut mx = [f32::MIN; 3];
+                for cx in [bm.mins[0], bm.maxs[0]] {
+                    for cy in [bm.mins[1], bm.maxs[1]] {
+                        for cz in [bm.mins[2], bm.maxs[2]] {
+                            let rp = mul_mat3(m, [cx, cy, cz]);
+                            for k in 0..3 {
+                                let w = rp[k] + ent.origin[k];
+                                mn[k] = mn[k].min(w);
+                                mx[k] = mx[k].max(w);
+                            }
+                        }
+                    }
+                }
+                (mn, mx)
+            } else {
+                (
+                    [
+                        bm.mins[0] + ent.origin[0],
+                        bm.mins[1] + ent.origin[1],
+                        bm.mins[2] + ent.origin[2],
+                    ],
+                    [
+                        bm.maxs[0] + ent.origin[0],
+                        bm.maxs[1] + ent.origin[1],
+                        bm.maxs[2] + ent.origin[2],
+                    ],
+                )
+            };
+            let center = [
+                0.5 * (bmin[0] + bmax[0]),
+                0.5 * (bmin[1] + bmax[1]),
+                0.5 * (bmin[2] + bmax[2]),
+            ];
+            let mut st = bsp_tree.stage_for_aabb(
+                [bmin[0] - 8.0, bmin[1] - 8.0, bmin[2] - 8.0],
+                [bmax[0] + 8.0, bmax[1] + 8.0, bmax[2] + 8.0],
+                num_stages,
+            );
+            if st == STAGE_INVALID {
+                st = bsp_tree.nearest_stage_for_pos(center);
+            }
+            if st == STAGE_OFFMAP || st == STAGE_SKY3D {
+                continue;
+            }
+            seed_submodels.push(BspSeedSubmodel {
+                model_idx: ent.model_idx,
+                origin: ent.origin,
+                angles: ent.angles,
+                stage: st,
+            });
+        }
+        bsp_tree.seed_submodels = seed_submodels;
+
+        let mut seed_props = Vec::with_capacity(parsed_ents.seed_props.len());
+        for mut sp in std::mem::take(&mut parsed_ents.seed_props) {
+            let mut st = bsp_tree.raw_stage_for_pos(sp.origin);
+            if st == STAGE_INVALID {
+                st = bsp_tree.raw_stage_for_pos([sp.origin[0], sp.origin[1], sp.origin[2] + 16.0]);
+            }
+            if st == STAGE_INVALID {
+                st = bsp_tree.raw_stage_for_pos([sp.origin[0], sp.origin[1], sp.origin[2] - 16.0]);
+            }
+            if st == STAGE_SKY3D || st == STAGE_OFFMAP {
+                continue;
+            }
+            if st == STAGE_INVALID {
+                if let Some((smin, smax)) = bsp_tree.sky3d_bounds {
+                    if sp.origin[0] >= smin[0] - 32.0
+                        && sp.origin[0] <= smax[0] + 32.0
+                        && sp.origin[1] >= smin[1] - 32.0
+                        && sp.origin[1] <= smax[1] + 32.0
+                        && sp.origin[2] >= smin[2] - 32.0
+                        && sp.origin[2] <= smax[2] + 32.0
+                    {
+                        continue;
+                    }
+                }
+                st = bsp_tree.nearest_stage_for_pos(sp.origin);
+            }
+            if st == STAGE_SKY3D || st == STAGE_OFFMAP {
+                continue;
+            }
+            sp.stage = st;
+            seed_props.push(sp);
+        }
+        bsp_tree.seed_props = seed_props;
+
+        if let Some(cb) = on_seed_models {
+            let reqs = bsp_tree.collect_seed_model_requests();
+            if !reqs.is_empty() {
+                cb(reqs);
+            }
+        }
+    }
+
     let parsed_wl = wl_out.into_inner().unwrap();
     bsp_tree.world_lights = parsed_wl.local;
     bsp_tree.rebuild_world_light_grid();
@@ -5291,6 +5525,8 @@ fn build_pvs_stages(
             cubemap_probes: Vec::new(),
             world_lights: Vec::new(),
             prop_lighting_origins: Vec::new(),
+            seed_submodels: Vec::new(),
+            seed_props: Vec::new(),
             wl_grid: WorldLightGrid::default(),
         };
         let primary_sky = sky_cameras.first().map(|(_, s)| *s);
@@ -5512,6 +5748,8 @@ fn build_pvs_stages(
         cubemap_probes: Vec::new(),
         world_lights: Vec::new(),
         prop_lighting_origins: Vec::new(),
+        seed_submodels: Vec::new(),
+        seed_props: Vec::new(),
         wl_grid: WorldLightGrid::default(),
     };
 
@@ -6731,6 +6969,10 @@ fn parse_entities(raw: &[u8]) -> ParsedEntities {
     let mut env = BspEnvironment::default();
     let mut sky_cameras = Vec::new();
     let mut brush_entities = Vec::new();
+    let mut seed_submodels = Vec::new();
+    let mut pending_seed_props: Vec<(BspSeedProp, Option<String>)> = Vec::new();
+    // targetname (lowercase) -> (classname_lower, start_disabled, parentname_lower)
+    let mut target_meta: FxHashMap<String, (String, bool, Option<String>)> = FxHashMap::default();
     let mut target_origins: FxHashMap<String, [f32; 3]> = FxHashMap::default();
     let mut pending_lighting_origins: Vec<([f32; 3], String)> = Vec::new();
     let mut got_light_env = false;
@@ -6758,6 +7000,16 @@ fn parse_entities(raw: &[u8]) -> ParsedEntities {
                 }
             }
             let cn = cur.get("classname").map(|x| x.as_str()).unwrap_or("");
+            if let Some(tn) = cur.get("targetname").filter(|t| !t.is_empty()) {
+                let start_dis = cur.get("startdisabled").map(|s| s == "1").unwrap_or(false);
+                let par = cur
+                    .get("parentname")
+                    .filter(|p| !p.is_empty())
+                    .map(|p| p.to_ascii_lowercase());
+                target_meta
+                    .entry(tn.to_ascii_lowercase())
+                    .or_insert_with(|| (cn.to_ascii_lowercase(), start_dis, par));
+            }
             match cn {
                 "worldspawn" => {
                     if let Some(sky) = cur.get("skyname") {
@@ -7011,6 +7263,204 @@ fn parse_entities(raw: &[u8]) -> ParsedEntities {
                         }
                     }
                 }
+                "func_door" | "func_door_rotating" | "func_movelinear" | "func_rotating" => {
+                    let disabled = cur.get("startdisabled").map(|s| s == "1").unwrap_or(false);
+                    let dont_render = cur.get("rendermode").map(|s| s == "10").unwrap_or(false);
+                    if !disabled && !dont_render {
+                        if let Some(m) = cur.get("model").and_then(|s| s.strip_prefix('*')) {
+                            if let Ok(model_idx) = m.parse::<usize>() {
+                                if model_idx > 0 {
+                                    let origin = cur
+                                        .get("origin")
+                                        .and_then(|v| parse_vec3(v))
+                                        .unwrap_or([0.0; 3]);
+                                    let angles = cur
+                                        .get("angles")
+                                        .and_then(|v| parse_vec3(v))
+                                        .unwrap_or([0.0; 3]);
+                                    seed_submodels.push(BrushEntityInstance {
+                                        model_idx,
+                                        origin,
+                                        angles,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                "prop_dynamic" | "prop_dynamic_override" | "prop_door_rotating" => {
+                    let disabled = cur.get("startdisabled").map(|s| s == "1").unwrap_or(false);
+                    let render_mode = cur
+                        .get("rendermode")
+                        .and_then(|v| v.trim().parse::<u8>().ok())
+                        .unwrap_or(0);
+                    let render_amt = cur
+                        .get("renderamt")
+                        .and_then(|v| v.trim().parse::<u8>().ok())
+                        .unwrap_or(255);
+                    let effects = cur
+                        .get("effects")
+                        .and_then(|v| v.trim().parse::<u32>().ok())
+                        .unwrap_or(0);
+                    let hidden = disabled
+                        || render_mode == 10
+                        || (render_mode != 0 && render_amt == 0)
+                        || (effects & (0x0020 | 0x0001)) != 0;
+                    if !hidden {
+                        if let (Some(raw_m), Some(origin)) = (
+                            cur.get("model").filter(|m| !m.is_empty()),
+                            cur.get("origin").and_then(|v| parse_vec3(v)),
+                        ) {
+                            let model = raw_m.trim().replace('\\', "/").to_ascii_lowercase();
+                            if model.ends_with(".mdl")
+                                && !model.starts_with("models/editor/")
+                                && !model.starts_with("models/error")
+                            {
+                                let angles = cur
+                                    .get("angles")
+                                    .and_then(|v| parse_vec3(v))
+                                    .unwrap_or([0.0; 3]);
+                                let skin = cur
+                                    .get("skin")
+                                    .and_then(|v| v.trim().parse::<i32>().ok())
+                                    .unwrap_or(0)
+                                    .clamp(-128, 127) as i8;
+                                let body = cur
+                                    .get("body")
+                                    .or_else(|| cur.get("setbodygroup"))
+                                    .and_then(|v| v.trim().parse::<i32>().ok())
+                                    .unwrap_or(0)
+                                    .clamp(0, u16::MAX as i32) as u16;
+                                let scale = cur
+                                    .get("modelscale")
+                                    .and_then(|v| v.trim().parse::<f32>().ok())
+                                    .filter(|s| s.is_finite() && *s > 0.05 && *s < 20.0)
+                                    .unwrap_or(1.0);
+                                let parent = cur
+                                    .get("parentname")
+                                    .filter(|p| !p.is_empty())
+                                    .map(|p| p.to_ascii_lowercase());
+                                pending_seed_props.push((
+                                    BspSeedProp {
+                                        model,
+                                        origin,
+                                        angles,
+                                        skin,
+                                        body,
+                                        scale,
+                                        stage: 0,
+                                        kind: BspSeedKind::PropDynamic,
+                                        cp_models: None,
+                                    },
+                                    parent,
+                                ));
+                            }
+                        }
+                    }
+                }
+                "item_healthkit_small"
+                | "item_healthkit_medium"
+                | "item_healthkit_full"
+                | "item_ammopack_small"
+                | "item_ammopack_medium"
+                | "item_ammopack_full" => {
+                    let disabled = cur.get("startdisabled").map(|s| s == "1").unwrap_or(false);
+                    if !disabled {
+                        if let Some(origin) = cur.get("origin").and_then(|v| parse_vec3(v)) {
+                            let default_model = match cn {
+                                "item_healthkit_small" => "models/items/medkit_small.mdl",
+                                "item_healthkit_medium" => "models/items/medkit_medium.mdl",
+                                "item_healthkit_full" => "models/items/medkit_large.mdl",
+                                "item_ammopack_small" => "models/items/ammopack_small.mdl",
+                                "item_ammopack_medium" => "models/items/ammopack_medium.mdl",
+                                _ => "models/items/ammopack_large.mdl",
+                            };
+                            let model = cur
+                                .get("powerup_model")
+                                .filter(|m| !m.trim().is_empty())
+                                .map(|m| m.trim().replace('\\', "/").to_ascii_lowercase())
+                                .filter(|m| m.ends_with(".mdl"))
+                                .unwrap_or_else(|| default_model.to_string());
+                            let angles = cur
+                                .get("angles")
+                                .and_then(|v| parse_vec3(v))
+                                .unwrap_or([0.0; 3]);
+                            pending_seed_props.push((
+                                BspSeedProp {
+                                    model,
+                                    origin,
+                                    angles,
+                                    skin: 0,
+                                    body: 0,
+                                    scale: 1.0,
+                                    stage: 0,
+                                    kind: BspSeedKind::Pickup,
+                                    cp_models: None,
+                                },
+                                None,
+                            ));
+                        }
+                    }
+                }
+                "team_control_point" => {
+                    let disabled = cur.get("startdisabled").map(|s| s == "1").unwrap_or(false);
+                    let spawnflags = cur
+                        .get("spawnflags")
+                        .and_then(|v| v.trim().parse::<u32>().ok())
+                        .unwrap_or(0);
+                    // `SF_CAP_POINT_HIDE_MODEL = 1 << 1` (`team_control_point.h:17`)
+                    if !disabled && (spawnflags & 2) == 0 {
+                        if let Some(origin) = cur.get("origin").and_then(|v| parse_vec3(v)) {
+                            let cp_index = cur
+                                .get("point_index")
+                                .and_then(|v| v.trim().parse::<i32>().ok())
+                                .unwrap_or(0)
+                                .clamp(0, 7) as u8;
+                            let default_owner = cur
+                                .get("point_default_owner")
+                                .and_then(|v| v.trim().parse::<i32>().ok())
+                                .unwrap_or(0)
+                                .clamp(0, 3) as u8;
+                            let angles = cur
+                                .get("angles")
+                                .and_then(|v| parse_vec3(v))
+                                .unwrap_or([0.0; 3]);
+                            let norm_cp_mdl = |k: &str| -> String {
+                                cur.get(k)
+                                    .map(|m| m.trim().replace('\\', "/").to_ascii_lowercase())
+                                    .filter(|m| m.ends_with(".mdl"))
+                                    .unwrap_or_else(|| {
+                                        "models/effects/cappoint_hologram.mdl".to_string()
+                                    })
+                            };
+                            let m0 = norm_cp_mdl("team_model_0");
+                            let m2 = norm_cp_mdl("team_model_2");
+                            let m3 = norm_cp_mdl("team_model_3");
+                            let skin = if default_owner == 0 {
+                                2i8
+                            } else {
+                                (default_owner.saturating_sub(2)) as i8
+                            };
+                            pending_seed_props.push((
+                                BspSeedProp {
+                                    model: m0.clone(),
+                                    origin,
+                                    angles,
+                                    skin,
+                                    body: default_owner as u16,
+                                    scale: 1.0,
+                                    stage: 0,
+                                    kind: BspSeedKind::ControlPoint {
+                                        cp_index,
+                                        default_owner,
+                                    },
+                                    cp_models: Some([m0, m2, m3]),
+                                },
+                                None,
+                            ));
+                        }
+                    }
+                }
                 _ => {}
             }
         } else if s.starts_with('"') {
@@ -7047,11 +7497,62 @@ fn parse_entities(raw: &[u8]) -> ParsedEntities {
         env.shadow_max_dist = 75.0;
     }
 
+    let mut seed_props = Vec::with_capacity(pending_seed_props.len());
+    for (mut sp, parent_opt) in pending_seed_props {
+        if let Some(mut p_name) = parent_opt {
+            let mut skip_prop = false;
+            let mut door_parented = false;
+            for _ in 0..4 {
+                let Some((p_cn, p_dis, next_par)) = target_meta.get(&p_name) else {
+                    break;
+                };
+                if *p_dis
+                    || matches!(
+                        p_cn.as_str(),
+                        "func_tracktrain"
+                            | "func_train"
+                            | "func_tanktrain"
+                            | "func_physbox"
+                            | "prop_physics"
+                            | "prop_physics_multiplayer"
+                    )
+                {
+                    // Payload cart visuals (already FL_EDICT_ALWAYS), physics movers, or disabled parents
+                    skip_prop = true;
+                    break;
+                }
+                if matches!(
+                    p_cn.as_str(),
+                    "func_door"
+                        | "func_door_rotating"
+                        | "func_movelinear"
+                        | "func_rotating"
+                        | "prop_door_rotating"
+                ) {
+                    door_parented = true;
+                }
+                match next_par {
+                    Some(np) => p_name = np.clone(),
+                    None => break,
+                }
+            }
+            if skip_prop {
+                continue;
+            }
+            if door_parented && sp.kind == BspSeedKind::PropDynamic {
+                sp.kind = BspSeedKind::DoorParentedProp;
+            }
+        }
+        seed_props.push(sp);
+    }
+
     ParsedEntities {
         skyname,
         env,
         sky_cameras,
         brush_entities,
+        seed_submodels,
+        seed_props,
         color_lut_file,
         prop_lighting_origins,
     }
@@ -7707,5 +8208,89 @@ mod tests {
         assert!(!parsed2.env.has_shadow_control);
         assert!(parsed2.env.shadow_dir[2] <= -0.45);
         assert!(dot3(parsed2.env.shadow_dir, parsed2.env.sun_dir) < -0.99);
+    }
+
+    #[test]
+    fn parse_entities_seeds_map_props_doors_pickups_and_skips_cart_and_hidden() {
+        let ents = br#"
+{
+"classname" "func_door"
+"targetname" "spawn_door_1"
+"model" "*12"
+"origin" "100 200 50"
+"rendermode" "0"
+}
+{
+"classname" "func_door"
+"targetname" "invisible_door_mover"
+"model" "*13"
+"origin" "100 200 50"
+"rendermode" "10"
+}
+{
+"classname" "func_tracktrain"
+"targetname" "payload_train"
+"model" "*14"
+"origin" "0 0 0"
+}
+{
+"classname" "prop_dynamic"
+"model" "models/props_trainyard/bomb_cart.mdl"
+"origin" "0 0 10"
+"parentname" "payload_train"
+}
+{
+"classname" "prop_dynamic"
+"model" "models/props_gameplay/door_grate002_top.mdl"
+"origin" "100 200 80"
+"parentname" "invisible_door_mover"
+}
+{
+"classname" "prop_dynamic"
+"model" "models/props_gameplay/resupply_locker.mdl"
+"origin" "300 400 0"
+"startdisabled" "1"
+}
+{
+"classname" "item_healthkit_medium"
+"origin" "500 500 16"
+}
+{
+"classname" "item_ammopack_full"
+"origin" "520 500 16"
+}
+{
+"classname" "team_control_point"
+"point_index" "2"
+"point_default_owner" "3"
+"spawnflags" "4"
+"origin" "0 0 480"
+}
+{
+"classname" "team_control_point"
+"point_index" "4"
+"point_default_owner" "2"
+"spawnflags" "14"
+"origin" "512 -384 476"
+}
+"#;
+        let parsed = parse_entities(ents);
+        // Only visible `*12` func_door is seeded (`*13` has rendermode 10)
+        assert_eq!(parsed.seed_submodels.len(), 1);
+        assert_eq!(parsed.seed_submodels[0].model_idx, 12);
+
+        // Expect 4 StudioMDL seeds: door-parented grate, medkit, ammopack, visible CP 2.
+        // Skipped: cart prop (parented to func_tracktrain), disabled locker, CP 4 (SF_CAP_POINT_HIDE_MODEL = bit 1).
+        assert_eq!(parsed.seed_props.len(), 4);
+        assert_eq!(parsed.seed_props[0].kind, BspSeedKind::DoorParentedProp);
+        assert_eq!(parsed.seed_props[1].model, "models/items/medkit_medium.mdl");
+        assert_eq!(parsed.seed_props[2].model, "models/items/ammopack_large.mdl");
+        assert_eq!(
+            parsed.seed_props[3].kind,
+            BspSeedKind::ControlPoint {
+                cp_index: 2,
+                default_owner: 3,
+            }
+        );
     }
 }

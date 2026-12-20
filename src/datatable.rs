@@ -84,6 +84,7 @@ pub enum ClassKind {
     Medigun,
     Projectile,
     PlayerResource,
+    ObjectiveResource,
     Weapon,
     DynamicProp,
     Wearable,
@@ -372,6 +373,10 @@ pub enum TrackSlot {
     ModelScale,      // m_flModelScale
     Effects,          // m_fEffects (EF_NODRAW = 0x20, EF_BONEMERGE = 0x01)
     MoveParent,       // moveparent (EHandle)
+    Carried,          // DT_BaseObject::m_bCarried (Engineer hauling building)
+    // CTFObjectiveResource (`FL_EDICT_ALWAYS` global control point owners)
+    ObjNumControlPoints, // m_iNumControlPoints
+    ObjCpOwner(u8),      // m_iOwner["000".."007"]
     // Viewmodel & wearable fields
     Sequence,         // m_nSequence
     PlaybackRate,     // m_flPlaybackRate
@@ -1143,6 +1148,12 @@ pub struct CompiledClass {
     pub is_straight_proj: bool,
     pub is_fireball_proj: bool,
     pub is_no_model_proj: bool,
+    /// DynamicProp persistence classification: transient entities (buildings, dropped weapons,
+    /// dropped ammo packs, physics props, sappers) are cleared on mid-demo non-delta full
+    /// snapshots or round resets when out of PVS; map-permanent props persist.
+    pub prop_is_transient: bool,
+    /// True for Engineer buildings (`CObjectSentrygun`/`CObjectDispenser`/`CObjectTeleporter`/`CBaseObject`).
+    pub prop_is_building: bool,
     /// Hot 4-byte-per-prop skip/dispatch table (L1d-friendly).
     pub fast_props: Vec<FastProp>,
     /// Compact `Copy` L1d-hot decoders for tracked properties only (indexed by `K_TRACKED` payload).
@@ -1304,6 +1315,8 @@ impl DataTables {
                 is_straight_proj: false,
                 is_fireball_proj: false,
                 is_no_model_proj: false,
+                prop_is_transient: false,
+                prop_is_building: false,
                 fast_props: Vec::new(),
                 tracked_props: Vec::new(),
                 props: Vec::new(),
@@ -1338,6 +1351,19 @@ impl DataTables {
             let is_fireball_proj = info.class_name == "CTFProjectile_BallOfFire";
             let is_no_model_proj =
                 is_fireball_proj || info.class_name == "CTFProjectile_EnergyRing";
+            let prop_is_building = matches!(
+                info.class_name.as_str(),
+                "CObjectSentrygun" | "CObjectDispenser" | "CObjectTeleporter" | "CBaseObject"
+            );
+            let prop_is_transient = prop_is_building
+                || matches!(
+                    info.class_name.as_str(),
+                    "CObjectSapper"
+                        | "CTFDroppedWeapon"
+                        | "CTFAmmoPack"
+                        | "CPhysicsProp"
+                        | "CPhysicsPropMultiplayer"
+                );
             classes[info.class_id as usize] = CompiledClass {
                 class_id: info.class_id,
                 class_name: info.class_name,
@@ -1348,6 +1374,8 @@ impl DataTables {
                 is_straight_proj,
                 is_fireball_proj,
                 is_no_model_proj,
+                prop_is_transient,
+                prop_is_building,
                 fast_props,
                 tracked_props,
                 props: flat,
@@ -1405,7 +1433,9 @@ fn classify_server_class(
             ClassKind::Projectile
         }
         _ if track_scene => {
-            if name == "CTEPlayerAnimEvent" {
+            if name == "CTFObjectiveResource" || name == "CBaseTeamObjectiveResource" {
+                ClassKind::ObjectiveResource
+            } else if name == "CTEPlayerAnimEvent" {
                 ClassKind::TempAnimEvent
             } else if name == "CTEFireBullets" {
                 ClassKind::TempFireBullets
@@ -1431,11 +1461,15 @@ fn classify_server_class(
                 "CDynamicProp"
                     | "CBaseAnimating"
                     | "CBasePropDoor"
+                    | "CBreakableProp"
                     | "CObjectSentrygun"
                     | "CObjectDispenser"
+                    | "CObjectCartDispenser"
                     | "CObjectTeleporter"
+                    | "CObjectSapper"
                     | "CBaseObject"
                     | "CFuncTrackTrain"
+                    | "CFuncConveyor"
                     | "CFuncDoor"
                     | "CFuncDoorRotating"
                     | "CBaseDoor"
@@ -1552,12 +1586,21 @@ fn classify_track_slot(
             (_, "m_nRenderMode", _) => TrackSlot::RenderMode,
             (_, "m_fEffects", _) => TrackSlot::Effects,
             (_, "moveparent", _) => TrackSlot::MoveParent,
+            (_, "m_bCarried", _) => TrackSlot::Carried,
             (_, "m_iTeamNum", _) => TrackSlot::TeamNum,
             ("DT_BaseAnimating", "m_nSequence", _) => TrackSlot::Sequence,
             ("DT_BaseAnimating", "m_flPlaybackRate", _) => TrackSlot::PlaybackRate,
             ("DT_BaseAnimating", "m_bClientSideAnimation", _) => TrackSlot::ClientSideAnim,
             ("DT_BaseAnimating", "m_nNewSequenceParity", _) => TrackSlot::NewSeqParity,
             ("DT_ServerAnimationData", "m_flCycle", _) => TrackSlot::ServerCycle,
+            _ => TrackSlot::None,
+        },
+        ClassKind::ObjectiveResource => match (table, prop) {
+            (_, "m_iNumControlPoints") => TrackSlot::ObjNumControlPoints,
+            ("m_iOwner", p) => match p.parse::<u8>() {
+                Ok(i) if i < 8 => TrackSlot::ObjCpOwner(i),
+                _ => TrackSlot::None,
+            },
             _ => TrackSlot::None,
         },
         ClassKind::Wearable => match prop {

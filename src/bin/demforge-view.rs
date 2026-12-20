@@ -9,7 +9,8 @@ use demforge::browser::{
     FolderScan, SequenceClip,
 };
 use demforge::bsp::{
-    angle_matrix, load_bsp_streaming_full, BspEnvironment, BspTree, BspWorld, ReadyLightmap,
+    angle_matrix, load_bsp_streaming_ex, BspEnvironment, BspSeedKind, BspTree, BspWorld,
+    ReadyLightmap,
 };
 use demforge::datatable::{BulletTracerStyle, MuzzleFlashStyle};
 use demforge::demo::peek_header_file;
@@ -260,6 +261,7 @@ fn spawn_streaming_demo_load(
     map_override: Option<PathBuf>,
     cur_loaded_map: String,
     cur_loaded_pak: Option<Arc<ZipPak>>,
+    cur_seed_models: Vec<(String, i32)>,
     stream_model_textures: bool,
 ) -> Receiver<StreamLoadMsg> {
     // Reserve BOTH critical physical cores SYNCHRONOUSLY before returning to `main()` so
@@ -289,6 +291,12 @@ fn spawn_streaming_demo_load(
 
             if same_map {
                 let _ = pak_tx.send(cur_loaded_pak.clone());
+                if !cur_seed_models.is_empty() {
+                    let _ = batch_tx.send(ModelStreamBatch {
+                        seed_props: cur_seed_models,
+                        ..ModelStreamBatch::default()
+                    });
+                }
             } else if bsp_path.is_none() || tf_dir.is_none() {
                 let _ = pak_tx.send(None);
                 let _ = out_tx.send(StreamLoadMsg::WorldBase {
@@ -305,13 +313,14 @@ fn spawn_streaming_demo_load(
 
                 let h_bsp = if let (Some(bp), Some(tf)) = (bsp_path.as_deref(), tf_ref) {
                     let map_c = map_name.clone();
+                    let bsp_batch_tx = batch_tx.clone();
                     Some(s.spawn(move || {
                         let t_bsp = Instant::now();
                         let pak_tx_opt = std::sync::Mutex::new(Some(pak_tx));
                         let pak_for_world: std::sync::Mutex<Option<Arc<ZipPak>>> =
                             std::sync::Mutex::new(None);
                         let mut emitted_world = false;
-                        let res = load_bsp_streaming_full(
+                        let res = load_bsp_streaming_ex(
                             bp,
                             tf,
                             Some(lit_lease),
@@ -322,6 +331,12 @@ fn spawn_streaming_demo_load(
                                     let _ = tx.send(pak);
                                 }
                             },
+                            Some(move |reqs: Vec<(String, i32)>| {
+                                let _ = bsp_batch_tx.send(ModelStreamBatch {
+                                    seed_props: reqs,
+                                    ..ModelStreamBatch::default()
+                                });
+                            }),
                             if stream_model_textures {
                                 Some(move |chunk: Vec<DecodedVtf>| {
                                     let _ = out_ref.send(StreamLoadMsg::WorldTextures(chunk));
@@ -620,6 +635,10 @@ struct ViewerApp {
     vm_light_cache: EntityLightCache,
     proj_light_cache: Vec<EntityLightCache>,
     prop_light_cache: Vec<EntityLightCache>,
+    // Precomputed BSP LUMP_ENTITIES seed suppression ticks & cached lighting (rebuilt on demo/map load)
+    seed_submodel_suppress_tick: Vec<i32>,
+    seed_prop_suppress_tick: Vec<i32>,
+    seed_prop_light_cache: Vec<EntityLightCache>,
 
     // Sub-tick cached egui tessellation (rebuilt immediately on any input, tick change, active
     // floating 3D damage numbers, state change, or at >=125 Hz for smooth timeline playhead!)
@@ -872,6 +891,9 @@ impl ViewerApp {
             vm_light_cache: EntityLightCache::default(),
             proj_light_cache: vec![EntityLightCache::default(); 2048],
             prop_light_cache: vec![EntityLightCache::default(); 2048],
+            seed_submodel_suppress_tick: Vec::new(),
+            seed_prop_suppress_tick: Vec::new(),
+            seed_prop_light_cache: Vec::new(),
             cached_egui_prims: Vec::new(),
             cached_egui_screen: [1600.0, 920.0],
             cached_egui_ppp: 1.0,
@@ -923,6 +945,89 @@ impl ViewerApp {
         });
     }
 
+    /// Precompute per-seed suppression ticks matching BSP `LUMP_ENTITIES` map seeds against
+    /// the earliest tick their live networked server edict appeared on the wire.
+    /// Guarantees zero duplicate overlap AND prevents disabled/nodrawed live entities from
+    /// reverting back to their initial BSP seed pose.
+    fn rebuild_bsp_seed_tables(&mut self) {
+        self.seed_submodel_suppress_tick.clear();
+        self.seed_prop_suppress_tick.clear();
+        self.seed_prop_light_cache.clear();
+        let (Some(renderer), Some(tl)) = (self.renderer.as_ref(), self.timeline.as_ref()) else {
+            return;
+        };
+        let bsp_tree = renderer.bsp_tree();
+        self.seed_submodel_suppress_tick
+            .resize(bsp_tree.seed_submodels.len(), i32::MAX);
+        self.seed_prop_suppress_tick
+            .resize(bsp_tree.seed_props.len(), i32::MAX);
+        self.seed_prop_light_cache
+            .resize(bsp_tree.seed_props.len(), EntityLightCache::default());
+
+        // 1. Match `*N` dynamic brush submodel seeds by exact submodel index
+        for &(mi, first_tick, _) in &tl.observed_prop_seeds {
+            let Some(mpath) = resolve_model_path(&tl.model_precache, &tl.dynamic_models, mi) else {
+                continue;
+            };
+            if let Some(sub_str) = mpath.strip_prefix('*') {
+                if let Ok(model_idx) = sub_str.parse::<usize>() {
+                    for (si, seed) in bsp_tree.seed_submodels.iter().enumerate() {
+                        if seed.model_idx == model_idx {
+                            let cur = &mut self.seed_submodel_suppress_tick[si];
+                            if first_tick < *cur {
+                                *cur = first_tick;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. 1-to-1 greedy nearest-distance match for `.mdl` BSP seed props
+        //    (handles adjacent identical door panels cleanly without double-claiming!)
+        let mut candidates: Vec<(f32, usize, usize, i32)> = Vec::new();
+        for (obs_idx, &(mi, first_tick, obs_orig)) in tl.observed_prop_seeds.iter().enumerate() {
+            let Some(mpath) = resolve_model_path(&tl.model_precache, &tl.dynamic_models, mi) else {
+                continue;
+            };
+            if mpath.starts_with('*') {
+                continue;
+            }
+            let lower = mpath.trim().replace('\\', "/").to_ascii_lowercase();
+            for (si, seed) in bsp_tree.seed_props.iter().enumerate() {
+                let model_match = seed.model == lower
+                    || seed
+                        .cp_models
+                        .as_ref()
+                        .is_some_and(|cms| cms.iter().any(|m| m == &lower));
+                if !model_match {
+                    continue;
+                }
+                let max_r = match seed.kind {
+                    BspSeedKind::DoorParentedProp => 220.0f32,
+                    _ => 18.0f32,
+                };
+                let dx = obs_orig[0] - seed.origin[0];
+                let dy = obs_orig[1] - seed.origin[1];
+                let dz = obs_orig[2] - seed.origin[2];
+                let d2 = dx * dx + dy * dy + dz * dz;
+                if d2 <= max_r * max_r {
+                    candidates.push((d2, obs_idx, si, first_tick));
+                }
+            }
+        }
+        candidates.sort_by(|a, b| {
+            a.0.total_cmp(&b.0).then_with(|| a.3.cmp(&b.3))
+        });
+        let mut obs_used = vec![false; tl.observed_prop_seeds.len()];
+        for (_, obs_idx, si, first_tick) in candidates {
+            if !obs_used[obs_idx] && self.seed_prop_suppress_tick[si] == i32::MAX {
+                obs_used[obs_idx] = true;
+                self.seed_prop_suppress_tick[si] = first_tick;
+            }
+        }
+    }
+
     fn navigate_browser(&mut self, dir: PathBuf) {
         let scan = scan_demo_dir(&dir, self.gui.tf_dir.as_deref());
         self.gui.browser_dir = scan.dir;
@@ -943,6 +1048,11 @@ impl ViewerApp {
         let pov_only = self.gui.pov_highlights_only;
         let cur_loaded_map = self.loaded_map_name.clone();
         let cur_loaded_pak = self.loaded_map_pak.clone();
+        let cur_seed_models = self
+            .renderer
+            .as_ref()
+            .map(|r| r.bsp_tree().collect_seed_model_requests())
+            .unwrap_or_default();
         let tf_dir = self.gui.tf_dir.clone();
         let map_override = self.map_override.clone();
 
@@ -957,6 +1067,7 @@ impl ViewerApp {
                 map_override,
                 cur_loaded_map,
                 cur_loaded_pak,
+                cur_seed_models,
                 false,
             );
             let bundle = collect_streaming_demo_load(stream_rx);
@@ -1094,6 +1205,7 @@ impl ViewerApp {
                     let kill_cnt = tl.kills.len() as u32;
                     let is_stv = tl.is_stv;
                     self.timeline = Some(tl);
+                    self.rebuild_bsp_seed_tables();
                     self.particle_mgr.clear();
                     self.vm_particle_mgr.clear();
                     self.player_anim_states = [PlayerAnimState::default(); 128];
@@ -3282,6 +3394,7 @@ impl ViewerApp {
             // moving spawn doors (`*N`), health/ammo kits, resupply cabinets, & map `prop_dynamic`s!
             if let Some(tl) = &self.timeline {
                 let t_dp_all = if prof_frame { Some(Instant::now()) } else { None };
+                let mut active_submodel_mask = [0u64; 8];
                 for dp in &self.sampled.dynamic_props {
                     let Some(mpath) =
                         resolve_model_path(&tl.model_precache, &tl.dynamic_models, dp.model_index)
@@ -3291,6 +3404,9 @@ impl ViewerApp {
                     if let Some(sub_str) = mpath.strip_prefix('*') {
                         if let Ok(model_idx) = sub_str.parse::<usize>() {
                             if model_idx > 0 {
+                                if model_idx < 512 {
+                                    active_submodel_mask[model_idx >> 6] |= 1u64 << (model_idx & 63);
+                                }
                                 let m = transform_3x4(dp.origin, dp.angles, dp.scale);
                                 self.submodel_draws.push(SubmodelDraw {
                                     model_idx,
@@ -3299,10 +3415,33 @@ impl ViewerApp {
                             }
                         }
                     } else if self.gui.show_class_models {
+                        // Keep control point holograms synced to live `CTFObjectiveResource`
+                        // even while persisted out of the POV player's PVS!
+                        let mut eff_skin = dp.skin as i32;
+                        let mut eff_body = dp.body;
+                        if mpath.to_ascii_lowercase().ends_with("cappoint_hologram.mdl") {
+                            if let (Some(obj), Some(cp_idx)) =
+                                (self.sampled.objective, bsp_tree.cp_index_at(dp.origin))
+                            {
+                                if obj.valid && (cp_idx as usize) < 8 {
+                                    let owner = obj.owner[cp_idx as usize];
+                                    eff_body = owner as u16;
+                                    eff_skin = if owner == 0 {
+                                        2
+                                    } else {
+                                        owner.saturating_sub(2) as i32
+                                    };
+                                }
+                            }
+                        }
                         let entry = self
                             .model_pack
                             .precache_props
-                            .get(&(dp.model_index, dp.skin as i32))
+                            .get(&(dp.model_index, eff_skin))
+                            .or_else(|| {
+                                let lower = mpath.trim().replace('\\', "/").to_ascii_lowercase();
+                                self.model_pack.get_path_prop(&lower, eff_skin)
+                            })
                             .or_else(|| self.model_pack.precache_props.get(&(dp.model_index, 0)));
                         if let Some(de) = entry {
                             if de.has_any_geometry() {
@@ -3374,7 +3513,7 @@ impl ViewerApp {
                                         if bp.variants.is_empty() {
                                             continue;
                                         }
-                                        let vi = ((dp.body as usize)
+                                        let vi = ((eff_body as usize)
                                             / (bp.base as usize).max(1))
                                             % bp.variants.len();
                                         emit_slices(bp.variants[vi]);
@@ -3390,6 +3529,170 @@ impl ViewerApp {
                                     push_ground_shadow(dp.origin, 26.0, 0.38, &mut self.fx_verts);
                                 }
                             }
+                        }
+                    }
+                }
+
+                // BSP `LUMP_ENTITIES` fallback seeds for map-owned doors, `prop_dynamic`s,
+                // health/ammo pickups, and control point holograms BEFORE their live server
+                // edict has ever entered the POV player's PVS!
+                let active_stage = bsp_tree.stage_for_pos(cam_pos).or_else(|| {
+                    let s = bsp_tree.nearest_stage_for_pos(cam_pos);
+                    if s >= 0 { Some(s as usize) } else { None }
+                });
+                for (si, seed) in bsp_tree.seed_submodels.iter().enumerate() {
+                    if seed.stage >= 0 && active_stage.is_some_and(|st| seed.stage as usize != st) {
+                        continue;
+                    }
+                    let sup = self
+                        .seed_submodel_suppress_tick
+                        .get(si)
+                        .copied()
+                        .unwrap_or(i32::MAX);
+                    if cur_tick_i >= sup {
+                        continue;
+                    }
+                    if seed.model_idx < 512
+                        && (active_submodel_mask[seed.model_idx >> 6]
+                            & (1u64 << (seed.model_idx & 63)))
+                            != 0
+                    {
+                        continue;
+                    }
+                    let m = transform_3x4(seed.origin, seed.angles, 1.0);
+                    self.submodel_draws.push(SubmodelDraw {
+                        model_idx: seed.model_idx,
+                        model_mat: mat3x4_to_col_major_mat4(m),
+                    });
+                }
+                if self.gui.show_class_models && !bsp_tree.seed_props.is_empty() {
+                    if self.seed_prop_light_cache.len() < bsp_tree.seed_props.len() {
+                        self.seed_prop_light_cache
+                            .resize(bsp_tree.seed_props.len(), EntityLightCache::default());
+                    }
+                    for (si, seed) in bsp_tree.seed_props.iter().enumerate() {
+                        if seed.stage >= 0
+                            && active_stage.is_some_and(|st| seed.stage as usize != st)
+                        {
+                            continue;
+                        }
+                        let sup = self
+                            .seed_prop_suppress_tick
+                            .get(si)
+                            .copied()
+                            .unwrap_or(i32::MAX);
+                        if cur_tick_i >= sup {
+                            continue;
+                        }
+                        let (mdl_str, eff_skin, eff_body) = match seed.kind {
+                            BspSeedKind::ControlPoint {
+                                cp_index,
+                                default_owner,
+                            } => {
+                                let owner = self
+                                    .sampled
+                                    .objective
+                                    .filter(|o| o.valid && (cp_index as usize) < 8)
+                                    .map(|o| o.owner[cp_index as usize])
+                                    .unwrap_or(default_owner);
+                                let m = if let Some(ref cms) = seed.cp_models {
+                                    match owner {
+                                        2 => cms[1].as_str(),
+                                        3 => cms[2].as_str(),
+                                        _ => cms[0].as_str(),
+                                    }
+                                } else {
+                                    seed.model.as_str()
+                                };
+                                let sk = if owner == 0 {
+                                    2
+                                } else {
+                                    owner.saturating_sub(2) as i32
+                                };
+                                (m, sk, owner as u16)
+                            }
+                            _ => (seed.model.as_str(), seed.skin as i32, seed.body),
+                        };
+                        let Some(de) = self.model_pack.get_path_prop(mdl_str, eff_skin) else {
+                            continue;
+                        };
+                        if !de.has_any_geometry() {
+                            continue;
+                        }
+                        let t_dpl = if prof_frame { Some(Instant::now()) } else { None };
+                        let light_pos = bsp_tree
+                            .resolve_prop_lighting_origin(seed.origin)
+                            .unwrap_or([seed.origin[0], seed.origin[1], seed.origin[2] + 24.0]);
+                        let (amb_top, amb_bot, sun_vis, dp_cubemap_id) = sample_cached_lighting(
+                            &mut self.seed_prop_light_cache[si],
+                            self.light_cache_gen,
+                            light_pos,
+                            0.25,
+                            bsp_tree,
+                            &bsp_env,
+                        );
+                        if let Some(t) = t_dpl {
+                            dyn_props_light_ns += t.elapsed().as_nanos() as u64;
+                            props_lit += 1;
+                        }
+                        let m4 = mat3x4_to_col_major_mat4(transform_3x4(
+                            seed.origin,
+                            seed.angles,
+                            seed.scale,
+                        ));
+                        let bone_offset = if let Some(ref prop_anim) = de.prop_anim {
+                            if self.bone_mats.len() + prop_anim.mesh_bones.len()
+                                <= MAX_BONE_MATRICES
+                            {
+                                prop_anim.evaluate(
+                                    0,
+                                    0,
+                                    1.0,
+                                    0.0,
+                                    true,
+                                    self.cur_tick,
+                                    tl.tick_interval as f64,
+                                    time_secs,
+                                    &mut self.bone_mats,
+                                )
+                            } else {
+                                u32::MAX
+                            }
+                        } else {
+                            u32::MAX
+                        };
+                        let mut emit_slices = |slices: ModelSlices| {
+                            slices.for_each_non_empty(|slice, blend| {
+                                self.model_draws.push(ModelDraw {
+                                    slice,
+                                    blend,
+                                    model_mat: m4,
+                                    tint: [1.0, 1.0, 1.0],
+                                    uber_glow: 0.0,
+                                    burn_level: 0.0,
+                                    amb_top,
+                                    sun_vis,
+                                    amb_bot,
+                                    bone_offset,
+                                    cubemap_id: dp_cubemap_id,
+                                    override_mat_id: 0,
+                                    invuln_state: 0,
+                                    has_item_paint: false,
+                                });
+                            });
+                        };
+                        if !de.bodyparts.is_empty() {
+                            for bp in &de.bodyparts {
+                                if bp.variants.is_empty() {
+                                    continue;
+                                }
+                                let vi =
+                                    ((eff_body as usize) / (bp.base as usize).max(1))
+                                        % bp.variants.len();
+                                emit_slices(bp.variants[vi]);
+                            }
+                        } else {
+                            emit_slices(de.slices);
                         }
                     }
                 }
@@ -3979,6 +4282,7 @@ impl ApplicationHandler for ViewerApp {
         self.egui_state = Some(egui_state);
         self.window = Some(window);
         self.renderer = Some(renderer);
+        self.rebuild_bsp_seed_tables();
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
@@ -4284,6 +4588,7 @@ fn main() {
             opts.map_override.clone(),
             String::new(),
             None,
+            Vec::new(),
             true,
         ))
     } else {

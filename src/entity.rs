@@ -316,9 +316,17 @@ pub struct FlameManagerState {
 }
 
 /// Tracked live dynamic map/gameplay entity (payload cart, sentries, dispensers, doors, ammo/health).
+///
+/// `active` means the entity exists on the server (persists across `LEAVE_PVS` until an explicit
+/// `FHDR_DELETE` / `SV_WriteDeletions` removal or round/full-update transient reset);
+/// `in_pvs` tracks whether it is currently inside the POV player's server transmit set.
 #[derive(Debug, Clone, Copy)]
 pub struct DynamicPropState {
     pub active: bool,
+    pub in_pvs: bool,
+    pub carried: bool,
+    pub is_transient: bool,
+    pub is_building: bool,
     pub model_index: u16,
     pub origin: [f32; 3],
     pub angles: [f32; 3],
@@ -341,6 +349,10 @@ impl Default for DynamicPropState {
     fn default() -> Self {
         Self {
             active: false,
+            in_pvs: false,
+            carried: false,
+            is_transient: false,
+            is_building: false,
             model_index: 0,
             origin: [0.0; 3],
             angles: [0.0; 3],
@@ -359,6 +371,15 @@ impl Default for DynamicPropState {
             seq_start_tick: 0,
         }
     }
+}
+
+/// Globally transmitted (`FL_EDICT_ALWAYS`) `CTFObjectiveResource` control point state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ObjectiveResourceState {
+    pub valid: bool,
+    pub num_control_points: u8,
+    /// `m_iOwner[0..8]` (0 = neutral/unassigned, 2 = RED, 3 = BLU).
+    pub owner: [u8; 8],
 }
 
 /// Tracked live projectile state (rockets, pipes, stickies, arrows, flares, etc.).
@@ -381,9 +402,11 @@ pub struct ProjectileState {
 }
 
 /// Tracked player cosmetic / hat / shield / backpack (`CTFWearable` with bone-merge).
+/// `active` persists across `LEAVE_PVS` until explicit `delete` so cosmetics never flicker across PVS seams.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct WearableState {
     pub active: bool,
+    pub in_pvs: bool,
     pub owner_entity: u16,
     pub move_parent: u16,
     pub weapon_assoc: u16,
@@ -480,6 +503,7 @@ enum OtherBaselinePayload {
     ViewModel(ViewModelState),
     WearableVm(WearableVmState),
     FlameManager(FlameManagerState),
+    ObjectiveResource(ObjectiveResourceState),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -515,6 +539,9 @@ pub struct EntityWorld {
     pub wearable_vms: Vec<WearableVmState>,
     /// Active Jungle Inferno+ `CTFFlameManager` entities (`0..MAX_EDICTS`).
     pub flame_managers: Vec<FlameManagerState>,
+    /// Globally transmitted (`FL_EDICT_ALWAYS`) `CTFObjectiveResource` control point owners.
+    pub objective_resource: ObjectiveResourceState,
+    pub objective_dirty: bool,
     /// Compact active-entity bitsets so per-tick snapshotting runs in O(active) instead of O(2048)!
     active_slots: BitSet2048,
     pub active_players: u128,
@@ -574,6 +601,8 @@ impl EntityWorld {
             viewmodels: vec![ViewModelState::default(); MAX_EDICTS],
             wearable_vms: vec![WearableVmState::default(); MAX_EDICTS],
             flame_managers: vec![FlameManagerState::default(); MAX_EDICTS],
+            objective_resource: ObjectiveResourceState::default(),
+            objective_dirty: false,
             active_slots: BitSet2048::default(),
             active_players: 0,
             active_mediguns: BitSet2048::default(),
@@ -753,14 +782,14 @@ impl EntityWorld {
         if dp.move_parent == 0 {
             return Some((dp.origin, dp.angles, false));
         }
-        Some(self.resolve_dynamic_prop_world_parented(dp))
+        self.resolve_dynamic_prop_world_parented(dp)
     }
 
     #[inline(never)]
     fn resolve_dynamic_prop_world_parented(
         &self,
         dp: &DynamicPropState,
-    ) -> ([f32; 3], [f32; 3], bool) {
+    ) -> Option<([f32; 3], [f32; 3], bool)> {
         let mut origin = dp.origin;
         let mut angles = dp.angles;
         let mut parent = dp.move_parent as usize;
@@ -774,7 +803,8 @@ impl EntityWorld {
                     let pl = &self.players[parent];
                     (pl.origin, [0.0, pl.eye_yaw, 0.0], 0)
                 } else {
-                    break;
+                    // Parent player left PVS: hide player-attached prop instead of detaching at local origin!
+                    return None;
                 }
             } else if self.dynamic_props[parent].active {
                 let pd = &self.dynamic_props[parent];
@@ -810,7 +840,7 @@ impl EntityWorld {
             ];
             parent = next_parent;
         }
-        (origin, angles, had_player_parent)
+        Some((origin, angles, had_player_parent))
     }
 
     /// Resolve the active primary first-person viewmodel (`vm_index == 0`) and its attached
@@ -897,6 +927,29 @@ impl EntityWorld {
         best
     }
 
+    /// Immediately clear a destroyed Engineer building when `object_destroyed` fires globally,
+    /// backing up `SV_WriteDeletions` even across packet-loss or full-snapshot boundaries.
+    pub fn on_object_destroyed(&mut self, eid: usize) {
+        if eid < MAX_EDICTS
+            && self.slots[eid].kind == ClassKind::DynamicProp
+            && self.dynamic_props[eid].is_building
+        {
+            self.leave_or_delete(eid, true);
+        }
+    }
+
+    /// Clear transient out-of-PVS entities (buildings, dropped weapons/ammo, physics props)
+    /// on a full round restart so stale round-1 props never leak into round 2.
+    pub fn on_round_reset(&mut self) {
+        let snap = self.active_dynamic_props;
+        for eid in snap.iter_ones() {
+            let dp = self.dynamic_props[eid];
+            if dp.is_transient && !dp.in_pvs {
+                self.leave_or_delete(eid, true);
+            }
+        }
+    }
+
     /// Decode a `svc_PacketEntities` payload and update tracked player/medigun/projectile states.
     #[allow(clippy::too_many_arguments)]
     pub fn apply_packet_entities(
@@ -963,10 +1016,15 @@ impl EntityWorld {
             self.frame_transmit_ticks.fill(i32::MIN);
             self.frame_transmit_head = 0;
             // Non-delta full snapshot: entities omitted from this packet are no longer in PVS.
+            // Since full snapshots do not carry `SV_WriteDeletions`, also clear transient
+            // dynamic props (buildings, dropped weapons/ammo, physics props) while keeping
+            // permanent map props (`CDynamicProp`, doors, pickups, CP holograms) loaded.
             let snap_slots = self.active_slots;
             for eid in snap_slots.iter_ones() {
                 if self.slots[eid].active {
-                    self.leave_or_delete(eid, false);
+                    let drop_transient = self.slots[eid].kind == ClassKind::DynamicProp
+                        && self.dynamic_props[eid].is_transient;
+                    self.leave_or_delete(eid, drop_transient);
                 }
             }
         }
@@ -1111,6 +1169,10 @@ impl EntityWorld {
                         }
                     } else if class.kind == ClassKind::DynamicProp {
                         let dp = &mut self.dynamic_props[eid];
+                        dp.in_pvs = true;
+                        dp.active = true;
+                        dp.is_transient = class.prop_is_transient;
+                        dp.is_building = class.prop_is_building;
                         if let Some((prev_seq, prev_nsp, prev_start)) = prev_dp_anim {
                             if dp.sequence == prev_seq && dp.new_seq_parity == prev_nsp {
                                 dp.seq_start_tick = prev_start;
@@ -1125,6 +1187,12 @@ impl EntityWorld {
                         } else {
                             self.parented_props.remove(eid);
                         }
+                    } else if class.kind == ClassKind::Wearable {
+                        self.wearables[eid].in_pvs = true;
+                        self.wearables[eid].active = true;
+                    } else if class.kind == ClassKind::ObjectiveResource {
+                        self.objective_resource.valid = true;
+                        self.objective_dirty = true;
                     } else if class.kind == ClassKind::Weapon {
                         let w = &mut self.weapons[eid];
                         w.muzzle_style = class.muzzle_style;
@@ -1206,6 +1274,9 @@ impl EntityWorld {
                         }
                         ClassKind::DynamicProp => {
                             let dp = &mut self.dynamic_props[eid];
+                            dp.in_pvs = true;
+                            dp.is_transient = class.prop_is_transient;
+                            dp.is_building = class.prop_is_building;
                             if !dp.active {
                                 dp.active = true;
                                 self.active_dynamic_props.insert(eid);
@@ -1218,6 +1289,7 @@ impl EntityWorld {
                             self.decode_dynprop_prop_list(eid, class, tick, r)?;
                         }
                         ClassKind::Wearable => {
+                            self.wearables[eid].in_pvs = true;
                             if !self.wearables[eid].active {
                                 self.wearables[eid].active = true;
                                 self.active_wearables.insert(eid);
@@ -1335,11 +1407,12 @@ impl EntityWorld {
             ClassKind::Player => eid < self.players.len() && self.players[eid].in_pvs,
             ClassKind::Medigun | ClassKind::Weapon => self.weapons[eid].active,
             ClassKind::Projectile => self.projectiles[eid].active,
-            ClassKind::DynamicProp => self.dynamic_props[eid].active,
-            ClassKind::Wearable => self.wearables[eid].active,
+            ClassKind::DynamicProp => self.dynamic_props[eid].in_pvs,
+            ClassKind::Wearable => self.wearables[eid].in_pvs,
             ClassKind::ViewModel => self.viewmodels[eid].active,
             ClassKind::WearableVm => self.wearable_vms[eid].active,
             ClassKind::FlameManager => self.flame_managers[eid].active,
+            ClassKind::ObjectiveResource => self.objective_resource.valid,
             _ => false,
         }
     }
@@ -1367,6 +1440,7 @@ impl EntityWorld {
                 self.active_projectiles.remove(eid);
             }
             ClassKind::DynamicProp => {
+                self.dynamic_props[eid].in_pvs = false;
                 if self.dynamic_props[eid].active {
                     self.dynamic_props[eid].active = false;
                     self.active_dynamic_props.remove(eid);
@@ -1376,9 +1450,12 @@ impl EntityWorld {
                 }
             }
             ClassKind::Wearable => {
-                self.wearables[eid].active = false;
-                self.active_wearables.remove(eid);
-                self.wearables_dirty = true;
+                self.wearables[eid].in_pvs = false;
+                if self.wearables[eid].active {
+                    self.wearables[eid].active = false;
+                    self.active_wearables.remove(eid);
+                    self.wearables_dirty = true;
+                }
             }
             ClassKind::ViewModel => {
                 self.viewmodels[eid].active = false;
@@ -1418,6 +1495,7 @@ impl EntityWorld {
                 self.active_projectiles.insert(eid);
             }
             ClassKind::DynamicProp => {
+                self.dynamic_props[eid].in_pvs = true;
                 if !self.dynamic_props[eid].active {
                     self.dynamic_props[eid].active = true;
                     self.active_dynamic_props.insert(eid);
@@ -1429,11 +1507,15 @@ impl EntityWorld {
                 }
             }
             ClassKind::Wearable => {
+                self.wearables[eid].in_pvs = true;
                 if !self.wearables[eid].active {
                     self.wearables[eid].active = true;
                     self.active_wearables.insert(eid);
                     self.wearables_dirty = true;
                 }
+            }
+            ClassKind::ObjectiveResource => {
+                self.objective_resource.valid = true;
             }
             ClassKind::ViewModel => {
                 self.viewmodels[eid].active = true;
@@ -1504,6 +1586,7 @@ impl EntityWorld {
             }
             (ClassKind::DynamicProp, OtherBaselinePayload::DynamicProp(mut dp)) => {
                 dp.active = true;
+                dp.in_pvs = true;
                 if dp.move_parent != 0 {
                     self.parented_props.insert(eid);
                 } else {
@@ -1516,8 +1599,15 @@ impl EntityWorld {
             }
             (ClassKind::Wearable, OtherBaselinePayload::Wearable(mut wr)) => {
                 wr.active = true;
+                wr.in_pvs = true;
                 self.wearables[eid] = wr;
                 self.active_wearables.insert(eid);
+                true
+            }
+            (ClassKind::ObjectiveResource, OtherBaselinePayload::ObjectiveResource(mut obj)) => {
+                obj.valid = true;
+                self.objective_resource = obj;
+                self.objective_dirty = true;
                 true
             }
             (ClassKind::ViewModel, OtherBaselinePayload::ViewModel(mut vm)) => {
@@ -1568,6 +1658,9 @@ impl EntityWorld {
             ClassKind::ViewModel => OtherBaselinePayload::ViewModel(self.viewmodels[eid]),
             ClassKind::WearableVm => OtherBaselinePayload::WearableVm(self.wearable_vms[eid]),
             ClassKind::FlameManager => OtherBaselinePayload::FlameManager(self.flame_managers[eid]),
+            ClassKind::ObjectiveResource => {
+                OtherBaselinePayload::ObjectiveResource(self.objective_resource)
+            }
             _ => return,
         };
         self.other_baselines[upd_idx][eid] = Some(OtherBaseline { class_id, payload });
@@ -1625,6 +1718,7 @@ impl EntityWorld {
             ClassKind::DynamicProp => {
                 self.dynamic_props[eid] = DynamicPropState {
                     active: true,
+                    in_pvs: true,
                     ..DynamicPropState::default()
                 };
                 self.active_dynamic_props.insert(eid);
@@ -1634,9 +1728,17 @@ impl EntityWorld {
             ClassKind::Wearable => {
                 self.wearables[eid] = WearableState {
                     active: true,
+                    in_pvs: true,
                     ..WearableState::default()
                 };
                 self.active_wearables.insert(eid);
+            }
+            ClassKind::ObjectiveResource => {
+                self.objective_resource = ObjectiveResourceState {
+                    valid: true,
+                    ..ObjectiveResourceState::default()
+                };
+                self.objective_dirty = true;
             }
             ClassKind::ViewModel => {
                 self.viewmodels[eid] = ViewModelState {
@@ -1696,18 +1798,35 @@ impl EntityWorld {
                 self.active_projectiles.remove(eid);
             }
             ClassKind::DynamicProp => {
-                if self.dynamic_props[eid].active {
-                    self.dynamic_props[eid].active = false;
-                    self.active_dynamic_props.remove(eid);
-                    self.parented_props.remove(eid);
+                self.dynamic_props[eid].in_pvs = false;
+                if delete {
+                    if self.dynamic_props[eid].active {
+                        self.dynamic_props[eid].active = false;
+                        self.active_dynamic_props.remove(eid);
+                        self.parented_props.remove(eid);
+                        self.dirty_props.insert(eid);
+                        self.props_dirty = true;
+                    }
+                } else if self.dynamic_props[eid].move_parent > 0
+                    && (self.dynamic_props[eid].move_parent as usize) < self.players.len()
+                {
+                    // Player-parented dynamic prop: re-evaluate visibility when parent leaves PVS
                     self.dirty_props.insert(eid);
                     self.props_dirty = true;
                 }
             }
             ClassKind::Wearable => {
-                self.wearables[eid].active = false;
-                self.active_wearables.remove(eid);
-                self.wearables_dirty = true;
+                self.wearables[eid].in_pvs = false;
+                if delete {
+                    self.wearables[eid].active = false;
+                    self.active_wearables.remove(eid);
+                    self.wearables_dirty = true;
+                }
+            }
+            ClassKind::ObjectiveResource => {
+                if delete {
+                    self.objective_resource.valid = false;
+                }
             }
             ClassKind::ViewModel => {
                 if delete {
@@ -2122,6 +2241,13 @@ impl EntityWorld {
                         dp.move_parent = v;
                         changed = true;
                         parent_changed = true;
+                    }
+                }
+                TrackSlot::Carried => {
+                    let v = hp.decoder.decode_i32(&mut br, cold)? != 0;
+                    if dp.carried != v {
+                        dp.carried = v;
+                        changed = true;
                     }
                 }
                 TrackSlot::TeamNum => {
@@ -2765,6 +2891,13 @@ impl EntityWorld {
                             changed = true;
                         }
                     }
+                    (TrackSlot::Carried, DecodedValue::Int(b)) => {
+                        let v = b != 0;
+                        if dp.carried != v {
+                            dp.carried = v;
+                            changed = true;
+                        }
+                    }
                     (TrackSlot::TeamNum, DecodedValue::Int(t)) => {
                         let v = t.clamp(0, 255) as u8;
                         if dp.team != v {
@@ -2997,6 +3130,28 @@ impl EntityWorld {
                         } else {
                             (u & 0x7FF) as u16
                         };
+                    }
+                    _ => {}
+                }
+            }
+            ClassKind::ObjectiveResource => {
+                let obj = &mut self.objective_resource;
+                obj.valid = true;
+                match (slot, val) {
+                    (TrackSlot::ObjNumControlPoints, DecodedValue::Int(n)) => {
+                        let v = n.clamp(0, 8) as u8;
+                        if obj.num_control_points != v {
+                            obj.num_control_points = v;
+                            self.objective_dirty = true;
+                        }
+                    }
+                    (TrackSlot::ObjCpOwner(cp_idx), DecodedValue::Int(team)) => {
+                        let idx = cp_idx as usize;
+                        let v = team.clamp(0, 255) as u8;
+                        if idx < 8 && obj.owner[idx] != v {
+                            obj.owner[idx] = v;
+                            self.objective_dirty = true;
+                        }
                     }
                     _ => {}
                 }
@@ -3507,6 +3662,8 @@ mod tests {
                     is_straight_proj: false,
                     is_fireball_proj: false,
                     is_no_model_proj: false,
+                    prop_is_transient: false,
+                    prop_is_building: false,
                     fast_props: anim_fast,
                     tracked_props: anim_tracked,
                     props: anim_props,
@@ -3521,6 +3678,8 @@ mod tests {
                     is_straight_proj: false,
                     is_fireball_proj: false,
                     is_no_model_proj: false,
+                    prop_is_transient: false,
+                    prop_is_building: false,
                     fast_props: fb_fast,
                     tracked_props: fb_tracked,
                     props: fb_props,
@@ -3701,6 +3860,8 @@ mod tests {
                 is_straight_proj: true,
                 is_fireball_proj: false,
                 is_no_model_proj: false,
+                prop_is_transient: false,
+                prop_is_building: false,
                 fast_props: rkt_fast,
                 tracked_props: rkt_tracked,
                 props: rkt_props,
@@ -3838,6 +3999,8 @@ mod tests {
                     is_straight_proj: false,
                     is_fireball_proj: false,
                     is_no_model_proj: false,
+                    prop_is_transient: false,
+                    prop_is_building: false,
                     fast_props: wep_fast,
                     tracked_props: wep_tracked,
                     props: wep_props,
@@ -3852,6 +4015,8 @@ mod tests {
                     is_straight_proj: false,
                     is_fireball_proj: false,
                     is_no_model_proj: false,
+                    prop_is_transient: false,
+                    prop_is_building: false,
                     fast_props: ply_fast,
                     tracked_props: ply_tracked,
                     props: ply_props,
@@ -3900,5 +4065,173 @@ mod tests {
         assert!(world.players[5].carrying_object);
         assert_eq!(world.weapons[200].clip1, 4);
         assert_eq!(world.weapons[201].clip1, -1);
+    }
+
+    #[test]
+    fn dynamic_prop_persists_across_leave_pvs_and_evicts_on_explicit_delete() {
+        let dp_props = vec![
+            CompiledProp {
+                table_name: "DT_BaseEntity".into(),
+                prop_name: "m_nModelIndex".into(),
+                decoder: PropDecoder::Int {
+                    bits: 11,
+                    unsigned: true,
+                    varint: false,
+                },
+                track: TrackSlot::ModelIndex,
+            },
+            CompiledProp {
+                table_name: "DT_BaseObject".into(),
+                prop_name: "m_bCarried".into(),
+                decoder: PropDecoder::Int {
+                    bits: 1,
+                    unsigned: true,
+                    varint: false,
+                },
+                track: TrackSlot::Carried,
+            },
+        ];
+        let (dp_fast, dp_tracked) = CompiledClass::build_fast_tables(&dp_props, true);
+        let obj_props = vec![
+            CompiledProp {
+                table_name: "DT_BaseTeamObjectiveResource".into(),
+                prop_name: "m_iNumControlPoints".into(),
+                decoder: PropDecoder::Int {
+                    bits: 4,
+                    unsigned: true,
+                    varint: false,
+                },
+                track: TrackSlot::ObjNumControlPoints,
+            },
+            CompiledProp {
+                table_name: "m_iOwner".into(),
+                prop_name: "002".into(),
+                decoder: PropDecoder::Int {
+                    bits: 4,
+                    unsigned: true,
+                    varint: false,
+                },
+                track: TrackSlot::ObjCpOwner(2),
+            },
+        ];
+        let (obj_fast, obj_tracked) = CompiledClass::build_fast_tables(&obj_props, true);
+
+        let dt = DataTables {
+            classes: vec![
+                CompiledClass {
+                    class_id: 0,
+                    class_name: "CDynamicProp".into(),
+                    dt_name: "DT_DynamicProp".into(),
+                    kind: ClassKind::DynamicProp,
+                    muzzle_style: MuzzleFlashStyle::None,
+                    tracer_style: BulletTracerStyle::None,
+                    is_straight_proj: false,
+                    is_fireball_proj: false,
+                    is_no_model_proj: false,
+                    prop_is_transient: false,
+                    prop_is_building: false,
+                    fast_props: dp_fast.clone(),
+                    tracked_props: dp_tracked.clone(),
+                    props: dp_props.clone(),
+                },
+                CompiledClass {
+                    class_id: 1,
+                    class_name: "CObjectSentrygun".into(),
+                    dt_name: "DT_ObjectSentrygun".into(),
+                    kind: ClassKind::DynamicProp,
+                    muzzle_style: MuzzleFlashStyle::None,
+                    tracer_style: BulletTracerStyle::None,
+                    is_straight_proj: false,
+                    is_fireball_proj: false,
+                    is_no_model_proj: false,
+                    prop_is_transient: true,
+                    prop_is_building: true,
+                    fast_props: dp_fast,
+                    tracked_props: dp_tracked,
+                    props: dp_props,
+                },
+                CompiledClass {
+                    class_id: 2,
+                    class_name: "CTFObjectiveResource".into(),
+                    dt_name: "DT_TFObjectiveResource".into(),
+                    kind: ClassKind::ObjectiveResource,
+                    muzzle_style: MuzzleFlashStyle::None,
+                    tracer_style: BulletTracerStyle::None,
+                    is_straight_proj: false,
+                    is_fireball_proj: false,
+                    is_no_model_proj: false,
+                    prop_is_transient: false,
+                    prop_is_building: false,
+                    fast_props: obj_fast,
+                    tracked_props: obj_tracked,
+                    props: obj_props,
+                },
+            ],
+            class_bits: 2,
+        };
+        let st = StringTableStore::default();
+        let mut world = EntityWorld::new();
+
+        // srv=100: EnterPVS for map prop (eid=150), sentry (eid=151), objective resource (eid=152)
+        world.set_server_tick(100);
+        let mut w0 = BitWriter::new();
+        w0.write_entity_header(150, false, true);
+        w0.write_bits(0, 2); // CDynamicProp
+        w0.write_bits(1, 10);
+        w0.write_prop_delta(0);
+        w0.write_bits(42, 11);
+        w0.write_prop_end();
+        w0.write_entity_header(0, false, true);
+        w0.write_bits(1, 2); // CObjectSentrygun
+        w0.write_bits(2, 10);
+        w0.write_prop_delta(0);
+        w0.write_bits(55, 11);
+        w0.write_prop_end();
+        w0.write_entity_header(0, false, true);
+        w0.write_bits(2, 2); // CTFObjectiveResource
+        w0.write_bits(3, 10);
+        w0.write_prop_delta(0);
+        w0.write_bits(5, 4); // 5 control points
+        w0.write_prop_delta(0);
+        w0.write_bits(3, 4); // point 2 owned by BLU (3)
+        w0.write_prop_end();
+        let b0 = w0.finish();
+        let mut r0 = b0.bit_reader();
+        world
+            .apply_packet_entities(10, false, -1, 0, false, 3, &dt, &st, &mut r0)
+            .unwrap();
+        assert!(world.dynamic_props[150].active && world.dynamic_props[150].in_pvs);
+        assert!(world.dynamic_props[151].active && world.dynamic_props[151].in_pvs);
+        assert!(world.objective_resource.valid);
+        assert_eq!(world.objective_resource.num_control_points, 5);
+        assert_eq!(world.objective_resource.owner[2], 3);
+
+        // srv=101: LEAVE_PVS (delete=false) for both 150 and 151 -> BOTH persist!
+        world.set_server_tick(101);
+        let mut w1 = BitWriter::new();
+        w1.write_entity_header(150, true, false); // LEAVE_PVS only
+        w1.write_entity_header(0, true, false); // LEAVE_PVS only
+        w1.write_bits(0, 1); // no explicit deletes
+        let b1 = w1.finish();
+        let mut r1 = b1.bit_reader();
+        world
+            .apply_packet_entities(11, true, 100, 0, false, 2, &dt, &st, &mut r1)
+            .unwrap();
+        assert!(world.dynamic_props[150].active && !world.dynamic_props[150].in_pvs);
+        assert!(world.dynamic_props[151].active && !world.dynamic_props[151].in_pvs);
+
+        // srv=102: Out-of-PVS explicit delete (`SV_WriteDeletions`) for sentry 151 -> evicted!
+        world.set_server_tick(102);
+        let mut w2 = BitWriter::new();
+        w2.write_bits(1, 1); // has deletion
+        w2.write_bits(151, 11); // del_id = 151
+        w2.write_bits(0, 1); // end deletions
+        let b2 = w2.finish();
+        let mut r2 = b2.bit_reader();
+        world
+            .apply_packet_entities(12, true, 101, 0, false, 0, &dt, &st, &mut r2)
+            .unwrap();
+        assert!(world.dynamic_props[150].active, "permanent map prop must stay loaded");
+        assert!(!world.dynamic_props[151].active, "deleted sentry must be evicted even out-of-PVS");
     }
 }

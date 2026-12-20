@@ -7,11 +7,12 @@ use crate::datatable::{BulletTracerStyle, ClassKind, DataTables, MuzzleFlashStyl
 use crate::demo::{parse_header, DemoError, DemoFrame, DemoHeader, FrameIter};
 use crate::entity::{
     decode_temp_entities, iter_u128_ones, read_usercmd_buttons, DecodedTempEvent, EntityWorld,
-    ProjectileState,
+    ObjectiveResourceState, ProjectileState,
 };
 use crate::gameevent::{
-    parse_building_healed, parse_npc_hurt, parse_player_death, parse_player_healed,
-    parse_player_hurt, GameEventSchema, KnownEventKind,
+    parse_building_healed, parse_npc_hurt, parse_object_destroyed_index, parse_player_death,
+    parse_player_healed, parse_player_hurt, parse_round_start_full_reset, GameEventSchema,
+    KnownEventKind,
 };
 use crate::netmsg::{read_net_message_fast, NetMessage};
 use crate::stringtable::StringTableStore;
@@ -474,6 +475,8 @@ pub struct SampledFrame {
     pub dynamic_props: Vec<DynamicPropSnapshot>,
     pub wearables: Vec<WearableSnapshot>,
     pub medibeams: Vec<MediBeamSnapshot>,
+    /// Globally networked `CTFObjectiveResource` control point owners at this tick (if present).
+    pub objective: Option<ObjectiveResourceState>,
     // Internal sequential playback cursors (always validated; fall back to binary search on seeks).
     cursor_tick_idx: usize,
     cursor_player_idx: Vec<usize>,
@@ -493,6 +496,8 @@ pub struct ModelStreamBatch {
     pub wearables: Vec<u16>,
     pub projs: Vec<(u16, i32)>,
     pub props: Vec<(u16, i32)>,
+    /// BSP-seeded dynamic prop models (`(model_path_lower, skin)`) streamed from `LUMP_ENTITIES`.
+    pub seed_props: Vec<(String, i32)>,
     pub vm_seqs: Vec<(u16, u16)>,
     pub pov_classes: [bool; 10],
 }
@@ -506,6 +511,7 @@ impl ModelStreamBatch {
             && self.wearables.is_empty()
             && self.projs.is_empty()
             && self.props.is_empty()
+            && self.seed_props.is_empty()
             && self.vm_seqs.is_empty()
             && !self.pov_classes.iter().any(|&b| b)
     }
@@ -538,6 +544,12 @@ pub struct DemoTimeline {
     pub player_track_by_eid: [u16; 128],
     pub projectiles_flat: Vec<ProjectileSnapshot>,
     pub prop_tracks: Vec<DynamicPropTrack>,
+    /// Earliest `(model_index, first_tick, world_origin)` observed on the wire for each networked
+    /// `DynamicProp` edict (including ones first seen hidden / `EF_NODRAW`) to suppress BSP seeds.
+    pub observed_prop_seeds: Vec<(u16, i32, [f32; 3])>,
+    /// Sparse change-points of `CTFObjectiveResource` (`FL_EDICT_ALWAYS` global control point owners).
+    pub objective_ticks: Vec<i32>,
+    pub objective_states: Vec<ObjectiveResourceState>,
     pub wearables_flat: Vec<WearableSnapshot>,
     pub medibeams_flat: Vec<MediBeamSnapshot>,
     pub explosions: Vec<ExplosionEvent>,
@@ -751,6 +763,11 @@ impl DemoTimeline {
         let mut proj_meta: Vec<u8> = Vec::with_capacity(est_ticks * 2);
         let mut prop_tracks: Vec<DynamicPropTrack> = Vec::with_capacity(128);
         let mut prop_track_idx: Vec<u16> = vec![u16::MAX; 2048];
+        let mut prop_ever_observed: Vec<bool> = vec![false; 2048];
+        let mut observed_prop_seeds: Vec<(u16, i32, [f32; 3])> = Vec::with_capacity(128);
+        let mut objective_ticks: Vec<i32> = Vec::with_capacity(16);
+        let mut objective_states: Vec<ObjectiveResourceState> = Vec::with_capacity(16);
+        let mut ever_seen_players: u128 = 0;
         let mut wearables_flat: Vec<WearableSnapshot> = Vec::with_capacity((est_ticks / 4).max(4096).min(256_000));
         let mut medibeams_flat: Vec<MediBeamSnapshot> = Vec::with_capacity(est_ticks);
         let mut explosions: Vec<ExplosionEvent> = Vec::with_capacity(256);
@@ -1395,6 +1412,18 @@ impl DemoTimeline {
                                                 &world,
                                             );
                                         }
+                                        KnownEventKind::ObjectDestroyed => {
+                                            if let Some(beid) =
+                                                parse_object_destroyed_index(desc, &vals)
+                                            {
+                                                world.on_object_destroyed(beid as usize);
+                                            }
+                                        }
+                                        KnownEventKind::RoundStart => {
+                                            if parse_round_start_full_reset(desc, &vals) {
+                                                world.on_round_reset();
+                                            }
+                                        }
                                         _ => {}
                                     }
                                 }
@@ -1553,6 +1582,7 @@ impl DemoTimeline {
                         }
 
                         let fm_firing_mask = world.active_flamethrower_mask();
+                        ever_seen_players |= world.active_players & !1u128;
                         let mut cur_alive_lo = 0u64;
                         let mut cur_alive_hi = 0u64;
                         let mut cur_t0_lo = 0u64;
@@ -1560,13 +1590,16 @@ impl DemoTimeline {
                         let mut cur_t1_lo = 0u64;
                         let mut cur_t1_hi = 0u64;
                         let mut cur_weap_hash = 0u64;
-                        for eid in iter_u128_ones(world.active_players & !1u128) {
+                        // Signature over all seen alive players (independent of PVS dips) so
+                        // wearables stay attached across PVS seams and brief player blink bridges.
+                        for eid in iter_u128_ones(ever_seen_players) {
                             let p = &world.players[eid];
-                            if p.in_pvs && p.life_state == 0 {
+                            if p.life_state == 0 && (p.team == 2 || p.team == 3) {
                                 let aw = (p.active_weapon_ehandle & 0x7FF) as u64;
                                 cur_weap_hash = cur_weap_hash
                                     .rotate_left(7)
-                                    ^ (((eid as u64) << 16) | aw).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                                    ^ (((eid as u64) << 16) | aw)
+                                        .wrapping_mul(0x9E37_79B9_7F4A_7C15);
                                 if eid < 64 {
                                     let bit = 1u64 << eid;
                                     cur_alive_lo |= bit;
@@ -1587,6 +1620,9 @@ impl DemoTimeline {
                                     }
                                 }
                             }
+                        }
+                        for eid in iter_u128_ones(world.active_players & !1u128) {
+                            let p = &world.players[eid];
                             if p.origin == [0.0; 3] {
                                 continue;
                             }
@@ -1887,15 +1923,28 @@ impl DemoTimeline {
                                     }
                                 }
                                 const RENDER_MODE_NONE: u8 = 10; // Source Engine `kRenderNone` ("Don't Render")
+                                let resolved_world = if dp.active && dp.model_index != 0 {
+                                    world.resolve_dynamic_prop_world_ex(eid)
+                                } else {
+                                    None
+                                };
+                                if !prop_ever_observed[eid] && dp.active && dp.model_index != 0 {
+                                    let obs_orig = resolved_world
+                                        .map(|(o, _, _)| o)
+                                        .unwrap_or(dp.origin);
+                                    if obs_orig != [0.0; 3] {
+                                        prop_ever_observed[eid] = true;
+                                        observed_prop_seeds.push((dp.model_index, tick, obs_orig));
+                                    }
+                                }
                                 let new_state = if !dp.active
+                                    || dp.carried
                                     || dp.model_index == 0
                                     || (dp.effects & (EF_NODRAW | EF_BONEMERGE)) != 0
                                     || dp.render_mode == RENDER_MODE_NONE
                                 {
                                     None
-                                } else if let Some((w_orig, w_ang, _)) =
-                                    world.resolve_dynamic_prop_world_ex(eid)
-                                {
+                                } else if let Some((w_orig, w_ang, _)) = resolved_world {
                                     if w_orig == [0.0; 3] {
                                         None
                                     } else {
@@ -2020,7 +2069,7 @@ impl DemoTimeline {
                                     continue;
                                 };
                                 let pl = &world.players[owner];
-                                if !pl.in_pvs || pl.life_state != 0 {
+                                if pl.life_state != 0 || (pl.team != 2 && pl.team != 3) {
                                     continue;
                                 }
                                 // Exact Valve `CTFWearable::ShouldDraw` (`tf_item_wearable.cpp:378`):
@@ -2409,6 +2458,17 @@ impl DemoTimeline {
                             pending_has_new = false;
                         }
 
+                        if world.objective_dirty && world.objective_resource.valid {
+                            world.objective_dirty = false;
+                            let obj = world.objective_resource;
+                            if objective_ticks.last() == Some(&tick) {
+                                *objective_states.last_mut().unwrap() = obj;
+                            } else if objective_states.last() != Some(&obj) {
+                                objective_ticks.push(tick);
+                                objective_states.push(obj);
+                            }
+                        }
+
                         if let Some(last) = ticks.last_mut() {
                             if last.tick == tick {
                                 *last = TimelineTick {
@@ -2643,6 +2703,9 @@ impl DemoTimeline {
             player_track_by_eid,
             projectiles_flat,
             prop_tracks,
+            observed_prop_seeds,
+            objective_ticks,
+            objective_states,
             wearables_flat,
             medibeams_flat,
             explosions,
@@ -2678,6 +2741,7 @@ impl DemoTimeline {
         out.dynamic_props.clear();
         out.wearables.clear();
         out.medibeams.clear();
+        out.objective = None;
         out.pov_viewmodel = PovViewModelSnapshot::default();
         out.pov_bob = PovViewModelBob::default();
         if self.ticks.is_empty() {
@@ -2737,6 +2801,9 @@ impl DemoTimeline {
 
         let mut pov_speed_a = 0.0f32;
         let mut pov_speed_b = 0.0f32;
+        // Bridge brief PVS-seam / areaportal blinks (~0.55s) smoothly without creating statues
+        // for players who are genuinely out of PVS long-term.
+        let max_bridge_ticks = ((0.55 / self.tick_interval.max(0.005)).round() as i32).clamp(16, 48);
         if out.cursor_player_idx.len() < self.player_tracks.len() {
             out.cursor_player_idx.resize(self.player_tracks.len(), 0);
         }
@@ -2744,39 +2811,82 @@ impl DemoTimeline {
             if a.tick < track.min_tick || a.tick > track.max_tick {
                 continue;
             }
+            let n = track.ticks.len();
             let c = out.cursor_player_idx[ti];
-            let ia = if track.ticks.get(c) == Some(&a.tick) {
-                c
-            } else if track.ticks.get(c + 1) == Some(&a.tick) {
+            let (ia, exact_hit) = if c < n && track.ticks[c] == a.tick {
+                (c, true)
+            } else if c + 1 < n && track.ticks[c + 1] == a.tick {
                 out.cursor_player_idx[ti] = c + 1;
-                c + 1
+                (c + 1, true)
+            } else if c + 1 < n && track.ticks[c] < a.tick && a.tick < track.ticks[c + 1] {
+                (c, false)
             } else {
-                let Ok(i) = track.ticks.binary_search(&a.tick) else {
-                    continue;
-                };
-                out.cursor_player_idx[ti] = i;
-                i
+                match track.ticks.binary_search(&a.tick) {
+                    Ok(i) => {
+                        out.cursor_player_idx[ti] = i;
+                        (i, true)
+                    }
+                    Err(ib) => {
+                        if ib == 0 || ib >= n {
+                            continue;
+                        }
+                        out.cursor_player_idx[ti] = ib - 1;
+                        (ib - 1, false)
+                    }
+                }
             };
             let sa = track.samples[ia];
-            let mut snap = sa;
-            if sa.is_pov() && sa.is_alive() {
-                pov_speed_a = (sa.vel[0] * sa.vel[0] + sa.vel[1] * sa.vel[1]).sqrt();
-            }
-            if alpha > 0.0 && b.tick > a.tick {
-                if track.ticks.get(ia + 1) == Some(&b.tick) {
-                    let sb = track.samples[ia + 1];
-                    if sb.is_pov() && sb.is_alive() {
-                        pov_speed_b = (sb.vel[0] * sb.vel[0] + sb.vel[1] * sb.vel[1]).sqrt();
+            if exact_hit {
+                let mut snap = sa;
+                if sa.is_pov() && sa.is_alive() {
+                    pov_speed_a = (sa.vel[0] * sa.vel[0] + sa.vel[1] * sa.vel[1]).sqrt();
+                }
+                if alpha > 0.0 && b.tick > a.tick {
+                    if track.ticks.get(ia + 1) == Some(&b.tick) {
+                        let sb = track.samples[ia + 1];
+                        if sb.is_pov() && sb.is_alive() {
+                            pov_speed_b = (sb.vel[0] * sb.vel[0] + sb.vel[1] * sb.vel[1]).sqrt();
+                        }
+                        if dist3_sq(sa.origin, sb.origin) < 192.0 * 192.0 {
+                            snap.origin = lerp3(sa.origin, sb.origin, alpha);
+                            snap.vel = lerp3(sa.vel, sb.vel, alpha);
+                            snap.pitch = lerp_angle(sa.pitch, sb.pitch, alpha);
+                            snap.yaw = lerp_angle(sa.yaw, sb.yaw, alpha);
+                        }
+                    } else if let Some(&tb) = track.ticks.get(ia + 1) {
+                        // Entering a brief PVS blink right after `a.tick`: keep C0-continuous
+                        // motion from `a.tick` toward `tb` instead of stalling for 1 tick!
+                        let ta = track.ticks[ia];
+                        let gap_ticks = tb - ta;
+                        if gap_ticks > 0 && gap_ticks <= max_bridge_ticks && !sa.is_pov() {
+                            let sb = track.samples[ia + 1];
+                            if let Some(bridged) = bridge_pvs_blink_player(
+                                sa,
+                                sb,
+                                ta,
+                                tb,
+                                clamped,
+                                self.tick_interval,
+                            ) {
+                                snap = bridged;
+                            }
+                        }
                     }
-                    if dist3_sq(sa.origin, sb.origin) < 192.0 * 192.0 {
-                        snap.origin = lerp3(sa.origin, sb.origin, alpha);
-                        snap.vel = lerp3(sa.vel, sb.vel, alpha);
-                        snap.pitch = lerp_angle(sa.pitch, sb.pitch, alpha);
-                        snap.yaw = lerp_angle(sa.yaw, sb.yaw, alpha);
+                }
+                out.players.push(snap);
+            } else if ia + 1 < n {
+                let ta = track.ticks[ia];
+                let tb = track.ticks[ia + 1];
+                let gap_ticks = tb - ta;
+                if gap_ticks > 0 && gap_ticks <= max_bridge_ticks && !sa.is_pov() {
+                    let sb = track.samples[ia + 1];
+                    if let Some(bridged) =
+                        bridge_pvs_blink_player(sa, sb, ta, tb, clamped, self.tick_interval)
+                    {
+                        out.players.push(bridged);
                     }
                 }
             }
-            out.players.push(snap);
         }
 
         if let Some(&key_a) = self.pov_bob_keys.get(idx) {
@@ -2905,6 +3015,13 @@ impl DemoTimeline {
         let ba = &self.medibeams_flat
             [a.beam_start as usize..a.beam_start as usize + a.beam_len as usize];
         out.medibeams.extend_from_slice(ba);
+
+        if !self.objective_ticks.is_empty() {
+            let pos = self.objective_ticks.partition_point(|&t| t <= a.tick);
+            if pos > 0 {
+                out.objective = Some(self.objective_states[pos - 1]);
+            }
+        }
     }
 
     /// Continuous elapsed seconds that `(healer_entity, target_entity, charge_release)` has been
@@ -3115,6 +3232,59 @@ impl DemoTimeline {
             out.push((t_off, pos, s.vel, pitch, yaw, s.is_flamethrowing()));
         }
     }
+}
+
+/// Smoothly bridge a brief PVS dropout (`ta < tick_f < tb`, e.g. <= 0.55s behind an
+/// areaportal or corner pillar) when both endpoints belong to the same live, unstealthed
+/// player within a plausible TF2 movement envelope.
+#[inline]
+fn bridge_pvs_blink_player(
+    sa: PlayerSnapshot,
+    sb: PlayerSnapshot,
+    ta: i32,
+    tb: i32,
+    tick_f: f64,
+    tick_interval: f32,
+) -> Option<PlayerSnapshot> {
+    if !sa.is_alive()
+        || !sb.is_alive()
+        || sa.team != sb.team
+        || sa.class_id != sb.class_id
+        || sa.is_stealthed()
+        || sb.is_stealthed()
+    {
+        return None;
+    }
+    let gap_ticks = tb - ta;
+    if gap_ticks <= 0 {
+        return None;
+    }
+    let dt_secs = (gap_ticks as f32 * tick_interval.max(0.001)).max(0.001);
+    let max_dist = (dt_secs * 1200.0).max(96.0);
+    let dsq = dist3_sq(sa.origin, sb.origin);
+    if dsq > max_dist * max_dist {
+        return None;
+    }
+    let t = ((tick_f - ta as f64) / gap_ticks as f64).clamp(0.0, 1.0) as f32;
+    let mut snap = if t < 0.5 { sa } else { sb };
+    snap.origin = lerp3(sa.origin, sb.origin, t);
+    snap.pitch = lerp_angle(sa.pitch, sb.pitch, t);
+    snap.yaw = lerp_angle(sa.yaw, sb.yaw, t);
+    snap.vel = if dsq >= 16.0 {
+        let inv_dt = 1.0 / dt_secs;
+        [
+            (sb.origin[0] - sa.origin[0]) * inv_dt,
+            (sb.origin[1] - sa.origin[1]) * inv_dt,
+            (sb.origin[2] - sa.origin[2]) * inv_dt,
+        ]
+    } else {
+        [0.0; 3]
+    };
+    if !(sa.is_airborne() && sb.is_airborne()) {
+        // Avoid mid-air float posture if player landed/walked behind cover
+        snap.flags &= !(2 | 16 | 32 | 64);
+    }
+    Some(snap)
 }
 
 /// Per-entity jump/airwalk finalization matching Valve's `CTFPlayerAnimState::HandleJumping`.
@@ -4628,6 +4798,9 @@ mod tests {
                     ],
                 },
             ],
+            observed_prop_seeds: Vec::new(),
+            objective_ticks: Vec::new(),
+            objective_states: Vec::new(),
             wearables_flat: Vec::new(),
             medibeams_flat: Vec::new(),
             explosions: Vec::new(),
@@ -4654,16 +4827,19 @@ mod tests {
         assert!((out.dynamic_props[1].origin[0] - 10.0).abs() < 1e-4);
         assert!((shortest_angle_delta(out.dynamic_props[1].angles[1], 0.0)).abs() < 1e-3);
 
-        // At tick 11.5: player 2 is absent at tick 12 so no interp; prop 101 vanishes at tick 12 so holds tick 11 pos
+        // At tick 11.5: player 2 bridges smoothly across the 2-tick PVS blink (11 -> 13, x: 10 -> 30);
+        // prop 101 vanishes at tick 12 so holds tick 11 pos.
         tl.sample_into(11.5, &mut out);
         assert_eq!(out.players.len(), 1);
-        assert_eq!(out.players[0].origin[0], 10.0);
+        assert!((out.players[0].origin[0] - 15.0).abs() < 1e-3);
         assert_eq!(out.dynamic_props.len(), 2);
         assert_eq!(out.dynamic_props[1].origin[0], 20.0);
 
-        // At tick 12.5: player 2 absent at tick 12; prop 101 vanished; static prop 100 remains
+        // At tick 12.5: player 2 continues smooth bridge across blink (75% of 10 -> 30 = 25);
+        // prop 101 vanished; static prop 100 remains.
         tl.sample_into(12.5, &mut out);
-        assert!(out.players.is_empty());
+        assert_eq!(out.players.len(), 1);
+        assert!((out.players[0].origin[0] - 25.0).abs() < 1e-3);
         assert_eq!(out.dynamic_props.len(), 1);
         assert_eq!(out.dynamic_props[0].entity_id, 100);
     }
@@ -4831,6 +5007,9 @@ mod tests {
             player_track_by_eid: [u16::MAX; 128],
             projectiles_flat: Vec::new(),
             prop_tracks: Vec::new(),
+            observed_prop_seeds: Vec::new(),
+            objective_ticks: Vec::new(),
+            objective_states: Vec::new(),
             wearables_flat: Vec::new(),
             medibeams_flat: Vec::new(),
             explosions: Vec::new(),
@@ -5051,6 +5230,9 @@ mod tests {
             player_track_by_eid: [u16::MAX; 128],
             projectiles_flat: projs,
             prop_tracks: Vec::new(),
+            observed_prop_seeds: Vec::new(),
+            objective_ticks: Vec::new(),
+            objective_states: Vec::new(),
             wearables_flat: Vec::new(),
             medibeams_flat: Vec::new(),
             explosions: Vec::new(),
@@ -5142,6 +5324,152 @@ mod tests {
         s.flags |= 256;
         assert!(s.is_carrying_object());
         assert!(s.is_alive());
+    }
+
+    #[test]
+    fn pvs_blink_bridge_handles_short_gaps_and_rejects_long_or_teleport_gaps() {
+        let mut ticks = Vec::new();
+        for t in 0..=100 {
+            ticks.push(mk_tick(t));
+        }
+        // eid 2: short 20-tick (0.3s) blink moving 100 HU -> bridged smoothly!
+        let p_short = mk_track(
+            2,
+            vec![10, 30],
+            vec![
+                mk_snap(2, [0.0, 0.0, 0.0], [300.0, 0.0, 0.0], 0.0, 0.0),
+                mk_snap(2, [100.0, 0.0, 0.0], [300.0, 0.0, 0.0], 0.0, 40.0),
+            ],
+        );
+        // eid 3: long 80-tick (1.2s > 0.55s cap) PVS absence -> NOT bridged!
+        let p_long = mk_track(
+            3,
+            vec![10, 90],
+            vec![
+                mk_snap(3, [0.0, 50.0, 0.0], [0.0; 3], 0.0, 0.0),
+                mk_snap(3, [10.0, 50.0, 0.0], [0.0; 3], 0.0, 0.0),
+            ],
+        );
+        // eid 4: short 20-tick gap with teleporter jump (2000 HU) -> NOT bridged!
+        let p_tele = mk_track(
+            4,
+            vec![10, 30],
+            vec![
+                mk_snap(4, [0.0, 100.0, 0.0], [0.0; 3], 0.0, 0.0),
+                mk_snap(4, [2000.0, 100.0, 0.0], [0.0; 3], 0.0, 0.0),
+            ],
+        );
+
+        let tl = DemoTimeline {
+            header: DemoHeader {
+                demo_protocol: 3,
+                network_protocol: 24,
+                server_name: String::new(),
+                client_name: String::new(),
+                map_name: String::new(),
+                game_directory: String::new(),
+                playback_time: 1.5,
+                playback_ticks: 100,
+                playback_frames: 100,
+                signon_length: 0,
+            },
+            tick_interval: 0.015,
+            is_stv: false,
+            pov_entity_id: Some(1),
+            player_names: Vec::new(),
+            model_precache: Vec::new(),
+            dynamic_models: Vec::new(),
+            ticks,
+            pov_bob_keys: Vec::new(),
+            player_tracks: vec![p_short, p_long, p_tele],
+            player_track_by_eid: [u16::MAX; 128],
+            projectiles_flat: Vec::new(),
+            prop_tracks: Vec::new(),
+            observed_prop_seeds: Vec::new(),
+            objective_ticks: vec![5, 25],
+            objective_states: vec![
+                ObjectiveResourceState {
+                    valid: true,
+                    num_control_points: 5,
+                    owner: [3, 3, 0, 2, 2, 0, 0, 0],
+                },
+                ObjectiveResourceState {
+                    valid: true,
+                    num_control_points: 5,
+                    owner: [3, 3, 2, 2, 2, 0, 0, 0],
+                },
+            ],
+            wearables_flat: Vec::new(),
+            medibeams_flat: Vec::new(),
+            explosions: Vec::new(),
+            damage_numbers: Vec::new(),
+            airblasts: Vec::new(),
+            muzzle_flashes: Vec::new(),
+            tracers: Vec::new(),
+            sniper_rails: Vec::new(),
+            kills: Vec::new(),
+            anim_events: Vec::new(),
+            highlights: Vec::new(),
+            clips: Vec::new(),
+            used_models: UsedDemoModels::default(),
+        };
+
+        let mut out = SampledFrame::default();
+        tl.sample_into(20.0, &mut out);
+        // Only eid 2 should be bridged at midpoint tick 20 (x=50, yaw=20)
+        assert_eq!(out.players.len(), 1);
+        assert_eq!(out.players[0].entity_id, 2);
+        assert!((out.players[0].origin[0] - 50.0).abs() < 1e-3);
+        assert!((out.players[0].yaw - 20.0).abs() < 1e-3);
+        assert_eq!(out.objective.unwrap().owner[2], 0);
+
+        tl.sample_into(26.0, &mut out);
+        assert_eq!(out.objective.unwrap().owner[2], 2);
+    }
+
+    #[test]
+    fn real_tf2_pov_demos_persist_props_and_track_objective_resource() {
+        let tf_dir = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
+            .join(".local/share/Steam/steamapps/common/Team Fortress 2/tf");
+        for demo_name in ["suijin.dem", "swift.dem"] {
+            let demo_path = tf_dir.join(demo_name);
+            if !demo_path.exists() {
+                continue;
+            }
+            let tl = DemoTimeline::load(&demo_path, true).expect("load real POV demo");
+            assert!(
+                !tl.objective_states.is_empty(),
+                "{demo_name}: expected CTFObjectiveResource states"
+            );
+            assert!(
+                tl.objective_states
+                    .iter()
+                    .any(|o| o.valid && o.num_control_points > 0),
+                "{demo_name}: expected non-zero m_iNumControlPoints"
+            );
+            assert!(
+                !tl.observed_prop_seeds.is_empty(),
+                "{demo_name}: expected observed dynamic prop seeds"
+            );
+            let mid_tick = (tl.min_tick() + tl.max_tick()) as f64 * 0.5;
+            let mut out = SampledFrame::default();
+            tl.sample_into(mid_tick, &mut out);
+            assert!(
+                out.dynamic_props.len() >= 10,
+                "{demo_name}: expected persisted dynamic props at mid-demo, got {}",
+                out.dynamic_props.len()
+            );
+            eprintln!(
+                "[verify {demo_name}] map={} ticks={} prop_tracks={} observed_seeds={} mid_props={} obj_changes={} last_obj={:?}",
+                tl.header.map_name,
+                tl.ticks.len(),
+                tl.prop_tracks.len(),
+                tl.observed_prop_seeds.len(),
+                out.dynamic_props.len(),
+                tl.objective_states.len(),
+                tl.objective_states.last(),
+            );
+        }
     }
 }
 
