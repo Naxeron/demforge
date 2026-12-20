@@ -346,6 +346,7 @@ pub enum TrackSlot {
     SimTime,         // m_flSimulationTime (8-bit tick offset from server tickbase, scene-tracked only)
     Jumping,         // DT_TFPlayerShared::m_bJumping (true during jump arc, scene-tracked only)
     AirDash,         // DT_TFPlayerShared::m_iAirDash (Scout double-jump counter, scene-tracked only)
+    CarryingObject,  // DT_TFPlayerShared::m_bCarryingObject (Engineer hauling building, scene-tracked only)
     ObserverMode,    // DT_BasePlayer::m_iObserverMode (0..6 OBS_MODE_*, scene-tracked only)
     ObserverTarget,  // DT_BasePlayer::m_hObserverTarget (EHandle, scene-tracked only)
     // Medigun & weapon fields
@@ -1489,6 +1490,7 @@ fn classify_track_slot(
             (_, "m_flSimulationTime", _) if track_scene => TrackSlot::SimTime,
             (_, "m_bJumping", _) if track_scene => TrackSlot::Jumping,
             (_, "m_iAirDash", _) if track_scene => TrackSlot::AirDash,
+            (_, "m_bCarryingObject", _) if track_scene => TrackSlot::CarryingObject,
             (_, "m_iObserverMode", _) if track_scene => TrackSlot::ObserverMode,
             (_, "m_hObserverTarget", _) if track_scene => TrackSlot::ObserverTarget,
             (_, "m_flModelScale", _) if track_scene => TrackSlot::ModelScale,

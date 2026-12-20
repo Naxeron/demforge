@@ -1054,7 +1054,13 @@ impl PlayerAnimState {
             || dt_demo.abs() > 0.35;
 
         let speed_xy = (vel[0] * vel[0] + vel[1] * vel[1]).sqrt();
-        let ref_speed = class_max_run_speed(class_id);
+        // Valve `CTFPlayer::TeamFortress_CalculateMaxSpeed` (`tf_player_shared.cpp:10985`):
+        // carrying a building slows Engineer to 90% max speed (270 HU/s).
+        let ref_speed = if stance == WeaponStance::BuildingDeployed {
+            class_max_run_speed(class_id) * 0.90
+        } else {
+            class_max_run_speed(class_id)
+        };
         let deployed_ref = if cps.deployed_move_speed > 1.0 {
             cps.deployed_move_speed
         } else {
@@ -1301,12 +1307,19 @@ fn class_max_run_speed(class_id: u8) -> f32 {
     }
 }
 
-/// Third-person weapon locomotion stance matching TF2's `*_PRIMARY`, `*_SECONDARY`, `*_MELEE` pose sets.
+/// Third-person weapon locomotion stance matching TF2's `*_PRIMARY`, `*_SECONDARY`, `*_MELEE`,
+/// `*_BUILDING`, `*_BUILDING_DEPLOYED`, and `*_PDA` pose sets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WeaponStance {
     Primary = 0,
     Secondary = 1,
     Melee = 2,
+    /// Engineer holding a toolbox to place a new building, or Spy holding a Sapper (`ACT_MP_*_BUILDING`).
+    Building = 3,
+    /// Engineer hauling a picked-up building on his shoulder (`m_bCarryingObject`, `ACT_MP_*_BUILDING_DEPLOYED`).
+    BuildingDeployed = 4,
+    /// Engineer Build/Destroy PDA or Spy Disguise Kit (`ACT_MP_*_PDA`).
+    Pda = 5,
 }
 
 /// Classify a TF2 weapon model path into its third-person animation stance for a given `class_id` (1..=9).
@@ -1314,6 +1327,14 @@ pub fn classify_weapon_stance(class_id: usize, model_path_lower: &str) -> Weapon
     let p = model_path_lower;
     if p.is_empty() {
         return WeaponStance::Primary;
+    }
+    // Engineer toolbox (`c_toolbox` / `w_toolbox`) & Spy Sappers (`TF_WPN_TYPE_BUILDING`)
+    if p.contains("toolbox") || p.contains("sapper") || p.contains("p2rec") {
+        return WeaponStance::Building;
+    }
+    // Engineer Build/Destroy PDAs & Spy Disguise Kit (`TF_WPN_TYPE_PDA`)
+    if p.contains("c_builder") || p.contains("pda_engineer") || p.contains("cigarette_case") {
+        return WeaponStance::Pda;
     }
     // Melee weapons across all 9 classes + all-class melees
     if p.contains("shovel")
@@ -1370,12 +1391,17 @@ pub fn classify_weapon_stance(class_id: usize, model_path_lower: &str) -> Weapon
         || p.contains("kunai")
         || p.contains("eternal_reward")
         || p.contains("big_earner")
+        || p.contains("switchblade")
+        || p.contains("voodoo_pin")
+        || p.contains("hookblade")
         || p.contains("spycicle")
+        || p.contains("cold_shoulder")
         || p.contains("pan")
         || p.contains("ham")
         || p.contains("sign")
         || p.contains("paintrain")
         || p.contains("necro_smasher")
+        || p.contains("carnival_mallet")
         || p.contains("saxxy")
         || p.contains("crossing_guard")
     {
@@ -1390,6 +1416,7 @@ pub fn classify_weapon_stance(class_id: usize, model_path_lower: &str) -> Weapon
         || p.contains("winger")
         || p.contains("pocket_pistol")
         || p.contains("lugermorph")
+        || p.contains("ttg_max_gun")
         || p.contains("flare")
         || p.contains("detonator")
         || p.contains("scorch")
@@ -1410,6 +1437,7 @@ pub fn classify_weapon_stance(class_id: usize, model_path_lower: &str) -> Weapon
         || p.contains("dalokohs")
         || p.contains("wrangler")
         || p.contains("short_circuit")
+        || p.contains("dex_arm")
         || p.contains("buff")
         || p.contains("banner")
         || p.contains("conch")
@@ -1419,7 +1447,8 @@ pub fn classify_weapon_stance(class_id: usize, model_path_lower: &str) -> Weapon
         || p.contains("letranger")
         || p.contains("diamondback")
         || p.contains("enforcer")
-        || p.contains("sapper")
+        || p.contains("snub_nose")
+        || p.contains("ttg_sam_gun")
     {
         return WeaponStance::Secondary;
     }
@@ -1516,6 +1545,12 @@ pub struct ClassAnimSet {
     /// Scout double-jump gesture (`ACT_MP_DOUBLEJUMP`, `jump_double_primary`).
     pub double_jump: Option<OverlaySeq>,
     pub stances: [StanceClips; 3], // 0 = Primary, 1 = Secondary, 2 = Melee
+    /// Optional `ACT_MP_*_BUILDING` stance (Engineer toolbox placement, Spy Sapper).
+    pub building_stance: Option<Box<StanceClips>>,
+    /// Optional `ACT_MP_*_BUILDING_DEPLOYED` stance (Engineer hauling a carried building on his shoulder).
+    pub building_deployed_stance: Option<Box<StanceClips>>,
+    /// Optional `ACT_MP_*_PDA` stance (Engineer Build/Destroy PDA, Spy Disguise Kit).
+    pub pda_stance: Option<Box<StanceClips>>,
 }
 
 /// Result of bone-merging a cosmetic/hat or weapon onto an animated parent skeleton.
@@ -1700,10 +1735,18 @@ impl ClassAnimSet {
             let mut run_cands = vec![format!("run_{tag}")];
             let mut cwalk_cands = vec![format!("crouch_walk_{tag}")];
             let mut air_cands = vec![format!("airwalk_{tag}"), format!("a_jumpfloat_{tag}")];
+            let mut stand_acts = vec![format!("act_mp_stand_{tag}")];
+            let mut crouch_acts = vec![format!("act_mp_crouch_{tag}")];
+            let mut run_acts = vec![format!("act_mp_run_{tag}")];
+            let mut cwalk_acts = vec![format!("act_mp_crouchwalk_{tag}")];
+            let mut air_acts = vec![format!("act_mp_airwalk_{tag}")];
             let mut jstart_acts = vec![format!("act_mp_jump_start_{tag}")];
             let mut jfloat_acts = vec![format!("act_mp_jump_float_{tag}")];
             let mut jland_acts = vec![format!("act_mp_jump_land_{tag}")];
             let mut atk_stand_acts = vec![format!("act_mp_attack_stand_{tag}")];
+            if tag.eq_ignore_ascii_case("building") {
+                atk_stand_acts.push("act_mp_attack_stand_grenade_building".to_string());
+            }
             let mut atk_crouch_acts = vec![format!("act_mp_attack_crouch_{tag}")];
             let mut rel_start_acts = vec![format!("act_mp_reload_stand_{tag}")];
             let mut rel_loop_acts = vec![format!("act_mp_reload_stand_{tag}_loop")];
@@ -1714,6 +1757,11 @@ impl ClassAnimSet {
                 run_cands.push(format!("run_{fb}"));
                 cwalk_cands.push(format!("crouch_walk_{fb}"));
                 air_cands.push(format!("airwalk_{fb}"));
+                stand_acts.push(format!("act_mp_stand_{fb}"));
+                crouch_acts.push(format!("act_mp_crouch_{fb}"));
+                run_acts.push(format!("act_mp_run_{fb}"));
+                cwalk_acts.push(format!("act_mp_crouchwalk_{fb}"));
+                air_acts.push(format!("act_mp_airwalk_{fb}"));
                 jstart_acts.push(format!("act_mp_jump_start_{fb}"));
                 jfloat_acts.push(format!("act_mp_jump_float_{fb}"));
                 jland_acts.push(format!("act_mp_jump_land_{fb}"));
@@ -1724,12 +1772,18 @@ impl ClassAnimSet {
                 rel_end_acts.push(format!("act_mp_reload_stand_{fb}_end"));
             }
 
-            let stand_si = find_seq(&stand_cands)?;
-            let crouch_si = find_seq(&crouch_cands).unwrap_or(stand_si);
-            let run_si = find_seq(&run_cands).unwrap_or(stand_si);
-            let cwalk_si = find_seq(&cwalk_cands).unwrap_or(crouch_si);
+            let stand_si = find_seq(&stand_cands).or_else(|| find_act(&stand_acts))?;
+            let crouch_si = find_seq(&crouch_cands)
+                .or_else(|| find_act(&crouch_acts))
+                .unwrap_or(stand_si);
+            let run_si = find_seq(&run_cands)
+                .or_else(|| find_act(&run_acts))
+                .unwrap_or(stand_si);
+            let cwalk_si = find_seq(&cwalk_cands)
+                .or_else(|| find_act(&cwalk_acts))
+                .unwrap_or(crouch_si);
             let air_si = find_seq(&air_cands)
-                .or_else(|| find_act(&[format!("act_mp_airwalk_{tag}")]))
+                .or_else(|| find_act(&air_acts))
                 .unwrap_or(crouch_si);
 
             let jstart_si = find_act(&jstart_acts)
@@ -2018,6 +2072,9 @@ impl ClassAnimSet {
             .unwrap_or_else(|| primary.clone());
         let melee = load_stance("melee", &["melee_allclass", "secondary", "primary"])
             .unwrap_or_else(|| primary.clone());
+        let building_stance = load_stance("building", &[]).map(Box::new);
+        let building_deployed_stance = load_stance("building_deployed", &[]).map(Box::new);
+        let pda_stance = load_stance("pda", &[]).map(Box::new);
 
         let double_jump = find_act(&["act_mp_doublejump".to_string()])
             .and_then(|si| decode_ctx.get_or_load_overlay(si));
@@ -2045,13 +2102,34 @@ impl ClassAnimSet {
             aim_matrices,
             double_jump,
             stances: [primary, secondary, melee],
+            building_stance,
+            building_deployed_stance,
+            pda_stance,
         })
+    }
+
+    /// Resolve the `StanceClips` for `stance`, falling back cleanly when a class has no
+    /// class-specific building/PDA pose set.
+    #[inline]
+    pub fn stance_clips(&self, stance: WeaponStance) -> &StanceClips {
+        match stance {
+            WeaponStance::Primary => &self.stances[0],
+            WeaponStance::Secondary => &self.stances[1],
+            WeaponStance::Melee => &self.stances[2],
+            WeaponStance::Building => self.building_stance.as_deref().unwrap_or(&self.stances[0]),
+            WeaponStance::BuildingDeployed => self
+                .building_deployed_stance
+                .as_deref()
+                .or(self.building_stance.as_deref())
+                .unwrap_or(&self.stances[0]),
+            WeaponStance::Pda => self.pda_stance.as_deref().unwrap_or(&self.stances[0]),
+        }
     }
 
     /// Return authored cycles-per-second & deployed ground speed for `stance`.
     #[inline]
     pub fn stance_cps(&self, stance: WeaponStance) -> StanceCps {
-        let sc = &self.stances[stance as usize];
+        let sc = self.stance_clips(stance);
         let stand = sc.stand.cps();
         let run = sc.run.cps();
         let crouch_walk = sc.crouch_walk.cps();
@@ -2535,7 +2613,7 @@ impl ClassAnimSet {
             (&mut pos_heap, &mut quat_heap)
         };
 
-        let sc = &self.stances[anim_state.stance as usize];
+        let sc = self.stance_clips(anim_state.stance);
         let mut applied_aim = self.eval_stance_pose(
             sc,
             anim_state,
@@ -2558,7 +2636,7 @@ impl ClassAnimSet {
                 prev_q_h.resize(nb, [0.0f32, 0.0, 0.0, 1.0]);
                 (&mut prev_p_h, &mut prev_q_h)
             };
-            let prev_sc = &self.stances[anim_state.prev_stance as usize];
+            let prev_sc = self.stance_clips(anim_state.prev_stance);
             let prev_aim = self.eval_stance_pose(
                 prev_sc,
                 anim_state,
@@ -5742,5 +5820,164 @@ mod tests {
         assert!((globals[0][0][3] - 1.0).abs() < 1e-4, "pos_x={}", globals[0][0][3]);
         vm.evaluate_sequence(22, 2.0, 2.0, 1.0, &mut mats, &mut globals);
         assert!((globals[0][0][3] - 4.0).abs() < 1e-4, "pos_x={}", globals[0][0][3]);
+    }
+
+    #[test]
+    fn classify_weapon_stance_covers_spy_knives_and_engineer_building_pda() {
+        // Every Spy knife variant must resolve to Melee so `Melee_Overhand_Swing` plays on backstab
+        for knife in [
+            "models/weapons/c_models/c_knife/c_knife.mdl",
+            "models/workshop/weapons/c_models/c_eternal_reward/c_eternal_reward.mdl",
+            "models/workshop_partner/weapons/c_models/c_shogun_kunai/c_shogun_kunai.mdl",
+            "models/workshop/weapons/c_models/c_switchblade/c_switchblade.mdl",
+            "models/workshop/weapons/c_models/c_voodoo_pin/c_voodoo_pin.mdl",
+            "models/workshop/weapons/c_models/c_acr_hookblade/c_acr_hookblade.mdl",
+            "models/workshop/weapons/c_models/c_xms_cold_shoulder/c_xms_cold_shoulder.mdl",
+            "models/workshop/weapons/c_models/c_ava_roseknife/c_ava_roseknife.mdl",
+        ] {
+            assert_eq!(classify_weapon_stance(8, knife), WeaponStance::Melee, "{knife}");
+        }
+        // Spy Sappers -> Building (`stand_SAPPER`), Disguise Kit -> PDA (`stand_PDA`)
+        assert_eq!(
+            classify_weapon_stance(8, "models/weapons/c_models/c_sapper/c_sapper.mdl"),
+            WeaponStance::Building
+        );
+        assert_eq!(
+            classify_weapon_stance(8, "models/weapons/c_models/c_p2rec/c_p2rec.mdl"),
+            WeaponStance::Building
+        );
+        assert_eq!(
+            classify_weapon_stance(8, "models/weapons/w_models/w_cigarette_case.mdl"),
+            WeaponStance::Pda
+        );
+
+        // Engineer toolbox -> Building, Build/Destroy PDAs -> PDA, Short Circuit & Lugermorph -> Secondary
+        assert_eq!(
+            classify_weapon_stance(9, "models/weapons/c_models/c_toolbox/c_toolbox.mdl"),
+            WeaponStance::Building
+        );
+        assert_eq!(
+            classify_weapon_stance(9, "models/weapons/c_models/c_builder/c_builder.mdl"),
+            WeaponStance::Pda
+        );
+        assert_eq!(
+            classify_weapon_stance(9, "models/weapons/c_models/c_pda_engineer/c_pda_engineer.mdl"),
+            WeaponStance::Pda
+        );
+        assert_eq!(
+            classify_weapon_stance(9, "models/workshop_partner/weapons/c_models/c_dex_arm/c_dex_arm.mdl"),
+            WeaponStance::Secondary
+        );
+        assert_eq!(
+            classify_weapon_stance(9, "models/workshop/weapons/c_models/c_ttg_max_gun/c_ttg_max_gun.mdl"),
+            WeaponStance::Secondary
+        );
+    }
+
+    #[test]
+    fn loads_tf2_spy_backstab_and_engineer_building_carry_animations() {
+        let tf_dir = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
+            .join(".local/share/Steam/steamapps/common/Team Fortress 2/tf");
+        if !tf_dir.join("tf2_misc_dir.vpk").exists() {
+            return;
+        }
+        let assets = AssetStore::open_tf2(&tf_dir, None);
+
+        // 1. Spy third-person backstab (`Melee_Overhand_Swing`) raises knife overhead then drives forward
+        let spy_bones = parse_mdl_bones(&assets.read_file("models/player/spy.mdl").unwrap());
+        let spy = ClassAnimSet::load(&assets, "spy", spy_bones).expect("load spy anims");
+        let backstab = spy.stances[2]
+            .attack_secondary
+            .as_ref()
+            .expect("Spy Melee_Overhand_Swing must decode");
+        assert!(backstab.duration_secs > 0.7 && backstab.duration_secs < 1.1);
+        assert!(spy.building_stance.is_some(), "Spy Sapper stance must decode");
+        assert!(spy.pda_stance.is_some(), "Spy PDA stance must decode");
+
+        let hand_r = spy.bone_name_to_idx["bip_hand_r"];
+        let eval_spy_hand_r = |action: Option<(ActionGestureKind, f32, u8)>| -> [f32; 3] {
+            let mut st = PlayerAnimState::default();
+            st.update(
+                100.0,
+                0.015,
+                [0.0; 3],
+                [0.0; 3],
+                0.0,
+                8,
+                WeaponStance::Melee,
+                AirMode::Ground,
+                false,
+                false,
+                spy.stance_cps(WeaponStance::Melee),
+                PlayerGestureInput {
+                    action,
+                    ..Default::default()
+                },
+            );
+            let mut gpu = Vec::new();
+            let mut glob = Vec::new();
+            spy.evaluate_pose(&st, 0.0, 0.0, &mut gpu, &mut glob);
+            let m = glob[hand_r];
+            [m[0][3], m[1][3], m[2][3]]
+        };
+        let idle_hr = eval_spy_hand_r(None);
+        let slash_hr = eval_spy_hand_r(Some((ActionGestureKind::AttackPrimary, 0.25, 0)));
+        let stab_up = eval_spy_hand_r(Some((ActionGestureKind::AttackSecondary, 0.05, 0)));
+        let stab_down = eval_spy_hand_r(Some((ActionGestureKind::AttackSecondary, 0.25, 0)));
+        assert!(
+            stab_up[2] > idle_hr[2] + 10.0,
+            "backstab windup should raise hand above idle: up={stab_up:?}, idle={idle_hr:?}"
+        );
+        assert!(
+            stab_down[0] > idle_hr[0] + 25.0 && stab_down[2] + 8.0 < slash_hr[2],
+            "backstab strike should lunge downward distinctly from slash: down={stab_down:?}, slash={slash_hr:?}"
+        );
+
+        // 2. Engineer building placement (`BUILDING`) vs building carry (`BUILDING_DEPLOYED`)
+        let eng_bones = parse_mdl_bones(&assets.read_file("models/player/engineer.mdl").unwrap());
+        let eng = ClassAnimSet::load(&assets, "engineer", eng_bones).expect("load engineer anims");
+        assert!(eng.building_stance.is_some(), "Engineer BUILDING stance must decode");
+        assert!(
+            eng.building_deployed_stance.is_some(),
+            "Engineer BUILDING_DEPLOYED carry stance must decode"
+        );
+        assert!(eng.pda_stance.is_some(), "Engineer PDA stance must decode");
+
+        let e_wb = eng.weapon_bone_idx.expect("engineer weapon_bone");
+        let e_hl = eng.bone_name_to_idx["bip_hand_l"];
+        let eval_eng = |stance: WeaponStance, vel: [f32; 3]| -> ([f32; 3], [f32; 3], f32) {
+            let mut st = PlayerAnimState::default();
+            st.update(
+                100.0,
+                0.015,
+                [0.0; 3],
+                vel,
+                0.0,
+                9,
+                stance,
+                AirMode::Ground,
+                false,
+                false,
+                eng.stance_cps(stance),
+                PlayerGestureInput::default(),
+            );
+            let mut gpu = Vec::new();
+            let mut glob = Vec::new();
+            eng.evaluate_pose(&st, 0.0, 0.0, &mut gpu, &mut glob);
+            let wb = glob[e_wb];
+            let hl = glob[e_hl];
+            ([wb[0][3], wb[1][3], wb[2][3]], [hl[0][3], hl[1][3], hl[2][3]], st.move_x)
+        };
+        let (place_wb, place_hl, _) = eval_eng(WeaponStance::Building, [0.0; 3]);
+        let (carry_wb, carry_hl, _) = eval_eng(WeaponStance::BuildingDeployed, [0.0; 3]);
+        let (_, _, carry_mx) = eval_eng(WeaponStance::BuildingDeployed, [270.0, 0.0, 0.0]);
+        assert!(
+            carry_wb[2] > place_wb[2] + 15.0 && carry_hl[2] > place_hl[2] + 20.0,
+            "BUILDING_DEPLOYED must hoist toolbox onto shoulder: carry=({carry_wb:?},{carry_hl:?}), place=({place_wb:?},{place_hl:?})"
+        );
+        assert!(
+            (carry_mx - 1.0).abs() < 1e-3,
+            "Engineer hauling at 270 HU/s (90% max speed) should normalize move_x to 1.0, got {carry_mx}"
+        );
     }
 }

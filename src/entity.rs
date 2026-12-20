@@ -166,6 +166,8 @@ pub struct PlayerEntityState {
     pub jumping: bool,
     /// `DT_TFPlayerShared::m_iAirDash` — Scout double-jump counter (>0 while air-dashing).
     pub air_dash: u8,
+    /// `DT_TFPlayerShared::m_bCarryingObject` — true while Engineer is hauling a picked-up building.
+    pub carrying_object: bool,
     /// Continuous count of ticks this player has been airborne (`!(flags & FL_ONGROUND)`).
     pub airborne_ticks: u32,
     /// Z height when the player last left the ground (or entered PVS).
@@ -209,6 +211,7 @@ impl Default for PlayerEntityState {
             condition_bits: 0,
             jumping: false,
             air_dash: 0,
+            carrying_object: false,
             airborne_ticks: 0,
             launch_z: 0.0,
             peak_z: 0.0,
@@ -1885,6 +1888,9 @@ impl EntityWorld {
                 TrackSlot::AirDash => {
                     p.air_dash = hp.decoder.decode_i32(&mut br, cold)?.clamp(0, 255) as u8;
                 }
+                TrackSlot::CarryingObject => {
+                    p.carrying_object = hp.decoder.decode_i32(&mut br, cold)? != 0;
+                }
                 TrackSlot::ObserverMode => {
                     p.observer_mode = hp.decoder.decode_i32(&mut br, cold)?.clamp(0, 255) as u8;
                 }
@@ -2548,6 +2554,9 @@ impl EntityWorld {
                     }
                     (TrackSlot::AirDash, DecodedValue::Int(ad)) => {
                         p.air_dash = ad.clamp(0, 255) as u8;
+                    }
+                    (TrackSlot::CarryingObject, DecodedValue::Int(co)) => {
+                        p.carrying_object = co != 0;
                     }
                     (TrackSlot::ObserverMode, DecodedValue::Int(m)) => {
                         p.observer_mode = m.clamp(0, 255) as u8;
@@ -3804,6 +3813,16 @@ mod tests {
                 },
                 track: TrackSlot::ObserverTarget,
             },
+            CompiledProp {
+                table_name: "DT_TFPlayerShared".into(),
+                prop_name: "m_bCarryingObject".into(),
+                decoder: PropDecoder::Int {
+                    bits: 1,
+                    unsigned: true,
+                    varint: false,
+                },
+                track: TrackSlot::CarryingObject,
+            },
         ];
         let (ply_fast, ply_tracked) = CompiledClass::build_fast_tables(&ply_props, true);
 
@@ -3853,6 +3872,8 @@ mod tests {
         w.write_bits(4, 3); // m_iObserverMode = 4
         w.write_prop_delta(0);
         w.write_bits((1 << 11) | 18, 21); // m_hObserverTarget = eid 18
+        w.write_prop_delta(0);
+        w.write_bits(1, 1); // m_bCarryingObject = true
         w.write_prop_end();
         // eid=200: Rocket launcher with wire m_iClip1 = 5 -> true clip = 4
         w.write_entity_header(194, false, true);
@@ -3876,6 +3897,7 @@ mod tests {
 
         assert_eq!(world.players[5].observer_mode, 4);
         assert_eq!(world.players[5].observer_target, 18);
+        assert!(world.players[5].carrying_object);
         assert_eq!(world.weapons[200].clip1, 4);
         assert_eq!(world.weapons[201].clip1, -1);
     }

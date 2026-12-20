@@ -32,7 +32,7 @@ pub struct PlayerSnapshot {
     pub entity_id: u8,
     pub team: u8,     // 2 = RED, 3 = BLU
     pub class_id: u8, // 1..=9
-    pub flags: u8,    // bit0=alive, bit1=airborne, bit2=is_pov, bit3=ducking, bit4=jumping, bit5=airwalk, bit6=air_dashing
+    pub flags: u16,   // bit0=alive, bit1=airborne, bit2=is_pov, bit3=ducking, bit4=jumping, bit5=airwalk, bit6=air_dashing, bit7=flamethrowing, bit8=carrying_object
     pub health: i16,
     pub uber_pct: u8,
     pub weapon_model_index: u16,
@@ -84,6 +84,11 @@ impl PlayerSnapshot {
     #[inline]
     pub fn is_flamethrowing(self) -> bool {
         (self.flags & 128) != 0
+    }
+
+    #[inline]
+    pub fn is_carrying_object(self) -> bool {
+        (self.flags & 256) != 0
     }
 
     #[inline]
@@ -927,20 +932,7 @@ impl DemoTimeline {
                                                         0
                                                     };
                                                     let ev_tick = (tick + delay_t).max(0);
-                                                    let kind = match event {
-                                                        0 | 2 => Some(PlayerAnimEventKind::AttackPrimary),
-                                                        1 => Some(PlayerAnimEventKind::AttackSecondary),
-                                                        3 => Some(PlayerAnimEventKind::Reload),
-                                                        4 => Some(PlayerAnimEventKind::ReloadLoop),
-                                                        5 => Some(PlayerAnimEventKind::ReloadEnd),
-                                                        6 => Some(PlayerAnimEventKind::Jump),
-                                                        9..=14 => Some(PlayerAnimEventKind::Flinch),
-                                                        15 => Some(PlayerAnimEventKind::DoubleJump),
-                                                        23 => Some(PlayerAnimEventKind::AttackPre),
-                                                        24 => Some(PlayerAnimEventKind::AttackPost),
-                                                        39 => Some(PlayerAnimEventKind::AttackPrimarySuper),
-                                                        _ => None,
-                                                    };
+                                                    let kind = classify_player_anim_event(event, ev_data);
                                                     if let Some(k) = kind {
                                                         let eid = entity_id as usize;
                                                         if k == PlayerAnimEventKind::AttackPrimary {
@@ -1599,7 +1591,7 @@ impl DemoTimeline {
                                 continue;
                             }
                             let is_pov = pov_entity_id == Some(eid as u16);
-                            let mut flags = 0u8;
+                            let mut flags = 0u16;
                             if p.life_state == 0 {
                                 flags |= 1;
                             }
@@ -1617,6 +1609,9 @@ impl DemoTimeline {
                             }
                             if p.air_dash > 0 {
                                 flags |= 64;
+                            }
+                            if p.carrying_object {
+                                flags |= 256;
                             }
                             let (pitch, yaw) = if is_pov {
                                 (pov_angles[0], pov_angles[1])
@@ -2257,6 +2252,7 @@ impl DemoTimeline {
                                         if !pov_is_minigun && tick - pov_weapon_switch_tick > 12 {
                                             if tick - pov_last_in_attack_tick <= 6
                                                 && tick - last_atk1_tick[pe] >= 4
+                                                && (tick - last_atk2_tick[pe]).abs() > 6
                                             {
                                                 last_atk1_tick[pe] = tick;
                                                 anim_events.push(PlayerAnimEvent {
@@ -4212,6 +4208,32 @@ fn finalize_projectile_directions(
     }
 }
 
+/// Map a networked `CTEPlayerAnimEvent` (`PlayerAnimEvent_t`, `m_nData`) pair into a
+/// canonical `PlayerAnimEventKind` (`multiplayer_animstate.h` + `tf_weapon_knife.cpp:510`).
+#[inline]
+pub(crate) fn classify_player_anim_event(event: u8, ev_data: u16) -> Option<PlayerAnimEventKind> {
+    match event {
+        0 | 2 => Some(PlayerAnimEventKind::AttackPrimary),
+        1 => Some(PlayerAnimEventKind::AttackSecondary),
+        3 => Some(PlayerAnimEventKind::Reload),
+        4 => Some(PlayerAnimEventKind::ReloadLoop),
+        5 => Some(PlayerAnimEventKind::ReloadEnd),
+        6 => Some(PlayerAnimEventKind::Jump),
+        9..=14 => Some(PlayerAnimEventKind::Flinch),
+        15 => Some(PlayerAnimEventKind::DoubleJump),
+        // Valve `CTFKnife::SendPlayerAnimEvent` (`tf_weapon_knife.cpp:510`):
+        // backstabs emit `PLAYERANIMEVENT_CUSTOM_GESTURE` (20) with
+        // `ACT_MP_ATTACK_STAND_SECONDARYFIRE` (1088) -> `Melee_Overhand_Swing`.
+        20 if matches!(ev_data, 1088 | 1092 | 1095 | 1258) => {
+            Some(PlayerAnimEventKind::AttackSecondary)
+        }
+        23 => Some(PlayerAnimEventKind::AttackPre),
+        24 => Some(PlayerAnimEventKind::AttackPost),
+        39 | 40 => Some(PlayerAnimEventKind::AttackPrimarySuper),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5092,6 +5114,34 @@ mod tests {
             fl.dir,
             fl_exp
         );
+    }
+
+    #[test]
+    fn spy_backstab_custom_gesture_and_carrying_object_flag() {
+        // Spy backstab emits `PLAYERANIMEVENT_CUSTOM_GESTURE` (20) + `ACT_MP_ATTACK_STAND_SECONDARYFIRE` (1088)
+        assert_eq!(
+            classify_player_anim_event(20, 1088),
+            Some(PlayerAnimEventKind::AttackSecondary)
+        );
+        assert_eq!(
+            classify_player_anim_event(20, 1092),
+            Some(PlayerAnimEventKind::AttackSecondary)
+        );
+        // Unrelated custom gestures (Halloween kart / grappling hook) must not trigger secondary attacks
+        assert_eq!(classify_player_anim_event(20, 1860), None);
+        assert_eq!(classify_player_anim_event(20, 1872), None);
+        assert_eq!(
+            classify_player_anim_event(40, 0),
+            Some(PlayerAnimEventKind::AttackPrimarySuper)
+        );
+
+        // `PlayerSnapshot::flags` widening to `u16` fits in existing alignment padding (still 52 B)
+        assert_eq!(std::mem::size_of::<PlayerSnapshot>(), 52);
+        let mut s = mk_snap(9, [0.0; 3], [0.0; 3], 0.0, 0.0);
+        assert!(!s.is_carrying_object());
+        s.flags |= 256;
+        assert!(s.is_carrying_object());
+        assert!(s.is_alive());
     }
 }
 

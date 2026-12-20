@@ -2108,15 +2108,23 @@ impl ViewerApp {
 
                 let player_first_draw = self.model_draws.len() as u32;
                 if class_slice.index_count > 0 {
-                    // Resolve active weapon + weapon-slot-aware animation stance (PRIMARY / SECONDARY / MELEE)!
+                    // Resolve active weapon + weapon-slot-aware animation stance
+                    // (PRIMARY / SECONDARY / MELEE / BUILDING / BUILDING_DEPLOYED / PDA).
                     let weap_opt = self
                         .model_pack
                         .precache_weapons
                         .get(&p.weapon_model_index)
                         .or_else(|| self.model_pack.class_default_weapons[cid].as_ref());
-                    let stance = weap_opt
-                        .map(|wm| wm.stance_by_class[cid])
-                        .unwrap_or(WeaponStance::Primary);
+                    // Exact Valve `CTFPlayerAnimState::ActivityOverride` (`tf_playeranimstate.cpp:248`):
+                    // hauling a picked-up Engineer building (`m_bCarryingObject`) overrides all
+                    // locomotion/jump/airwalk activities to `ACT_MP_*_BUILDING_DEPLOYED` (shoulder-carry).
+                    let stance = if p.is_carrying_object() {
+                        WeaponStance::BuildingDeployed
+                    } else {
+                        weap_opt
+                            .map(|wm| wm.stance_by_class[cid])
+                            .unwrap_or(WeaponStance::Primary)
+                    };
 
                     // Exact Valve `CTFPlayerShared::RecalculatePlayerBodygroups` (`tf_player_shared.cpp:13695`):
                     // `CTFPlayer` excludes `m_nBody` from networking (`SendPropExclude`), so default hats,
