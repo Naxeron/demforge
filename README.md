@@ -2,6 +2,30 @@
 
 From-scratch **Team Fortress 2** (`.dem`, protocol 3/24) bitstream parser, highlight analyzer, and native **Vulkan 1.3 bindless 3D demo previewer**.
 
+## Visual Parity (`TF2 mastercomfig ultra` vs `demforge-view`)
+
+Side-by-side captures of stock Team Fortress 2 running **mastercomfig `ultra`** (`mat_hdr_level 2`, `mat_bumpmap 1`, `mat_specular 1`, `mat_forceaniso 16`, `fov_desired 90`, `viewmodel_fov 70`) against **`demforge-view`** on the same `.dem` ticks:
+
+**`pl_barnblitz` — Indoor barn, 4-layer VRAD `$ssbump` concrete, volumetric `point_spotlight` beams & `env_sprite` halos**
+![pl_barnblitz indoor comparison](docs/comparisons/pl_barnblitz_barn.jpg)
+
+**`pl_swiftwater_final1` — Indoor 3D bumped diamond-plate metal (`$bumpmap`), `$ssbump` concrete & `$selfillum` console**
+![pl_swiftwater_final1 indoor comparison](docs/comparisons/pl_swiftwater_indoor.jpg)
+
+**`pl_barnblitz` — Third-person animated players, cosmetics (`EF_BONEMERGE`), payload cart & snow**
+![pl_barnblitz payload comparison](docs/comparisons/pl_barnblitz_payload.jpg)
+
+**`koth_suijin` — Cherry blossoms, ceramic roofs, koi pond water, 3D skybox mountains & Rocket Jumper POV**
+![koth_suijin courtyard comparison](docs/comparisons/koth_suijin_courtyard.jpg)
+
+**`koth_suijin` — `OBS_MODE_IN_EYE` spectated viewmodel, glowing lanterns, pickups & Source PS2b squared range fog**
+![koth_suijin spectate comparison](docs/comparisons/koth_suijin_spectate.jpg)
+
+**`pl_swiftwater_final1` — Sunlit `$ssbump` grass displacements, `cappoint_hologram` (`Additive` + `Mod2x`) & payload cart**
+![pl_swiftwater_final1 outdoor comparison](docs/comparisons/pl_swiftwater_outdoor.jpg)
+
+> Note: Custom Steam Item Schema War Paints/Unusuals (not embedded in `.dem` files) render as stock weapon models, and live combat particles/animations may differ by 1–6 ticks due to client `cl_interp`.
+
 ## Architecture
 
 ### Zero-Dependency Core (`demforge`)
