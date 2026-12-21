@@ -324,11 +324,14 @@ void main() {
     bool detail_add     = (v_flags & 16384u) != 0u;
     bool has_blend_mod  = (v_flags & 32768u) != 0u;
 
-    uint albedo_id  = v_tex_id & 0xFFFFu;
-    uint bump_id    = v_tex_id >> 16u;
-    uint albedo2_id = v_tex_id2 & 0xFFFFu;
-    uint detail_id  = has_blend_mod ? 0u : ((v_tex_id2 >> 16u) & 0xFFFu);
-    uint detail_sc  = (v_tex_id2 >> 28u) & 0xFu;
+    uint albedo_id        = v_tex_id & 0xFFFFu;
+    uint bump_id          = v_tex_id >> 16u;
+    // Static props never use 2-texture displacement blending, so `v_tex_id2 & 0xFFFF` carries
+    // their optional `$selfillummask` linear texture slot (zero extra vertex bytes!).
+    uint albedo2_id       = is_prop ? 0u : (v_tex_id2 & 0xFFFFu);
+    uint selfillum_mask_id = is_prop ? (v_tex_id2 & 0xFFFFu) : 0u;
+    uint detail_id        = has_blend_mod ? 0u : ((v_tex_id2 >> 16u) & 0xFFFu);
+    uint detail_sc        = (v_tex_id2 >> 28u) & 0xFu;
     float t_sec     = u_scene.cam_pos_pad.w;
 
     vec2 uv = v_uv;
@@ -518,9 +521,19 @@ void main() {
         }
 
         if (is_selfillum) {
-            // Exact Valve `$selfillum`: alpha 0.0 = fully lit by world (no bogus floor glow!)
-            float glow = clamp(albedo.a, 0.0, 1.0);
-            lit = mix(lit, albedo.rgb * 1.65, glow);
+            // Exact Valve `$selfillum`: use dedicated `$selfillummask` VTF when present
+            // (e.g. `security_fence_light01_on.vmt`), otherwise `$basetexture` alpha!
+            if (selfillum_mask_id != 0u) {
+                vec3 mask = clamp(
+                    texture(sampler2D(u_textures[nonuniformEXT(selfillum_mask_id)], u_world_sampler), uv).rgb,
+                    0.0,
+                    1.0
+                );
+                lit = mix(lit, albedo.rgb * 1.65, mask);
+            } else {
+                float glow = clamp(albedo.a, 0.0, 1.0);
+                lit = mix(lit, albedo.rgb * 1.65, glow);
+            }
         }
 #ifndef OPAQUE_ONLY
         if (is_translucent || is_overlay) {

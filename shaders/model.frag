@@ -349,6 +349,7 @@ void main() {
     bool clamp_uv              = (extra_flags & 131072u) != 0u;
     bool is_refract_glass      = (extra_flags & 262144u) != 0u;
     bool has_item_tint         = (extra_flags & 524288u) != 0u;
+    bool has_selfillum_mask    = (extra_flags & 1048576u) != 0u;
     bool has_item_paint        = (burn_packed & 0x04000000u) != 0u;
 
 #ifndef OPAQUE_ONLY
@@ -696,6 +697,11 @@ void main() {
     }
 
     vec3 diffuse_component = base_rgb * diffuse_light;
+    if (is_refract_glass) {
+        // Clear refractive lens (e.g. Bazaar Bargain scope): suppress milky opaque diffuse scatter
+        // so the world shows crisply through the lens while Fresnel envmap/specular glint remains.
+        diffuse_component *= 0.18;
+    }
 
     // 6. Exact Valve `$selfillum` & `$selfIllumFresnel` (`skin_ps20b.fxc:315-329`, `skin_dx9_helper.cpp:760-771`):
     //    Applied to `diffuse_component` BEFORE adding `specular + rim + env_spec` so metallic chrome
@@ -711,6 +717,13 @@ void main() {
             float fl_sif = clamp(pow(v_ndotv, max(sif_exp, 0.01)) * fl_scale + fl_bias, 0.0, 1.0);
             diffuse_component = mix(diffuse_component, base_rgb * si_tint * sif_max, albedo.a * fl_sif);
             diffuse_component = max(vec3(0.0), diffuse_component);
+        } else if (has_selfillum_mask && mat.fx_slots.x != 0u) {
+            vec3 glow = clamp(
+                texture(sampler2D(u_char_textures[nonuniformEXT(mat.fx_slots.x)], u_world_sampler), uv1).rgb,
+                0.0,
+                1.0
+            );
+            diffuse_component = mix(diffuse_component, base_rgb * si_tint * 1.65, glow);
         } else {
             float glow = clamp(albedo.a, 0.0, 1.0);
             diffuse_component = mix(diffuse_component, base_rgb * si_tint * 1.65, glow);
@@ -771,7 +784,9 @@ void main() {
     } else if (is_translucent) {
         // Valve `vertexlit_and_unlit_generic_ps2x.fxc:353`: `$blendtintbybasealpha` uses
         // `baseColor.a` as the paint mask, NOT translucency alpha!
-        float out_a = blend_tint_a ? clamp(mat_alpha, 0.0, 1.0) : clamp(albedo.a * mat_alpha, 0.0, 1.0);
+        float out_a = is_refract_glass
+            ? clamp(0.06 + mat_alpha * (0.20 + 1.15 * fresnel4), 0.06, 0.58)
+            : (blend_tint_a ? clamp(mat_alpha, 0.0, 1.0) : clamp(albedo.a * mat_alpha, 0.0, 1.0));
         if (out_a < 0.01) {
             discard;
         }

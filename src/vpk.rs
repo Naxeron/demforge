@@ -1044,6 +1044,7 @@ pub struct VmtInfo {
     pub is_two_texture: bool,
     pub nocull: bool,
     pub selfillum: bool,
+    pub selfillummask: Option<String>,
     pub selfillum_tint: [f32; 3],
     pub selfillum_fresnel: bool,
     pub selfillum_fresnel_minmaxexp: [f32; 3],
@@ -1831,6 +1832,9 @@ fn parse_vmt_text_into(text: &str, out: &mut VmtInfo) -> Option<String> {
                         out.selfillum = true;
                     }
                 }
+                "$selfillummask" if out.selfillummask.is_none() => {
+                    out.selfillummask = Some(normalize_vtf_path(v));
+                }
                 "$selfillumtint" => {
                     if let Some(c) = parse_vmt_color_raw(v, 0.0, 8.0) {
                         out.selfillum_tint = c;
@@ -2288,5 +2292,34 @@ mod tests {
         assert_eq!(water.water_fog_start, Some(0.0));
         assert_eq!(water.water_fog_end, Some(300.0));
         assert_eq!(water.water_depth, Some(72.0));
+    }
+
+    #[test]
+    fn parses_selfillummask_inside_dx90_block() {
+        let vmt = r#"
+"VertexLitGeneric"
+{
+    "$basetexture" "models/props_gameplay/security_fence_light01_on"
+    ">=DX90"
+    {
+        "$selfillum" "1"
+        "$selfillummask" "models/props_gameplay/security_fence_light01_selfillummask"
+    }
+    "<DX90"
+    {
+        "$basetexture" "models/props_gameplay/security_fence_light01_fallback"
+    }
+}
+"#;
+        let info = parse_vmt(vmt);
+        assert!(info.selfillum);
+        assert_eq!(
+            info.basetexture.as_deref(),
+            Some("materials/models/props_gameplay/security_fence_light01_on.vtf")
+        );
+        assert_eq!(
+            info.selfillummask.as_deref(),
+            Some("materials/models/props_gameplay/security_fence_light01_selfillummask.vtf")
+        );
     }
 }

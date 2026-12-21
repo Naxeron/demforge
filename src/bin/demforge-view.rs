@@ -641,6 +641,9 @@ struct ViewerApp {
     seed_submodel_suppress_tick: Vec<i32>,
     seed_prop_suppress_tick: Vec<i32>,
     seed_prop_light_cache: Vec<EntityLightCache>,
+    // Cached POV player's live BSP PVS bitset for suppressing phantom disabled seeds inside PVS
+    pov_pvs_cluster: i32,
+    pov_pvs_bits: Vec<u64>,
 
     // Sub-tick cached egui tessellation (rebuilt immediately on any input, tick change, active
     // floating 3D damage numbers, state change, or at >=125 Hz for smooth timeline playhead!)
@@ -897,6 +900,8 @@ impl ViewerApp {
             seed_submodel_suppress_tick: Vec::new(),
             seed_prop_suppress_tick: Vec::new(),
             seed_prop_light_cache: Vec::new(),
+            pov_pvs_cluster: -2,
+            pov_pvs_bits: Vec::new(),
             cached_egui_prims: Vec::new(),
             cached_egui_screen: [1600.0, 920.0],
             cached_egui_ppp: 1.0,
@@ -956,6 +961,8 @@ impl ViewerApp {
         self.seed_submodel_suppress_tick.clear();
         self.seed_prop_suppress_tick.clear();
         self.seed_prop_light_cache.clear();
+        self.pov_pvs_cluster = -2;
+        self.pov_pvs_bits.clear();
         let (Some(renderer), Some(tl)) = (self.renderer.as_ref(), self.timeline.as_ref()) else {
             return;
         };
@@ -3549,14 +3556,38 @@ impl ViewerApp {
                 }
 
                 // BSP `LUMP_ENTITIES` fallback seeds for map-owned doors, `prop_dynamic`s,
-                // health/ammo pickups, and control point holograms BEFORE their live server
-                // edict has ever entered the POV player's PVS!
+                // health/ammo pickups, and control point holograms OUTSIDE the POV player's
+                // live network PVS (before their live server edict has ever been observed).
+                // Inside the POV player's live PVS, Source Engine transmits every enabled
+                // `prop_dynamic` / `func_door` / pickup over the wire — if absent from the demo,
+                // it is Disabled (`EF_NODRAW`, e.g. post-cap stage signs like `pl_pier`'s
+                // `sign_cp1_prop`) or picked up on the live server!
                 let active_stage = bsp_tree.stage_for_pos(cam_pos).or_else(|| {
                     let s = bsp_tree.nearest_stage_for_pos(cam_pos);
                     if s >= 0 { Some(s as usize) } else { None }
                 });
+                let pov_cl = if self.sampled.pov_origin != [0.0; 3] {
+                    bsp_tree.cluster_for_pos(self.sampled.pov_origin)
+                } else {
+                    -1
+                };
+                if pov_cl != self.pov_pvs_cluster {
+                    self.pov_pvs_cluster = pov_cl;
+                    if pov_cl >= 0 {
+                        if !bsp_tree.decompress_pvs_into(pov_cl as usize, &mut self.pov_pvs_bits) {
+                            self.pov_pvs_bits.clear();
+                        }
+                    } else {
+                        self.pov_pvs_bits.clear();
+                    }
+                }
+                let pov_pvs_valid = self.pov_pvs_cluster >= 0 && !self.pov_pvs_bits.is_empty();
                 for (si, seed) in bsp_tree.seed_submodels.iter().enumerate() {
                     if seed.stage >= 0 && active_stage.is_some_and(|st| seed.stage as usize != st) {
+                        continue;
+                    }
+                    if pov_pvs_valid && BspTree::is_cluster_in_pvs(&self.pov_pvs_bits, seed.cluster)
+                    {
                         continue;
                     }
                     let sup = self
@@ -3588,6 +3619,12 @@ impl ViewerApp {
                     for (si, seed) in bsp_tree.seed_props.iter().enumerate() {
                         if seed.stage >= 0
                             && active_stage.is_some_and(|st| seed.stage as usize != st)
+                        {
+                            continue;
+                        }
+                        if !matches!(seed.kind, BspSeedKind::ControlPoint { .. })
+                            && pov_pvs_valid
+                            && BspTree::is_cluster_in_pvs(&self.pov_pvs_bits, seed.cluster)
                         {
                             continue;
                         }
@@ -6118,6 +6155,66 @@ fn emit_map_light_fx(
             6,
             out,
         );
+
+        // Exact Valve `CPointSpotlight::SpotlightCreate` (`SetHaloTexture("sprites/light_glow03.vmt")`,
+        // `SetHaloScale(60)`) + `CViewRenderBeams::DrawBeamWithHalo` (`view_beams.cpp:1798-1865`):
+        // draws a directional bulb halo at `sp.origin` when viewed from the spotlight's front hemisphere!
+        let to_cam = [
+            cam_pos[0] - sp.origin[0],
+            cam_pos[1] - sp.origin[1],
+            cam_pos[2] - sp.origin[2],
+        ];
+        let h_d2 = to_cam[0] * to_cam[0] + to_cam[1] * to_cam[1] + to_cam[2] * to_cam[2];
+        if h_d2 > 20.0 * 20.0 && h_d2 < 2400.0 * 2400.0 {
+            let h_dist = h_d2.sqrt();
+            let inv_hd = 1.0 / h_dist;
+            let local_dir = [to_cam[0] * inv_hd, to_cam[1] * inv_hd, to_cam[2] * inv_hd];
+            let dotpr = local_dir[0] * sp.dir[0] + local_dir[1] * sp.dir[1] + local_dir[2] * sp.dir[2];
+            let view_dot = -(local_dir[0] * cam_fwd[0] + local_dir[1] * cam_fwd[1] + local_dir[2] * cam_fwd[2]);
+            if dotpr > 0.02 && view_dot > 0.15 {
+                let probe = [
+                    sp.origin[0] + sp.dir[0] * 2.0,
+                    sp.origin[1] + sp.dir[1] * 2.0,
+                    sp.origin[2] + sp.dir[2] * 2.0,
+                ];
+                if bsp_tree.trace_brush_los(cam_pos, probe) {
+                    let fade = (dotpr * 2.0).clamp(0.0, 1.0);
+                    let color_fade = fade * fade;
+                    let proj = (to_cam[0] * sp.dir[0] + to_cam[1] * sp.dir[1] + to_cam[2] * sp.dir[2]).max(0.0);
+                    let px = to_cam[0] - sp.dir[0] * proj;
+                    let py = to_cam[1] - sp.dir[1] * proj;
+                    let pz = to_cam[2] - sp.dir[2] * proj;
+                    let dist_to_line = (px * px + py * py + pz * pz).sqrt();
+                    let dist_thresh = sp.width * 4.0;
+                    let axis_boost = if dist_to_line < dist_thresh {
+                        let span = (dist_thresh - sp.width * 0.5).max(1.0);
+                        1.0 + ((dist_thresh - dist_to_line) / span).clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    };
+                    let h_dist_fade = (1.0 - ((h_dist - 1400.0) / 1000.0).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                    let h_near_fade = ((h_dist - 20.0) / 48.0).clamp(0.0, 1.0);
+                    let h_gain = 0.58 * sp.alpha * color_fade * h_dist_fade * h_near_fade;
+                    if h_gain > 0.004 {
+                        let halo_rad = (30.0 * (sp.width / 96.0).clamp(0.55, 1.25) * (0.75 + 0.30 * axis_boost))
+                            .clamp(20.0, 62.0);
+                        let nudged = [
+                            sp.origin[0] + local_dir[0] * 5.0,
+                            sp.origin[1] + local_dir[1] * 5.0,
+                            sp.origin[2] + local_dir[2] * 5.0,
+                        ];
+                        // Linearize sRGB `rendercolor` into HDR linear space so warm bulbs stay golden-warm
+                        let h_col = [
+                            sp.color[0].max(0.0).powf(2.2) * h_gain,
+                            sp.color[1].max(0.0).powf(2.2) * h_gain,
+                            sp.color[2].max(0.0).powf(2.2) * h_gain,
+                            0.0,
+                        ];
+                        push_fx_billboard(nudged, halo_rad, cam_right, cam_up, h_col, 0, out);
+                    }
+                }
+            }
+        }
     }
 
     // 2. Static `env_sprite` (worldglow/additive) & `env_lightglow` lamp halos

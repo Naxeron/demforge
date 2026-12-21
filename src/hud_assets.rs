@@ -112,18 +112,41 @@ impl PreloadedHudAssets {
                                 .and_then(|b| decode_vtf_to_rgba8(&b))
                                 .map(|(w, h, mut rgba)| {
                                     for px in rgba.chunks_exact_mut(4) {
-                                        // Convert brightness into transparent lens center + opaque dark scope vignette
-                                        let lum = ((px[0] as u32 * 77
-                                            + px[1] as u32 * 150
-                                            + px[2] as u32 * 29)
-                                            >> 8)
-                                            .min(255)
-                                            as u8;
-                                        let mask_a = 255u8.saturating_sub(lum);
-                                        px[0] = 0;
-                                        px[1] = 0;
-                                        px[2] = 0;
-                                        px[3] = mask_a;
+                                        // Valve `HUD/scope_sniper_ul.vmt` uses `scope_sniper_ul.vtf` as a
+                                        // `$refracttinttexture` multiplicative tint: pure white (255,255,255)
+                                        // is the clear lens center, pure black is the crosshair & outer mask,
+                                        // and warm amber/gold fringes the glass aperture edge.
+                                        let r = px[0] as f32 / 255.0;
+                                        let g = px[1] as f32 / 255.0;
+                                        let b = px[2] as f32 / 255.0;
+                                        let max_c = r.max(g).max(b);
+                                        let min_c = r.min(g).min(b);
+                                        let lum = 0.299 * r + 0.587 * g + 0.114 * b;
+                                        let chroma = max_c - min_c;
+                                        if min_c >= 0.99 {
+                                            px[0] = 0;
+                                            px[1] = 0;
+                                            px[2] = 0;
+                                            px[3] = 0;
+                                        } else if max_c <= 0.02 {
+                                            px[0] = 0;
+                                            px[1] = 0;
+                                            px[2] = 0;
+                                            px[3] = 255;
+                                        } else {
+                                            // Approximate multiplicative tint over arbitrary scene luminance
+                                            // via alpha blend: keep dark vignette/crosshairs crisp black while
+                                            // preserving the iconic warm amber rim around the scope edge.
+                                            let a = (1.0 - lum).max(chroma * 0.55).clamp(0.0, 1.0);
+                                            let inv_a = if a > 1e-4 { 1.0 / a } else { 0.0 };
+                                            let sr = ((r - (1.0 - a)) * inv_a).clamp(0.0, 1.0) * 0.48;
+                                            let sg = ((g - (1.0 - a)) * inv_a).clamp(0.0, 1.0) * 0.48;
+                                            let sb = ((b - (1.0 - a)) * inv_a).clamp(0.0, 1.0) * 0.48;
+                                            px[0] = (sr * 255.0).round() as u8;
+                                            px[1] = (sg * 255.0).round() as u8;
+                                            px[2] = (sb * 255.0).round() as u8;
+                                            px[3] = (a * 255.0).round() as u8;
+                                        }
                                     }
                                     (w, h, rgba)
                                 });

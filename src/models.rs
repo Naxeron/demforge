@@ -57,6 +57,8 @@ pub const MAT_EXTRA_REFRACT_GLASS: u32 = 1 << 18;
 /// Material has Valve's `ItemTintColor` proxy (or `$colortint_base`), so cosmetic paint overrides
 /// its tint color while unpainted submeshes (e.g. metal/eyes) keep their own VMT color.
 pub const MAT_EXTRA_ITEM_TINT: u32 = 1 << 19;
+/// Material uses a dedicated `$selfillummask` VTF stored in `fx_slots.x` (instead of `$basetexture` alpha).
+pub const MAT_EXTRA_SELFILLUM_MASK: u32 = 1 << 20;
 
 #[inline]
 pub fn srgb_to_linear_ch(c: f32) -> f32 {
@@ -2800,6 +2802,9 @@ fn resolve_and_load_materials_parallel(
         }
         enqueue_vtf(vmt.lightwarptexture.as_deref(), true);
         enqueue_vtf(vmt.phongexponenttexture.as_deref(), true);
+        if vmt.selfillum {
+            enqueue_vtf(vmt.selfillummask.as_deref(), true);
+        }
         // Load `$detail` sRGB texture for `$detailblendmode 5` (`TCOMBINE_RGB_ADDITIVE_SELFILLUM`,
         // e.g. glowing yellow Ubercharge `eyeball_invun.vmt`!).
         if vmt.detail_blend_mode == 5 {
@@ -2935,6 +2940,11 @@ fn resolve_and_load_materials_parallel(
         };
         let lightwarp_slot = lookup_vtf(vtf_cache, vmt.lightwarptexture.as_deref(), true);
         let phong_exp_slot = lookup_vtf(vtf_cache, vmt.phongexponenttexture.as_deref(), true);
+        let selfillum_mask_slot = if vmt.selfillum {
+            lookup_vtf(vtf_cache, vmt.selfillummask.as_deref(), true)
+        } else {
+            0
+        };
         let detail_add_slot = if vmt.detail_blend_mode == 5 {
             lookup_vtf(vtf_cache, vmt.detail.as_deref(), false)
         } else {
@@ -2950,19 +2960,18 @@ fn resolve_and_load_materials_parallel(
             _ => 0,
         };
 
+        let is_refract_glass = vmt.is_refract && albedo_slot == 0;
         let blend_pass = if vmt.is_modulate {
             ModelBlendPass::Mod2x
         } else if vmt.additive {
             ModelBlendPass::Additive
-        } else if vmt.translucent && !vmt.alphatest {
+        } else if (vmt.translucent && !vmt.alphatest) || is_refract_glass {
             ModelBlendPass::Translucent
         } else if vmt.alphatest || vmt.nocull {
             ModelBlendPass::OpaqueNoCull
         } else {
             ModelBlendPass::Opaque
         };
-
-        let is_refract_glass = vmt.is_refract && albedo_slot == 0;
         let mut f = 0u32;
         if vmt.alphatest && blend_pass == ModelBlendPass::OpaqueNoCull {
             f |= MODEL_FLAG_ALPHATEST;
@@ -3069,6 +3078,9 @@ fn resolve_and_load_materials_parallel(
         } else if detail_add_slot != 0 {
             extra |= MAT_EXTRA_DETAIL_ADDITIVE_SELFILLUM;
             detail_add_slot
+        } else if selfillum_mask_slot != 0 && !vmt.is_two_texture {
+            extra |= MAT_EXTRA_SELFILLUM_MASK;
+            selfillum_mask_slot
         } else {
             tex2_slot
         };
@@ -3537,5 +3549,59 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn refract_scope_lens_routes_to_translucent_pass() {
+        let tf_dir = PathBuf::from(std::env::var("HOME").unwrap_or_default())
+            .join(".local/share/Steam/steamapps/common/Team Fortress 2/tf");
+        if !tf_dir.join("tf2_misc_dir.vpk").exists() {
+            return;
+        }
+        let assets = AssetStore::open_tf2(&tf_dir, None);
+        let stock = StockAssetCache::for_tf_dir(&tf_dir);
+        let mut textures = vec![Arc::new(DecodedVtf::solid_rgba8(
+            1,
+            1,
+            vec![255, 255, 255, 255],
+            true,
+        ))];
+        let mut materials = vec![GpuModelMaterial::default()];
+        let mut vtf_cache = FxHashMap::default();
+        let mut mat_cache = FxHashMap::default();
+        let mats = vec![
+            "models/weapons/c_items/c_bazaar_sniper_lens".to_string(),
+            "models/props_gameplay/security_fence_light01_on".to_string(),
+        ];
+        resolve_and_load_materials_parallel(
+            &assets,
+            &stock,
+            &mats,
+            SpecialMatAssets::default(),
+            &mut textures,
+            &mut materials,
+            &mut vtf_cache,
+            &mut mat_cache,
+            2,
+            None,
+        );
+        let (_, lens_flags, lens_pass) = mat_cache[&mats[0]];
+        assert_eq!(
+            lens_pass,
+            ModelBlendPass::Translucent,
+            "Refract glass scope lens must use Translucent pass"
+        );
+        let lens_mat = materials[(lens_flags >> 16) as usize];
+        assert_ne!(lens_mat.tex_slots[2] & MAT_EXTRA_REFRACT_GLASS, 0);
+        assert_ne!(lens_mat.tex_slots[2] & MAT_EXTRA_TRANSLUCENT, 0);
+
+        let (_, fence_flags, _) = mat_cache[&mats[1]];
+        let fence_mat = materials[(fence_flags >> 16) as usize];
+        assert_ne!(
+            fence_mat.tex_slots[2] & MAT_EXTRA_SELFILLUM_MASK,
+            0,
+            "security_fence_light01_on must load $selfillummask"
+        );
+        assert_ne!(fence_mat.fx_slots[0], 0);
     }
 }

@@ -443,6 +443,8 @@ pub struct BspSeedSubmodel {
     pub origin: [f32; 3],
     pub angles: [f32; 3],
     pub stage: i16,
+    /// BSP PVS cluster containing this submodel (`-1` if unresolved).
+    pub cluster: i16,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -465,6 +467,8 @@ pub struct BspSeedProp {
     pub body: u16,
     pub scale: f32,
     pub stage: i16,
+    /// BSP PVS cluster containing this prop (`-1` if unresolved).
+    pub cluster: i16,
     pub kind: BspSeedKind,
     /// Optional per-team model overrides `[neutral, red, blu]` for `team_control_point`.
     pub cp_models: Option<[String; 3]>,
@@ -671,6 +675,47 @@ impl BspTree {
         } else {
             -1
         }
+    }
+
+    /// Resolve a non-solid BSP PVS cluster at `pos`, probing small cardinal offsets (`±16`/`±32` HU)
+    /// when an entity's origin sits flush inside a wall/floor brush (e.g. wall-mounted signs).
+    pub fn cluster_near_pos(&self, pos: [f32; 3]) -> i16 {
+        let c = self.cluster_for_pos(pos);
+        if c >= 0 && c <= i16::MAX as i32 {
+            return c as i16;
+        }
+        const OFFSETS: [[f32; 3]; 12] = [
+            [0.0, 0.0, 16.0],
+            [0.0, 0.0, -16.0],
+            [16.0, 0.0, 0.0],
+            [-16.0, 0.0, 0.0],
+            [0.0, 16.0, 0.0],
+            [0.0, -16.0, 0.0],
+            [0.0, 0.0, 32.0],
+            [0.0, 0.0, -32.0],
+            [32.0, 0.0, 0.0],
+            [-32.0, 0.0, 0.0],
+            [0.0, 32.0, 0.0],
+            [0.0, -32.0, 0.0],
+        ];
+        for o in OFFSETS {
+            let c = self.cluster_for_pos([pos[0] + o[0], pos[1] + o[1], pos[2] + o[2]]);
+            if c >= 0 && c <= i16::MAX as i32 {
+                return c as i16;
+            }
+        }
+        -1
+    }
+
+    /// Test whether a precomputed `cluster` is marked visible in a decompressed PVS bitset.
+    #[inline]
+    pub fn is_cluster_in_pvs(pvs_bits: &[u64], cluster: i16) -> bool {
+        if cluster < 0 {
+            return false;
+        }
+        let c = cluster as usize;
+        let w = c >> 6;
+        w < pvs_bits.len() && (pvs_bits[w] & (1u64 << (c & 63))) != 0
     }
 
     /// Decompress the RLE-encoded `LUMP_VISIBILITY` PVS bitset for `cluster` into `out_bits`.
@@ -2715,17 +2760,22 @@ fn parse_sprp_header(raw: &[u8], sprp_version: u16) -> Option<ParsedSprp> {
         }
         let first_leaf = u16_le(raw, o + 26) as usize;
         let p_leaf_cnt = u16_le(raw, o + 28) as usize;
-        let flags_u8 = raw.get(o + 31).copied().unwrap_or(0);
         let skin = i32_le(raw, o + 32);
-        let flags_v10 = if sprp_version >= 9 && stride >= 68 {
+        // Valve `public/gamebspfile.h:168-245`:
+        // - v4..v8 (`stride <= 68`): `unsigned char m_Flags` is at offset 31.
+        // - v9..v11+ (`GAMELUMP_STATIC_PROPS_VERSION = 10`, `stride >= 72` or `ver >= 9`):
+        //   `unsigned int m_Flags` moved to offset 64, leaving byte 31 as uninitialized
+        //   C++ struct alignment padding! Never OR byte 31 into v9+ flags or random bit 0x02
+        //   falsely activates garbage `m_LightingOrigin` floats and blackens static props.
+        let flags = if sprp_version >= 9 && stride >= 68 {
             i32_le(raw, o + 64) as u32
         } else {
-            flags_u8 as u32
+            raw.get(o + 31).copied().unwrap_or(0) as u32
         };
-        let use_lighting_origin = ((flags_u8 as u32 | flags_v10) & 0x02) != 0 && stride >= 56;
+        let use_lighting_origin = (flags & 0x02) != 0 && stride >= 56;
         let lighting_origin = if use_lighting_origin {
             let lo = [f32_le(raw, o + 44), f32_le(raw, o + 48), f32_le(raw, o + 52)];
-            if lo[0].is_finite() && lo[1].is_finite() && lo[2].is_finite() {
+            if lo.iter().all(|v| v.is_finite() && v.abs() <= 32768.0) {
                 Some(lo)
             } else {
                 None
@@ -3721,11 +3771,26 @@ where
             if st == STAGE_OFFMAP || st == STAGE_SKY3D {
                 continue;
             }
+            let mut sub_clusters = Vec::new();
+            let mut sub_cl = bsp_tree.cluster_near_pos(center);
+            if sub_cl < 0 {
+                bsp_tree.clusters_for_aabb(
+                    [bmin[0] - 8.0, bmin[1] - 8.0, bmin[2] - 8.0],
+                    [bmax[0] + 8.0, bmax[1] + 8.0, bmax[2] + 8.0],
+                    &mut sub_clusters,
+                );
+                if let Some(&c0) = sub_clusters.first() {
+                    if c0 <= i16::MAX as u16 {
+                        sub_cl = c0 as i16;
+                    }
+                }
+            }
             seed_submodels.push(BspSeedSubmodel {
                 model_idx: ent.model_idx,
                 origin: ent.origin,
                 angles: ent.angles,
                 stage: st,
+                cluster: sub_cl,
             });
         }
         bsp_tree.seed_submodels = seed_submodels;
@@ -3760,6 +3825,7 @@ where
                 continue;
             }
             sp.stage = st;
+            sp.cluster = bsp_tree.cluster_near_pos(sp.origin);
             seed_props.push(sp);
         }
         bsp_tree.seed_props = seed_props;
@@ -4069,6 +4135,13 @@ where
                 if let Some(p) = vmt.bumpmap.as_deref() {
                     if assets.has_file(p) {
                         queue_vtf(p, VtfJobKind::Linear);
+                    }
+                }
+                if vmt.selfillum {
+                    if let Some(p) = vmt.selfillummask.as_deref() {
+                        if assets.has_file(p) {
+                            queue_vtf(p, VtfJobKind::Linear);
+                        }
                     }
                 }
                 if vmt.detail_blend_factor > 0.02 {
@@ -4518,8 +4591,17 @@ where
                 } else {
                     0
                 };
+                let selfillum_mask_slot = if albedo_slot != 0 && vmt.selfillum {
+                    vmt.selfillummask
+                        .as_deref()
+                        .and_then(|p| lookup_vtf(p, true))
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
                 let slot = (albedo_slot & 0xFFFF) | ((bump_slot & 0xFFFF) << 16);
-                let detail_pack = pack_detail_hi16(detail_slot, vmt.detail_scale);
+                let detail_pack =
+                    (selfillum_mask_slot & 0xFFFF) | pack_detail_hi16(detail_slot, vmt.detail_scale);
                 let mut flags = WORLD_FLAG_IS_PROP;
                 if vmt.alphatest {
                     flags |= WORLD_FLAG_ALPHATEST;
@@ -4533,7 +4615,7 @@ where
                 if vmt.unlit {
                     flags |= WORLD_FLAG_UNLIT;
                 }
-                if vmt.translucent || vmt.additive {
+                if vmt.translucent || vmt.additive || vmt.is_refract {
                     flags |= WORLD_FLAG_TRANSLUCENT;
                 }
                 if vmt.additive {
@@ -4556,18 +4638,23 @@ where
                         flags |= WORLD_FLAG_DETAIL_ADDITIVE;
                     }
                 }
-                let bucket = if vmt.translucent || vmt.additive {
+                let bucket = if vmt.translucent || vmt.additive || vmt.is_refract {
                     BucketKind::Translucent
                 } else if vmt.nocull || vmt.alphatest {
                     BucketKind::NoCull
                 } else {
                     BucketKind::Opaque
                 };
+                let prop_alpha = if vmt.is_refract && albedo_slot == 0 {
+                    0.30
+                } else {
+                    vmt.alpha
+                };
                 PropMatResolved {
                     slot,
                     detail_pack,
                     tint: vmt.color_tint,
-                    alpha: vmt.alpha,
+                    alpha: prop_alpha,
                     flags,
                     bucket,
                 }
@@ -5023,6 +5110,10 @@ where
     let mut grid_lm: Vec<[f32; 2]> = Vec::with_capacity(17 * 17);
     let mut grid_alpha: Vec<f32> = Vec::with_capacity(17 * 17);
     let mut grid_n: Vec<[f32; 3]> = Vec::with_capacity(17 * 17);
+    // Map `map_face -> (base_v, side)` so `bake_overlays` can clip terrain overlays directly
+    // onto the actual displaced triangles with exact displaced positions, normals, & HDR lightmaps!
+    let mut disp_face_mesh: FxHashMap<usize, (u32, usize)> = FxHashMap::default();
+    disp_face_mesh.reserve(dispinfos.len());
 
     for disp in &dispinfos {
         if !(2..=4).contains(&disp.power) {
@@ -5184,6 +5275,7 @@ where
         }
 
         let base_v = vertices.len() as u32;
+        disp_face_mesh.insert(disp_fi, (base_v, side));
         let disp_flags = if (ti.flags & SURF_BUMPLIGHT) == 0 {
             rt.flags & !WORLD_FLAG_SSBUMP
         } else {
@@ -5234,6 +5326,7 @@ where
         &edges,
         &surfedges,
         &face_stage,
+        &disp_face_mesh,
         &lm_layout,
         &bsp_tree,
         &parsed_ents.env,
@@ -6308,6 +6401,7 @@ fn bake_overlays<F>(
     edges: &[[u16; 2]],
     surfedges: &[i32],
     face_stage: &[i16],
+    disp_face_mesh: &FxHashMap<usize, (u32, usize)>,
     lm_layout: &LightmapLayout,
     bsp_tree: &BspTree,
     env: &BspEnvironment,
@@ -6322,6 +6416,8 @@ where
     let mut count = 0usize;
     let mut poly: Vec<([f32; 3], [f32; 2])> = Vec::with_capacity(16);
     let mut next: Vec<([f32; 3], [f32; 2])> = Vec::with_capacity(16);
+    let mut disp_poly: Vec<([f32; 3], [f32; 3], [f32; 2], [f32; 2])> = Vec::with_capacity(16);
+    let mut disp_next: Vec<([f32; 3], [f32; 3], [f32; 2], [f32; 2])> = Vec::with_capacity(16);
     for chunk in overlays_raw.chunks_exact(352) {
         let n_texinfo = i16_le(chunk, 4);
         let fc_ro = u16_le(chunk, 6);
@@ -6449,19 +6545,149 @@ where
             ]
         };
 
-        // Clip each target brush face against the 4 overlay edges in overlay 2D `(basis_u, basis_v)` space!
+        // Clip each target brush OR displacement face against the 4 overlay edges in overlay 2D `(basis_u, basis_v)` space!
         let mut emitted_clipped = false;
         // Winding sign of q2d so half-space clipping accepts interior regardless of CW/CCW
         let q_area = (q2d[1][0] - q2d[0][0]) * (q2d[2][1] - q2d[0][1])
             - (q2d[1][1] - q2d[0][1]) * (q2d[2][0] - q2d[0][0]);
         let clip_sign = if q_area >= 0.0 { 1.0f32 } else { -1.0f32 };
+        let qmin_u = q2d[0][0].min(q2d[1][0]).min(q2d[2][0]).min(q2d[3][0]) - 0.5;
+        let qmax_u = q2d[0][0].max(q2d[1][0]).max(q2d[2][0]).max(q2d[3][0]) + 0.5;
+        let qmin_v = q2d[0][1].min(q2d[1][1]).min(q2d[2][1]).min(q2d[3][1]) - 0.5;
+        let qmax_v = q2d[0][1].max(q2d[1][1]).max(q2d[2][1]).max(q2d[3][1]) + 0.5;
 
         for fi_i in 0..face_count {
             let fi = i32_le(chunk, 8 + fi_i * 4);
             let Some(&face) = faces.get(fi as usize) else {
                 continue;
             };
-            if face.dispinfo >= 0 || face.numedges < 3 {
+            if face.dispinfo >= 0 {
+                // Clip overlay directly onto the displaced terrain triangles so ground overlays
+                // (leaves, dirt, road markings) conform to real hills & receive exact HDR lightmaps
+                // instead of floating as unclipped quads through adjacent walls!
+                let Some(&(disp_base, side)) = disp_face_mesh.get(&(fi as usize)) else {
+                    continue;
+                };
+                let use_disp_lm = lm_layout.face_rects.get(fi as usize).copied().flatten().is_some();
+                let (v_col, v_flags) = if use_disp_lm {
+                    (rt.tint, base_flags)
+                } else {
+                    (fallback_color, fallback_flags)
+                };
+                for row in 0..(side - 1) {
+                    for col in 0..(side - 1) {
+                        let i00 = disp_base as usize + row * side + col;
+                        let i10 = disp_base as usize + row * side + col + 1;
+                        let i01 = disp_base as usize + (row + 1) * side + col;
+                        let i11 = disp_base as usize + (row + 1) * side + col + 1;
+                        let tris = if ((row + col) & 1) == 0 {
+                            [[i00, i01, i10], [i10, i01, i11]]
+                        } else {
+                            [[i00, i01, i11], [i00, i11, i10]]
+                        };
+                        for tri in tris {
+                            let v0 = vertices[tri[0]];
+                            let v1 = vertices[tri[1]];
+                            let v2 = vertices[tri[2]];
+                            let r0 = sub3(v0.pos, origin);
+                            let r1 = sub3(v1.pos, origin);
+                            let r2 = sub3(v2.pos, origin);
+                            let p0 = [dot3(r0, basis_u), dot3(r0, basis_v)];
+                            let p1 = [dot3(r1, basis_u), dot3(r1, basis_v)];
+                            let p2 = [dot3(r2, basis_u), dot3(r2, basis_v)];
+                            if p0[0].max(p1[0]).max(p2[0]) < qmin_u
+                                || p0[0].min(p1[0]).min(p2[0]) > qmax_u
+                                || p0[1].max(p1[1]).max(p2[1]) < qmin_v
+                                || p0[1].min(p1[1]).min(p2[1]) > qmax_v
+                            {
+                                continue;
+                            }
+                            let avg_nd = dot3(v0.normal, basis_n)
+                                + dot3(v1.normal, basis_n)
+                                + dot3(v2.normal, basis_n);
+                            if avg_nd < -0.45 {
+                                continue;
+                            }
+                            disp_poly.clear();
+                            disp_poly.push((v0.pos, v0.normal, v0.lm_uv, p0));
+                            disp_poly.push((v1.pos, v1.normal, v1.lm_uv, p1));
+                            disp_poly.push((v2.pos, v2.normal, v2.lm_uv, p2));
+                            for edge_i in 0..4 {
+                                if disp_poly.len() < 3 {
+                                    break;
+                                }
+                                let a = q2d[edge_i];
+                                let b = q2d[(edge_i + 1) & 3];
+                                let ex = b[0] - a[0];
+                                let ey = b[1] - a[1];
+                                let side_val = |p: [f32; 2]| -> f32 {
+                                    ((p[0] - a[0]) * ey - (p[1] - a[1]) * ex) * (-clip_sign)
+                                };
+                                disp_next.clear();
+                                let mut prev = *disp_poly.last().unwrap();
+                                let mut prev_d = side_val(prev.3);
+                                for &curr in &disp_poly {
+                                    let curr_d = side_val(curr.3);
+                                    let prev_in = prev_d >= -1e-4;
+                                    let curr_in = curr_d >= -1e-4;
+                                    if prev_in != curr_in {
+                                        let denom = prev_d - curr_d;
+                                        let t = if denom.abs() > 1e-6 {
+                                            (prev_d / denom).clamp(0.0, 1.0)
+                                        } else {
+                                            0.5
+                                        };
+                                        let ip3 = lerp3(prev.0, curr.0, t);
+                                        let inrm = norm3(lerp3(prev.1, curr.1, t));
+                                        let ilm = [
+                                            prev.2[0] + (curr.2[0] - prev.2[0]) * t,
+                                            prev.2[1] + (curr.2[1] - prev.2[1]) * t,
+                                        ];
+                                        let ip2 = [
+                                            prev.3[0] + (curr.3[0] - prev.3[0]) * t,
+                                            prev.3[1] + (curr.3[1] - prev.3[1]) * t,
+                                        ];
+                                        disp_next.push((ip3, inrm, ilm, ip2));
+                                    }
+                                    if curr_in {
+                                        disp_next.push(curr);
+                                    }
+                                    prev = curr;
+                                    prev_d = curr_d;
+                                }
+                                std::mem::swap(&mut disp_poly, &mut disp_next);
+                            }
+                            if disp_poly.len() >= 3 {
+                                let base_v = vertices.len() as u32;
+                                for &(wp, wn, wlm, p2d) in &disp_poly {
+                                    vertices.push(WorldVertex {
+                                        pos: [
+                                            wp[0] + wn[0] * 0.38,
+                                            wp[1] + wn[1] * 0.38,
+                                            wp[2] + wn[2] * 0.38,
+                                        ],
+                                        normal: wn,
+                                        uv: map_uv(p2d),
+                                        lm_uv: if use_disp_lm { wlm } else { [0.0, 0.0] },
+                                        color: v_col,
+                                        tex_id: rt.slot,
+                                        tex_id2: 0,
+                                        blend_flags: v_flags,
+                                    });
+                                }
+                                for k in 1..(disp_poly.len() as u32 - 1) {
+                                    dst.push(base_v);
+                                    dst.push(base_v + k);
+                                    dst.push(base_v + k + 1);
+                                }
+                                emitted_clipped = true;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if face.numedges < 3 {
                 continue;
             }
             let fnrm = planes
@@ -6591,8 +6817,10 @@ where
             }
         }
 
-        // Fallback for displacement-only overlays: emit the overlay quad slightly above `origin`
-        if !emitted_clipped {
+        // Fallback ONLY for targetless overlays (`face_count == 0`): never emit unclipped quads
+        // for brush/displacement overlays whose clipped intersection was empty (prevents floating
+        // decals poking through adjacent walls!).
+        if !emitted_clipped && face_count == 0 {
             let base_v = vertices.len() as u32;
             let uvs = [
                 [fl_u[0], fl_v[0]],
@@ -6886,10 +7114,11 @@ fn bake_static_props_chunks(
                                         } else {
                                             if !nearby_ready {
                                                 nearby_ready = true;
-                                                cube = inst.lighting_origin.and_then(|lo| {
+                                                let lo_cube = inst.lighting_origin.and_then(|lo| {
                                                     let l_idx = bsp_tree.point_leaf(lo)?;
                                                     bsp_tree.eval_leaf_ambient_at_leaf(l_idx, lo)
                                                 });
+                                                cube = lo_cube;
                                                 if cube.is_none() {
                                                     for li in 0..inst.p_leaf_cnt.min(16) {
                                                         if let Some(&leaf_id) =
@@ -6909,7 +7138,11 @@ fn bake_static_props_chunks(
                                                 }
                                                 nearby_scored.clear();
                                                 nearby_lights.clear();
-                                                let probe = inst.lighting_origin.unwrap_or(world_center);
+                                                let probe = if lo_cube.is_some() {
+                                                    inst.lighting_origin.unwrap_or(world_center)
+                                                } else {
+                                                    world_center
+                                                };
                                                 let lift = (prop_radius * 0.45).clamp(16.0, 64.0);
                                                 let probe_up = [
                                                     world_center[0],
@@ -7689,6 +7922,7 @@ fn parse_entities(raw: &[u8]) -> ParsedEntities {
                                         body,
                                         scale,
                                         stage: 0,
+                                        cluster: -1,
                                         kind: BspSeedKind::PropDynamic,
                                         cp_models: None,
                                     },
@@ -7734,6 +7968,7 @@ fn parse_entities(raw: &[u8]) -> ParsedEntities {
                                     body: 0,
                                     scale: 1.0,
                                     stage: 0,
+                                    cluster: -1,
                                     kind: BspSeedKind::Pickup,
                                     cp_models: None,
                                 },
@@ -7790,6 +8025,7 @@ fn parse_entities(raw: &[u8]) -> ParsedEntities {
                                     body: default_owner as u16,
                                     scale: 1.0,
                                     stage: 0,
+                                    cluster: -1,
                                     kind: BspSeedKind::ControlPoint {
                                         cp_index,
                                         default_owner,
@@ -8958,5 +9194,53 @@ mod tests {
         assert!(parsed.map_spotlights[0].dir[2] < -0.99);
         // Unnamed env_sprite (always-on) + env_lightglow = 2; named start-off env_sprite skipped
         assert_eq!(parsed.map_light_glows.len(), 2);
+    }
+
+    #[test]
+    fn parse_sprp_v10_ignores_uninitialized_pad31_and_uses_offset64_flags() {
+        // Construct a minimal sprp v10 buffer with 1 dict entry, 0 leaves, and 2 72-byte instances:
+        // - inst 0: pad31 = 0xBF (has bit 0x02!), m_Flags @ +64 = 0x0140 (NO bit 0x02), garbage lo
+        // - inst 1: pad31 = 0x00, m_Flags @ +64 = 0x0102 (HAS bit 0x02), valid lo (100, 200, 300)
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&1i32.to_le_bytes()); // dict_count = 1
+        let mut name = [0u8; 128];
+        name[..26].copy_from_slice(b"models/props_vineyard/ivy1");
+        raw.extend_from_slice(&name);
+        raw.extend_from_slice(&0i32.to_le_bytes()); // leaf_count = 0
+        raw.extend_from_slice(&2i32.to_le_bytes()); // prop_count = 2
+
+        let mut push_inst = |pad31: u8, lo: [f32; 3], flags_v10: u32| {
+            let mut rec = [0u8; 72];
+            rec[31] = pad31;
+            rec[44..48].copy_from_slice(&lo[0].to_le_bytes());
+            rec[48..52].copy_from_slice(&lo[1].to_le_bytes());
+            rec[52..56].copy_from_slice(&lo[2].to_le_bytes());
+            rec[64..68].copy_from_slice(&flags_v10.to_le_bytes());
+            raw.extend_from_slice(&rec);
+        };
+        push_inst(0xBF, [0.0, -2.0, 0.0], 0x0140);
+        push_inst(0x00, [100.0, 200.0, 300.0], 0x0102);
+
+        let parsed = parse_sprp_header(&raw, 10).expect("sprp v10 parse");
+        assert_eq!(parsed.instances.len(), 2);
+        assert_eq!(
+            parsed.instances[0].lighting_origin, None,
+            "v10 pad31 garbage must NOT trigger STATIC_PROP_USE_LIGHTING_ORIGIN"
+        );
+        assert_eq!(
+            parsed.instances[1].lighting_origin,
+            Some([100.0, 200.0, 300.0])
+        );
+    }
+
+    #[test]
+    fn is_cluster_in_pvs_checks_bounds_and_bit_positions() {
+        let bits = [1u64 << 5, 1u64 << 2]; // clusters 5 and 66
+        assert!(!BspTree::is_cluster_in_pvs(&bits, -1));
+        assert!(!BspTree::is_cluster_in_pvs(&bits, 0));
+        assert!(BspTree::is_cluster_in_pvs(&bits, 5));
+        assert!(BspTree::is_cluster_in_pvs(&bits, 66));
+        assert!(!BspTree::is_cluster_in_pvs(&bits, 67));
+        assert!(!BspTree::is_cluster_in_pvs(&bits, 500));
     }
 }
