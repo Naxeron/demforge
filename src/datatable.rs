@@ -88,6 +88,7 @@ pub enum ClassKind {
     RoundTimer,
     TrainWatcher,
     GameRules,
+    Team,
     Weapon,
     DynamicProp,
     Wearable,
@@ -346,7 +347,12 @@ pub enum TrackSlot {
     Body,            // m_nBody (player/prop bodygroup bitmask, scene-tracked only)
     PlayerCond,      // m_nPlayerCond (TF_COND_* bitmask 0..31, scene-tracked only)
     PlayerCondEx,    // m_nPlayerCondEx (TF_COND_* bitmask 32..63, scene-tracked only)
+    PlayerCondEx2,   // m_nPlayerCondEx2 (TF_COND_* bitmask 64..95, scene-tracked only)
     ConditionBits,   // m_ConditionList._condition_bits (TF_COND_* 0..31, OR'd per CTFPlayerShared::InCond)
+    DisguiseTeam,    // DT_TFPlayerShared::m_nDisguiseTeam
+    DisguiseClass,   // DT_TFPlayerShared::m_nDisguiseClass
+    DisguiseTargetIndex, // DT_TFPlayerShared::m_iDisguiseTargetIndex
+    DisguiseHealth,  // DT_TFPlayerShared::m_iDisguiseHealth
     SimTime,         // m_flSimulationTime (8-bit tick offset from server tickbase, scene-tracked only)
     Jumping,         // DT_TFPlayerShared::m_bJumping (true during jump arc, scene-tracked only)
     AirDash,         // DT_TFPlayerShared::m_iAirDash (Scout double-jump counter, scene-tracked only)
@@ -388,6 +394,21 @@ pub enum TrackSlot {
     Effects,          // m_fEffects (EF_NODRAW = 0x20, EF_BONEMERGE = 0x01)
     MoveParent,       // moveparent (EHandle)
     Carried,          // DT_BaseObject::m_bCarried (Engineer hauling building)
+    MaxHealth,        // DT_BaseObject::m_iMaxHealth
+    ObjConstructed,   // DT_BaseObject::m_flPercentageConstructed
+    ObjUpgradeLevel,  // DT_BaseObject::m_iUpgradeLevel
+    ObjAmmoShells,    // DT_ObjectSentrygun::m_iAmmoShells
+    ObjAmmoRockets,   // DT_ObjectSentrygun::m_iAmmoRockets
+    ObjKills,         // DT_ObjectSentrygun::m_iKills
+    ObjHasSapper,     // DT_BaseObject::m_bHasSapper
+    ObjIsBuilding,    // DT_BaseObject::m_bBuilding
+    ObjMode,          // DT_BaseObject::m_iObjectMode (0=entrance, 1=exit)
+    ObjBuilder,       // DT_BaseObject::m_hBuilder (EHandle)
+    ObjTeleCharge,    // DT_ObjectTeleporter::m_flRechargeTime
+    ObjTeleTimesUsed, // DT_ObjectTeleporter::m_iTimesUsed
+    ObjDispMetal,     // DT_ObjectDispenser::m_iAmmoMetal
+    FlagStatus,       // DT_CaptureFlag::m_nFlagStatus (0=home, 1=stolen, 2=dropped)
+    TeamScore,        // DT_Team::m_iScore
     // CTFObjectiveResource (`FL_EDICT_ALWAYS` global control point owners)
     ObjNumControlPoints, // m_iNumControlPoints
     ObjCpOwner(u8),      // m_iOwner["000".."007"]
@@ -396,6 +417,16 @@ pub enum TrackSlot {
     ObjCpVisible(u8),    // m_bCPIsVisible["000".."007"]
     ObjCpInMiniRound(u8),// m_bInMiniRound["000".."007"]
     ObjCpPathDistance(u8), // m_flPathDistance["000".."007"]
+    ObjCpLazyCapPerc(u8),  // m_flLazyCapPerc["000".."007"]
+    ObjCpBlocked(u8),      // m_bBlocked["000".."007"]
+    ObjCpTeamMembers(u8),  // m_iNumTeamMembers[cp + team*8] (team 2=16..23, team 3=24..31)
+    ObjCpTeamIcon(u8),     // m_iTeamIcons[cp + team*8] (neutral=0..7, RED=16..23, BLU=24..31)
+    ObjCpTeamOverlay(u8),  // m_iTeamOverlays[cp + team*8] (neutral=0..7, RED=16..23, BLU=24..31)
+    ObjCpUnlockTime(u8),   // m_flUnlockTimes["000".."007"]
+    ObjCpTimerTime(u8),    // m_flCPTimerTimes["000".."007"]
+    ObjCapLayoutInHud,     // m_pszCapLayoutInHUD (e.g. "3,0 1 2")
+    ObjCustomPosX,         // m_flCustomPositionX
+    ObjCustomPosY,         // m_flCustomPositionY
     ObjTeamCanCap(u8),   // m_bTeamCanCap[cp + team*8] (team 2=16..23, team 3=24..31)
     ObjPrevPoint(u8),    // m_iPreviousPoints[k + cp*3 + team*24] (team 2=48..71, team 3=72..95)
     // CTFPlayerResource (`FL_EDICT_ALWAYS` roster for top MatchStatus bar & max HP)
@@ -403,6 +434,7 @@ pub enum TrackSlot {
     PrTeam(u8),          // m_iTeam["000".."033"]
     PrAlive(u8),         // m_bAlive["000".."033"]
     PrClass(u8),         // m_iPlayerClass["000".."033"]
+    PrHealth(u8),        // m_iHealth["000".."033"]
     PrMaxHealth(u8),     // m_iMaxHealth["000".."033"]
     PrRespawnTime(u8),   // m_flNextRespawnTime["000".."033"]
     PrScore(u8),         // m_iTotalScore["000".."033"]
@@ -594,6 +626,8 @@ pub enum DecodedValue {
     Float(f32),
     Vec2([f32; 2]),
     Vec3([f32; 3]),
+    /// Compact fixed-capacity inline string (`[0..len]`), zero heap allocation!
+    Str([u8; 32], u8),
     Skipped,
 }
 
@@ -717,7 +751,24 @@ impl PropDecoder {
                 let y = elem.decode(r)?;
                 DecodedValue::Vec2([x, y])
             }
-            PropDecoder::String | PropDecoder::Array { .. } => {
+            PropDecoder::String => {
+                let len = r.read_u32(9)? as usize;
+                let mut buf = [0u8; 32];
+                let copy_n = len.min(buf.len());
+                if copy_n > 0 {
+                    r.read_bytes_into(&mut buf[..copy_n])?;
+                }
+                if len > copy_n {
+                    r.skip_bits((len - copy_n) * 8)?;
+                }
+                // Trim at first NUL byte if any
+                let actual = buf[..copy_n]
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or(copy_n);
+                DecodedValue::Str(buf, actual as u8)
+            }
+            PropDecoder::Array { .. } => {
                 self.skip(r)?;
                 DecodedValue::Skipped
             }
@@ -1476,9 +1527,14 @@ pub const WEAPON_HUD_PIPEBOMB: u8 = 1 << 2;
 pub const WEAPON_HUD_BOW: u8 = 1 << 3;
 pub const WEAPON_HUD_MELEE: u8 = 1 << 4;
 pub const WEAPON_HUD_VACCINATOR: u8 = 1 << 5;
+/// Stock TF2 weapon default crosshair (`sprites/crosshairs.vtf`):
+/// Circle crosshair (Rocket/Grenade/Sticky/Scattergun/Shotgun/Flamethrower/Minigun).
+pub const WEAPON_HUD_XHAIR_CIRCLE: u8 = 1 << 6;
+/// Plus crosshair (Sniper Rifle/Pistol/SMG/Revolver/Syringe/Medigun/Crossbow).
+pub const WEAPON_HUD_XHAIR_PLUS: u8 = 1 << 7;
 
 fn classify_weapon_hud_flags(class_name: &str) -> u8 {
-    match class_name {
+    let mut flags = match class_name {
         "CWeaponMedigun" => WEAPON_HUD_MEDIGUN,
         "CTFSniperRifle" | "CTFSniperRifleDecap" | "CTFSniperRifleClassic" => {
             WEAPON_HUD_SNIPER_RIFLE
@@ -1511,7 +1567,58 @@ fn classify_weapon_hud_flags(class_name: &str) -> u8 {
         | "CTFBuffItem"
         | "CTFParachute" => WEAPON_HUD_MELEE,
         _ => 0,
+    };
+    // Exact stock TF2 `sprites/crosshairs.vtf` weapon crosshair group:
+    if matches!(
+        class_name,
+        "CTFRocketLauncher"
+            | "CTFRocketLauncher_DirectHit"
+            | "CTFRocketLauncher_AirStrike"
+            | "CTFRocketLauncher_Mortar"
+            | "CTFParticleCannon"
+            | "CTFGrenadeLauncher"
+            | "CTFCannon"
+            | "CTFPipebombLauncher"
+            | "CTFScatterGun"
+            | "CTFSodaPopper"
+            | "CTFPEPBrawlerBlaster"
+            | "CTFShotgun"
+            | "CTFShotgun_Soldier"
+            | "CTFShotgun_HWG"
+            | "CTFShotgun_Pyro"
+            | "CTFSentryRevenge"
+            | "CTFShotgun_Revenge"
+            | "CTFShotgunBuildingRescue"
+            | "CTFMinigun"
+            | "CTFFlameThrower"
+            | "CTFWeaponFlameBall"
+    ) {
+        flags |= WEAPON_HUD_XHAIR_CIRCLE;
+    } else if matches!(
+        class_name,
+        "CTFSniperRifle"
+            | "CTFSniperRifleDecap"
+            | "CTFSniperRifleClassic"
+            | "CTFPistol"
+            | "CTFPistol_Scout"
+            | "CTFPistol_ScoutPrimary"
+            | "CTFPistol_ScoutSecondary"
+            | "CTFHandgunScoutPrimary"
+            | "CTFHandgunScoutSecondary"
+            | "CTFSMG"
+            | "CTFChargedSMG"
+            | "CTFRevolver"
+            | "CTFSyringeGun"
+            | "CTFCrossbow"
+            | "CTFFlareGun"
+            | "CTFFlareGun_Revenge"
+            | "CTFRaygun"
+            | "CTFDRGPomson"
+            | "CTFCompoundBow"
+    ) {
+        flags |= WEAPON_HUD_XHAIR_PLUS;
     }
+    flags
 }
 
 fn send_table_inherits(
@@ -1561,6 +1668,8 @@ fn classify_server_class(
                 ClassKind::TrainWatcher
             } else if name == "CTFGameRulesProxy" {
                 ClassKind::GameRules
+            } else if name == "CTFTeam" || name == "CTeam" {
+                ClassKind::Team
             } else if name == "CTEPlayerAnimEvent" {
                 ClassKind::TempAnimEvent
             } else if name == "CTEFireBullets" {
@@ -1647,7 +1756,12 @@ fn classify_track_slot(
             (_, "m_nBody", _) if track_scene => TrackSlot::Body,
             (_, "m_nPlayerCond", _) if track_scene => TrackSlot::PlayerCond,
             (_, "m_nPlayerCondEx", _) if track_scene => TrackSlot::PlayerCondEx,
+            (_, "m_nPlayerCondEx2", _) if track_scene => TrackSlot::PlayerCondEx2,
             (_, "_condition_bits", _) if track_scene => TrackSlot::ConditionBits,
+            (_, "m_nDisguiseTeam", _) if track_scene => TrackSlot::DisguiseTeam,
+            (_, "m_nDisguiseClass", _) if track_scene => TrackSlot::DisguiseClass,
+            (_, "m_iDisguiseTargetIndex", _) if track_scene => TrackSlot::DisguiseTargetIndex,
+            (_, "m_iDisguiseHealth", _) if track_scene => TrackSlot::DisguiseHealth,
             (_, "m_flSimulationTime", _) if track_scene => TrackSlot::SimTime,
             (_, "m_bJumping", _) if track_scene => TrackSlot::Jumping,
             (_, "m_iAirDash", _) if track_scene => TrackSlot::AirDash,
@@ -1731,6 +1845,22 @@ fn classify_track_slot(
             (_, "moveparent", _) => TrackSlot::MoveParent,
             (_, "m_bCarried", _) => TrackSlot::Carried,
             (_, "m_iTeamNum", _) => TrackSlot::TeamNum,
+            (_, "m_iHealth", _) => TrackSlot::Health,
+            (_, "m_iMaxHealth", _) => TrackSlot::MaxHealth,
+            (_, "m_flPercentageConstructed", _) => TrackSlot::ObjConstructed,
+            (_, "m_iUpgradeLevel", _) => TrackSlot::ObjUpgradeLevel,
+            (_, "m_iAmmoShells", _) => TrackSlot::ObjAmmoShells,
+            (_, "m_iAmmoRockets", _) => TrackSlot::ObjAmmoRockets,
+            (_, "m_iKills", _) => TrackSlot::ObjKills,
+            (_, "m_bHasSapper", _) => TrackSlot::ObjHasSapper,
+            (_, "m_bBuilding", _) => TrackSlot::ObjIsBuilding,
+            (_, "m_iObjectMode", _) => TrackSlot::ObjMode,
+            (_, "m_hBuilder", _) => TrackSlot::ObjBuilder,
+            (_, "m_flRechargeTime", _) => TrackSlot::ObjTeleCharge,
+            (_, "m_iTimesUsed", _) => TrackSlot::ObjTeleTimesUsed,
+            (_, "m_iAmmoMetal", _) => TrackSlot::ObjDispMetal,
+            (_, "m_nFlagStatus", _) => TrackSlot::FlagStatus,
+            (_, "m_hOwnerEntity" | "m_hOwner", _) => TrackSlot::OwnerEntity,
             ("DT_BaseAnimating", "m_nSequence", _) => TrackSlot::Sequence,
             ("DT_BaseAnimating", "m_flPlaybackRate", _) => TrackSlot::PlaybackRate,
             ("DT_BaseAnimating", "m_bClientSideAnimation", _) => TrackSlot::ClientSideAnim,
@@ -1779,6 +1909,37 @@ fn classify_track_slot(
                 Ok(i) if i < 8 => TrackSlot::ObjCpPathDistance(i),
                 _ => TrackSlot::None,
             },
+            ("m_flLazyCapPerc", p) => match p.parse::<u8>() {
+                Ok(i) if i < 8 => TrackSlot::ObjCpLazyCapPerc(i),
+                _ => TrackSlot::None,
+            },
+            ("m_bBlocked", p) => match p.parse::<u8>() {
+                Ok(i) if i < 8 => TrackSlot::ObjCpBlocked(i),
+                _ => TrackSlot::None,
+            },
+            ("m_iNumTeamMembers", p) => match p.parse::<u16>() {
+                Ok(i) if (16..32).contains(&i) => TrackSlot::ObjCpTeamMembers(i as u8),
+                _ => TrackSlot::None,
+            },
+            ("m_iTeamIcons", p) => match p.parse::<u16>() {
+                Ok(i) if i < 8 || (16..32).contains(&i) => TrackSlot::ObjCpTeamIcon(i as u8),
+                _ => TrackSlot::None,
+            },
+            ("m_iTeamOverlays", p) => match p.parse::<u16>() {
+                Ok(i) if i < 8 || (16..32).contains(&i) => TrackSlot::ObjCpTeamOverlay(i as u8),
+                _ => TrackSlot::None,
+            },
+            ("m_flUnlockTimes", p) => match p.parse::<u8>() {
+                Ok(i) if i < 8 => TrackSlot::ObjCpUnlockTime(i),
+                _ => TrackSlot::None,
+            },
+            ("m_flCPTimerTimes", p) => match p.parse::<u8>() {
+                Ok(i) if i < 8 => TrackSlot::ObjCpTimerTime(i),
+                _ => TrackSlot::None,
+            },
+            (_, "m_pszCapLayoutInHUD") => TrackSlot::ObjCapLayoutInHud,
+            (_, "m_flCustomPositionX") => TrackSlot::ObjCustomPosX,
+            (_, "m_flCustomPositionY") => TrackSlot::ObjCustomPosY,
             ("m_bTeamCanCap", p) => match p.parse::<u16>() {
                 Ok(i) if (16..32).contains(&i) => TrackSlot::ObjTeamCanCap(i as u8),
                 _ => TrackSlot::None,
@@ -1806,6 +1967,10 @@ fn classify_track_slot(
                 Ok(i) if i < 34 => TrackSlot::PrClass(i),
                 _ => TrackSlot::None,
             },
+            ("m_iHealth", p) => match p.parse::<u8>() {
+                Ok(i) if i < 34 => TrackSlot::PrHealth(i),
+                _ => TrackSlot::None,
+            },
             ("m_iMaxHealth", p) => match p.parse::<u8>() {
                 Ok(i) if i < 34 => TrackSlot::PrMaxHealth(i),
                 _ => TrackSlot::None,
@@ -1818,6 +1983,11 @@ fn classify_track_slot(
                 Ok(i) if i < 34 => TrackSlot::PrScore(i),
                 _ => TrackSlot::None,
             },
+            _ => TrackSlot::None,
+        },
+        ClassKind::Team => match prop {
+            "m_iTeamNum" => TrackSlot::TeamNum,
+            "m_iScore" => TrackSlot::TeamScore,
             _ => TrackSlot::None,
         },
         ClassKind::RoundTimer => match prop {

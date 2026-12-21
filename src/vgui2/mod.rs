@@ -262,6 +262,61 @@ mod tests {
     }
 
     #[test]
+    fn cp_layout_parser_handles_multirow_hadal_and_kill_icon_mapping() {
+        let mut obj = crate::entity::ObjectiveResourceState {
+            valid: true,
+            num_control_points: 4,
+            cp_visible: 0x0F,
+            cp_in_mini_round: 0x0F,
+            ..Default::default()
+        };
+        let layout = b"3,0 1 2";
+        obj.cap_layout[..layout.len()].copy_from_slice(layout);
+        obj.cap_layout_len = layout.len() as u8;
+        assert_eq!(tf2_hud::parse_cp_layout_rows(&obj), vec![vec![3], vec![0, 1, 2]]);
+
+        assert_eq!(tf2_hud::resolve_kill_icon_key("sniperrifle", 1, 0, false), "headshot");
+        assert_eq!(
+            tf2_hud::resolve_kill_icon_key("machina", 1, 1, false),
+            "headshot_player_penetration"
+        );
+        assert_eq!(
+            tf2_hud::resolve_kill_icon_key("ambassador", 1, 0, false),
+            "ambassador_headshot"
+        );
+        assert_eq!(tf2_hud::resolve_kill_icon_key("knife", 2, 0, false), "backstab");
+        assert_eq!(tf2_hud::resolve_kill_icon_key("world", 0, 0, true), "skull_tf");
+    }
+
+    #[test]
+    fn font_resolution_scales_proportionally_above_highest_yres_band() {
+        let mut scheme = VguiScheme::default();
+        scheme.fonts.insert(
+            "testfont".to_owned(),
+            vec![scheme::SchemeFontTier {
+                face_name: "TF2 Build".to_owned(),
+                tall: 24,
+                weight: 700,
+                blur: 0,
+                scanlines: 0,
+                scalex: 1.0,
+                scaley: 1.0,
+                yres_min: 1000,
+                yres_max: 1199,
+                flags: scheme::FontFlags {
+                    antialias: true,
+                    dropshadow: true,
+                    ..Default::default()
+                },
+            }],
+        );
+        // At 1440p (above 1199), must select the 1000..1199 variant and scale tall proportionally!
+        let f1440 = scheme.resolve_font("TestFont", 1440, false);
+        assert_eq!(f1440.face_name, "TF2 Build");
+        assert!(f1440.tall_px >= 28 && f1440.tall_px <= 30, "got tall_px={}", f1440.tall_px);
+    }
+
+    #[test]
     fn live_tf2_loads_both_vanilla_and_custom_technohud_cleanly() {
         let tf_dir = PathBuf::from(std::env::var("HOME").unwrap_or_default())
             .join(".local/share/Steam/steamapps/common/Team Fortress 2/tf");

@@ -10,9 +10,9 @@ use crate::entity::{
     MatchHudState, ObjectiveResourceState, PovHudSnapshot, ProjectileState, PropAnimOverlay,
 };
 use crate::gameevent::{
-    parse_building_healed, parse_npc_hurt, parse_object_destroyed_index, parse_player_death,
-    parse_player_healed, parse_player_hurt, parse_round_start_full_reset, GameEventSchema,
-    KnownEventKind,
+    parse_building_healed, parse_capture_blocked, parse_cp_touch, parse_flag_event, parse_npc_hurt,
+    parse_object_destroyed, parse_player_death, parse_player_healed, parse_player_hurt,
+    parse_point_captured, parse_round_start_full_reset, GameEventSchema, KnownEventKind,
 };
 use crate::netmsg::{read_net_message_fast, NetMessage};
 use crate::stringtable::StringTableStore;
@@ -409,6 +409,67 @@ pub struct KillMarker {
     pub attacker_team: u8,
     pub assister_team: u8,
     pub victim_team: u8,
+    pub custom_kill: i32,
+    pub damage_bits: i32,
+    pub death_flags: i32,
+    pub crit_type: i32,
+    pub kill_streak_wep: u16,
+    pub kill_streak_total: u16,
+    pub kill_streak_victim: u16,
+    pub penetrate_count: u8,
+    pub silent_kill: bool,
+}
+
+/// Unified chronological HUD feed event (`HudDeathNotice` & `HudKillStreakNotice`):
+/// captures kills, building destructions, CP captures/defenses, flag events,
+/// domination/revenge rows, and killstreak milestone/ended banners!
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum HudFeedKind {
+    Kill = 0,
+    ObjectDestroyed = 1,
+    PointCaptured = 2,
+    CaptureBlocked = 3,
+    FlagEvent = 4,
+    Domination = 5,
+    Revenge = 6,
+    StreakBanner = 7,
+    StreakEndedBanner = 8,
+}
+
+#[derive(Debug, Clone)]
+pub struct HudFeedEvent {
+    pub tick: i32,
+    pub kind: HudFeedKind,
+    pub killer_name: String,
+    pub assister_name: String,
+    pub victim_name: String,
+    pub weapon_or_info: String,
+    pub killer_entity: u8,
+    pub assister_entity: u8,
+    pub victim_entity: u8,
+    pub killer_team: u8,
+    pub assister_team: u8,
+    pub victim_team: u8,
+    pub local_involved: bool,
+    pub custom_kill: i32,
+    pub damage_bits: i32,
+    pub death_flags: i32,
+    pub crit_type: i32,
+    pub streak_count: u16,
+    pub penetrate_count: u8,
+    pub silent_kill: bool,
+    pub extra_int: i32, // objecttype / flag event_type / capper count
+}
+
+/// Directional incoming damage indicator (`svc_UserMessage` `Damage`, msg_type 18) for `HudDamageIndicator`.
+/// Stores the snapshotted unit direction vector `normalize(vecOrigin - MainViewOrigin())` at the
+/// damage tick, matching Valve's `CHudDamageIndicator::MsgFunc_Damage` (`tf_hud_damageindicator.cpp:304`)!
+#[derive(Debug, Clone, Copy)]
+pub struct DamageIndicatorEvent {
+    pub tick: i32,
+    pub damage: i16,
+    pub dir: [f32; 3],
 }
 
 /// Canonical TF2 third-person player animation event (`PlayerAnimEvent_t` + synthesized landing).
@@ -557,6 +618,8 @@ pub struct DemoTimeline {
     pub player_names: Vec<String>,   // indexed by entity_id (0..128)
     pub model_precache: Vec<String>, // indexed by m_nModelIndex (1..4096)
     pub dynamic_models: Vec<String>, // indexed by unified mi - DYNAMIC_MODEL_INDEX_BASE (4096..8192)
+    /// Precached `"Materials"` string table (`GetMaterialNameFromIndex`, e.g. custom CP icons & overlays!).
+    pub materials: Vec<String>,
     pub ticks: Vec<TimelineTick>,
     pub pov_bob_keys: Vec<PovBobKey>,
     pub player_tracks: Vec<PlayerTrack>,
@@ -582,6 +645,10 @@ pub struct DemoTimeline {
     pub tracers: Vec<BulletShotEvent>,
     pub sniper_rails: Vec<SniperRailEvent>,
     pub kills: Vec<KillMarker>,
+    pub feed_events: Vec<HudFeedEvent>,
+    pub damage_indicators: Vec<DamageIndicatorEvent>,
+    /// `(tick, cp_index)` transitions from `controlpoint_starttouch`/`controlpoint_endtouch` (`-1` = none).
+    pub pov_cp_touch: Vec<(i32, i8)>,
     pub anim_events: Vec<PlayerAnimEvent>,
     pub highlights: Vec<Highlight>,
     pub clips: Vec<ClipWindow>,
@@ -809,6 +876,9 @@ impl DemoTimeline {
         let mut vanished_scratch: Vec<(u16, u16, [f32; 3], u8, bool, u16, u8)> =
             Vec::with_capacity(16);
         let mut kills: Vec<KillMarker> = Vec::with_capacity(256);
+        let mut feed_events: Vec<HudFeedEvent> = Vec::with_capacity(512);
+        let mut damage_indicators: Vec<DamageIndicatorEvent> = Vec::with_capacity(128);
+        let mut pov_cp_touch: Vec<(i32, i8)> = Vec::with_capacity(64);
         let mut anim_events: Vec<PlayerAnimEvent> = Vec::with_capacity(2048);
         let mut te_scratch: Vec<DecodedTempEvent> = Vec::with_capacity(16);
         // Per-entity dedup tick for AttackPrimary/Secondary so CTEPlayerAnimEvent + CTEFireBullets
@@ -1287,6 +1357,41 @@ impl DemoTimeline {
                                                         }
                                                     }
                                                 }
+                                                // Fallback directional damage indicator if POV took hurt without UserMessage
+                                                if let (Some(ai), Some(vi)) = (
+                                                    st.players_by_userid.get(&ev.attacker),
+                                                    st.players_by_userid.get(&ev.userid),
+                                                ) {
+                                                    if pov_entity_id == Some(vi.entity_id) && ai.entity_id != vi.entity_id {
+                                                        if let Some(ap) = world.players.get(ai.entity_id as usize) {
+                                                            if ap.origin != [0.0; 3] {
+                                                                let dup = damage_indicators.last().map_or(false, |d| (tick - d.tick).abs() <= 2);
+                                                                if !dup {
+                                                                    let mut eye = cmd_info.active_origin();
+                                                                    if let Some(vp) = world.players.get(vi.entity_id as usize) {
+                                                                        if eye == [0.0; 3] {
+                                                                            eye = vp.origin;
+                                                                        }
+                                                                        eye[2] += vp.view_offset_z;
+                                                                    }
+                                                                    let d = [
+                                                                        ap.origin[0] - eye[0],
+                                                                        ap.origin[1] - eye[1],
+                                                                        (ap.origin[2] + 44.0) - eye[2],
+                                                                    ];
+                                                                    let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                                                                    if len > 1e-3 {
+                                                                        damage_indicators.push(DamageIndicatorEvent {
+                                                                            tick,
+                                                                            damage: ev.damage,
+                                                                            dir: [d[0] / len, d[1] / len, d[2] / len],
+                                                                        });
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
                                         KnownEventKind::NpcHurt => {
@@ -1424,25 +1529,153 @@ impl DemoTimeline {
                                                     .get(vic_eid as usize)
                                                     .map(|p| p.team as u8)
                                                     .unwrap_or(0);
+                                                let atk_name = atk_info
+                                                    .map(|p| p.name.clone())
+                                                    .unwrap_or_default();
+                                                let ast_name = ast_info
+                                                    .map(|p| p.name.clone())
+                                                    .unwrap_or_default();
+                                                let vic_name = vic_info
+                                                    .map(|p| p.name.clone())
+                                                    .unwrap_or_default();
+                                                let local_inv = pov_entity_id.map_or(false, |pe| {
+                                                    let p8 = pe as u8;
+                                                    p8 == atk_eid || p8 == ast_eid || p8 == vic_eid
+                                                });
                                                 kills.push(KillMarker {
                                                     tick,
-                                                    attacker: atk_info
-                                                        .map(|p| p.name.clone())
-                                                        .unwrap_or_default(),
-                                                    assister: ast_info
-                                                        .map(|p| p.name.clone())
-                                                        .unwrap_or_default(),
-                                                    victim: vic_info
-                                                        .map(|p| p.name.clone())
-                                                        .unwrap_or_default(),
-                                                    weapon: ev.weapon,
+                                                    attacker: atk_name.clone(),
+                                                    assister: ast_name.clone(),
+                                                    victim: vic_name.clone(),
+                                                    weapon: ev.weapon.clone(),
                                                     attacker_entity: atk_eid,
                                                     assister_entity: ast_eid,
                                                     victim_entity: vic_eid,
                                                     attacker_team: atk_team,
                                                     assister_team: ast_team,
                                                     victim_team: vic_team,
+                                                    custom_kill: ev.custom_kill,
+                                                    damage_bits: ev.damage_bits,
+                                                    death_flags: ev.death_flags,
+                                                    crit_type: ev.crit_type,
+                                                    kill_streak_wep: ev.kill_streak_wep,
+                                                    kill_streak_total: ev.kill_streak_total,
+                                                    kill_streak_victim: ev.kill_streak_victim,
+                                                    penetrate_count: ev.penetrate_count,
+                                                    silent_kill: ev.silent_kill,
                                                 });
+                                                feed_events.push(HudFeedEvent {
+                                                    tick,
+                                                    kind: HudFeedKind::Kill,
+                                                    killer_name: atk_name.clone(),
+                                                    assister_name: ast_name.clone(),
+                                                    victim_name: vic_name.clone(),
+                                                    weapon_or_info: ev.weapon.clone(),
+                                                    killer_entity: atk_eid,
+                                                    assister_entity: ast_eid,
+                                                    victim_entity: vic_eid,
+                                                    killer_team: atk_team,
+                                                    assister_team: ast_team,
+                                                    victim_team: vic_team,
+                                                    local_involved: local_inv,
+                                                    custom_kill: ev.custom_kill,
+                                                    damage_bits: ev.damage_bits,
+                                                    death_flags: ev.death_flags,
+                                                    crit_type: ev.crit_type,
+                                                    streak_count: ev.kill_streak_wep,
+                                                    penetrate_count: ev.penetrate_count,
+                                                    silent_kill: ev.silent_kill,
+                                                    extra_int: 0,
+                                                });
+                                                // Additional Domination / Revenge rows (`tf_hud_deathnotice.cpp:832-851`)
+                                                for (flag_bit, who_eid, who_name, who_team, kind) in [
+                                                    (1, atk_eid, &atk_name, atk_team, HudFeedKind::Domination),
+                                                    (2, ast_eid, &ast_name, ast_team, HudFeedKind::Domination),
+                                                    (4, atk_eid, &atk_name, atk_team, HudFeedKind::Revenge),
+                                                    (8, ast_eid, &ast_name, ast_team, HudFeedKind::Revenge),
+                                                ] {
+                                                    if (ev.death_flags & flag_bit) != 0 && who_eid != 0 {
+                                                        feed_events.push(HudFeedEvent {
+                                                            tick,
+                                                            kind,
+                                                            killer_name: who_name.clone(),
+                                                            assister_name: String::new(),
+                                                            victim_name: vic_name.clone(),
+                                                            weapon_or_info: String::new(),
+                                                            killer_entity: who_eid,
+                                                            assister_entity: 0,
+                                                            victim_entity: vic_eid,
+                                                            killer_team: who_team,
+                                                            assister_team: 0,
+                                                            victim_team: vic_team,
+                                                            local_involved: pov_entity_id.map_or(false, |pe| pe as u8 == who_eid || pe as u8 == vic_eid),
+                                                            custom_kill: 0,
+                                                            damage_bits: 0,
+                                                            death_flags: 0,
+                                                            crit_type: 0,
+                                                            streak_count: 0,
+                                                            penetrate_count: 0,
+                                                            silent_kill: false,
+                                                            extra_int: 0,
+                                                        });
+                                                    }
+                                                }
+                                                // Killstreak milestone banners (`5, 10, 15, 20, ...`) & streak ended (>= 10)!
+                                                for (ks, who_eid, who_name, who_team) in [
+                                                    (ev.kill_streak_total, atk_eid, &atk_name, atk_team),
+                                                    (ev.kill_streak_assist, ast_eid, &ast_name, ast_team),
+                                                ] {
+                                                    if ks >= 5 && ks % 5 == 0 && who_eid != 0 {
+                                                        feed_events.push(HudFeedEvent {
+                                                            tick,
+                                                            kind: HudFeedKind::StreakBanner,
+                                                            killer_name: who_name.clone(),
+                                                            assister_name: String::new(),
+                                                            victim_name: String::new(),
+                                                            weapon_or_info: String::new(),
+                                                            killer_entity: who_eid,
+                                                            assister_entity: 0,
+                                                            victim_entity: 0,
+                                                            killer_team: who_team,
+                                                            assister_team: 0,
+                                                            victim_team: 0,
+                                                            local_involved: pov_entity_id == Some(who_eid as u16),
+                                                            custom_kill: 0,
+                                                            damage_bits: 0,
+                                                            death_flags: 0,
+                                                            crit_type: 0,
+                                                            streak_count: ks,
+                                                            penetrate_count: 0,
+                                                            silent_kill: false,
+                                                            extra_int: 0,
+                                                        });
+                                                    }
+                                                }
+                                                if ev.kill_streak_victim >= 10 && vic_eid != 0 {
+                                                    feed_events.push(HudFeedEvent {
+                                                        tick,
+                                                        kind: HudFeedKind::StreakEndedBanner,
+                                                        killer_name: atk_name,
+                                                        assister_name: String::new(),
+                                                        victim_name: vic_name,
+                                                        weapon_or_info: String::new(),
+                                                        killer_entity: atk_eid,
+                                                        assister_entity: 0,
+                                                        victim_entity: vic_eid,
+                                                        killer_team: atk_team,
+                                                        assister_team: 0,
+                                                        victim_team: vic_team,
+                                                        local_involved: local_inv,
+                                                        custom_kill: 0,
+                                                        damage_bits: 0,
+                                                        death_flags: 0,
+                                                        crit_type: 0,
+                                                        streak_count: ev.kill_streak_victim,
+                                                        penetrate_count: 0,
+                                                        silent_kill: false,
+                                                        extra_int: 0,
+                                                    });
+                                                }
                                             }
                                         }
                                         KnownEventKind::MedicDeath => {
@@ -1456,18 +1689,235 @@ impl DemoTimeline {
                                             );
                                         }
                                         KnownEventKind::ObjectDestroyed => {
-                                            if let Some(beid) =
-                                                parse_object_destroyed_index(desc, &vals)
-                                            {
-                                                world.on_object_destroyed(beid as usize);
+                                            let ev = parse_object_destroyed(tick, desc, &vals);
+                                            if ev.index != 0 {
+                                                world.on_object_destroyed(ev.index as usize);
+                                            }
+                                            if ev.userid != 0 {
+                                                let atk_info = st.players_by_userid.get(&ev.attacker);
+                                                let ast_info = if ev.assister != 0 {
+                                                    st.players_by_userid.get(&ev.assister)
+                                                } else {
+                                                    None
+                                                };
+                                                let vic_info = st.players_by_userid.get(&ev.userid);
+                                                let atk_eid = atk_info.map(|p| p.entity_id as u8).unwrap_or(0);
+                                                let ast_eid = ast_info.map(|p| p.entity_id as u8).unwrap_or(0);
+                                                let vic_eid = vic_info.map(|p| p.entity_id as u8).unwrap_or(0);
+                                                let atk_team = world.players.get(atk_eid as usize).map(|p| p.team as u8).unwrap_or(0);
+                                                let ast_team = world.players.get(ast_eid as usize).map(|p| p.team as u8).unwrap_or(0);
+                                                let vic_team = world.players.get(vic_eid as usize).map(|p| p.team as u8).unwrap_or(0);
+                                                if atk_eid != 0 && atk_eid != vic_eid {
+                                                    let local_inv = pov_entity_id.map_or(false, |pe| {
+                                                        let p8 = pe as u8;
+                                                        p8 == atk_eid || p8 == ast_eid || p8 == vic_eid
+                                                    });
+                                                    feed_events.push(HudFeedEvent {
+                                                        tick,
+                                                        kind: HudFeedKind::ObjectDestroyed,
+                                                        killer_name: atk_info.map(|p| p.name.clone()).unwrap_or_default(),
+                                                        assister_name: ast_info.map(|p| p.name.clone()).unwrap_or_default(),
+                                                        victim_name: vic_info.map(|p| p.name.clone()).unwrap_or_default(),
+                                                        weapon_or_info: ev.weapon,
+                                                        killer_entity: atk_eid,
+                                                        assister_entity: ast_eid,
+                                                        victim_entity: vic_eid,
+                                                        killer_team: atk_team,
+                                                        assister_team: ast_team,
+                                                        victim_team: vic_team,
+                                                        local_involved: local_inv,
+                                                        custom_kill: 0,
+                                                        damage_bits: ev.damage_bits,
+                                                        death_flags: 0,
+                                                        crit_type: 0,
+                                                        streak_count: 0,
+                                                        penetrate_count: 0,
+                                                        silent_kill: false,
+                                                        extra_int: ev.object_type,
+                                                    });
+                                                }
+                                            }
+                                        }
+                                        KnownEventKind::TeamplayPointCaptured => {
+                                            let ev = parse_point_captured(tick, desc, &vals);
+                                            if !ev.capper_entities.is_empty() {
+                                                let mut names = String::new();
+                                                let mut local_inv = false;
+                                                let first_eid = ev.capper_entities[0];
+                                                let team = if ev.team == 2 || ev.team == 3 {
+                                                    ev.team
+                                                } else {
+                                                    world.players.get(first_eid as usize).map(|p| p.team as u8).unwrap_or(0)
+                                                };
+                                                for (idx_c, &ceid) in ev.capper_entities.iter().enumerate() {
+                                                    if idx_c > 0 {
+                                                        names.push_str(", ");
+                                                    }
+                                                    if let Some(pi) = st.players_by_entity.get(&(ceid as u16)) {
+                                                        names.push_str(&pi.name);
+                                                    }
+                                                    if pov_entity_id == Some(ceid as u16) {
+                                                        local_inv = true;
+                                                    }
+                                                }
+                                                feed_events.push(HudFeedEvent {
+                                                    tick,
+                                                    kind: HudFeedKind::PointCaptured,
+                                                    killer_name: names,
+                                                    assister_name: String::new(),
+                                                    victim_name: ev.cp_name,
+                                                    weapon_or_info: String::new(),
+                                                    killer_entity: first_eid,
+                                                    assister_entity: 0,
+                                                    victim_entity: 0,
+                                                    killer_team: team,
+                                                    assister_team: 0,
+                                                    victim_team: 0,
+                                                    local_involved: local_inv,
+                                                    custom_kill: 0,
+                                                    damage_bits: 0,
+                                                    death_flags: 0,
+                                                    crit_type: 0,
+                                                    streak_count: 0,
+                                                    penetrate_count: 0,
+                                                    silent_kill: false,
+                                                    extra_int: ev.capper_entities.len() as i32,
+                                                });
+                                            }
+                                        }
+                                        KnownEventKind::TeamplayCaptureBlocked => {
+                                            let ev = parse_capture_blocked(tick, desc, &vals);
+                                            if ev.blocker_entity != 0 {
+                                                let bname = st
+                                                    .players_by_entity
+                                                    .get(&(ev.blocker_entity as u16))
+                                                    .map(|p| p.name.clone())
+                                                    .unwrap_or_default();
+                                                let bteam = world
+                                                    .players
+                                                    .get(ev.blocker_entity as usize)
+                                                    .map(|p| p.team as u8)
+                                                    .unwrap_or(0);
+                                                feed_events.push(HudFeedEvent {
+                                                    tick,
+                                                    kind: HudFeedKind::CaptureBlocked,
+                                                    killer_name: bname,
+                                                    assister_name: String::new(),
+                                                    victim_name: ev.cp_name,
+                                                    weapon_or_info: String::new(),
+                                                    killer_entity: ev.blocker_entity,
+                                                    assister_entity: 0,
+                                                    victim_entity: 0,
+                                                    killer_team: bteam,
+                                                    assister_team: 0,
+                                                    victim_team: 0,
+                                                    local_involved: pov_entity_id == Some(ev.blocker_entity as u16),
+                                                    custom_kill: 0,
+                                                    damage_bits: 0,
+                                                    death_flags: 0,
+                                                    crit_type: 0,
+                                                    streak_count: 0,
+                                                    penetrate_count: 0,
+                                                    silent_kill: false,
+                                                    extra_int: 0,
+                                                });
+                                            }
+                                        }
+                                        KnownEventKind::TeamplayFlagEvent => {
+                                            let ev = parse_flag_event(tick, desc, &vals);
+                                            if ev.player_entity != 0 && matches!(ev.event_type, 1 | 2 | 3) {
+                                                let pname = st
+                                                    .players_by_entity
+                                                    .get(&(ev.player_entity as u16))
+                                                    .map(|p| p.name.clone())
+                                                    .unwrap_or_default();
+                                                let pteam = if ev.team == 2 || ev.team == 3 {
+                                                    ev.team
+                                                } else {
+                                                    world.players.get(ev.player_entity as usize).map(|p| p.team as u8).unwrap_or(0)
+                                                };
+                                                feed_events.push(HudFeedEvent {
+                                                    tick,
+                                                    kind: HudFeedKind::FlagEvent,
+                                                    killer_name: pname,
+                                                    assister_name: String::new(),
+                                                    victim_name: String::new(),
+                                                    weapon_or_info: String::new(),
+                                                    killer_entity: ev.player_entity,
+                                                    assister_entity: 0,
+                                                    victim_entity: 0,
+                                                    killer_team: pteam,
+                                                    assister_team: 0,
+                                                    victim_team: 0,
+                                                    local_involved: pov_entity_id == Some(ev.player_entity as u16),
+                                                    custom_kill: 0,
+                                                    damage_bits: 0,
+                                                    death_flags: 0,
+                                                    crit_type: 0,
+                                                    streak_count: 0,
+                                                    penetrate_count: 0,
+                                                    silent_kill: false,
+                                                    extra_int: ev.event_type,
+                                                });
+                                            }
+                                        }
+                                        KnownEventKind::ControlPointStartTouch => {
+                                            let ev = parse_cp_touch(tick, desc, &vals);
+                                            if pov_entity_id == Some(ev.player_entity as u16) {
+                                                pov_cp_touch.push((tick, ev.area));
+                                            }
+                                        }
+                                        KnownEventKind::ControlPointEndTouch => {
+                                            let ev = parse_cp_touch(tick, desc, &vals);
+                                            if pov_entity_id == Some(ev.player_entity as u16) {
+                                                pov_cp_touch.push((tick, -1));
                                             }
                                         }
                                         KnownEventKind::RoundStart => {
                                             if parse_round_start_full_reset(desc, &vals) {
                                                 world.on_round_reset();
+                                                pov_cp_touch.push((tick, -1));
                                             }
                                         }
                                         _ => {}
+                                    }
+                                }
+                            }
+                            NetMessage::UserMessage { msg_type: 18, mut data } => {
+                                // Valve TF2 `Damage` UserMessage (`tf_hud_damageindicator.cpp:283-310`):
+                                // `short iScale`, `long dmgBits`, `1-bit hasOrigin`, `BitVec3Coord vecOrigin`!
+                                if let (Ok(scale), Ok(_bits), Ok(has_origin)) = (
+                                    data.read_i32(16),
+                                    data.read_i32(32),
+                                    data.read_bit(),
+                                ) {
+                                    if has_origin && scale > 0 {
+                                        if let Ok(origin) = data.read_bit_vec3_coord() {
+                                            if origin != [0.0; 3] {
+                                                let mut eye = cmd_info.active_origin();
+                                                if let Some(peid) = pov_entity_id {
+                                                    if let Some(p) = world.players.get(peid as usize) {
+                                                        if eye == [0.0; 3] {
+                                                            eye = p.origin;
+                                                        }
+                                                        eye[2] += p.view_offset_z;
+                                                    }
+                                                }
+                                                let d = [
+                                                    origin[0] - eye[0],
+                                                    origin[1] - eye[1],
+                                                    origin[2] - eye[2],
+                                                ];
+                                                let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                                                if len > 1e-3 {
+                                                    damage_indicators.push(DamageIndicatorEvent {
+                                                        tick,
+                                                        damage: scale.clamp(1, 32767) as i16,
+                                                        dir: [d[0] / len, d[1] / len, d[2] / len],
+                                                    });
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -2667,6 +3117,9 @@ impl DemoTimeline {
             if k.attacker_team == 0 && (k.attacker_entity as usize) < known_team.len() {
                 k.attacker_team = known_team[k.attacker_entity as usize];
             }
+            if k.assister_team == 0 && (k.assister_entity as usize) < known_team.len() {
+                k.assister_team = known_team[k.assister_entity as usize];
+            }
             if k.victim_team == 0 && (k.victim_entity as usize) < known_team.len() {
                 k.victim_team = known_team[k.victim_entity as usize];
             }
@@ -2677,6 +3130,31 @@ impl DemoTimeline {
                 } else if k.victim_team == 0 && (k.attacker_team == 2 || k.attacker_team == 3) {
                     k.victim_team = if k.attacker_team == 2 { 3 } else { 2 };
                 }
+            }
+        }
+        for fe in &mut feed_events {
+            if fe.killer_team == 0 && (fe.killer_entity as usize) < known_team.len() {
+                fe.killer_team = known_team[fe.killer_entity as usize];
+            }
+            if fe.assister_team == 0 && (fe.assister_entity as usize) < known_team.len() {
+                fe.assister_team = known_team[fe.assister_entity as usize];
+            }
+            if fe.victim_team == 0 && (fe.victim_entity as usize) < known_team.len() {
+                fe.victim_team = known_team[fe.victim_entity as usize];
+            }
+            if matches!(fe.kind, HudFeedKind::Kill | HudFeedKind::ObjectDestroyed | HudFeedKind::Domination | HudFeedKind::Revenge)
+                && fe.killer_entity != 0
+                && fe.victim_entity != 0
+                && fe.killer_entity != fe.victim_entity
+            {
+                if fe.killer_team == 0 && (fe.victim_team == 2 || fe.victim_team == 3) {
+                    fe.killer_team = if fe.victim_team == 2 { 3 } else { 2 };
+                } else if fe.victim_team == 0 && (fe.killer_team == 2 || fe.killer_team == 3) {
+                    fe.victim_team = if fe.killer_team == 2 { 3 } else { 2 };
+                }
+            }
+            if fe.assister_team == 0 && fe.assister_entity != 0 {
+                fe.assister_team = fe.killer_team;
             }
         }
         let _ = ClassKind::Other;
@@ -2812,6 +3290,7 @@ impl DemoTimeline {
             player_names,
             model_precache: st.model_precache,
             dynamic_models: st.dynamic_models,
+            materials: st.materials,
             ticks,
             pov_bob_keys,
             player_tracks,
@@ -2832,6 +3311,9 @@ impl DemoTimeline {
             tracers,
             sniper_rails,
             kills,
+            feed_events,
+            damage_indicators,
+            pov_cp_touch,
             anim_events,
             highlights,
             clips,
@@ -4959,6 +5441,7 @@ mod tests {
             player_names: Vec::new(),
             model_precache: Vec::new(),
             dynamic_models: Vec::new(),
+            materials: Vec::new(),
             ticks: vec![mk_tick(10), mk_tick(11), mk_tick(12), mk_tick(13)],
             pov_bob_keys: Vec::new(),
             player_tracks: vec![mk_track(
@@ -5008,6 +5491,9 @@ mod tests {
             tracers: Vec::new(),
             sniper_rails: Vec::new(),
             kills: Vec::new(),
+            feed_events: Vec::new(),
+            damage_indicators: Vec::new(),
+            pov_cp_touch: Vec::new(),
             anim_events: Vec::new(),
             highlights: Vec::new(),
             clips: Vec::new(),
@@ -5199,6 +5685,7 @@ mod tests {
             player_names: Vec::new(),
             model_precache: Vec::new(),
             dynamic_models: Vec::new(),
+            materials: Vec::new(),
             ticks,
             pov_bob_keys,
             player_tracks,
@@ -5219,6 +5706,9 @@ mod tests {
             tracers: Vec::new(),
             sniper_rails: Vec::new(),
             kills: Vec::new(),
+            feed_events: Vec::new(),
+            damage_indicators: Vec::new(),
+            pov_cp_touch: Vec::new(),
             anim_events: Vec::new(),
             highlights: Vec::new(),
             clips: Vec::new(),
@@ -5424,6 +5914,7 @@ mod tests {
             player_names: Vec::new(),
             model_precache: Vec::new(),
             dynamic_models: Vec::new(),
+            materials: Vec::new(),
             ticks,
             pov_bob_keys: Vec::new(),
             player_tracks: Vec::new(),
@@ -5444,6 +5935,9 @@ mod tests {
             tracers: Vec::new(),
             sniper_rails: Vec::new(),
             kills: Vec::new(),
+            feed_events: Vec::new(),
+            damage_indicators: Vec::new(),
+            pov_cp_touch: Vec::new(),
             anim_events: Vec::new(),
             highlights: Vec::new(),
             clips: Vec::new(),
@@ -5590,6 +6084,7 @@ mod tests {
             player_names: Vec::new(),
             model_precache: Vec::new(),
             dynamic_models: Vec::new(),
+            materials: Vec::new(),
             ticks: Vec::new(),
             pov_bob_keys: Vec::new(),
             player_tracks: vec![mk_track(19, vec![100, 105, 110], vec![s_fire, s_fire, s_fire])],
@@ -5610,6 +6105,9 @@ mod tests {
             tracers: Vec::new(),
             sniper_rails: Vec::new(),
             kills: Vec::new(),
+            feed_events: Vec::new(),
+            damage_indicators: Vec::new(),
+            pov_cp_touch: Vec::new(),
             anim_events: Vec::new(),
             highlights: Vec::new(),
             clips: Vec::new(),
@@ -5679,6 +6177,7 @@ mod tests {
             player_names: Vec::new(),
             model_precache: Vec::new(),
             dynamic_models: Vec::new(),
+            materials: Vec::new(),
             ticks,
             pov_bob_keys: Vec::new(),
             player_tracks: vec![p_short, p_long, p_tele],
@@ -5722,6 +6221,9 @@ mod tests {
             tracers: Vec::new(),
             sniper_rails: Vec::new(),
             kills: Vec::new(),
+            feed_events: Vec::new(),
+            damage_indicators: Vec::new(),
+            pov_cp_touch: Vec::new(),
             anim_events: Vec::new(),
             highlights: Vec::new(),
             clips: Vec::new(),
@@ -5873,6 +6375,7 @@ mod tests {
             player_names: Vec::new(),
             model_precache: Vec::new(),
             dynamic_models: Vec::new(),
+            materials: Vec::new(),
             ticks: (10..=14).map(mk_tick).collect(),
             pov_bob_keys: Vec::new(),
             player_tracks: Vec::new(),
@@ -5906,6 +6409,9 @@ mod tests {
             tracers: Vec::new(),
             sniper_rails: Vec::new(),
             kills: Vec::new(),
+            feed_events: Vec::new(),
+            damage_indicators: Vec::new(),
+            pov_cp_touch: Vec::new(),
             anim_events: Vec::new(),
             highlights: Vec::new(),
             clips: Vec::new(),

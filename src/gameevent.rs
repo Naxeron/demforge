@@ -69,6 +69,11 @@ pub enum KnownEventKind {
     NpcHurt,
     PlayerHealed,
     BuildingHealed,
+    TeamplayPointCaptured,
+    TeamplayCaptureBlocked,
+    TeamplayFlagEvent,
+    ControlPointStartTouch,
+    ControlPointEndTouch,
 }
 
 #[derive(Debug, Clone)]
@@ -118,8 +123,65 @@ pub struct PlayerDeathEvent {
     pub weapon_def_index: i32,
     pub custom_kill: i32,
     pub crit_type: i32,
+    pub damage_bits: i32,
     pub death_flags: i32,
+    pub kill_streak_total: u16,
+    pub kill_streak_wep: u16,
+    pub kill_streak_assist: u16,
+    pub kill_streak_victim: u16,
+    pub penetrate_count: u8,
+    pub silent_kill: bool,
     pub rocket_jump: bool,
+}
+
+/// Decoded `object_destroyed` event (for both entity cleanup AND killfeed row!).
+#[derive(Debug, Clone)]
+pub struct ObjectDestroyedEvent {
+    pub tick: i32,
+    pub userid: u16,
+    pub attacker: u16,
+    pub assister: u16,
+    pub weapon: String,
+    pub object_type: i32,
+    pub index: u16,
+    pub was_building: bool,
+    pub damage_bits: i32,
+}
+
+/// Decoded `teamplay_point_captured` event (`cappers` = raw 1-based entity index bytes).
+#[derive(Debug, Clone)]
+pub struct PointCapturedEvent {
+    pub tick: i32,
+    pub cp: i32,
+    pub cp_name: String,
+    pub team: u8,
+    pub capper_entities: Vec<u8>,
+}
+
+/// Decoded `teamplay_capture_blocked` event.
+#[derive(Debug, Clone)]
+pub struct CaptureBlockedEvent {
+    pub tick: i32,
+    pub cp: i32,
+    pub cp_name: String,
+    pub blocker_entity: u8,
+}
+
+/// Decoded `teamplay_flag_event` event.
+#[derive(Debug, Clone, Copy)]
+pub struct FlagEvent {
+    pub tick: i32,
+    pub player_entity: u8,
+    pub event_type: i32, // 1=pickup, 2=capture, 3=defend, 4=dropped, 5=returned
+    pub team: u8,
+}
+
+/// Decoded `controlpoint_starttouch` / `controlpoint_endtouch` event.
+#[derive(Debug, Clone, Copy)]
+pub struct ControlPointTouchEvent {
+    pub tick: i32,
+    pub player_entity: u8,
+    pub area: i8,
 }
 
 /// Decoded `player_hurt` event.
@@ -212,6 +274,11 @@ impl GameEventSchema {
                 "npc_hurt" => KnownEventKind::NpcHurt,
                 "player_healed" => KnownEventKind::PlayerHealed,
                 "building_healed" => KnownEventKind::BuildingHealed,
+                "teamplay_point_captured" => KnownEventKind::TeamplayPointCaptured,
+                "teamplay_capture_blocked" => KnownEventKind::TeamplayCaptureBlocked,
+                "teamplay_flag_event" => KnownEventKind::TeamplayFlagEvent,
+                "controlpoint_starttouch" => KnownEventKind::ControlPointStartTouch,
+                "controlpoint_endtouch" => KnownEventKind::ControlPointEndTouch,
                 _ => KnownEventKind::Other,
             };
             if (id as usize) < self.by_id.len() {
@@ -281,7 +348,14 @@ pub fn parse_player_death(
         weapon_def_index: -1,
         custom_kill: 0,
         crit_type: 0,
+        damage_bits: 0,
         death_flags: 0,
+        kill_streak_total: 0,
+        kill_streak_wep: 0,
+        kill_streak_assist: 0,
+        kill_streak_victim: 0,
+        penetrate_count: 0,
+        silent_kill: false,
         rocket_jump: false,
     };
     for (f, v) in desc.fields.iter().zip(values.iter()) {
@@ -297,7 +371,14 @@ pub fn parse_player_death(
             "weapon_def_index" => ev.weapon_def_index = v.as_i32().unwrap_or(-1),
             "customkill" => ev.custom_kill = v.as_i32().unwrap_or(0),
             "crit_type" => ev.crit_type = v.as_i32().unwrap_or(0),
+            "damagebits" => ev.damage_bits = v.as_i32().unwrap_or(0),
             "death_flags" => ev.death_flags = v.as_i32().unwrap_or(0),
+            "kill_streak_total" => ev.kill_streak_total = v.as_i32().unwrap_or(0).clamp(0, 65535) as u16,
+            "kill_streak_wep" => ev.kill_streak_wep = v.as_i32().unwrap_or(0).clamp(0, 65535) as u16,
+            "kill_streak_assist" => ev.kill_streak_assist = v.as_i32().unwrap_or(0).clamp(0, 65535) as u16,
+            "kill_streak_victim" => ev.kill_streak_victim = v.as_i32().unwrap_or(0).clamp(0, 65535) as u16,
+            "playerpenetratecount" => ev.penetrate_count = v.as_i32().unwrap_or(0).clamp(0, 255) as u8,
+            "silent_kill" => ev.silent_kill = v.as_bool().unwrap_or(false),
             "rocket_jump" => ev.rocket_jump = v.as_bool().unwrap_or(false),
             _ => {}
         }
@@ -438,4 +519,151 @@ pub fn parse_round_start_full_reset(
         }
     }
     true
+}
+
+/// Extract full `object_destroyed` event details (for killfeed + entity deletion).
+pub fn parse_object_destroyed(
+    tick: i32,
+    desc: &EventDescriptor,
+    values: &[EventValue],
+) -> ObjectDestroyedEvent {
+    let mut ev = ObjectDestroyedEvent {
+        tick,
+        userid: 0,
+        attacker: 0,
+        assister: 0,
+        weapon: String::new(),
+        object_type: -1,
+        index: 0,
+        was_building: false,
+        damage_bits: 0,
+    };
+    for (f, v) in desc.fields.iter().zip(values.iter()) {
+        match f.name.as_str() {
+            "userid" => ev.userid = v.as_i32().unwrap_or(0).max(0) as u16,
+            "attacker" => ev.attacker = v.as_i32().unwrap_or(0).max(0) as u16,
+            "assister" => ev.assister = v.as_i32().unwrap_or(0).max(0) as u16,
+            "weapon" => {
+                if let Some(s) = v.as_str() {
+                    ev.weapon.push_str(s);
+                }
+            }
+            "objecttype" => ev.object_type = v.as_i32().unwrap_or(-1),
+            "index" => {
+                let idx = v.as_i32().unwrap_or(0);
+                if idx > 0 && idx < 2048 {
+                    ev.index = idx as u16;
+                }
+            }
+            "was_building" => ev.was_building = v.as_bool().unwrap_or(false),
+            "damagebits" => ev.damage_bits = v.as_i32().unwrap_or(0),
+            _ => {}
+        }
+    }
+    ev
+}
+
+pub fn parse_point_captured(
+    tick: i32,
+    desc: &EventDescriptor,
+    values: &[EventValue],
+) -> PointCapturedEvent {
+    let mut ev = PointCapturedEvent {
+        tick,
+        cp: -1,
+        cp_name: String::new(),
+        team: 0,
+        capper_entities: Vec::new(),
+    };
+    for (f, v) in desc.fields.iter().zip(values.iter()) {
+        match f.name.as_str() {
+            "cp" => ev.cp = v.as_i32().unwrap_or(-1),
+            "cpname" => {
+                if let Some(s) = v.as_str() {
+                    ev.cp_name.push_str(s);
+                }
+            }
+            "team" => ev.team = v.as_i32().unwrap_or(0).clamp(0, 255) as u8,
+            "cappers" => {
+                if let Some(s) = v.as_str() {
+                    // Source encodes `cappers` as a byte string of 1-based entity indices!
+                    for b in s.as_bytes() {
+                        if *b > 0 && *b < 128 {
+                            ev.capper_entities.push(*b);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    ev
+}
+
+pub fn parse_capture_blocked(
+    tick: i32,
+    desc: &EventDescriptor,
+    values: &[EventValue],
+) -> CaptureBlockedEvent {
+    let mut ev = CaptureBlockedEvent {
+        tick,
+        cp: -1,
+        cp_name: String::new(),
+        blocker_entity: 0,
+    };
+    for (f, v) in desc.fields.iter().zip(values.iter()) {
+        match f.name.as_str() {
+            "cp" => ev.cp = v.as_i32().unwrap_or(-1),
+            "cpname" => {
+                if let Some(s) = v.as_str() {
+                    ev.cp_name.push_str(s);
+                }
+            }
+            "blocker" => ev.blocker_entity = v.as_i32().unwrap_or(0).clamp(0, 255) as u8,
+            _ => {}
+        }
+    }
+    ev
+}
+
+pub fn parse_flag_event(
+    tick: i32,
+    desc: &EventDescriptor,
+    values: &[EventValue],
+) -> FlagEvent {
+    let mut ev = FlagEvent {
+        tick,
+        player_entity: 0,
+        event_type: 0,
+        team: 0,
+    };
+    for (f, v) in desc.fields.iter().zip(values.iter()) {
+        match f.name.as_str() {
+            "player" => ev.player_entity = v.as_i32().unwrap_or(0).clamp(0, 255) as u8,
+            "eventtype" => ev.event_type = v.as_i32().unwrap_or(0),
+            "team" => ev.team = v.as_i32().unwrap_or(0).clamp(0, 255) as u8,
+            _ => {}
+        }
+    }
+    ev
+}
+
+pub fn parse_cp_touch(
+    tick: i32,
+    desc: &EventDescriptor,
+    values: &[EventValue],
+) -> ControlPointTouchEvent {
+    let mut ev = ControlPointTouchEvent {
+        tick,
+        player_entity: 0,
+        area: -1,
+    };
+    for (f, v) in desc.fields.iter().zip(values.iter()) {
+        match f.name.as_str() {
+            "player" => ev.player_entity = v.as_i32().unwrap_or(0).clamp(0, 255) as u8,
+            "area" => ev.area = v.as_i32().unwrap_or(-1).clamp(-1, 127) as i8,
+            _ => {}
+        }
+    }
+    ev
 }

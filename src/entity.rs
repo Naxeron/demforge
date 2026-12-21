@@ -161,7 +161,13 @@ pub struct PlayerEntityState {
     pub body: u16,
     pub player_cond: u32,
     pub player_cond_ex: u32,
+    pub player_cond_ex2: u32,
     pub condition_bits: u32,
+    /// Spy disguise telemetry (`DT_TFPlayerShared`).
+    pub disguise_team: u8,
+    pub disguise_class: u8,
+    pub disguise_target: u8,
+    pub disguise_health: i16,
     /// `DT_TFPlayerShared::m_bJumping` — true while player is in an active jump arc.
     pub jumping: bool,
     /// `DT_TFPlayerShared::m_iAirDash` — Scout double-jump counter (>0 while air-dashing).
@@ -218,7 +224,12 @@ impl Default for PlayerEntityState {
             body: 0,
             player_cond: 0,
             player_cond_ex: 0,
+            player_cond_ex2: 0,
             condition_bits: 0,
+            disguise_team: 0,
+            disguise_class: 0,
+            disguise_target: 0,
+            disguise_health: 0,
             jumping: false,
             air_dash: 0,
             carrying_object: false,
@@ -414,6 +425,24 @@ pub struct DynamicPropState {
     pub carried: bool,
     pub is_transient: bool,
     pub is_building: bool,
+    /// `0` = generic prop, `1` = Sentry, `2` = Dispenser, `3` = Teleporter, `4` = Sapper, `5` = CaptureFlag.
+    pub obj_kind: u8,
+    pub health: i16,
+    pub max_health: i16,
+    pub constructed: f32,
+    pub upgrade_level: u8,
+    pub ammo_shells: u16,
+    pub ammo_rockets: u8,
+    pub kills: u16,
+    pub has_sapper: bool,
+    pub building_active: bool,
+    pub obj_mode: u8,
+    pub builder_entity: u16,
+    pub tele_recharge_time: f32,
+    pub tele_times_used: u16,
+    pub disp_metal: u16,
+    pub flag_status: u8,
+    pub owner_entity: u16,
     pub model_index: u16,
     pub origin: [f32; 3],
     pub angles: [f32; 3],
@@ -465,6 +494,23 @@ impl Default for DynamicPropState {
             carried: false,
             is_transient: false,
             is_building: false,
+            obj_kind: 0,
+            health: 0,
+            max_health: 0,
+            constructed: 1.0,
+            upgrade_level: 1,
+            ammo_shells: 0,
+            ammo_rockets: 0,
+            kills: 0,
+            has_sapper: false,
+            building_active: false,
+            obj_mode: 0,
+            builder_entity: 0,
+            tele_recharge_time: 0.0,
+            tele_times_used: 0,
+            disp_metal: 0,
+            flag_status: 0,
+            owner_entity: 0,
             model_index: 0,
             origin: [0.0; 3],
             angles: [0.0; 3],
@@ -506,6 +552,26 @@ pub struct ObjectiveResourceState {
     pub cp_in_mini_round: u8,
     /// `m_flPathDistance[0..8]` (`0.0..=1.0` normalized Payload track position).
     pub path_distance: [f32; 8],
+    /// `m_flLazyCapPerc[0..8]` (`0.0..=1.0` live capture progress).
+    pub lazy_cap_perc: [f32; 8],
+    /// Bitmask of `m_bBlocked[0..8]` (contested/blocked control points).
+    pub cp_blocked: u8,
+    /// `m_iNumTeamMembers[cp + team*8]` (`[0]` = RED team 2, `[1]` = BLU team 3).
+    pub num_team_members: [[u8; 8]; 2],
+    /// `m_iTeamIcons[cp + team*8]` (`[0]` = neutral, `[1]` = RED, `[2]` = BLU; index into `"Materials"` stringtable).
+    pub team_icons: [[u16; 8]; 3],
+    /// `m_iTeamOverlays[cp + team*8]` (`[0]` = neutral, `[1]` = RED, `[2]` = BLU; index into `"Materials"` stringtable).
+    pub team_overlays: [[u16; 8]; 3],
+    /// `m_flUnlockTimes[0..8]` (server curtime when locked CP unlocks).
+    pub unlock_times: [f32; 8],
+    /// `m_flCPTimerTimes[0..8]` (CP-specific countdown timer).
+    pub cp_timer_times: [f32; 8],
+    /// `m_pszCapLayoutInHUD` (e.g. `"3,0 1 2"` for multi-row pyramid maps like `cp_hadal`).
+    pub cap_layout: [u8; 32],
+    pub cap_layout_len: u8,
+    /// `m_flCustomPositionX` / `m_flCustomPositionY` (`-1.0` when unset).
+    pub custom_pos_x: f32,
+    pub custom_pos_y: f32,
     /// Bitmask of `m_bTeamCanCap[cp + team*8]` for RED (`[0]`) and BLU (`[1]`).
     pub team_can_cap: [u8; 2],
     /// Whether `m_bTeamCanCap` has been populated from the wire.
@@ -525,6 +591,17 @@ impl Default for ObjectiveResourceState {
             cp_visible: 0,
             cp_in_mini_round: 0,
             path_distance: [0.0; 8],
+            lazy_cap_perc: [0.0; 8],
+            cp_blocked: 0,
+            num_team_members: [[0; 8]; 2],
+            team_icons: [[0; 8]; 3],
+            team_overlays: [[0; 8]; 3],
+            unlock_times: [0.0; 8],
+            cp_timer_times: [-1.0; 8],
+            cap_layout: [0; 32],
+            cap_layout_len: 0,
+            custom_pos_x: -1.0,
+            custom_pos_y: -1.0,
             team_can_cap: [0xFF, 0xFF],
             team_can_cap_valid: false,
             prev_points: [[[-1; 3]; 8]; 2],
@@ -533,6 +610,49 @@ impl Default for ObjectiveResourceState {
 }
 
 impl ObjectiveResourceState {
+    #[inline]
+    pub fn cap_layout_str(&self) -> &str {
+        let len = (self.cap_layout_len as usize).min(self.cap_layout.len());
+        std::str::from_utf8(&self.cap_layout[..len]).unwrap_or("")
+    }
+
+    #[inline]
+    pub fn cappers_for_team(&self, cp: usize, team: u8) -> u8 {
+        if cp >= 8 {
+            return 0;
+        }
+        match team {
+            2 => self.num_team_members[0][cp],
+            3 => self.num_team_members[1][cp],
+            _ => 0,
+        }
+    }
+
+    #[inline]
+    pub fn icon_index(&self, cp: usize, team: u8) -> u16 {
+        if cp >= 8 {
+            return 0;
+        }
+        let slot = match team {
+            2 => 1,
+            3 => 2,
+            _ => 0,
+        };
+        self.team_icons[slot][cp]
+    }
+
+    #[inline]
+    pub fn overlay_index(&self, cp: usize, team: u8) -> u16 {
+        if cp >= 8 {
+            return 0;
+        }
+        let slot = match team {
+            2 => 1,
+            3 => 2,
+            _ => 0,
+        };
+        self.team_overlays[slot][cp]
+    }
     /// Exact Valve `CControlPointIcon::IsPointLocked()` (`hud_controlpointicons.cpp:410-429`) +
     /// `CTFGameRules::TeamMayCapturePoint()` (`tf_gamerules.cpp:16142-16185`)!
     pub fn is_point_locked(&self, cp: usize) -> bool {
@@ -626,8 +746,17 @@ pub struct TrainWatcherState {
     pub recede_time: f32,
 }
 
-/// Compact `CTFPlayerResource` + Round/KOTH/Payload snapshot for VGUI2 HUD elements
-/// (`HudMatchStatus`, `TeamStatus`, `ObjectiveStatusTimePanel`, `HudKothTimeStatus`, `ObjectiveStatusEscort`).
+/// Live `CCaptureFlag` intelligence briefcase state for CTF `HudObjectiveFlagPanel`.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct CaptureFlagState {
+    pub active: bool,
+    pub team: u8,         // 2 = RED intel, 3 = BLU intel
+    pub status: u8,       // 0 = Home, 1 = Stolen/Carried, 2 = Dropped
+    pub owner_entity: u8, // carrier entity index when stolen
+    pub origin: [f32; 3],
+}
+
+/// Compact `CTFPlayerResource` + Round/KOTH/Payload/CTF snapshot for VGUI2 HUD elements.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MatchHudState {
     pub valid: bool,
@@ -643,11 +772,19 @@ pub struct MatchHudState {
     pub red_koth_timer: RoundTimerState,
     pub blu_koth_timer: RoundTimerState,
     pub escort: TrainWatcherState,
+    /// Second Payload Race cart watcher (when playing `plr_*` maps!).
+    pub escort_red: TrainWatcherState,
+    /// `CTFTeam::m_iScore` for RED and BLU teams.
+    pub red_score: i16,
+    pub blu_score: i16,
+    /// Live CTF flags (`[0]` = RED intel, `[1]` = BLU intel).
+    pub flags: [CaptureFlagState; 2],
     /// `CTFPlayerResource` per player slot `1..=33`.
     pub pr_connected_mask: u64,
     pub pr_team: [u8; 34],
     pub pr_class: [u8; 34],
     pub pr_alive_mask: u64,
+    pub pr_health: [i16; 34],
     pub pr_max_health: [i16; 34],
     pub pr_respawn_time: [f32; 34],
     pub pr_score: [i16; 34],
@@ -667,10 +804,15 @@ impl Default for MatchHudState {
             red_koth_timer: RoundTimerState::default(),
             blu_koth_timer: RoundTimerState::default(),
             escort: TrainWatcherState::default(),
+            escort_red: TrainWatcherState::default(),
+            red_score: 0,
+            blu_score: 0,
+            flags: [CaptureFlagState::default(); 2],
             pr_connected_mask: 0,
             pr_team: [0; 34],
             pr_class: [0; 34],
             pr_alive_mask: 0,
+            pr_health: [0; 34],
             pr_max_health: [0; 34],
             pr_respawn_time: [0.0; 34],
             pr_score: [0; 34],
@@ -678,7 +820,25 @@ impl Default for MatchHudState {
     }
 }
 
-/// Per-tick compact POV HUD telemetry (ammo reserve, metal, cloak/charge/rage meters, stickies, max HP).
+/// Live Engineer building HUD telemetry (`[0]=Sentry, [1]=Dispenser, [2]=TeleEntrance, [3]=TeleExit`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BuildingHudSlot {
+    pub active: bool,
+    pub health: i16,
+    pub max_health: i16,
+    pub constructed: f32,
+    pub upgrade_level: u8,
+    pub ammo_shells: u16,
+    pub ammo_rockets: u8,
+    pub kills: u16,
+    pub has_sapper: bool,
+    pub is_building: bool,
+    pub tele_recharge_time: f32,
+    pub tele_times_used: u16,
+    pub disp_metal: u16,
+}
+
+/// Per-tick compact POV HUD telemetry (ammo reserve, metal, cloak/charge/rage meters, stickies, max HP, disguise, buildings).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PovHudSnapshot {
     pub reserve_ammo: i16,
@@ -692,6 +852,11 @@ pub struct PovHudSnapshot {
     pub charge_pct: u8,
     pub medigun_target: u8,
     pub max_health: i16,
+    pub disguise_team: u8,
+    pub disguise_class: u8,
+    pub disguise_target: u8,
+    pub disguise_health: i16,
+    pub buildings: [BuildingHudSlot; 4],
 }
 
 /// Tracked live projectile state (rockets, pipes, stickies, arrows, flares, etc.).
@@ -861,6 +1026,8 @@ pub struct EntityWorld {
     red_koth_timer_eid: u16,
     blu_koth_timer_eid: u16,
     train_watcher_eid: u16,
+    train_watcher_red_eid: u16,
+    team_entities: Vec<(u16, u8, i16)>,
     /// Compact active-entity bitsets so per-tick snapshotting runs in O(active) instead of O(2048)!
     active_slots: BitSet2048,
     pub active_players: u128,
@@ -928,6 +1095,8 @@ impl EntityWorld {
             red_koth_timer_eid: 0,
             blu_koth_timer_eid: 0,
             train_watcher_eid: 0,
+            train_watcher_red_eid: 0,
+            team_entities: Vec::with_capacity(4),
             active_slots: BitSet2048::default(),
             active_players: 0,
             active_mediguns: BitSet2048::default(),
@@ -1550,6 +1719,7 @@ impl EntityWorld {
                         dp.active = true;
                         dp.is_transient = class.prop_is_transient;
                         dp.is_building = class.prop_is_building;
+                        dp.obj_kind = classify_dynprop_obj_kind(&class.class_name);
                         dp.pose_loop_mask = class.prop_pose_loop_mask;
                         if let Some((prev_seq, prev_nsp, prev_start)) = prev_dp_anim {
                             if dp.sequence == prev_seq && dp.new_seq_parity == prev_nsp {
@@ -1656,6 +1826,7 @@ impl EntityWorld {
                             dp.in_pvs = true;
                             dp.is_transient = class.prop_is_transient;
                             dp.is_building = class.prop_is_building;
+                            dp.obj_kind = classify_dynprop_obj_kind(&class.class_name);
                             if !dp.active {
                                 dp.active = true;
                                 self.active_dynamic_props.insert(eid);
@@ -1795,7 +1966,8 @@ impl EntityWorld {
             ClassKind::PlayerResource
             | ClassKind::RoundTimer
             | ClassKind::TrainWatcher
-            | ClassKind::GameRules => self.match_hud.valid,
+            | ClassKind::GameRules
+            | ClassKind::Team => self.match_hud.valid,
             _ => false,
         }
     }
@@ -1859,6 +2031,10 @@ impl EntityWorld {
                 if self.train_watcher_eid == eid as u16 {
                     self.train_watcher_eid = 0;
                     self.match_hud.escort.active = false;
+                    self.match_hud_dirty = true;
+                } else if self.train_watcher_red_eid == eid as u16 {
+                    self.train_watcher_red_eid = 0;
+                    self.match_hud.escort_red.active = false;
                     self.match_hud_dirty = true;
                 }
             }
@@ -2248,6 +2424,10 @@ impl EntityWorld {
                     self.train_watcher_eid = 0;
                     self.match_hud.escort.active = false;
                     self.match_hud_dirty = true;
+                } else if self.train_watcher_red_eid == eid as u16 {
+                    self.train_watcher_red_eid = 0;
+                    self.match_hud.escort_red.active = false;
+                    self.match_hud_dirty = true;
                 }
             }
             ClassKind::FlameManager => {
@@ -2403,8 +2583,23 @@ impl EntityWorld {
                 TrackSlot::PlayerCondEx => {
                     p.player_cond_ex = hp.decoder.decode_i32(&mut br, cold)? as u32;
                 }
+                TrackSlot::PlayerCondEx2 => {
+                    p.player_cond_ex2 = hp.decoder.decode_i32(&mut br, cold)? as u32;
+                }
                 TrackSlot::ConditionBits => {
                     p.condition_bits = hp.decoder.decode_i32(&mut br, cold)? as u32;
+                }
+                TrackSlot::DisguiseTeam => {
+                    p.disguise_team = hp.decoder.decode_i32(&mut br, cold)?.clamp(0, 255) as u8;
+                }
+                TrackSlot::DisguiseClass => {
+                    p.disguise_class = hp.decoder.decode_i32(&mut br, cold)?.clamp(0, 255) as u8;
+                }
+                TrackSlot::DisguiseTargetIndex => {
+                    p.disguise_target = hp.decoder.decode_i32(&mut br, cold)?.clamp(0, 255) as u8;
+                }
+                TrackSlot::DisguiseHealth => {
+                    p.disguise_health = hp.decoder.decode_i32(&mut br, cold)?.clamp(0, 32767) as i16;
                 }
                 TrackSlot::SimTime => {
                     let addt = hp.decoder.decode_i32(&mut br, cold)?;
@@ -2801,6 +2996,71 @@ impl EntityWorld {
                         changed = true;
                     }
                 }
+                TrackSlot::Health => {
+                    dp.health = hp.decoder.decode_i32(&mut br, cold)?.clamp(0, 32767) as i16;
+                }
+                TrackSlot::MaxHealth => {
+                    dp.max_health = hp.decoder.decode_i32(&mut br, cold)?.clamp(0, 32767) as i16;
+                }
+                TrackSlot::ObjConstructed => {
+                    let c = hp.decoder.decode_f32(&mut br, cold)?;
+                    if c.is_finite() {
+                        dp.constructed = c.clamp(0.0, 1.0);
+                    }
+                }
+                TrackSlot::ObjUpgradeLevel => {
+                    dp.upgrade_level = hp.decoder.decode_i32(&mut br, cold)?.clamp(1, 3) as u8;
+                }
+                TrackSlot::ObjAmmoShells => {
+                    dp.ammo_shells = hp.decoder.decode_i32(&mut br, cold)?.clamp(0, 65535) as u16;
+                }
+                TrackSlot::ObjAmmoRockets => {
+                    dp.ammo_rockets = hp.decoder.decode_i32(&mut br, cold)?.clamp(0, 255) as u8;
+                }
+                TrackSlot::ObjKills => {
+                    dp.kills = hp.decoder.decode_i32(&mut br, cold)?.clamp(0, 65535) as u16;
+                }
+                TrackSlot::ObjHasSapper => {
+                    dp.has_sapper = hp.decoder.decode_i32(&mut br, cold)? != 0;
+                }
+                TrackSlot::ObjIsBuilding => {
+                    dp.building_active = hp.decoder.decode_i32(&mut br, cold)? != 0;
+                }
+                TrackSlot::ObjMode => {
+                    dp.obj_mode = hp.decoder.decode_i32(&mut br, cold)?.clamp(0, 255) as u8;
+                }
+                TrackSlot::ObjBuilder => {
+                    let h = hp.decoder.decode_i32(&mut br, cold)? as u32;
+                    dp.builder_entity = if h == 0 || h == 0x1F_FFFF || (h & 0x7FF) == 0x7FF {
+                        0
+                    } else {
+                        (h & 0x7FF) as u16
+                    };
+                }
+                TrackSlot::ObjTeleCharge => {
+                    let t = hp.decoder.decode_f32(&mut br, cold)?;
+                    if t.is_finite() {
+                        dp.tele_recharge_time = t;
+                    }
+                }
+                TrackSlot::ObjTeleTimesUsed => {
+                    dp.tele_times_used = hp.decoder.decode_i32(&mut br, cold)?.clamp(0, 65535) as u16;
+                }
+                TrackSlot::ObjDispMetal => {
+                    dp.disp_metal = hp.decoder.decode_i32(&mut br, cold)?.clamp(0, 65535) as u16;
+                }
+                TrackSlot::FlagStatus => {
+                    dp.flag_status = hp.decoder.decode_i32(&mut br, cold)?.clamp(0, 255) as u8;
+                    changed = true;
+                }
+                TrackSlot::OwnerEntity => {
+                    let h = hp.decoder.decode_i32(&mut br, cold)? as u32;
+                    dp.owner_entity = if h == 0 || h == 0x1F_FFFF || (h & 0x7FF) == 0x7FF {
+                        0
+                    } else {
+                        (h & 0x7FF) as u16
+                    };
+                }
                 _ => {
                     let _ = hp.decoder.skip(&mut br, cold)?;
                 }
@@ -2818,6 +3078,9 @@ impl EntityWorld {
             } else {
                 self.parented_props.remove(eid);
             }
+        }
+        if self.dynamic_props[eid].obj_kind == 5 {
+            self.sync_capture_flag_into_match_hud(eid);
         }
         self.props_decoded += count;
         Ok(())
@@ -3170,8 +3433,23 @@ impl EntityWorld {
                     (TrackSlot::PlayerCondEx, DecodedValue::Int(c)) => {
                         p.player_cond_ex = c as u32;
                     }
+                    (TrackSlot::PlayerCondEx2, DecodedValue::Int(c)) => {
+                        p.player_cond_ex2 = c as u32;
+                    }
                     (TrackSlot::ConditionBits, DecodedValue::Int(c)) => {
                         p.condition_bits = c as u32;
+                    }
+                    (TrackSlot::DisguiseTeam, DecodedValue::Int(v)) => {
+                        p.disguise_team = v.clamp(0, 255) as u8;
+                    }
+                    (TrackSlot::DisguiseClass, DecodedValue::Int(v)) => {
+                        p.disguise_class = v.clamp(0, 255) as u8;
+                    }
+                    (TrackSlot::DisguiseTargetIndex, DecodedValue::Int(v)) => {
+                        p.disguise_target = v.clamp(0, 255) as u8;
+                    }
+                    (TrackSlot::DisguiseHealth, DecodedValue::Int(v)) => {
+                        p.disguise_health = v.clamp(0, 32767) as i16;
                     }
                     (TrackSlot::SimTime, DecodedValue::Int(addt)) => {
                         if self.server_tick > 0 {
@@ -3544,6 +3822,65 @@ impl EntityWorld {
                             }
                         }
                     }
+                    (TrackSlot::Health, DecodedValue::Int(v)) => {
+                        dp.health = v.clamp(0, 32767) as i16;
+                    }
+                    (TrackSlot::MaxHealth, DecodedValue::Int(v)) => {
+                        dp.max_health = v.clamp(0, 32767) as i16;
+                    }
+                    (TrackSlot::ObjConstructed, DecodedValue::Float(c)) if c.is_finite() => {
+                        dp.constructed = c.clamp(0.0, 1.0);
+                    }
+                    (TrackSlot::ObjUpgradeLevel, DecodedValue::Int(v)) => {
+                        dp.upgrade_level = v.clamp(1, 3) as u8;
+                    }
+                    (TrackSlot::ObjAmmoShells, DecodedValue::Int(v)) => {
+                        dp.ammo_shells = v.clamp(0, 65535) as u16;
+                    }
+                    (TrackSlot::ObjAmmoRockets, DecodedValue::Int(v)) => {
+                        dp.ammo_rockets = v.clamp(0, 255) as u8;
+                    }
+                    (TrackSlot::ObjKills, DecodedValue::Int(v)) => {
+                        dp.kills = v.clamp(0, 65535) as u16;
+                    }
+                    (TrackSlot::ObjHasSapper, DecodedValue::Int(v)) => {
+                        dp.has_sapper = v != 0;
+                    }
+                    (TrackSlot::ObjIsBuilding, DecodedValue::Int(v)) => {
+                        dp.building_active = v != 0;
+                    }
+                    (TrackSlot::ObjMode, DecodedValue::Int(v)) => {
+                        dp.obj_mode = v.clamp(0, 255) as u8;
+                    }
+                    (TrackSlot::ObjBuilder, DecodedValue::Int(h)) => {
+                        let u = h as u32;
+                        dp.builder_entity = if u == 0 || u == 0x1F_FFFF || (u & 0x7FF) == 0x7FF {
+                            0
+                        } else {
+                            (u & 0x7FF) as u16
+                        };
+                    }
+                    (TrackSlot::ObjTeleCharge, DecodedValue::Float(t)) if t.is_finite() => {
+                        dp.tele_recharge_time = t;
+                    }
+                    (TrackSlot::ObjTeleTimesUsed, DecodedValue::Int(v)) => {
+                        dp.tele_times_used = v.clamp(0, 65535) as u16;
+                    }
+                    (TrackSlot::ObjDispMetal, DecodedValue::Int(v)) => {
+                        dp.disp_metal = v.clamp(0, 65535) as u16;
+                    }
+                    (TrackSlot::FlagStatus, DecodedValue::Int(v)) => {
+                        dp.flag_status = v.clamp(0, 255) as u8;
+                        changed = true;
+                    }
+                    (TrackSlot::OwnerEntity, DecodedValue::Int(h)) => {
+                        let u = h as u32;
+                        dp.owner_entity = if u == 0 || u == 0x1F_FFFF || (u & 0x7FF) == 0x7FF {
+                            0
+                        } else {
+                            (u & 0x7FF) as u16
+                        };
+                    }
                     _ => {}
                 }
                 if changed {
@@ -3554,6 +3891,9 @@ impl EntityWorld {
                     } else {
                         self.parented_props.remove(eid);
                     }
+                }
+                if self.dynamic_props[eid].obj_kind == 5 {
+                    self.sync_capture_flag_into_match_hud(eid);
                 }
             }
             ClassKind::Wearable => {
@@ -3811,6 +4151,104 @@ impl EntityWorld {
                             self.objective_dirty = true;
                         }
                     }
+                    (TrackSlot::ObjCpLazyCapPerc(cp_idx), DecodedValue::Float(perc)) => {
+                        let idx = cp_idx as usize;
+                        let clamped = perc.clamp(0.0, 1.0);
+                        if idx < 8 && (obj.lazy_cap_perc[idx] - clamped).abs() > 1e-3 {
+                            obj.lazy_cap_perc[idx] = clamped;
+                            self.objective_dirty = true;
+                        }
+                    }
+                    (TrackSlot::ObjCpBlocked(cp_idx), DecodedValue::Int(blk)) => {
+                        if cp_idx < 8 {
+                            let mask = 1u8 << cp_idx;
+                            let next = if blk != 0 {
+                                obj.cp_blocked | mask
+                            } else {
+                                obj.cp_blocked & !mask
+                            };
+                            if obj.cp_blocked != next {
+                                obj.cp_blocked = next;
+                                self.objective_dirty = true;
+                            }
+                        }
+                    }
+                    (TrackSlot::ObjCpTeamMembers(flat_idx), DecodedValue::Int(cnt)) => {
+                        let team_idx = ((flat_idx - 16) / 8) as usize;
+                        let cp_idx = ((flat_idx - 16) % 8) as usize;
+                        if team_idx < 2 && cp_idx < 8 {
+                            let v = cnt.clamp(0, 255) as u8;
+                            if obj.num_team_members[team_idx][cp_idx] != v {
+                                obj.num_team_members[team_idx][cp_idx] = v;
+                                self.objective_dirty = true;
+                            }
+                        }
+                    }
+                    (TrackSlot::ObjCpTeamIcon(flat_idx), DecodedValue::Int(icon_i)) => {
+                        let (team_slot, cp_idx) = if flat_idx < 8 {
+                            (0usize, flat_idx as usize)
+                        } else if flat_idx < 24 {
+                            (1usize, (flat_idx - 16) as usize)
+                        } else {
+                            (2usize, (flat_idx - 24) as usize)
+                        };
+                        if cp_idx < 8 {
+                            let v = icon_i.clamp(0, 65535) as u16;
+                            if obj.team_icons[team_slot][cp_idx] != v {
+                                obj.team_icons[team_slot][cp_idx] = v;
+                                self.objective_dirty = true;
+                            }
+                        }
+                    }
+                    (TrackSlot::ObjCpTeamOverlay(flat_idx), DecodedValue::Int(ov_i)) => {
+                        let (team_slot, cp_idx) = if flat_idx < 8 {
+                            (0usize, flat_idx as usize)
+                        } else if flat_idx < 24 {
+                            (1usize, (flat_idx - 16) as usize)
+                        } else {
+                            (2usize, (flat_idx - 24) as usize)
+                        };
+                        if cp_idx < 8 {
+                            let v = ov_i.clamp(0, 65535) as u16;
+                            if obj.team_overlays[team_slot][cp_idx] != v {
+                                obj.team_overlays[team_slot][cp_idx] = v;
+                                self.objective_dirty = true;
+                            }
+                        }
+                    }
+                    (TrackSlot::ObjCpUnlockTime(cp_idx), DecodedValue::Float(t)) => {
+                        let idx = cp_idx as usize;
+                        if idx < 8 && (obj.unlock_times[idx] - t).abs() > 0.05 {
+                            obj.unlock_times[idx] = t;
+                            self.objective_dirty = true;
+                        }
+                    }
+                    (TrackSlot::ObjCpTimerTime(cp_idx), DecodedValue::Float(t)) => {
+                        let idx = cp_idx as usize;
+                        if idx < 8 && (obj.cp_timer_times[idx] - t).abs() > 0.05 {
+                            obj.cp_timer_times[idx] = t;
+                            self.objective_dirty = true;
+                        }
+                    }
+                    (TrackSlot::ObjCapLayoutInHud, DecodedValue::Str(buf, len)) => {
+                        if obj.cap_layout != buf || obj.cap_layout_len != len {
+                            obj.cap_layout = buf;
+                            obj.cap_layout_len = len;
+                            self.objective_dirty = true;
+                        }
+                    }
+                    (TrackSlot::ObjCustomPosX, DecodedValue::Float(x)) => {
+                        if (obj.custom_pos_x - x).abs() > 1e-4 {
+                            obj.custom_pos_x = x;
+                            self.objective_dirty = true;
+                        }
+                    }
+                    (TrackSlot::ObjCustomPosY, DecodedValue::Float(y)) => {
+                        if (obj.custom_pos_y - y).abs() > 1e-4 {
+                            obj.custom_pos_y = y;
+                            self.objective_dirty = true;
+                        }
+                    }
                     (TrackSlot::ObjTeamCanCap(flat_idx), DecodedValue::Int(can_cap)) => {
                         let team_idx = ((flat_idx - 16) / 8) as usize;
                         let cp_idx = (flat_idx - 16) % 8;
@@ -3887,6 +4325,13 @@ impl EntityWorld {
                         let v = c.clamp(0, 255) as u8;
                         if mh.pr_class[idx as usize] != v {
                             mh.pr_class[idx as usize] = v;
+                            self.match_hud_dirty = true;
+                        }
+                    }
+                    (TrackSlot::PrHealth(idx), DecodedValue::Int(h)) if (idx as usize) < 34 => {
+                        let v = h.clamp(0, 32767) as i16;
+                        if mh.pr_health[idx as usize] != v {
+                            mh.pr_health[idx as usize] = v;
                             self.match_hud_dirty = true;
                         }
                     }
@@ -3984,6 +4429,34 @@ impl EntityWorld {
                         }
                         _ => {}
                     }
+                    self.match_hud_dirty = true;
+                }
+            }
+            ClassKind::Team => {
+                let eid16 = eid as u16;
+                let entry = if let Some(e) = self.team_entities.iter_mut().find(|e| e.0 == eid16) {
+                    e
+                } else {
+                    self.team_entities.push((eid16, 0, 0));
+                    self.team_entities.last_mut().unwrap()
+                };
+                match (slot, val) {
+                    (TrackSlot::TeamNum, DecodedValue::Int(t)) => {
+                        entry.1 = t.clamp(0, 255) as u8;
+                    }
+                    (TrackSlot::TeamScore, DecodedValue::Int(s)) => {
+                        entry.2 = s.clamp(-32768, 32767) as i16;
+                    }
+                    _ => {}
+                }
+                let (tnum, sc) = (entry.1, entry.2);
+                if tnum == 2 && self.match_hud.red_score != sc {
+                    self.match_hud.red_score = sc;
+                    self.match_hud.valid = true;
+                    self.match_hud_dirty = true;
+                } else if tnum == 3 && self.match_hud.blu_score != sc {
+                    self.match_hud.blu_score = sc;
+                    self.match_hud.valid = true;
                     self.match_hud_dirty = true;
                 }
             }
@@ -4098,6 +4571,46 @@ impl EntityWorld {
         if pov_eid < self.match_hud.pr_max_health.len() && self.match_hud.pr_max_health[pov_eid] > 0 {
             out.max_health = self.match_hud.pr_max_health[pov_eid];
         }
+        out.disguise_team = p.disguise_team;
+        out.disguise_class = p.disguise_class;
+        out.disguise_target = p.disguise_target;
+        out.disguise_health = p.disguise_health;
+
+        // Snapshot POV Engineer buildings (`[0]=Sentry, [1]=Dispenser, [2]=TeleEntrance, [3]=TeleExit`)!
+        if p.class_id == 9 {
+            for beid in self.active_dynamic_props.iter_ones() {
+                let dp = &self.dynamic_props[beid];
+                if !dp.active || !dp.is_building {
+                    continue;
+                }
+                if dp.builder_entity as usize != pov_eid {
+                    continue;
+                }
+                let slot = match dp.obj_kind {
+                    1 => 0, // Sentry
+                    2 => 1, // Dispenser
+                    3 => {
+                        if dp.obj_mode == 1 { 3 } else { 2 } // Tele Entrance / Exit
+                    }
+                    _ => continue,
+                };
+                out.buildings[slot] = BuildingHudSlot {
+                    active: true,
+                    health: dp.health,
+                    max_health: dp.max_health.max(1),
+                    constructed: dp.constructed,
+                    upgrade_level: dp.upgrade_level.clamp(1, 3),
+                    ammo_shells: dp.ammo_shells,
+                    ammo_rockets: dp.ammo_rockets,
+                    kills: dp.kills,
+                    has_sapper: dp.has_sapper,
+                    is_building: dp.building_active,
+                    tele_recharge_time: dp.tele_recharge_time,
+                    tele_times_used: dp.tele_times_used,
+                    disp_metal: dp.disp_metal,
+                };
+            }
+        }
 
         let wh = p.active_weapon_ehandle;
         let weid = if wh == 0 || wh == 0x1F_FFFF || (wh & 0x7FF) == 0x7FF {
@@ -4148,6 +4661,40 @@ impl EntityWorld {
             }
         }
         out
+    }
+
+    #[inline]
+    fn sync_capture_flag_into_match_hud(&mut self, eid: usize) {
+        let dp = &self.dynamic_props[eid];
+        let slot = match dp.team {
+            2 => 0usize,
+            3 => 1usize,
+            _ => return,
+        };
+        let next = CaptureFlagState {
+            active: dp.active,
+            team: dp.team,
+            status: dp.flag_status,
+            owner_entity: dp.owner_entity.min(127) as u8,
+            origin: dp.origin,
+        };
+        if self.match_hud.flags[slot] != next {
+            self.match_hud.flags[slot] = next;
+            self.match_hud.valid = true;
+            self.match_hud_dirty = true;
+        }
+    }
+}
+
+#[inline]
+fn classify_dynprop_obj_kind(class_name: &str) -> u8 {
+    match class_name {
+        "CObjectSentrygun" => 1,
+        "CObjectDispenser" | "CObjectCartDispenser" => 2,
+        "CObjectTeleporter" => 3,
+        "CObjectSapper" => 4,
+        "CCaptureFlag" | "CTFCaptureFlag" => 5,
+        _ => 0,
     }
 }
 

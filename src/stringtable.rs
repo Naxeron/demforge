@@ -116,6 +116,9 @@ pub struct StringTableStore {
     pub dynamic_models_rev: u32,
     /// `ParticleEffectNames` particle system names indexed by `m_iParticleSystemIndex`.
     pub particle_effect_names: Vec<String>,
+    /// `Materials` precached material paths indexed by `GetMaterialNameFromIndex(nIndex)`
+    /// (used by `CTFObjectiveResource::m_iTeamIcons` / `m_iTeamOverlays` for map-specific CP icons!).
+    pub materials: Vec<String>,
 }
 
 impl StringTableStore {
@@ -178,7 +181,13 @@ impl StringTableStore {
             let is_models = name == "modelprecache";
             let is_dynamic_models = name.eq_ignore_ascii_case("DynamicModels");
             let is_particles = name == "ParticleEffectNames";
-            let keep = is_userinfo || is_baseline || is_models || is_dynamic_models || is_particles;
+            let is_materials = name == "Materials";
+            let keep = is_userinfo
+                || is_baseline
+                || is_models
+                || is_dynamic_models
+                || is_particles
+                || is_materials;
             let existing_tid = if keep {
                 self.tables
                     .iter()
@@ -259,6 +268,11 @@ impl StringTableStore {
                         self.particle_effect_names.resize(slot + 1, String::new());
                     }
                     self.particle_effect_names[slot] = key.clone();
+                } else if is_materials {
+                    if slot >= self.materials.len() {
+                        self.materials.resize(slot + 1, String::new());
+                    }
+                    self.materials[slot] = key.clone();
                 }
                 if keep {
                     entries.push((key, data));
@@ -302,7 +316,8 @@ impl StringTableStore {
             || name == "instancebaseline"
             || name == "modelprecache"
             || name.eq_ignore_ascii_case("DynamicModels")
-            || name == "ParticleEffectNames";
+            || name == "ParticleEffectNames"
+            || name == "Materials";
         let table_id = self.tables.len();
         self.tables.push(StringTable {
             name,
@@ -342,6 +357,7 @@ impl StringTableStore {
             && table.name != "modelprecache"
             && !table.name.eq_ignore_ascii_case("DynamicModels")
             && table.name != "ParticleEffectNames"
+            && table.name != "Materials"
         {
             return Ok(());
         }
@@ -373,6 +389,7 @@ impl StringTableStore {
             is_models,
             is_dynamic_models,
             is_particles,
+            is_materials,
         ) = {
             let t = &self.tables[table_id];
             (
@@ -384,6 +401,7 @@ impl StringTableStore {
                 t.name == "modelprecache",
                 t.name.eq_ignore_ascii_case("DynamicModels"),
                 t.name == "ParticleEffectNames",
+                t.name == "Materials",
             )
         };
         let entry_bits = if max_entries <= 1 {
@@ -503,6 +521,11 @@ impl StringTableStore {
                     self.particle_effect_names.resize(idx + 1, String::new());
                 }
                 self.particle_effect_names[idx] = entry_key;
+            } else if is_materials && !entry_key.is_empty() {
+                if idx >= self.materials.len() {
+                    self.materials.resize(idx + 1, String::new());
+                }
+                self.materials[idx] = entry_key;
             }
         }
         Ok(())

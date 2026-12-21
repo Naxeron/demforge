@@ -24,6 +24,8 @@ pub enum ControlKind {
     ContinuousProgressBar,
     TfProgressBar,
     TfHealthPanel,
+    IconPanel,
+    BuildingHealthBar,
     ModelPanel,
     Button,
 }
@@ -40,6 +42,8 @@ impl ControlKind {
             }
             "ctfprogressbar" | "circularprogressbar" => ControlKind::TfProgressBar,
             "ctfhealthpanel" => ControlKind::TfHealthPanel,
+            "ciconpanel" | "cbuildingstatusalerttray" => ControlKind::IconPanel,
+            "cbuildinghealthbar" => ControlKind::BuildingHealthBar,
             "cmodelpanel" | "ctfplayermodelpanel" | "citemmodelpanel" => ControlKind::ModelPanel,
             "ceximagebutton" | "cexbutton" | "button" => ControlKind::Button,
             "editablepanel" => ControlKind::EditablePanel,
@@ -451,6 +455,9 @@ pub struct VPanelNode {
     pub auto_wide_to_contents: bool,
     // Image properties
     pub image: String,
+    pub icon_name: String,
+    pub icon_pixel_rect: Option<[f32; 4]>,
+    pub icon_raw_mat: bool,
     pub teambg: [Option<String>; 4], // index 1..=3
     pub scale_image: bool,
     pub src_corner_w: i32,
@@ -462,6 +469,11 @@ pub struct VPanelNode {
     pub progress_dir: i32, // 0=East, 1=West, 2=North, 3=South
     pub radial_bg: VguiColor,
     pub radial_fg: VguiColor,
+    pub radial_warn: VguiColor,
+    pub radial_warn_pct: f32,
+    pub fg_image: String,
+    pub bg_image: String,
+    pub reverse_progress: bool,
     pub active_team: u8,
     pub bounds_override: Option<[i32; 4]>, // optional direct pixel override `(x, y, w, h)`
     // Solved layout outputs (in viewport pixel coordinates)
@@ -492,6 +504,8 @@ impl VPanelNode {
             | ControlKind::TfImagePanel
             | ControlKind::ScalableImagePanel
             | ControlKind::TfHealthPanel
+            | ControlKind::IconPanel
+            | ControlKind::BuildingHealthBar
             | ControlKind::EditablePanel => false,
             ControlKind::ContinuousProgressBar => true,
             _ => kv.get_str("bgcolor_override").is_some() || kv.get_str("bgcolor").is_some(),
@@ -549,6 +563,11 @@ impl VPanelNode {
             .get_str("color_inactive")
             .map(|s| scheme.get_color(s, VguiColor::rgba(60, 56, 52, 200)))
             .unwrap_or(VguiColor::rgba(60, 56, 52, 200));
+        let radial_warn = kv
+            .get_str("color_warning")
+            .map(|s| scheme.get_color(s, VguiColor::rgba(235, 80, 50, 255)))
+            .unwrap_or(VguiColor::rgba(235, 80, 50, 255));
+        let radial_warn_pct = kv.get_f32("percent_warning", 0.75);
 
         // Load nested child controls if this section contains sub-sections with ControlName/fieldName
         let mut children = Vec::new();
@@ -596,6 +615,9 @@ impl VPanelNode {
             all_caps: kv.get_bool("allcaps", false),
             auto_wide_to_contents: kv.get_bool("auto_wide_tocontents", false),
             image: kv.get_str("image").unwrap_or("").to_owned(),
+            icon_name: kv.get_str("icon").unwrap_or("").to_owned(),
+            icon_pixel_rect: None,
+            icon_raw_mat: false,
             teambg: [
                 None,
                 kv.get_str("teambg_1").map(str::to_owned),
@@ -611,6 +633,11 @@ impl VPanelNode {
             progress_dir: kv.get_i32("direction", 0),
             radial_bg,
             radial_fg,
+            radial_warn,
+            radial_warn_pct,
+            fg_image: kv.get_str("fg_image").unwrap_or("").to_owned(),
+            bg_image: kv.get_str("bg_image").unwrap_or("").to_owned(),
+            reverse_progress: false,
             active_team: 0,
             bounds_override: None,
             rel_x: 0,
@@ -957,7 +984,8 @@ impl VPanelNode {
         }
 
         let (_, screen_h) = surface.viewport_size();
-        if clip_to_self {
+        let do_clip = clip_to_self && self.control_kind != ControlKind::Label;
+        if do_clip {
             surface.push_clip(self.abs_x, self.abs_y, self.wide, self.tall);
         }
 
@@ -1017,7 +1045,10 @@ impl VPanelNode {
 
         // 3. Control-specific foreground paint
         match self.control_kind {
-            ControlKind::ImagePanel | ControlKind::TfImagePanel | ControlKind::ScalableImagePanel => {
+            ControlKind::ImagePanel
+            | ControlKind::TfImagePanel
+            | ControlKind::ScalableImagePanel
+            | ControlKind::IconPanel => {
                 if let Some(fc) = self.fill_color {
                     let c = fc.scale_alpha(eff_alpha);
                     if c.a > 0 {
@@ -1037,7 +1068,8 @@ impl VPanelNode {
                     .filter(|s| !s.is_empty())
                     .unwrap_or(&self.image);
                 if !img_name.is_empty() {
-                    if let Some(meta) = surface.load_vgui_texture(fs, img_name, true) {
+                    let prepend_vgui = !self.icon_raw_mat;
+                    if let Some(meta) = surface.load_vgui_texture(fs, img_name, prepend_vgui) {
                         let tint = self.draw_color.scale_alpha(eff_alpha);
                         let is_9slice = self.src_corner_w > 0
                             && self.src_corner_h > 0
@@ -1064,10 +1096,18 @@ impl VPanelNode {
                             let (dw, dh) = if self.scale_image
                                 || self.control_kind == ControlKind::ScalableImagePanel
                                 || self.control_kind == ControlKind::TfImagePanel
+                                || self.control_kind == ControlKind::IconPanel
                             {
                                 (self.wide as f32, self.tall as f32)
                             } else {
                                 (meta.width as f32, meta.height as f32)
+                            };
+                            let uv = if let Some([px, py, pw, ph]) = self.icon_pixel_rect {
+                                let aw = meta.width.max(1) as f32;
+                                let ah = meta.height.max(1) as f32;
+                                [px / aw, py / ah, (px + pw) / aw, (py + ph) / ah]
+                            } else {
+                                [0.0, 0.0, 1.0, 1.0]
                             };
                             let blend = if meta.multiply {
                                 VguiBlendMode::Multiply
@@ -1081,12 +1121,48 @@ impl VPanelNode {
                                 self.abs_y as f32,
                                 dw,
                                 dh,
-                                [0.0, 0.0, 1.0, 1.0],
+                                uv,
                                 meta.tex_id,
                                 tint,
                                 blend,
                             );
                         }
+                    }
+                }
+            }
+            ControlKind::BuildingHealthBar => {
+                // Exact Valve `CBuildingHealthBar` (`tf_hud_building_status.cpp:136-139`):
+                // vertical bottom-up segmented bar, gap=YRES(1), seg=YRES(3), red below 50%.
+                let bg_c = VguiColor::rgba(35, 32, 30, 175).scale_alpha(eff_alpha);
+                surface.draw_filled_rect(
+                    self.abs_x as f32,
+                    self.abs_y as f32,
+                    self.wide as f32,
+                    self.tall as f32,
+                    bg_c,
+                );
+                let frac = self.progress.clamp(0.0, 1.0);
+                let gap = VguiScheme::proportional_scale(screen_h, 1).max(1);
+                let seg_h = VguiScheme::proportional_scale(screen_h, 3).max(2);
+                let step = seg_h + gap;
+                let total_segs = ((self.tall + gap) / step).max(1);
+                let filled_segs = (total_segs as f32 * frac).ceil() as i32;
+                let bar_c = if frac < 0.5 {
+                    VguiColor::rgba(255, 40, 40, 255)
+                } else {
+                    VguiColor::rgba(235, 226, 202, 255)
+                }
+                .scale_alpha(eff_alpha);
+                for s in 0..filled_segs.min(total_segs) {
+                    let sy = self.abs_y + self.tall - (s + 1) * seg_h - s * gap;
+                    if sy >= self.abs_y {
+                        surface.draw_filled_rect(
+                            self.abs_x as f32,
+                            sy as f32,
+                            self.wide as f32,
+                            seg_h as f32,
+                            bar_c,
+                        );
                     }
                 }
             }
@@ -1151,15 +1227,49 @@ impl VPanelNode {
                 }
             }
             ControlKind::TfProgressBar => {
-                surface.draw_radial_pie(
-                    self.abs_x as f32,
-                    self.abs_y as f32,
-                    self.wide as f32,
-                    self.tall as f32,
-                    self.progress,
-                    self.radial_bg.scale_alpha(eff_alpha),
-                    self.radial_fg.scale_alpha(eff_alpha),
-                );
+                if !self.fg_image.is_empty() || !self.bg_image.is_empty() {
+                    let fg_name = if !self.fg_image.is_empty() {
+                        &self.fg_image
+                    } else {
+                        &self.bg_image
+                    };
+                    let bg_name = if !self.bg_image.is_empty() {
+                        &self.bg_image
+                    } else {
+                        &self.fg_image
+                    };
+                    if let (Some(bg_m), Some(fg_m)) = (
+                        surface.load_vgui_texture(fs, bg_name, true),
+                        surface.load_vgui_texture(fs, fg_name, true),
+                    ) {
+                        surface.draw_circular_textured_pie(
+                            self.abs_x as f32,
+                            self.abs_y as f32,
+                            self.wide as f32,
+                            self.tall as f32,
+                            self.progress,
+                            bg_m.tex_id,
+                            fg_m.tex_id,
+                            VguiColor::WHITE.scale_alpha(eff_alpha),
+                            self.reverse_progress,
+                        );
+                    }
+                } else {
+                    let active_col = if self.progress >= self.radial_warn_pct {
+                        self.radial_warn
+                    } else {
+                        self.radial_fg
+                    };
+                    surface.draw_radial_pie(
+                        self.abs_x as f32,
+                        self.abs_y as f32,
+                        self.wide as f32,
+                        self.tall as f32,
+                        self.progress,
+                        self.radial_bg.scale_alpha(eff_alpha),
+                        active_col.scale_alpha(eff_alpha),
+                    );
+                }
             }
             ControlKind::Label | ControlKind::Button => {
                 let mut text = localize.resolve_text(&self.label_text, vars);
@@ -1237,7 +1347,7 @@ impl VPanelNode {
             }
         }
 
-        if clip_to_self {
+        if do_clip {
             surface.pop_clip();
         }
     }

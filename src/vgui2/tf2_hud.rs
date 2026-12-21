@@ -6,10 +6,11 @@
 use crate::bsp::BspTree;
 use crate::datatable::{
     WEAPON_HUD_MEDIGUN, WEAPON_HUD_MELEE, WEAPON_HUD_PIPEBOMB, WEAPON_HUD_VACCINATOR,
+    WEAPON_HUD_XHAIR_CIRCLE, WEAPON_HUD_XHAIR_PLUS,
 };
-use crate::entity::{MatchHudState, ObjectiveResourceState, RoundTimerState};
+use crate::entity::{MatchHudState, ObjectiveResourceState, RoundTimerState, TrainWatcherState};
 use crate::math::{project_world_to_screen, source_angles_forward, Mat4};
-use crate::timeline::{CombatTextKind, DemoTimeline, PlayerSnapshot, SampledFrame};
+use crate::timeline::{CombatTextKind, DemoTimeline, HudFeedEvent, HudFeedKind, PlayerSnapshot, SampledFrame};
 use crate::vgui2::anim::{PanelAnimOverride, VguiAnimController};
 use crate::vgui2::font::VguiFontManager;
 use crate::vgui2::fs::{decode_source_text, HudProfile, VguiFs};
@@ -18,8 +19,10 @@ use crate::vgui2::layout::{compute_pos, ControlKind, VPanelNode};
 use crate::vgui2::localize::LocalizeTable;
 use crate::vgui2::scheme::{VguiColor, VguiScheme};
 use crate::vgui2::surface::{VguiBlendMode, VguiFrameBatch, VguiSurface, VguiTextureUpload};
+use crate::vpk::ZipPak;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 /// Class portrait material names matching `tf2_src/game/client/tf/tf_hud_playerstatus.cpp:52-77`.
 const CLASS_IMAGE_BLUE: [&str; 10] = [
@@ -65,10 +68,33 @@ const CLASS_PORTRAIT_ICON: [&str; 10] = [
 struct ModTexEntry {
     file: String,
     dfile: String,
+    dnegfile: String,
     x: f32,
     y: f32,
     w: f32,
     h: f32,
+}
+
+#[derive(Debug, Clone)]
+struct ControlPointIconsConfig {
+    separator_width: i32,
+    separator_height: i32,
+    height_offset: i32,
+}
+
+#[derive(Debug, Clone)]
+struct DamageIndicatorConfig {
+    min_width: f32,
+    max_width: f32,
+    min_height: f32,
+    max_height: f32,
+    start_radius: f32,
+    end_radius: f32,
+    max_damage: f32,
+    min_time: f32,
+    max_time: f32,
+    travel_time: f32,
+    fade_out_pct: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -181,9 +207,25 @@ pub struct Tf2VguiHud {
     koth_red_active_xpos: i32,
 
     escort_root: VPanelNode,
+    escort_plr_blue: VPanelNode,
+    escort_plr_red: VPanelNode,
+
+    cp_icons_cfg: ControlPointIconsConfig,
+    cp_icon_template: VPanelNode,
+    cp_progress_bar_root: VPanelNode,
 
     target_id_root: VPanelNode,
     target_id_health_root: VPanelNode,
+
+    killstreak_notice_root: VPanelNode,
+    damage_ind_cfg: DamageIndicatorConfig,
+
+    scope_charge_panel: VPanelNode,
+    disguise_status_root: VPanelNode,
+    disguise_health_root: VPanelNode,
+    eng_buildings_root: VPanelNode,
+    eng_building_panels: [VPanelNode; 4],
+    ctf_flag_panel_root: VPanelNode,
 
     /// Extra custom visible elements found in `scripts/hudlayout.res` (e.g. font crosshairs!).
     custom_layout_panels: Vec<VPanelNode>,
@@ -576,24 +618,65 @@ impl Tf2VguiHud {
         let koth_classic = build_koth(&[], time_res_classic.as_ref());
         let koth_match = build_koth(&["if_match"], time_res_match.as_ref());
 
-        // 10. Payload Escort (`ObjectiveStatusEscort`)
-        let mut escort_root =
-            VPanelNode::from_kv(&KvNode::new_section("ObjectiveStatusEscort"), &scheme, true);
-        if let Some(res) = load_res("resource/ui/objectivestatusescort.res", &["if_team_blue"]) {
-            escort_root.load_res_children(&res, &scheme);
-            if let Some(item) = escort_root.find_child_mut("EscortItemPanel") {
-                for hide in [
-                    "Speed_Backwards",
-                    "Blocked",
-                    "EscortItemImageBottom",
-                    "EscortItemImageAlert",
-                    "CapPlayerImage",
-                    "EscortTeardrop",
-                ] {
-                    if let Some(c) = item.find_child_mut(hide) {
-                        c.visible = false;
+        // 10. Payload Escort (`ObjectiveStatusEscort`, single-cart + Payload Race dual-cart)
+        let build_escort = |conds: &[&str]| -> VPanelNode {
+            let mut root =
+                VPanelNode::from_kv(&KvNode::new_section("ObjectiveStatusEscort"), &scheme, true);
+            if let Some(res) = load_res("resource/ui/objectivestatusescort.res", conds) {
+                root.load_res_children(&res, &scheme);
+                resolve_icon_panels(&mut root, &mod_textures);
+                if let Some(item) = root.find_child_mut("EscortItemPanel") {
+                    for hide in [
+                        "Speed_Backwards",
+                        "Blocked",
+                        "EscortItemImageBottom",
+                        "EscortItemImageAlert",
+                        "CapPlayerImage",
+                        "EscortTeardrop",
+                    ] {
+                        if let Some(c) = item.find_child_mut(hide) {
+                            c.visible = false;
+                        }
                     }
                 }
+            }
+            root
+        };
+        let escort_root = build_escort(&["if_team_blue"]);
+        let escort_plr_blue = build_escort(&["if_multiple_trains", "if_multiple_trains_top", "if_team_blue"]);
+        let escort_plr_red = build_escort(&["if_multiple_trains", "if_multiple_trains_bottom", "if_team_red"]);
+
+        // 10b. Control Point Icons (`HudControlPointIcons` + `ControlPointIcon.res` + `ControlPointProgressBar.res`)
+        let cp_icons_cfg = if let Some(hl_cp) = hudlayout.find("HudControlPointIcons") {
+            ControlPointIconsConfig {
+                separator_width: hl_cp.get_i32("separator_width", 9),
+                separator_height: hl_cp.get_i32("separator_height", 7),
+                height_offset: hl_cp.get_i32("height_offset", 0),
+            }
+        } else {
+            ControlPointIconsConfig {
+                separator_width: 9,
+                separator_height: 7,
+                height_offset: 0,
+            }
+        };
+        let mut cp_icon_template =
+            VPanelNode::from_kv(&KvNode::new_section("ControlPointIcon"), &scheme, true);
+        cp_icon_template.wide_str = if minmode { "21" } else { "33" }.into();
+        cp_icon_template.tall_str = if minmode { "21" } else { "33" }.into();
+        if let Some(res) = load_res("resource/ui/controlpointicon.res", &[]) {
+            cp_icon_template.load_res_children(&res, &scheme);
+            resolve_icon_panels(&mut cp_icon_template, &mod_textures);
+        }
+        let mut cp_progress_bar_root =
+            VPanelNode::from_kv(&KvNode::new_section("ControlPointProgressBar"), &scheme, true);
+        cp_progress_bar_root.wide_str = if minmode { "65" } else { "100" }.into();
+        cp_progress_bar_root.tall_str = if minmode { "42" } else { "65" }.into();
+        if let Some(res) = load_res("resource/ui/controlpointprogressbar.res", &[]) {
+            cp_progress_bar_root.load_res_children(&res, &scheme);
+            resolve_icon_panels(&mut cp_progress_bar_root, &mod_textures);
+            if let Some(pb) = cp_progress_bar_root.find_child_mut("ProgressBar") {
+                pb.reverse_progress = true;
             }
         }
 
@@ -611,8 +694,86 @@ impl Tf2VguiHud {
             hi.control_kind = ControlKind::TfHealthPanel;
         }
 
-        // 13. HudDeathNotice config from `scripts/hudlayout.res`
+        // 13. HudDeathNotice, HudKillStreakNotice, HudDamageIndicator from `scripts/hudlayout.res`
         let death_notice_cfg = parse_death_notice_cfg(&hudlayout, &scheme);
+        let mut killstreak_notice_root = make_container("HudKillStreakNotice", "f0", "f0");
+        killstreak_notice_root.xpos_str = "0".into();
+        killstreak_notice_root.ypos_str = "0".into();
+        killstreak_notice_root.wide_str = "f0".into();
+        killstreak_notice_root.tall_str = "f0".into();
+        if let Some(res) = load_res("resource/ui/hudkillstreaknotice.res", &[]) {
+            killstreak_notice_root.load_res_children(&res, &scheme);
+        }
+        let damage_ind_cfg = parse_damage_ind_cfg(&hudlayout);
+
+        // 13b. HudScopeCharge (`scripts/hudlayout.res`)
+        let mut scope_charge_panel = make_container("HudScopeCharge", "64", "128");
+        if hudlayout.find("HudScopeCharge").is_none() {
+            scope_charge_panel.xpos_str = "c64".into();
+            scope_charge_panel.ypos_str = "c-64".into();
+        }
+
+        // 13c. Spy Disguise Status (`DisguiseStatus` + `DisguiseStatusPanel.res`)
+        let mut disguise_status_root = make_container("DisguiseStatus", "500", "200");
+        if hudlayout.find("DisguiseStatus").is_none() {
+            disguise_status_root.xpos_str = "10".into();
+            disguise_status_root.ypos_str = "r70".into();
+        }
+        if let Some(res) = load_res("resource/ui/disguisestatuspanel.res", &[]) {
+            disguise_status_root.load_res_children(&res, &scheme);
+            if let Some(mp) = disguise_status_root.find_child_mut("itemmodelpanel") {
+                mp.visible = false;
+            }
+        }
+        let mut disguise_health_root =
+            VPanelNode::from_kv(&KvNode::new_section("SpectatorGUIHealth"), &scheme, true);
+        if let Some(res) = load_res("resource/ui/spectatorguihealth.res", &[]) {
+            disguise_health_root.load_res_children(&res, &scheme);
+        }
+        if let Some(hi) = disguise_health_root.find_child_mut("PlayerStatusHealthImage") {
+            hi.control_kind = ControlKind::TfHealthPanel;
+        }
+
+        // 13d. Engineer Building Status Panels (`BuildingStatus_Engineer` + 4 `hud_obj_*.res`)
+        let eng_buildings_root = make_container("BuildingStatus_Engineer", "640", "480");
+        let build_obj_panel = |res_path: &str, def_h: &str| -> VPanelNode {
+            let mut n =
+                VPanelNode::from_kv(&KvNode::new_section("BuildingStatusItem"), &scheme, true);
+            n.wide_str = "160".into();
+            n.tall_str = def_h.into();
+            if let Some(res) = load_res(res_path, &[]) {
+                n.load_res_children(&res, &scheme);
+                resolve_icon_panels(&mut n, &mod_textures);
+            }
+            n
+        };
+        let eng_building_panels = [
+            build_obj_panel("resource/ui/hud_obj_sentrygun.res", "60"),
+            build_obj_panel("resource/ui/hud_obj_dispenser.res", "31"),
+            build_obj_panel("resource/ui/hud_obj_tele_entrance.res", "31"),
+            build_obj_panel("resource/ui/hud_obj_tele_exit.res", "31"),
+        ];
+
+        // 13e. CTF Flag Status Panel (`HudObjectiveFlagPanel.res` + `FlagStatus.res`)
+        let mut ctf_flag_panel_root =
+            VPanelNode::from_kv(&KvNode::new_section("ObjectiveStatusFlagPanel"), &scheme, true);
+        ctf_flag_panel_root.wide_str = "f0".into();
+        ctf_flag_panel_root.tall_str = "480".into();
+        if let Some(res) = load_res("resource/ui/hudobjectiveflagpanel.res", &[]) {
+            ctf_flag_panel_root.load_res_children(&res, &scheme);
+            if let Some(fs_res) = load_res("resource/ui/flagstatus.res", &[]) {
+                for fname in ["BlueFlag", "RedFlag"] {
+                    if let Some(fnode) = ctf_flag_panel_root.find_child_mut(fname) {
+                        fnode.load_res_children(&fs_res, &scheme);
+                    }
+                }
+            }
+            for hide in ["OutlineImage", "CarriedImage", "SpecCarriedImage", "CaptureFlag", "PoisonIcon", "PoisonTimeLabel"] {
+                if let Some(c) = ctf_flag_panel_root.find_child_mut(hide) {
+                    c.visible = false;
+                }
+            }
+        }
 
         // 14. HudScope visibility / No-Scope override check from `scripts/hudlayout.res`
         let hud_scope_enabled = if let Some(sc) = hudlayout.find("HudScope") {
@@ -680,8 +841,21 @@ impl Tf2VguiHud {
             koth_blue_active_xpos,
             koth_red_active_xpos,
             escort_root,
+            escort_plr_blue,
+            escort_plr_red,
+            cp_icons_cfg,
+            cp_icon_template,
+            cp_progress_bar_root,
             target_id_root,
             target_id_health_root,
+            killstreak_notice_root,
+            damage_ind_cfg,
+            scope_charge_panel,
+            disguise_status_root,
+            disguise_health_root,
+            eng_buildings_root,
+            eng_building_panels,
+            ctf_flag_panel_root,
             custom_layout_panels,
             death_notice_cfg,
             mod_textures,
@@ -691,6 +865,13 @@ impl Tf2VguiHud {
             has_active_damage_numbers: false,
             last_solved_size: (0, 0),
         }
+    }
+
+    /// Mount (or clear) the currently loaded BSP map's embedded `LUMP_PAKFILE` so custom map
+    /// VGUI2 sprites (e.g. `cp_hadal` `CORE` & `A/B/C` CP icons) resolve natively!
+    pub fn set_bsp_pak(&mut self, pak: Option<Arc<ZipPak>>) {
+        self.fs.set_bsp_pak(pak);
+        self.surface.clear_missing_tex_cache();
     }
 
     /// Build a complete VGUI2 GPU frame batch for viewport `(vp_x, vp_y, vp_w, vp_h)` inside
@@ -730,12 +911,19 @@ impl Tf2VguiHud {
                 if pov.is_alive() {
                     // 2a. Sniper Scope (behind other HUD panels, exact hardware Multiply blend!)
                     if pov.is_zoomed() {
-                        self.paint_sniper_scope(vw, vh, input.sampled.pov_hud.charge_pct);
-                    } else {
-                        // 2b. Crosshair + Custom HUDLayout elements (font crosshairs!)
-                        if input.show_crosshair {
-                            self.paint_crosshair(vw, vh, pov);
-                        }
+                        self.paint_sniper_scope(
+                            vw,
+                            vh,
+                            input.sampled.pov_hud.charge_pct,
+                            input.sampled.pov_hud.item_def_index,
+                        );
+                    }
+                    // 2b. Crosshair + Custom HUDLayout elements (TF2 draws crosshair inside scope too
+                    // unless `tf_hud_no_crosshair_on_scope_zoom 1`!)
+                    if input.show_crosshair {
+                        self.paint_crosshair(vw, vh, input.sampled.pov_hud.weapon_hud_flags);
+                    }
+                    if !pov.is_zoomed() {
                         self.paint_custom_layout_panels(vw, vh);
                     }
 
@@ -750,9 +938,18 @@ impl Tf2VguiHud {
                         self.paint_medic_charge(vw, vh, pov, input.sampled, cur_time);
                     }
 
-                    // 2f. HudAccount (Engineer Metal)
+                    // 2f. Engineer Metal (`HudAccount`) & Building Status Panels (`BuildingStatus_Engineer`)
                     if pov.class_id == 9 {
                         self.paint_engineer_metal(vw, vh, pov, input.sampled);
+                        self.paint_engineer_buildings(vw, vh, pov, input.sampled, cur_time);
+                    }
+
+                    // 2f2. Spy Disguise Status (`DisguiseStatusPanel`)
+                    if pov.class_id == 8
+                        && (pov.cond & (1 << 3)) != 0
+                        && input.sampled.pov_hud.disguise_class > 0
+                    {
+                        self.paint_disguise_status(vw, vh, input.timeline, input.sampled);
                     }
 
                     // 2g. HudDemomanPipes & Charge bar
@@ -771,29 +968,34 @@ impl Tf2VguiHud {
 
                     // 2j. TargetID (crosshair ally / heal patient name & HP!)
                     self.paint_target_id(vw, vh, pov, input);
+
+                    // 2k. Directional Damage Indicators (`HudDamageIndicator`)
+                    self.paint_damage_indicators(vw, vh, input, cur_time);
                 }
             }
 
-            // 3. Match Status / Top Team Bar / Round Timer / KOTH / Payload / Control Points
+            // 3. Match Status / Top Team Bar / Round Timer / KOTH / Payload / Control Points / CTF
             self.paint_match_and_objectives(
                 vw,
                 vh,
                 pov,
-                input.sampled,
-                input.cur_tick,
+                input,
                 input.timeline.tick_interval.max(0.001) as f64,
             );
         }
 
-        // 4. HudDeathNotice (Killfeed — works in POV, Follow, and Free-Cam!)
-        if input.show_killfeed && self.death_notice_cfg.visible {
-            self.paint_death_notices(vw, vh, input.timeline, input.cur_tick as i32);
+        // 4. HudDeathNotice (Killfeed) & HudKillStreakNotice (Top-Center Streak Banner)
+        if input.show_killfeed {
+            if self.death_notice_cfg.visible {
+                self.paint_death_notices(vw, vh, input.timeline, input.cur_tick as i32);
+            }
+            self.paint_killstreak_notice(vw, vh, input.timeline, cur_time);
         }
 
         self.surface.finish_frame()
     }
 
-    fn paint_sniper_scope(&mut self, vw: i32, vh: i32, charge_pct: u8) {
+    fn paint_sniper_scope(&mut self, vw: i32, vh: i32, charge_pct: u8, item_def_index: u16) {
         if !self.hud_scope_enabled {
             return;
         }
@@ -841,26 +1043,46 @@ impl Tf2VguiHud {
                 .draw_textured_rect(cx, cy, hw, hh, [1.0, 1.0, 0.0, 0.0], meta.tex_id, VguiColor::WHITE, blend);
         }
 
-        // Authentic TF2 sniper scope charge bar to the right of reticle
-        if charge_pct > 0 {
-            let bw = VguiScheme::proportional_scale(vh, 52) as f32;
-            let bh = VguiScheme::proportional_scale(vh, 7) as f32;
-            let bx = cx + VguiScheme::proportional_scale(vh, 22) as f32;
-            let by = cy + VguiScheme::proportional_scale(vh, 14) as f32;
-            self.surface
-                .draw_filled_rect(bx, by, bw, bh, VguiColor::rgba(0, 0, 0, 160));
-            let frac = (charge_pct as f32 / 100.0).clamp(0.0, 1.0);
-            let fill_c = if charge_pct >= 100 {
-                VguiColor::rgba(255, 220, 90, 235)
-            } else {
-                VguiColor::rgba(245, 235, 210, 215)
-            };
-            self.surface
-                .draw_filled_rect(bx + 1.0, by + 1.0, (bw - 2.0) * frac, bh - 2.0, fill_c);
+        // Exact Valve `HudScopeCharge` (`HUD/sniperscope_numbers` + `HUD/sniperscope_numbers2`
+        // `UnlitTwoTexture` + `CProxySniperRifleCharge` additive scrolling gauge!)
+        if self.scope_charge_panel.visible {
+            let empty_vars = HashMap::new();
+            self.scope_charge_panel.solve_tree(
+                0,
+                0,
+                vw,
+                vh,
+                vw,
+                vh,
+                &self.scheme,
+                &mut self.surface,
+                &self.localize,
+                &empty_vars,
+            );
+            let gx = self.scope_charge_panel.abs_x as f32;
+            let gy = self.scope_charge_panel.abs_y as f32;
+            let gw = self.scope_charge_panel.wide as f32;
+            let gh = self.scope_charge_panel.tall as f32;
+            let is_jarate = item_def_index == 230; // Sydney Sleeper
+            if let Some(tex_id) =
+                self.surface
+                    .resolve_sniper_scope_charge_tex(&self.fs, is_jarate, charge_pct)
+            {
+                self.surface.draw_textured_rect(
+                    gx,
+                    gy,
+                    gw,
+                    gh,
+                    [0.0, 0.0, 1.0, 1.0],
+                    tex_id,
+                    VguiColor::WHITE,
+                    VguiBlendMode::Additive,
+                );
+            }
         }
     }
 
-    fn paint_crosshair(&mut self, vw: i32, vh: i32, _pov: PlayerSnapshot) {
+    fn paint_crosshair(&mut self, vw: i32, vh: i32, weapon_hud_flags: u8) {
         // Check if a custom HUD already defines a visible crosshair in `custom_layout_panels`!
         let has_custom_xhair = self.custom_layout_panels.iter().any(|p| {
             let l = p.field_name.to_ascii_lowercase();
@@ -869,14 +1091,27 @@ impl Tf2VguiHud {
         if has_custom_xhair {
             return;
         }
-        // Stock TF2 crosshair material (`materials/vgui/crosshairs/crosshair5` or crisp TF2 cross)
+        // Exact Valve default weapon-specific crosshairs (`sprites/crosshairs.vtf`, 128x128 4x4 grid,
+        // drawn at exact 32 screen pixels matching `hud_crosshair.cpp:250` `cl_crosshair_scale 32`!)
         let cx = vw as f32 * 0.5;
         let cy = vh as f32 * 0.5;
-        let sz = VguiScheme::proportional_scale(vh, 16).max(12) as f32;
+        let sz = 32.0f32;
         if let Some(meta) = self
             .surface
-            .load_vgui_texture(&self.fs, "vgui/crosshairs/crosshair1", false)
+            .load_vgui_texture(&self.fs, "sprites/crosshairs", false)
         {
+            let aw = meta.width.max(1) as f32;
+            let ah = meta.height.max(1) as f32;
+            let (px, py) = if (weapon_hud_flags & (WEAPON_HUD_MELEE | WEAPON_HUD_MEDIGUN)) != 0 {
+                (0.0, 0.0) // Bracketed dot `( . )` for Melee & Medigun
+            } else if (weapon_hud_flags & WEAPON_HUD_XHAIR_PLUS) != 0 {
+                (64.0, 0.0) // Crisp small `+` for Sniper Rifle, Pistol, SMG, Revolver, Crossbow, Flare
+            } else if (weapon_hud_flags & WEAPON_HUD_XHAIR_CIRCLE) != 0 {
+                (32.0, 32.0) // White outlined circle for Rocket/Grenade/Sticky/Scatter/Shotgun/Flame/Minigun
+            } else {
+                (0.0, 64.0) // Hollow outlined cross fallback
+            };
+            let uv = [px / aw, py / ah, (px + 32.0) / aw, (py + 32.0) / ah];
             let blend = if meta.additive {
                 VguiBlendMode::Additive
             } else {
@@ -887,9 +1122,9 @@ impl Tf2VguiHud {
                 (cy - sz * 0.5).round(),
                 sz,
                 sz,
-                [0.0, 0.0, 1.0, 1.0],
+                uv,
                 meta.tex_id,
-                VguiColor::rgba(200, 200, 200, 220),
+                VguiColor::rgba(215, 215, 215, 255),
                 blend,
             );
         } else {
@@ -956,10 +1191,16 @@ impl Tf2VguiHud {
         let mut vars = HashMap::with_capacity(2);
         vars.insert("health".to_owned(), format!("{hp}"));
 
-        // Update HudPlayerClass children (portrait + team bg)
+        // Update HudPlayerClass children (portrait + Spy cloak variant + team bg)
         if let Some(cls_panel) = self.player_status_root.find_child_mut("HudPlayerClass") {
             let cid = (pov.class_id as usize).min(9);
-            let cls_img = if pov.team == 3 {
+            let cls_img = if pov.class_id == 8 && pov.is_stealthed() {
+                if pov.team == 3 {
+                    "../hud/class_spyblue_cloak"
+                } else {
+                    "../hud/class_spyred_cloak"
+                }
+            } else if pov.team == 3 {
                 CLASS_IMAGE_BLUE[cid]
             } else {
                 CLASS_IMAGE_RED[cid]
@@ -1008,6 +1249,19 @@ impl Tf2VguiHud {
         let orig_b = self.health_bonus_orig_bounds;
 
         if let Some(hp_panel) = self.player_status_root.find_child_mut("HudPlayerHealth") {
+            // Toggle authentic buff/debuff icons from `pov.cond` (`tf_hud_playerstatus.cpp`)
+            for (cname, active) in [
+                ("PlayerStatusBleedImage", (pov.cond & (1 << 25)) != 0),
+                ("PlayerStatusMilkImage", (pov.cond & (1 << 27)) != 0),
+                ("PlayerStatusMarkedForDeathImage", (pov.cond & (1 << 30)) != 0),
+                ("PlayerStatus_SoldierOffenseBuff", (pov.cond & (1 << 16)) != 0),
+                ("PlayerStatus_SoldierDefenseBuff", (pov.cond & (1 << 26)) != 0),
+                ("PlayerStatus_SoldierHealOnHitBuff", (pov.cond & (1 << 29)) != 0),
+            ] {
+                if let Some(ic) = hp_panel.find_child_mut(cname) {
+                    ic.visible = active && ic.enabled;
+                }
+            }
             if let Some(hi) = hp_panel.find_child_mut("PlayerStatusHealthImage") {
                 hi.progress = (hp as f32 / max_hp.max(1) as f32).clamp(0.0, 1.0);
                 hi.fgcolor = if (hp as f32) < (max_hp as f32 * warn_frac) {
@@ -1284,6 +1538,316 @@ impl Tf2VguiHud {
             255,
             false,
         );
+    }
+
+    fn paint_engineer_buildings(
+        &mut self,
+        vw: i32,
+        vh: i32,
+        pov: PlayerSnapshot,
+        sampled: &SampledFrame,
+        cur_time: f64,
+    ) {
+        let empty_vars = HashMap::new();
+        let empty_anim = HashMap::new();
+        self.eng_buildings_root.solve_tree(
+            0,
+            0,
+            vw,
+            vh,
+            vw,
+            vh,
+            &self.scheme,
+            &mut self.surface,
+            &self.localize,
+            &empty_vars,
+        );
+        let root_x = self.eng_buildings_root.abs_x;
+        let root_y = self.eng_buildings_root.abs_y;
+        let start_x = root_x + VguiScheme::proportional_scale(vh, 9);
+        let mut cur_y = root_y + VguiScheme::proportional_scale(vh, 9);
+
+        let buildings = sampled.pov_hud.buildings;
+        for slot in 0..4usize {
+            let b = buildings[slot];
+            let panel = &mut self.eng_building_panels[slot];
+            let is_tall = slot == 0; // Sentry uses tall background
+            let bg_key = if !b.active {
+                if is_tall {
+                    "obj_status_background_tall_disabled"
+                } else {
+                    "obj_status_background_disabled"
+                }
+            } else if pov.team == 2 {
+                if is_tall {
+                    "obj_status_background_tall_red"
+                } else {
+                    "obj_status_background_red"
+                }
+            } else if is_tall {
+                "obj_status_background_tall_blue"
+            } else {
+                "obj_status_background_blue"
+            };
+            if let Some(bg) = panel.find_child_mut("Background") {
+                apply_icon_key(bg, bg_key, &self.mod_textures);
+            }
+            if let Some(nb) = panel.find_child_mut("NotBuiltPanel") {
+                nb.visible = !b.active;
+            }
+            if let Some(bp) = panel.find_child_mut("BuiltPanel") {
+                bp.visible = b.active;
+                if b.active {
+                    let lvl = b.upgrade_level.clamp(1, 3);
+                    for u in 1..=3u8 {
+                        if let Some(ui) = bp.find_child_mut(&format!("Icon_Upgrade_{u}")) {
+                            ui.visible = lvl == u;
+                        }
+                    }
+                    if let Some(hb) = bp.find_child_mut("Health") {
+                        let mhp = b.max_health.max(1) as f32;
+                        hb.progress = (b.health.max(0) as f32 / mhp).clamp(0.0, 1.0);
+                    }
+                    if let Some(si) = bp.find_child_mut("SapperIcon") {
+                        si.visible = b.has_sapper;
+                    }
+                    if let Some(at) = bp.find_child_mut("AlertTray") {
+                        at.visible = b.has_sapper;
+                    }
+                    if let Some(bldg) = bp.find_child_mut("BuildingPanel") {
+                        bldg.visible = b.is_building;
+                        if let Some(prog) = bldg.find_child_mut("BuildingProgress") {
+                            prog.progress = b.constructed.clamp(0.0, 1.0);
+                        }
+                    }
+                    if let Some(run) = bp.find_child_mut("RunningPanel") {
+                        run.visible = !b.is_building;
+                        if slot == 0 {
+                            // Sentry: shells, rockets (lvl 3), kills
+                            if let Some(sh) = run.find_child_mut("Shells") {
+                                let max_sh = match lvl {
+                                    1 => 150.0,
+                                    _ => 200.0,
+                                };
+                                sh.progress = (b.ammo_shells as f32 / max_sh).clamp(0.0, 1.0);
+                            }
+                            let has_rockets = lvl >= 3;
+                            if let Some(ri) = run.find_child_mut("RocketIcon") {
+                                ri.visible = has_rockets;
+                            }
+                            if let Some(rk) = run.find_child_mut("Rockets") {
+                                rk.visible = has_rockets;
+                                rk.progress = (b.ammo_rockets as f32 / 20.0).clamp(0.0, 1.0);
+                            }
+                            if let Some(ui) = run.find_child_mut("UpgradeIcon") {
+                                ui.visible = !has_rockets;
+                            }
+                            if let Some(ug) = run.find_child_mut("Upgrade") {
+                                ug.visible = !has_rockets;
+                                ug.progress = 0.0;
+                            }
+                        } else if slot == 1 {
+                            // Dispenser: ammo metal bar (0..400)
+                            if let Some(am) = run.find_child_mut("Ammo") {
+                                am.progress = (b.disp_metal as f32 / 400.0).clamp(0.0, 1.0);
+                            }
+                            if let Some(ui) = run.find_child_mut("UpgradeIcon") {
+                                ui.visible = lvl < 3;
+                            }
+                            if let Some(ug) = run.find_child_mut("Upgrade") {
+                                ug.visible = lvl < 3;
+                                ug.progress = 0.0;
+                            }
+                        } else if slot == 2 {
+                            // Teleporter entrance: recharge vs times used
+                            let charging = b.tele_recharge_time > cur_time as f32;
+                            if let Some(cp) = run.find_child_mut("ChargingPanel") {
+                                cp.visible = charging;
+                                if charging {
+                                    let max_cd = match lvl {
+                                        1 => 10.0,
+                                        2 => 5.0,
+                                        _ => 3.0,
+                                    };
+                                    let rem = (b.tele_recharge_time - cur_time as f32).clamp(0.0, max_cd);
+                                    if let Some(rc) = cp.find_child_mut("Recharge") {
+                                        rc.progress = (1.0 - rem / max_cd).clamp(0.0, 1.0);
+                                    }
+                                }
+                            }
+                            if let Some(fp) = run.find_child_mut("FullyChargedPanel") {
+                                fp.visible = !charging;
+                            }
+                            if let Some(ui) = run.find_child_mut("UpgradeIcon") {
+                                ui.visible = lvl < 3;
+                            }
+                            if let Some(ug) = run.find_child_mut("Upgrade") {
+                                ug.visible = lvl < 3;
+                                ug.progress = 0.0;
+                            }
+                        } else {
+                            // Teleporter exit
+                            if let Some(ui) = run.find_child_mut("UpgradeIcon") {
+                                ui.visible = lvl < 3;
+                            }
+                            if let Some(ug) = run.find_child_mut("Upgrade") {
+                                ug.visible = lvl < 3;
+                                ug.progress = 0.0;
+                            }
+                        }
+                    }
+                }
+            }
+            if slot == 0 {
+                let lvl = if b.active { b.upgrade_level.clamp(1, 3) } else { 1 };
+                for u in 1..=3u8 {
+                    if let Some(ic) = panel.find_child_mut(&format!("Icon_Sentry_{u}")) {
+                        ic.visible = lvl == u;
+                    }
+                }
+            }
+
+            let mut vars = HashMap::with_capacity(2);
+            vars.insert("numkills".to_owned(), format!("{}", b.kills));
+            vars.insert("numassists".to_owned(), "0".to_owned());
+            vars.insert("timesused".to_owned(), format!("{}", b.tele_times_used));
+
+            panel.bounds_override = None;
+            panel.solve_tree(
+                0,
+                0,
+                vw,
+                vh,
+                vw,
+                vh,
+                &self.scheme,
+                &mut self.surface,
+                &self.localize,
+                &vars,
+            );
+            let pw = panel.wide;
+            let ph = panel.tall;
+            panel.bounds_override = Some([start_x, cur_y, pw, ph]);
+            panel.solve_tree(
+                0,
+                0,
+                vw,
+                vh,
+                vw,
+                vh,
+                &self.scheme,
+                &mut self.surface,
+                &self.localize,
+                &vars,
+            );
+            panel.paint_tree(
+                &self.fs,
+                &self.scheme,
+                &self.localize,
+                &vars,
+                &empty_anim,
+                &mut self.surface,
+                255,
+                false,
+            );
+            cur_y += ph;
+        }
+    }
+
+    fn paint_disguise_status(
+        &mut self,
+        vw: i32,
+        vh: i32,
+        timeline: &DemoTimeline,
+        sampled: &SampledFrame,
+    ) {
+        let ph = sampled.pov_hud;
+        let d_cls = ph.disguise_class;
+        let d_team = ph.disguise_team;
+        let d_name = timeline
+            .player_names
+            .get(ph.disguise_target as usize)
+            .map(|s| s.as_str())
+            .filter(|s| !s.is_empty())
+            .map(sanitize_display_name)
+            .unwrap_or_else(|| class_display_name(d_cls).to_owned());
+        let d_hp = if ph.disguise_health > 0 {
+            ph.disguise_health
+        } else {
+            class_base_hp(d_cls)
+        };
+        let d_max_hp = class_base_hp(d_cls).max(1);
+
+        let mut vars = HashMap::with_capacity(3);
+        vars.insert("disguisename".to_owned(), d_name);
+        vars.insert("weaponname".to_owned(), class_primary_weapon_name(d_cls).to_owned());
+        vars.insert("health".to_owned(), format!("{d_hp}"));
+
+        if let Some(bg) = self.disguise_status_root.find_child_mut("DisguiseStatusBG") {
+            bg.active_team = d_team;
+        }
+        let empty_anim = HashMap::new();
+        self.disguise_status_root.solve_tree(
+            0,
+            0,
+            vw,
+            vh,
+            vw,
+            vh,
+            &self.scheme,
+            &mut self.surface,
+            &self.localize,
+            &vars,
+        );
+        self.disguise_status_root.paint_tree(
+            &self.fs,
+            &self.scheme,
+            &self.localize,
+            &vars,
+            &empty_anim,
+            &mut self.surface,
+            255,
+            false,
+        );
+
+        // Paint SpectatorGUIHealth at its child slot inside DisguiseStatus
+        if let Some(slot) = self.disguise_status_root.find_child("SpectatorGUIHealth") {
+            let (hx, hy, hw, hh) = (slot.abs_x, slot.abs_y, slot.wide, slot.tall);
+            if let Some(hi) = self
+                .disguise_health_root
+                .find_child_mut("PlayerStatusHealthImage")
+            {
+                hi.progress = (d_hp as f32 / d_max_hp as f32).clamp(0.0, 1.0);
+            }
+            if let Some(bi) = self
+                .disguise_health_root
+                .find_child_mut("PlayerStatusHealthBonusImage")
+            {
+                bi.visible = d_hp > d_max_hp;
+            }
+            self.disguise_health_root.solve_tree(
+                hx,
+                hy,
+                hw,
+                hh,
+                vw,
+                vh,
+                &self.scheme,
+                &mut self.surface,
+                &self.localize,
+                &vars,
+            );
+            self.disguise_health_root.paint_tree(
+                &self.fs,
+                &self.scheme,
+                &self.localize,
+                &vars,
+                &empty_anim,
+                &mut self.surface,
+                255,
+                false,
+            );
+        }
     }
 
     fn paint_demoman_pipes(
@@ -1816,6 +2380,49 @@ impl Tf2VguiHud {
         }
 
         let empty_anim = HashMap::new();
+        // Pass 1: solve unpinned layout to obtain authentic child offsets/fonts
+        self.target_id_root.bounds_override = None;
+        if let Some(bg) = self.target_id_root.find_child_mut("TargetIDBG") {
+            bg.bounds_override = None;
+        }
+        self.target_id_root.solve_tree(
+            0,
+            0,
+            vw,
+            vh,
+            vw,
+            vh,
+            &self.scheme,
+            &mut self.surface,
+            &self.localize,
+            &vars,
+        );
+
+        // Exact Valve `CTFTargetID::PerformLayout` (`tf_hud_target_id.cpp:580-660`):
+        // size TargetIDBG & root container snugly around Name/Data text and recenter on screen!
+        let mut max_right = VguiScheme::proportional_scale(vh, 96);
+        let pad_r = VguiScheme::proportional_scale(vh, 14);
+        for lname in ["TargetNameLabel", "TargetDataLabel"] {
+            if let Some(lbl) = self.target_id_root.find_child(lname) {
+                let resolved = self.localize.resolve_text(&lbl.label_text, &vars);
+                if !resolved.is_empty() {
+                    let fspec = self.scheme.resolve_font(&lbl.font_name, vh, true);
+                    let (tw, _) = self.surface.fonts.measure_text(&fspec, &resolved);
+                    let right = lbl.rel_x + tw.ceil() as i32 + pad_r;
+                    if right > max_right {
+                        max_right = right;
+                    }
+                }
+            }
+        }
+        let snug_w = max_right.min(self.target_id_root.wide.max(max_right));
+        let centered_x = (vw - snug_w) / 2;
+        let orig_y = self.target_id_root.rel_y;
+        let orig_h = self.target_id_root.tall;
+        if let Some(bg) = self.target_id_root.find_child_mut("TargetIDBG") {
+            bg.bounds_override = Some([bg.rel_x, bg.rel_y, snug_w, bg.tall]);
+        }
+        self.target_id_root.bounds_override = Some([centered_x, orig_y, snug_w, orig_h]);
         self.target_id_root.solve_tree(
             0,
             0,
@@ -1874,18 +2481,21 @@ impl Tf2VguiHud {
         vw: i32,
         vh: i32,
         pov: Option<PlayerSnapshot>,
-        sampled: &SampledFrame,
-        cur_tick: f64,
+        input: &HudRenderInput<'_>,
         tick_dt: f64,
     ) {
+        let timeline = input.timeline;
+        let sampled = input.sampled;
+        let cur_tick = input.cur_tick;
         let mh = sampled.match_hud;
         let obj = sampled.objective;
+        let mut server_time = cur_tick * tick_dt;
 
         // 1. Top Match Status Bar (`HudMatchStatus`: BGFrame + TeamStatus — ONLY in Valve Matchmaking!)
         if let Some(mh) = mh {
             if mh.valid {
                 // Exact Source Engine `gpGlobals->curtime = (demo_tick + server_tick_offset) * tick_interval`!
-                let server_time = (cur_tick + mh.server_tick_offset as f64) * tick_dt;
+                server_time = (cur_tick + mh.server_tick_offset as f64) * tick_dt;
                 let use_match_hud = mh.match_group_type > 0;
                 if use_match_hud {
                     let empty_vars = HashMap::new();
@@ -1925,7 +2535,7 @@ impl Tf2VguiHud {
 
                     // Exact Valve `CTFTeamStatus::PerformLayout()` top team portrait bar!
                     if self.team_status_cfg.visible {
-                        self.paint_team_status_bar(vw, vh, pov, &mh, server_time);
+                        self.paint_team_status_bar(vw, vh, pov, sampled, &mh, server_time);
                     }
                 }
 
@@ -1936,18 +2546,180 @@ impl Tf2VguiHud {
                     self.paint_round_timer(vw, vh, pov, &mh, server_time, use_match_hud);
                 }
 
-                // Payload Escort bar (with checkpoint dots from `CTFObjectiveResource::m_flPathDistance`)
-                if mh.escort.active {
-                    self.paint_payload_escort(vw, vh, &mh, obj);
+                // Payload Escort bar (single cart OR Payload Race dual carts!)
+                if mh.escort.active && mh.escort_red.active {
+                    self.paint_payload_escort_single(vw, vh, &mh.escort, obj, server_time, true, 1);
+                    self.paint_payload_escort_single(vw, vh, &mh.escort_red, obj, server_time, true, 2);
+                } else if mh.escort.active {
+                    self.paint_payload_escort_single(vw, vh, &mh.escort, obj, server_time, false, 0);
+                }
+
+                // CTF Flag Status Panel (`HudObjectiveFlagPanel`)
+                if mh.flags[0].active || mh.flags[1].active {
+                    self.paint_ctf_flag_panel(vw, vh, pov, &mh, input);
                 }
             }
         }
 
-        // 2. Control Point Icons (for CP / KOTH / AD maps when no single payload track replaces them)
+        // 2. Control Point Icons (for CP / KOTH / AD maps when no payload/CTF track replaces them)
         if let Some(obj) = obj {
-            let is_escort = mh.map_or(false, |m| m.escort.active);
-            if obj.valid && obj.num_control_points > 0 && !is_escort {
-                self.paint_control_points(vw, vh, &obj);
+            let is_escort = mh.map_or(false, |m| m.escort.active || m.escort_red.active);
+            let is_ctf = mh.map_or(false, |m| m.flags[0].active || m.flags[1].active);
+            if obj.valid && obj.num_control_points > 0 && !is_escort && !is_ctf {
+                self.paint_control_points(vw, vh, pov, timeline, &obj, cur_tick as i32, server_time);
+            }
+        }
+    }
+
+    /// Exact Valve `CTFHudFlagObjectives` + `CTFArrowPanel` (`tf_hud_flagstatus.cpp`)!
+    fn paint_ctf_flag_panel(
+        &mut self,
+        vw: i32,
+        vh: i32,
+        pov: Option<PlayerSnapshot>,
+        mh: &MatchHudState,
+        input: &HudRenderInput<'_>,
+    ) {
+        let mut vars = HashMap::with_capacity(3);
+        vars.insert("bluescore".to_owned(), format!("{}", mh.blu_score.max(0)));
+        vars.insert("redscore".to_owned(), format!("{}", mh.red_score.max(0)));
+        vars.insert("rounds".to_owned(), "3".to_owned());
+
+        let pov_eid = pov.map(|p| p.entity_id).unwrap_or(0);
+        let mut carried_team = 0u8;
+        for (fname, fidx) in [("RedFlag", 0usize), ("BlueFlag", 1usize)] {
+            let fl = mh.flags[fidx];
+            if fl.active && fl.status == 1 && pov_eid != 0 && fl.owner_entity == pov_eid {
+                carried_team = fl.team;
+            }
+            if let Some(fnode) = self.ctf_flag_panel_root.find_child_mut(fname) {
+                fnode.visible = fl.active;
+                if let Some(si) = fnode.find_child_mut("StatusIcon") {
+                    si.image = match fl.status {
+                        1 => "../hud/objectives_flagpanel_ico_flag_moving",
+                        2 => "../hud/objectives_flagpanel_ico_flag_dropped",
+                        _ => "../hud/objectives_flagpanel_ico_flag_home",
+                    }
+                    .to_owned();
+                }
+            }
+        }
+        if let Some(ci) = self.ctf_flag_panel_root.find_child_mut("CarriedImage") {
+            ci.visible = carried_team != 0;
+            if carried_team == 3 {
+                ci.image = "../hud/objectives_flagpanel_carried_blue".to_owned();
+            } else if carried_team == 2 {
+                ci.image = "../hud/objectives_flagpanel_carried_red".to_owned();
+            }
+        }
+        if let Some(oi) = self.ctf_flag_panel_root.find_child_mut("OutlineImage") {
+            oi.visible = carried_team != 0;
+        }
+
+        let empty_anim = HashMap::new();
+        self.ctf_flag_panel_root.solve_tree(
+            0,
+            0,
+            vw,
+            vh,
+            vw,
+            vh,
+            &self.scheme,
+            &mut self.surface,
+            &self.localize,
+            &vars,
+        );
+
+        // Compute horizontal camera forward/right vectors for `CTFArrowPanel::GetAngleRotation`
+        let fwd_raw = source_angles_forward(input.cam_pitch, input.cam_yaw);
+        let flen = (fwd_raw[0] * fwd_raw[0] + fwd_raw[1] * fwd_raw[1]).sqrt().max(1e-5);
+        let fwd = [fwd_raw[0] / flen, fwd_raw[1] / flen];
+        // Source AngleVectors right = (fy, -fx, 0) (`tf_hud_flagstatus.cpp:187-203`)
+        let right = [fwd[1], -fwd[0]];
+
+        // Paint background & score panels first, then rotated compass arrows (`zpos 1`),
+        // then `BlueFlag`/`RedFlag` (`Briefcase` `zpos 2`, `StatusIcon` `zpos 3`) and `CarriedImage` on top!
+        for child in &self.ctf_flag_panel_root.children {
+            if child.field_name.eq_ignore_ascii_case("BlueFlag")
+                || child.field_name.eq_ignore_ascii_case("RedFlag")
+                || child.field_name.eq_ignore_ascii_case("CarriedImage")
+                || child.field_name.eq_ignore_ascii_case("OutlineImage")
+            {
+                continue;
+            }
+            child.paint_tree(
+                &self.fs,
+                &self.scheme,
+                &self.localize,
+                &vars,
+                &empty_anim,
+                &mut self.surface,
+                255,
+                false,
+            );
+        }
+
+        for (fname, fidx, mat) in [
+            ("RedFlag", 0usize, "hud/objectives_flagpanel_compass_red"),
+            ("BlueFlag", 1usize, "hud/objectives_flagpanel_compass_blue"),
+        ] {
+            let fl = mh.flags[fidx];
+            if !fl.active {
+                continue;
+            }
+            let arrow_rect = self
+                .ctf_flag_panel_root
+                .find_child(fname)
+                .and_then(|fn_| fn_.find_child("Arrow"))
+                .map(|a| (a.abs_x, a.abs_y, a.wide, a.tall));
+            let Some((ax, ay, aw, ah)) = arrow_rect else {
+                continue;
+            };
+            if aw <= 0 || ah <= 0 {
+                continue;
+            }
+            let dx = fl.origin[0] - input.cam_pos[0];
+            let dy = fl.origin[1] - input.cam_pos[1];
+            let dlen = (dx * dx + dy * dy).sqrt();
+            let angle_rad = if dlen > 1.0 {
+                let vx = dx / dlen;
+                let vy = dy / dlen;
+                let dot_f = (vx * fwd[0] + vy * fwd[1]).clamp(-1.0, 1.0);
+                let mut ang = dot_f.acos();
+                if vx * right[0] + vy * right[1] < 0.0 {
+                    ang = -ang;
+                }
+                ang
+            } else {
+                0.0
+            };
+            if let Some(meta) = self.surface.load_vgui_texture(&self.fs, mat, false) {
+                self.surface.draw_textured_quad_rotated(
+                    ax as f32 + aw as f32 * 0.5,
+                    ay as f32 + ah as f32 * 0.5,
+                    aw as f32,
+                    ah as f32,
+                    angle_rad,
+                    [0.0, 0.0, 1.0, 1.0],
+                    meta.tex_id,
+                    VguiColor::WHITE,
+                    VguiBlendMode::Alpha,
+                );
+            }
+        }
+
+        for cname in ["BlueFlag", "RedFlag", "OutlineImage", "CarriedImage"] {
+            if let Some(child) = self.ctf_flag_panel_root.find_child(cname) {
+                child.paint_tree(
+                    &self.fs,
+                    &self.scheme,
+                    &self.localize,
+                    &vars,
+                    &empty_anim,
+                    &mut self.surface,
+                    255,
+                    false,
+                );
             }
         }
     }
@@ -1957,6 +2729,7 @@ impl Tf2VguiHud {
         vw: i32,
         vh: i32,
         pov: Option<PlayerSnapshot>,
+        sampled: &SampledFrame,
         mh: &MatchHudState,
         cur_time: f64,
     ) {
@@ -2036,7 +2809,7 @@ impl Tf2VguiHud {
             };
             let step = slot_w + gap;
 
-            for (i, &(_slot, cls, alive, resp_time)) in roster.iter().enumerate() {
+            for (i, &(slot, cls, alive, resp_time)) in roster.iter().enumerate() {
                 let x = if grow_east {
                     base_x + step * i as i32
                 } else {
@@ -2079,20 +2852,91 @@ impl Tf2VguiHud {
                     }
                 }
 
-                // Respawn countdown seconds when dead (clamped to valid 1..=30s window)
-                if !alive && resp_time > cur_time as f32 {
-                    let delta = resp_time - cur_time as f32;
-                    if delta > 0.0 && delta <= 30.0 {
-                        let rem = delta.ceil() as i32;
-                        let txt = format!("{rem}");
-                        let (tw, th) = self.surface.fonts.measure_text(&resp_font, &txt);
-                        self.surface.draw_text(
-                            &resp_font,
-                            x as f32 + (slot_w as f32 - tw) * 0.5,
-                            slot_y as f32 + (slot_h as f32 - th) * 0.5,
-                            &txt,
-                            VguiColor::rgba(235, 226, 202, 240),
+                // Alive mini health bar along bottom of portrait (exact `CTFTeamStatusPlayerPanel`)
+                if alive {
+                    let live_hp = sampled
+                        .players
+                        .iter()
+                        .find(|p| p.entity_id == slot)
+                        .map(|p| p.health)
+                        .unwrap_or_else(|| mh.pr_health[slot as usize]);
+                    let max_hp = if mh.pr_max_health[slot as usize] > 0 {
+                        mh.pr_max_health[slot as usize]
+                    } else {
+                        class_base_hp(cls)
+                    };
+                    if live_hp > 0 && max_hp > 0 {
+                        let bh = sc(2).max(2) as f32;
+                        let by = (slot_y + slot_h) as f32 - bh;
+                        let frac = (live_hp as f32 / max_hp as f32).clamp(0.0, 1.0);
+                        let hp_col = if frac < 0.35 {
+                            VguiColor::rgba(220, 50, 45, 240)
+                        } else if frac < 0.65 {
+                            VguiColor::rgba(235, 195, 65, 240)
+                        } else {
+                            VguiColor::rgba(115, 215, 95, 240)
+                        };
+                        self.surface.draw_filled_rect(
+                            x as f32,
+                            by,
+                            slot_w as f32,
+                            bh,
+                            VguiColor::rgba(20, 20, 20, 180),
                         );
+                        self.surface.draw_filled_rect(
+                            x as f32,
+                            by,
+                            slot_w as f32 * frac,
+                            bh,
+                            hp_col,
+                        );
+                        if live_hp > max_hp {
+                            let over_frac = ((live_hp - max_hp) as f32 / (max_hp as f32 * 0.5))
+                                .clamp(0.0, 1.0);
+                            self.surface.draw_filled_rect(
+                                x as f32,
+                                by,
+                                slot_w as f32 * over_frac,
+                                bh,
+                                VguiColor::rgba(215, 245, 255, 230),
+                            );
+                        }
+                    }
+                } else {
+                    // Dead skull overlay (`../hud/leaderboard_dead`)
+                    if let Some(meta) = self
+                        .surface
+                        .load_vgui_texture(&self.fs, "../hud/leaderboard_dead", true)
+                    {
+                        let sk_sz = (slot_w.min(slot_h) as f32 * 0.55).round();
+                        let sx = x as f32 + (slot_w as f32 - sk_sz) * 0.5;
+                        let sy = slot_y as f32 + (slot_h as f32 - sk_sz) * 0.5;
+                        self.surface.draw_textured_rect(
+                            sx,
+                            sy,
+                            sk_sz,
+                            sk_sz,
+                            [0.0, 0.0, 1.0, 1.0],
+                            meta.tex_id,
+                            VguiColor::rgba(235, 226, 202, 140),
+                            VguiBlendMode::Alpha,
+                        );
+                    }
+                    // Respawn countdown seconds when dead (clamped to valid 1..=30s window)
+                    if resp_time > cur_time as f32 {
+                        let delta = resp_time - cur_time as f32;
+                        if delta > 0.0 && delta <= 30.0 {
+                            let rem = delta.ceil() as i32;
+                            let txt = format!("{rem}");
+                            let (tw, th) = self.surface.fonts.measure_text(&resp_font, &txt);
+                            self.surface.draw_text(
+                                &resp_font,
+                                x as f32 + (slot_w as f32 - tw) * 0.5,
+                                slot_y as f32 + (slot_h as f32 - th) * 0.5,
+                                &txt,
+                                VguiColor::rgba(235, 226, 202, 245),
+                            );
+                        }
                     }
                 }
             }
@@ -2141,8 +2985,10 @@ impl Tf2VguiHud {
             ob.visible = mh.in_overtime;
         }
         if let Some(pb) = root.find_child_mut("TimePanelProgressBar") {
+            // Exact Valve `CTFHudTimeStatus::OnTick` (`tf_time_panel.cpp:738`):
+            // elapsed fraction `(max_length - secs) / max_length`, switching to `color_warning` at >= 75%!
             let max_l = mh.main_timer.max_length.max(1) as f32;
-            pb.progress = (secs / max_l).clamp(0.0, 1.0);
+            pb.progress = ((max_l - secs) / max_l).clamp(0.0, 1.0);
         }
 
         let empty_vars = HashMap::new();
@@ -2239,20 +3085,51 @@ impl Tf2VguiHud {
         );
     }
 
-    fn paint_payload_escort(
+    #[allow(clippy::too_many_arguments)]
+    fn paint_payload_escort_single(
         &mut self,
         vw: i32,
         vh: i32,
-        mh: &MatchHudState,
+        escort: &TrainWatcherState,
         obj: Option<ObjectiveResourceState>,
+        server_time: f64,
+        multiple_trains: bool,
+        slot_kind: u8, // 0 = single, 1 = PLR blue, 2 = PLR red
     ) {
-        let frac = mh.escort.progress.clamp(0.0, 1.0);
-        if let Some(pb) = self.escort_root.find_child_mut("ProgressBar") {
+        let root = match slot_kind {
+            1 => &mut self.escort_plr_blue,
+            2 => &mut self.escort_plr_red,
+            _ => &mut self.escort_root,
+        };
+        let frac = escort.progress.clamp(0.0, 1.0);
+        let has_level_bar = root.find_child("LevelBar").map_or(false, |b| b.visible);
+        if let Some(pb) = root.find_child_mut("ProgressBar") {
             pb.progress = frac;
+            // Exact `tf_hud_escort.cpp:855`: stock `ProgressBar` is only shown when `multiple_trains`
+            // (unless a custom HUD hides `LevelBar` and uses `ProgressBar` as its track!)
+            if has_level_bar {
+                pb.visible = multiple_trains;
+            }
         }
-        if let Some(item) = self.escort_root.find_child_mut("EscortItemPanel") {
+
+        // Exact Valve `CTFHudEscort::OnTick()` recede & blocked logic (`tf_hud_escort.cpp:820-870`)
+        let recede_rem = if escort.recede_time > 0.0 {
+            (escort.recede_time - server_time as f32).max(0.0)
+        } else {
+            0.0
+        };
+        let show_recede = recede_rem > 0.0
+            && recede_rem <= 20.0
+            && escort.speed_level == 0
+            && escort.num_cappers == 0;
+        let is_blocked = obj.map_or(false, |o| o.cp_blocked != 0)
+            && escort.num_cappers > 0
+            && escort.speed_level == 0
+            && !show_recede;
+
+        if let Some(item) = root.find_child_mut("EscortItemPanel") {
             item.bounds_override = None;
-            let show_caps = mh.escort.num_cappers > 0;
+            let show_caps = escort.num_cappers > 0 && !is_blocked;
             if let Some(cn) = item.find_child_mut("CapNumPlayers") {
                 cn.visible = show_caps;
             }
@@ -2260,16 +3137,29 @@ impl Tf2VguiHud {
                 ci.visible = show_caps;
             }
             if let Some(sb) = item.find_child_mut("Speed_Backwards") {
-                sb.visible = mh.escort.speed_level < 0;
+                sb.visible = escort.speed_level < 0 && !is_blocked;
+            }
+            if let Some(blk) = item.find_child_mut("Blocked") {
+                blk.visible = is_blocked;
+            }
+            if let Some(rt) = item.find_child_mut("RecedeTime") {
+                rt.visible = show_recede;
             }
         }
 
         let mut vars = HashMap::with_capacity(2);
-        vars.insert("numcappers".to_owned(), format!("{}", mh.escort.num_cappers));
-        vars.insert("recede".to_owned(), String::new());
+        vars.insert("numcappers".to_owned(), format!("{}", escort.num_cappers));
+        vars.insert(
+            "recede".to_owned(),
+            if show_recede {
+                format!("{}", recede_rem as i32 + 1)
+            } else {
+                String::new()
+            },
+        );
 
         // Pass 1: solve container + `LevelBar` + `EscortItemPanel` unpinned dimensions
-        self.escort_root.solve_tree(
+        root.solve_tree(
             0,
             0,
             vw,
@@ -2284,20 +3174,19 @@ impl Tf2VguiHud {
 
         // Exact Valve `CTFHudEscort::OnTick()` (`tf_hud_escort.cpp:757-766`):
         // `newX = level_bar.rel_x + (level_bar.wide * progress) - (escort_item.wide / 2)`!
-        let bar_rel = self
-            .escort_root
+        let bar_rel = root
             .find_child("LevelBar")
             .filter(|b| b.wide > 0)
-            .or_else(|| self.escort_root.find_child("Cart_Tracks").filter(|b| b.wide > 0))
-            .or_else(|| self.escort_root.find_child("ProgressBar").filter(|b| b.wide > 0))
+            .or_else(|| root.find_child("Cart_Tracks").filter(|b| b.wide > 0))
+            .or_else(|| root.find_child("ProgressBar").filter(|b| b.wide > 0))
             .map(|b| (b.rel_x, b.wide));
         if let Some((bar_rx, bar_w)) = bar_rel {
-            if let Some(item) = self.escort_root.find_child_mut("EscortItemPanel") {
+            if let Some(item) = root.find_child_mut("EscortItemPanel") {
                 let new_x = bar_rx + (bar_w as f32 * frac).round() as i32 - item.wide / 2;
                 item.bounds_override = Some([new_x, item.rel_y, item.wide, item.tall]);
             }
             // Pass 2: re-solve `EscortItemPanel` and its children (e.g. `technohud` FillBar!)
-            self.escort_root.solve_tree(
+            root.solve_tree(
                 0,
                 0,
                 vw,
@@ -2312,7 +3201,7 @@ impl Tf2VguiHud {
         }
 
         let empty_anim = HashMap::new();
-        self.escort_root.paint_tree(
+        root.paint_tree(
             &self.fs,
             &self.scheme,
             &self.localize,
@@ -2324,49 +3213,50 @@ impl Tf2VguiHud {
         );
 
         // Draw Payload checkpoint nodes along `LevelBar` (`tf_hud_escort.cpp:1080-1108`)!
-        if let Some(obj) = obj {
-            if obj.valid && obj.num_control_points > 0 {
-                let bar = self
-                    .escort_root
-                    .find_child("LevelBar")
-                    .filter(|b| b.wide > 0)
-                    .or_else(|| self.escort_root.find_child("Cart_Tracks").filter(|b| b.wide > 0))
-                    .map(|b| (b.abs_x, b.wide));
-                let tmpl = self
-                    .escort_root
-                    .find_child("SimpleControlPointTemplate")
-                    .map(|t| (t.abs_y, t.wide, t.tall));
-                if let (Some((bar_x, bar_w)), Some((cp_y, cp_w, cp_h))) = (bar, tmpl) {
-                    if bar_w > 0 && cp_w > 0 && cp_h > 0 {
-                        let count = (obj.num_control_points as usize).min(8);
-                        for i in 0..count {
-                            if obj.cp_visible != 0 && (obj.cp_visible & (1u8 << i)) == 0 {
-                                continue;
-                            }
-                            if obj.cp_in_mini_round != 0 && (obj.cp_in_mini_round & (1u8 << i)) == 0 {
-                                continue;
-                            }
-                            let dist = obj.path_distance[i];
-                            if dist <= 0.001 || dist > 1.01 {
-                                continue;
-                            }
-                            let cp_x = bar_x + (bar_w as f32 * dist.clamp(0.0, 1.0)) as i32 - cp_w / 2;
-                            let mat = match obj.owner[i] {
-                                3 => "../hud/cart_point_blue",
-                                2 => "../hud/cart_point_red",
-                                _ => "../hud/cart_point_neutral",
-                            };
-                            if let Some(meta) = self.surface.load_vgui_texture(&self.fs, mat, true) {
-                                self.surface.draw_textured_rect(
-                                    cp_x as f32,
-                                    cp_y as f32,
-                                    cp_w as f32,
-                                    cp_h as f32,
-                                    [0.0, 0.0, 1.0, 1.0],
-                                    meta.tex_id,
-                                    VguiColor::WHITE,
-                                    VguiBlendMode::Alpha,
-                                );
+        if !multiple_trains {
+            if let Some(obj) = obj {
+                if obj.valid && obj.num_control_points > 0 {
+                    let bar = root
+                        .find_child("LevelBar")
+                        .filter(|b| b.wide > 0)
+                        .or_else(|| root.find_child("Cart_Tracks").filter(|b| b.wide > 0))
+                        .map(|b| (b.abs_x, b.wide));
+                    let tmpl = root
+                        .find_child("SimpleControlPointTemplate")
+                        .map(|t| (t.abs_y, t.wide, t.tall));
+                    if let (Some((bar_x, bar_w)), Some((cp_y, cp_w, cp_h))) = (bar, tmpl) {
+                        if bar_w > 0 && cp_w > 0 && cp_h > 0 {
+                            let count = (obj.num_control_points as usize).min(8);
+                            for i in 0..count {
+                                if obj.cp_visible != 0 && (obj.cp_visible & (1u8 << i)) == 0 {
+                                    continue;
+                                }
+                                if obj.cp_in_mini_round != 0 && (obj.cp_in_mini_round & (1u8 << i)) == 0 {
+                                    continue;
+                                }
+                                let dist = obj.path_distance[i];
+                                if dist <= 0.001 || dist > 1.01 {
+                                    continue;
+                                }
+                                let cp_x =
+                                    bar_x + (bar_w as f32 * dist.clamp(0.0, 1.0)) as i32 - cp_w / 2;
+                                let mat = match obj.owner[i] {
+                                    3 => "../hud/cart_point_blue",
+                                    2 => "../hud/cart_point_red",
+                                    _ => "../hud/cart_point_neutral",
+                                };
+                                if let Some(meta) = self.surface.load_vgui_texture(&self.fs, mat, true) {
+                                    self.surface.draw_textured_rect(
+                                        cp_x as f32,
+                                        cp_y as f32,
+                                        cp_w as f32,
+                                        cp_h as f32,
+                                        [0.0, 0.0, 1.0, 1.0],
+                                        meta.tex_id,
+                                        VguiColor::WHITE,
+                                        VguiBlendMode::Alpha,
+                                    );
+                                }
                             }
                         }
                     }
@@ -2375,74 +3265,517 @@ impl Tf2VguiHud {
         }
     }
 
-    fn paint_control_points(&mut self, vw: i32, vh: i32, obj: &ObjectiveResourceState) {
+    #[allow(clippy::too_many_arguments)]
+    fn paint_control_points(
+        &mut self,
+        vw: i32,
+        vh: i32,
+        pov: Option<PlayerSnapshot>,
+        timeline: &DemoTimeline,
+        obj: &ObjectiveResourceState,
+        cur_tick: i32,
+        server_time: f64,
+    ) {
         let count = (obj.num_control_points as usize).min(8);
         if count == 0 {
             return;
         }
-        let mut visible_indices: Vec<usize> = Vec::with_capacity(count);
-        for i in 0..count {
-            if obj.cp_visible != 0 && (obj.cp_visible & (1u8 << i)) == 0 {
-                continue;
-            }
-            visible_indices.push(i);
-        }
-        if visible_indices.is_empty() {
+        // Build multi-row layout from `m_pszCapLayoutInHUD` (e.g. `"3,0 1 2"` on `cp_hadal`)
+        // matching `CHudControlPointIcons::PerformLayout` (`hud_controlpointicons.cpp:1020-1170`)!
+        let rows = parse_cp_layout_rows(obj);
+        if rows.is_empty() {
             return;
         }
-        let icon_sz = VguiScheme::proportional_scale(vh, if self.minmode { 26 } else { 37 });
-        let gap = VguiScheme::proportional_scale(vh, 6);
-        let total_w =
-            icon_sz * visible_indices.len() as i32 + gap * (visible_indices.len() as i32 - 1);
-        let start_x = (vw - total_w) / 2;
-        let y = vh - icon_sz - VguiScheme::proportional_scale(vh, 14);
 
-        for (slot, &i) in visible_indices.iter().enumerate() {
-            let x = start_x + slot as i32 * (icon_sz + gap);
-            let locked = obj.is_point_locked(i);
-            let mat = match (obj.owner[i], locked) {
-                (2, true) => "../sprites/obj_icons/icon_obj_red_locked",
-                (3, true) => "../sprites/obj_icons/icon_obj_blu_locked",
-                (_, true) => "../sprites/obj_icons/icon_obj_neutral_locked",
-                (2, false) => "../sprites/obj_icons/icon_obj_red",
-                (3, false) => "../sprites/obj_icons/icon_obj_blu",
-                (_, false) => "../sprites/obj_icons/icon_obj_neutral",
-            };
-            if let Some(meta) = self.surface.load_vgui_texture(&self.fs, mat, true) {
-                self.surface.draw_textured_rect(
-                    x as f32,
-                    y as f32,
-                    icon_sz as f32,
-                    icon_sz as f32,
-                    [0.0, 0.0, 1.0, 1.0],
-                    meta.tex_id,
-                    VguiColor::WHITE,
-                    VguiBlendMode::Alpha,
-                );
+        let empty_vars = HashMap::new();
+        let empty_anim = HashMap::new();
+        // Solve `cp_icon_template` once at (0,0) to obtain exact scaled `wide`/`tall` (`33x33` or `21x21` minmode)
+        self.cp_icon_template.bounds_override = None;
+        self.cp_icon_template.solve_tree(
+            0,
+            0,
+            vw,
+            vh,
+            vw,
+            vh,
+            &self.scheme,
+            &mut self.surface,
+            &self.localize,
+            &empty_vars,
+        );
+        let icon_w = self
+            .cp_icon_template
+            .wide
+            .max(VguiScheme::proportional_scale(vh, if self.minmode { 21 } else { 33 }));
+        let icon_h = self
+            .cp_icon_template
+            .tall
+            .max(VguiScheme::proportional_scale(vh, if self.minmode { 21 } else { 33 }));
+        let sep_w = VguiScheme::proportional_scale(vh, self.cp_icons_cfg.separator_width);
+        let sep_h = VguiScheme::proportional_scale(vh, self.cp_icons_cfg.separator_height);
+        let height_ofs = VguiScheme::proportional_scale(vh, self.cp_icons_cfg.height_offset);
+        let swipe_up = rows.len() > 1;
+
+        let total_h = rows.len() as i32 * icon_h + (rows.len() as i32 - 1) * sep_h + sep_h;
+        let base_y = if obj.custom_pos_y >= 0.0 && obj.custom_pos_y <= 1.0 {
+            (obj.custom_pos_y * vh as f32).round() as i32
+        } else {
+            vh - height_ofs - total_h
+        };
+        let center_x = if obj.custom_pos_x >= 0.0 && obj.custom_pos_x <= 1.0 {
+            (obj.custom_pos_x * vw as f32).round() as i32
+        } else {
+            vw / 2
+        };
+
+        // Determine if POV player is currently standing on a CP (`controlpoint_starttouch` / fallback)
+        let active_touch_cp: Option<usize> = {
+            let idx = timeline.pov_cp_touch.partition_point(|&(t, _)| t <= cur_tick);
+            let from_ev = if idx > 0 {
+                let cp_i = timeline.pov_cp_touch[idx - 1].1;
+                if cp_i >= 0 && (cp_i as usize) < count {
+                    Some(cp_i as usize)
+                } else {
+                    None
+                }
             } else {
-                let col = match obj.owner[i] {
-                    2 => VguiColor::rgba(198, 66, 56, 225),
-                    3 => VguiColor::rgba(76, 134, 206, 225),
-                    _ => VguiColor::rgba(190, 184, 174, 215),
+                None
+            };
+            from_ev.or_else(|| {
+                let pteam = pov.map(|p| p.team).unwrap_or(0);
+                if pteam == 2 || pteam == 3 {
+                    (0..count).find(|&i| {
+                        obj.capping_team[i] == pteam
+                            && obj.owner[i] != pteam
+                            && obj.lazy_cap_perc[i] > 0.01
+                            && obj.lazy_cap_perc[i] < 0.999
+                    })
+                } else {
+                    None
+                }
+            })
+        };
+
+        // Record each icon's screen rect + extrusion direction for `ControlPointProgressBar`
+        let mut progress_bar_anchor: Option<(usize, i32, i32, i32, i32, u8)> = None; // (cp, x, y, w, h, dir: 0=N,1=NW,2=NE)
+
+        for (row_idx, row) in rows.iter().enumerate() {
+            let row_w = row.len() as i32 * icon_w + (row.len() as i32 - 1).max(0) * sep_w;
+            let row_x = center_x - row_w / 2;
+            let row_y = base_y + row_idx as i32 * (icon_h + sep_h);
+
+            for (pos_idx, &cp) in row.iter().enumerate() {
+                let x = row_x + pos_idx as i32 * (icon_w + sep_w);
+                let y = row_y;
+                let owner = obj.owner[cp];
+                let capping = obj.capping_team[cp];
+                let locked = obj.is_point_locked(cp);
+                let unlock_rem = if obj.unlock_times[cp] > 0.0 {
+                    obj.unlock_times[cp] - server_time as f32
+                } else {
+                    0.0
                 };
-                self.surface
-                    .draw_rounded_rect(x as f32, y as f32, icon_sz as f32, icon_sz as f32, 3.0, 15, col);
+                let unlock_countdown = unlock_rem > 0.0 && unlock_rem <= 5.0;
+
+                // 1. Base icon from `timeline.materials[m_iTeamIcons]` (`hud_controlpointicons.cpp:290-303`)
+                let custom_mat = resolve_cp_material(&timeline.materials, obj.icon_index(cp, owner));
+                let mut base_loaded = None;
+                if let Some(ref m) = custom_mat {
+                    let mat_try = if locked && !unlock_countdown {
+                        format!("{m}_locked")
+                    } else {
+                        m.clone()
+                    };
+                    base_loaded = self.surface.load_vgui_texture(&self.fs, &mat_try, false);
+                    if base_loaded.is_none() && locked && !unlock_countdown {
+                        base_loaded = self.surface.load_vgui_texture(&self.fs, m, false);
+                    }
+                }
+                if base_loaded.is_none() {
+                    let fallback_mat = match (owner, locked && !unlock_countdown) {
+                        (2, true) => "sprites/obj_icons/icon_obj_red_locked",
+                        (3, true) => "sprites/obj_icons/icon_obj_blu_locked",
+                        (_, true) => "sprites/obj_icons/icon_obj_neutral_locked",
+                        (2, false) => "sprites/obj_icons/icon_obj_red",
+                        (3, false) => "sprites/obj_icons/icon_obj_blu",
+                        (_, false) => "sprites/obj_icons/icon_obj_neutral",
+                    };
+                    base_loaded = self.surface.load_vgui_texture(&self.fs, fallback_mat, false);
+                }
+                if let Some(meta) = base_loaded {
+                    self.surface.draw_textured_rect(
+                        x as f32,
+                        y as f32,
+                        icon_w as f32,
+                        icon_h as f32,
+                        [0.0, 0.0, 1.0, 1.0],
+                        meta.tex_id,
+                        VguiColor::WHITE,
+                        VguiBlendMode::Alpha,
+                    );
+                } else {
+                    let col = match owner {
+                        2 => VguiColor::rgba(198, 66, 56, 225),
+                        3 => VguiColor::rgba(76, 134, 206, 225),
+                        _ => VguiColor::rgba(190, 184, 174, 215),
+                    };
+                    self.surface.draw_rounded_rect(
+                        x as f32,
+                        y as f32,
+                        icon_w as f32,
+                        icon_h as f32,
+                        3.0,
+                        15,
+                        col,
+                    );
+                }
+
+                // 2. Capping progress swipe (`CControlPointIconCapArrow::Paint`, `hud_controlpointicons.cpp:1668-1740`)
+                let is_capping = capping != 0 && capping != owner;
+                let cap_perc = obj.lazy_cap_perc[cp].clamp(0.0, 1.0);
+                if is_capping && cap_perc > 0.001 {
+                    let swipe_mat = match (capping, swipe_up) {
+                        (3, true) => "sprites/obj_icons/icon_obj_cap_blu_up",
+                        (3, false) => "sprites/obj_icons/icon_obj_cap_blu",
+                        (2, true) => "sprites/obj_icons/icon_obj_cap_red_up",
+                        _ => "sprites/obj_icons/icon_obj_cap_red",
+                    };
+                    if let Some(meta) = self.surface.load_vgui_texture(&self.fs, swipe_mat, false) {
+                        let arrow_head = 15.0f32;
+                        let arrow_body = 54.0f32;
+                        let box_sz = 33.0f32;
+                        let img_sz = arrow_head + arrow_body;
+                        let move_uv = (box_sz + arrow_head) / img_sz;
+                        let head_uv = arrow_head / img_sz;
+                        let (mut u0, mut u1, mut v0, mut v1) = (0.0f32, 1.0f32, 0.0f32, 1.0f32);
+                        if swipe_up {
+                            let indent = 0.07f32;
+                            v0 = lerp_f32(-move_uv - indent, head_uv - indent, cap_perc);
+                            v1 = lerp_f32(indent, move_uv - indent, cap_perc);
+                        } else {
+                            let indent = 0.1f32;
+                            let start = 1.0 - indent;
+                            let end = 1.0 + indent;
+                            let swipe_l2r = (capping % 2) == 0; // RED (2) -> L2R, BLU (3) -> R2L
+                            if swipe_l2r {
+                                u0 = lerp_f32(start + move_uv, end - head_uv, cap_perc);
+                                u1 = lerp_f32(start, 0.0, cap_perc);
+                            } else {
+                                u0 = lerp_f32(start, 0.0, cap_perc);
+                                u1 = lerp_f32(start + move_uv, end - head_uv, cap_perc);
+                            }
+                        }
+                        self.surface.push_clip(x, y, icon_w, icon_h);
+                        self.surface.draw_textured_rect(
+                            x as f32,
+                            y as f32,
+                            icon_w as f32,
+                            icon_h as f32,
+                            [u0, v0, u1, v1],
+                            meta.tex_id,
+                            VguiColor::WHITE,
+                            VguiBlendMode::Alpha,
+                        );
+                        self.surface.pop_clip();
+                    }
+                }
+
+                // 3. Per-CP child overlays (`OverlayImage` e.g. `cp_hadal` A/B/C/CORE, `CapPlayerImage`, `CapNumPlayers`)
+                let cappers = if is_capping {
+                    obj.cappers_for_team(cp, capping)
+                } else {
+                    0
+                };
+                let overlay_mat =
+                    resolve_cp_material(&timeline.materials, obj.overlay_index(cp, owner));
+                let mut cp_vars = HashMap::with_capacity(2);
+                // Valve `tf_english.txt`: `"ControlPointIconCappers" "x%numcappers%"`!
+                cp_vars.insert("numcappers".to_owned(), format!("{cappers}"));
+                cp_vars.insert("cappers".to_owned(), format!("{cappers}"));
+
+                self.cp_icon_template.bounds_override = Some([x, y, icon_w, icon_h]);
+                if let Some(ov) = self.cp_icon_template.find_child_mut("OverlayImage") {
+                    if let Some(ref om) = overlay_mat {
+                        ov.visible = true;
+                        ov.image = om.clone();
+                        ov.icon_raw_mat = true;
+                    } else {
+                        ov.visible = false;
+                    }
+                }
+                if let Some(ci) = self.cp_icon_template.find_child_mut("CapPlayerImage") {
+                    ci.visible = is_capping && cappers > 0;
+                }
+                if let Some(cn) = self.cp_icon_template.find_child_mut("CapNumPlayers") {
+                    cn.visible = is_capping && cappers > 0;
+                }
+                if let Some(cd) = self.cp_icon_template.find_child_mut("Countdown") {
+                    cd.visible = false;
+                }
+                if let Some(tlbl) = self.cp_icon_template.find_child_mut("CPTimerLabel") {
+                    tlbl.visible = false;
+                }
+                if let Some(tbg) = self.cp_icon_template.find_child_mut("CPTimerBG") {
+                    tbg.visible = false;
+                }
+                self.cp_icon_template.solve_tree(
+                    0,
+                    0,
+                    vw,
+                    vh,
+                    vw,
+                    vh,
+                    &self.scheme,
+                    &mut self.surface,
+                    &self.localize,
+                    &cp_vars,
+                );
+                self.cp_icon_template.paint_tree(
+                    &self.fs,
+                    &self.scheme,
+                    &self.localize,
+                    &cp_vars,
+                    &empty_anim,
+                    &mut self.surface,
+                    255,
+                    false,
+                );
+
+                // Unlock countdown digit (`1..=5`) centered on icon (`CControlPointCountdown::OnTick`)
+                if unlock_countdown {
+                    let rem = (unlock_rem.ceil() as i32).clamp(1, 5);
+                    let fspec = self.scheme.resolve_font("HudFontMediumBold", vh, true);
+                    let txt = format!("{rem}");
+                    let (tw, th) = self.surface.fonts.measure_text(&fspec, &txt);
+                    let tx = x as f32 + (icon_w as f32 - tw) * 0.5;
+                    let ty = y as f32 + (icon_h as f32 - th) * 0.5;
+                    self.surface.draw_text(&fspec, tx + 1.0, ty + 1.0, &txt, VguiColor::BLACK);
+                    self.surface.draw_text(
+                        &fspec,
+                        tx,
+                        ty,
+                        &txt,
+                        VguiColor::rgba(235, 226, 202, 255),
+                    );
+                }
+
+                if active_touch_cp == Some(cp) {
+                    let dir = if row_idx == 0 {
+                        0u8 // CP_DIR_N
+                    } else if ((pos_idx + 1) as f32 / row.len().max(1) as f32) > 0.5 {
+                        2u8 // CP_DIR_NE
+                    } else {
+                        1u8 // CP_DIR_NW
+                    };
+                    progress_bar_anchor = Some((cp, x, y, icon_w, icon_h, dir));
+                }
             }
+        }
+
+        // 4. Stand-on-point Circular `ControlPointProgressBar` (`hud_controlpointicons.cpp:1404-1535`)
+        if let Some((cp, ix, iy, iw, ih, dir)) = progress_bar_anchor {
+            let pteam = pov.map(|p| p.team).unwrap_or(0);
+            let capping = obj.capping_team[cp];
+            let owner = obj.owner[cp];
+            let blocked = (obj.cp_blocked & (1u8 << cp)) != 0;
+            let show_ring = !blocked && capping != 0 && capping != owner && capping == pteam;
+
+            // Solve unpinned dimensions first
+            self.cp_progress_bar_root.bounds_override = None;
+            self.cp_progress_bar_root.visible = true;
+            self.cp_progress_bar_root.solve_tree(
+                0,
+                0,
+                vw,
+                vh,
+                vw,
+                vh,
+                &self.scheme,
+                &mut self.surface,
+                &self.localize,
+                &empty_vars,
+            );
+            let pb_w = self.cp_progress_bar_root.wide;
+            let pb_h = self.cp_progress_bar_root.tall;
+
+            let (px, py) = match dir {
+                2 => {
+                    // CP_DIR_NE (right side of lower-row icon)
+                    if let Some(td) = self.cp_progress_bar_root.find_child_mut("Teardrop") {
+                        td.visible = false;
+                    }
+                    if let Some(tds) = self.cp_progress_bar_root.find_child_mut("TeardropSide") {
+                        tds.visible = true;
+                        apply_icon_key(tds, "cappoint_progressbar_teardrop_right", &self.mod_textures);
+                    }
+                    (ix + iw - (pb_w - iw) / 4, iy + (ih - pb_h) / 2)
+                }
+                1 => {
+                    // CP_DIR_NW (left side of lower-row icon)
+                    if let Some(td) = self.cp_progress_bar_root.find_child_mut("Teardrop") {
+                        td.visible = false;
+                    }
+                    if let Some(tds) = self.cp_progress_bar_root.find_child_mut("TeardropSide") {
+                        tds.visible = true;
+                        apply_icon_key(tds, "cappoint_progressbar_teardrop_left", &self.mod_textures);
+                    }
+                    (ix - pb_w + (pb_w - iw) / 4, iy + (ih - pb_h) / 2)
+                }
+                _ => {
+                    // CP_DIR_N (centered directly above CP icon!)
+                    if let Some(td) = self.cp_progress_bar_root.find_child_mut("Teardrop") {
+                        td.visible = true;
+                    }
+                    if let Some(tds) = self.cp_progress_bar_root.find_child_mut("TeardropSide") {
+                        tds.visible = false;
+                    }
+                    (ix - (pb_w - iw) / 2, iy - pb_h)
+                }
+            };
+
+            if let Some(pb) = self.cp_progress_bar_root.find_child_mut("ProgressBar") {
+                pb.visible = show_ring;
+                pb.progress = obj.lazy_cap_perc[cp].clamp(0.0, 1.0);
+                pb.reverse_progress = true;
+                pb.bg_image = match capping {
+                    2 => "progress_bar_red",
+                    3 => "progress_bar_blu",
+                    _ => "progress_bar",
+                }
+                .to_owned();
+                pb.fg_image = match owner {
+                    2 => "progress_bar_red",
+                    3 => "progress_bar_blu",
+                    _ => "progress_bar",
+                }
+                .to_owned();
+            }
+            if let Some(blk) = self.cp_progress_bar_root.find_child_mut("Blocked") {
+                blk.visible = !show_ring;
+            }
+            if let Some(txt) = self.cp_progress_bar_root.find_child_mut("ProgressText") {
+                txt.visible = !show_ring;
+                txt.label_text = if obj.is_point_locked(cp) {
+                    "#Team_Capture_NotNow"
+                } else if blocked {
+                    "#Team_Blocking_Capture"
+                } else if owner == pteam {
+                    "#Team_Capture_OwnPoint"
+                } else {
+                    "#Team_Capture_NotNow"
+                }
+                .to_owned();
+            }
+
+            self.cp_progress_bar_root.bounds_override = Some([px, py, pb_w, pb_h]);
+            self.cp_progress_bar_root.solve_tree(
+                0,
+                0,
+                vw,
+                vh,
+                vw,
+                vh,
+                &self.scheme,
+                &mut self.surface,
+                &self.localize,
+                &empty_vars,
+            );
+            self.cp_progress_bar_root.paint_tree(
+                &self.fs,
+                &self.scheme,
+                &self.localize,
+                &empty_vars,
+                &empty_anim,
+                &mut self.surface,
+                255,
+                false,
+            );
         }
     }
 
-    /// Exact Valve `CHudBaseDeathNotice::Paint` (`hud_basedeathnotice.cpp:124-260`) configured
-    /// straight from `scripts/hudlayout.res` + `scripts/mod_textures.txt`!
+    /// Exact Valve `CHudBaseDeathNotice::Paint` (`hud_basedeathnotice.cpp:124-260`) +
+    /// `CTFHudDeathNotice` (`tf_hud_deathnotice.cpp`) driven by `timeline.feed_events`!
     fn paint_death_notices(&mut self, vw: i32, vh: i32, tl: &DemoTimeline, cur_tick: i32) {
         let cfg = self.death_notice_cfg.clone();
-        let window_ticks = (6.0 / tl.tick_interval.max(0.005)) as i32;
-        let idx = tl.kills.partition_point(|k| k.tick <= cur_tick);
-        let start = idx.saturating_sub(cfg.max_notices);
-        let recent: Vec<_> = tl.kills[start..idx]
-            .iter()
-            .filter(|k| cur_tick - k.tick <= window_ticks)
-            .collect();
-        if recent.is_empty() {
+        let tick_dt = tl.tick_interval.max(0.005);
+        let base_window_ticks = (6.0 / tick_dt) as i32;
+        let local_window_ticks = (12.0 / tick_dt) as i32; // Valve `RetireExpiredDeathNotices` 2x for local player
+
+        // Build unified active feed items (prefer `tl.feed_events`; fall back to `tl.kills` for synthetic tests)
+        let mut active: Vec<HudFeedEvent> = Vec::with_capacity(cfg.max_notices * 2);
+        if !tl.feed_events.is_empty() {
+            let end = tl.feed_events.partition_point(|e| e.tick <= cur_tick);
+            let min_t = cur_tick - local_window_ticks;
+            let start = tl.feed_events[..end].partition_point(|e| e.tick < min_t);
+            let pov_e = tl.pov_entity_id.map(|p| p as u8).unwrap_or(0);
+            for ev in &tl.feed_events[start..end] {
+                if matches!(ev.kind, HudFeedKind::StreakBanner | HudFeedKind::StreakEndedBanner) {
+                    continue;
+                }
+                // `silent_kill` (Your Eternal Reward): hidden from enemies, visible only to local killer!
+                if ev.silent_kill && (pov_e == 0 || ev.killer_entity != pov_e) {
+                    continue;
+                }
+                let age = cur_tick - ev.tick;
+                let max_age = if ev.local_involved {
+                    local_window_ticks
+                } else {
+                    base_window_ticks
+                };
+                if age >= 0 && age <= max_age {
+                    active.push(ev.clone());
+                }
+            }
+        } else if !tl.kills.is_empty() {
+            let end = tl.kills.partition_point(|k| k.tick <= cur_tick);
+            let start = end.saturating_sub(cfg.max_notices * 2);
+            for k in &tl.kills[start..end] {
+                let is_local = tl.pov_entity_id.map_or(false, |pe| {
+                    let pe8 = pe as u8;
+                    pe8 == k.attacker_entity || pe8 == k.assister_entity || pe8 == k.victim_entity
+                });
+                let max_age = if is_local {
+                    local_window_ticks
+                } else {
+                    base_window_ticks
+                };
+                if cur_tick - k.tick <= max_age {
+                    active.push(HudFeedEvent {
+                        tick: k.tick,
+                        kind: HudFeedKind::Kill,
+                        killer_name: k.attacker.clone(),
+                        assister_name: k.assister.clone(),
+                        victim_name: k.victim.clone(),
+                        weapon_or_info: k.weapon.clone(),
+                        killer_entity: k.attacker_entity,
+                        assister_entity: k.assister_entity,
+                        victim_entity: k.victim_entity,
+                        killer_team: k.attacker_team,
+                        assister_team: k.assister_team,
+                        victim_team: k.victim_team,
+                        local_involved: is_local,
+                        custom_kill: k.custom_kill,
+                        damage_bits: k.damage_bits,
+                        death_flags: k.death_flags,
+                        crit_type: k.crit_type,
+                        streak_count: k.kill_streak_wep,
+                        penetrate_count: k.penetrate_count,
+                        silent_kill: k.silent_kill,
+                        extra_int: 0,
+                    });
+                }
+            }
+        }
+
+        // Exact Valve `RetireExpiredDeathNotices`: drop oldest NON-local rows first when > max_notices!
+        while active.len() > cfg.max_notices {
+            if let Some(pos) = active.iter().position(|e| !e.local_involved) {
+                active.remove(pos);
+            } else {
+                active.remove(0);
+            }
+        }
+        if active.is_empty() {
             return;
         }
 
@@ -2476,89 +3809,15 @@ impl Tf2VguiHud {
         let fspec = self.scheme.resolve_font(&cfg.text_font, vh, true);
         let (space_w, text_h) = self.surface.fonts.measure_text(&fspec, " ");
         let gap = space_w.max(4.0);
-
         let plus_str = " + ";
         let (plus_w, _) = self.surface.fonts.measure_text(&fspec, plus_str);
+        let icon_h = (line_h - 2.0).max(10.0);
 
-        for (i, k) in recent.iter().enumerate() {
-            let is_local = tl.pov_entity_id.map_or(false, |pe| {
-                let pe8 = pe as u8;
-                pe8 == k.attacker_entity || pe8 == k.assister_entity || pe8 == k.victim_entity
-            });
-            let atk_raw = sanitize_display_name(&k.attacker);
-            let ast_raw = sanitize_display_name(&k.assister);
-            let vic_raw = sanitize_display_name(&k.victim);
-            let is_world_or_suicide = k.attacker_entity == 0
-                || k.attacker_entity == k.victim_entity
-                || atk_raw.is_empty();
-            let is_plain_suicide = is_world_or_suicide
-                && matches!(
-                    k.weapon.to_ascii_lowercase().as_str(),
-                    "world" | "worldspawn" | "suicide" | "trigger_hurt"
-                );
-
-            let (left_primary, left_assister, right_primary, right_suffix, right_team) =
-                if is_plain_suicide {
-                    // Exact Valve TF2 format: `[skull] victim bid farewell, cruel world!`
-                    ("", "", vic_raw.as_str(), " bid farewell, cruel world!", k.victim_team)
-                } else if is_world_or_suicide {
-                    ("", "", vic_raw.as_str(), "", k.victim_team)
-                } else {
-                    (
-                        atk_raw.as_str(),
-                        ast_raw.as_str(),
-                        vic_raw.as_str(),
-                        "",
-                        k.victim_team,
-                    )
-                };
-            let left_team = k.attacker_team;
-
-            let (atk_w, _) = self.surface.fonts.measure_text(&fspec, left_primary);
-            let (ast_w, _) = if left_assister.is_empty() {
-                (0.0, 0.0)
-            } else {
-                self.surface.fonts.measure_text(&fspec, left_assister)
-            };
-            let (vic_w, _) = self.surface.fonts.measure_text(&fspec, right_primary);
-            let (suf_w, _) = if right_suffix.is_empty() {
-                (0.0, 0.0)
-            } else {
-                self.surface.fonts.measure_text(&fspec, right_suffix)
-            };
-
-            // Resolve weapon icon from `mod_textures.txt` (`dfile` for dark bg, `file` for cream POV bg)
-            let icon_key = if is_plain_suicide { "skull_tf" } else { &k.weapon };
-            let icon_opt = self.lookup_kill_icon(icon_key, is_local, (line_h - 2.0).max(10.0));
-            let fallback_txt = if icon_opt.is_none() {
-                format!("[{}]", k.weapon)
-            } else {
-                String::new()
-            };
-            let (mid_w, _mid_h) = if let Some((_, _, iw, ih)) = icon_opt {
-                (iw, ih)
-            } else {
-                self.surface.fonts.measure_text(&fspec, &fallback_txt)
-            };
-
-            let left_total_w = if left_primary.is_empty() {
-                0.0
-            } else if left_assister.is_empty() {
-                atk_w + gap
-            } else {
-                atk_w + plus_w + ast_w + gap
-            };
-            let total_w = left_total_w + mid_w + gap + vic_w + suf_w + x_margin * 2.0;
-            let y = base_y as f32 + (line_h + line_sp) * i as f32;
-            let x = if cfg.right_justify {
-                (base_x + wide) as f32 - total_w
-            } else {
-                base_x as f32
-            };
-
-            let bg_col = if is_local { cfg.local_bg } else { cfg.base_bg };
-            self.surface
-                .draw_rounded_rect(x, y, total_w, line_h, corner_r, 15, bg_col);
+        for (i, ev) in active.iter().enumerate() {
+            let is_local = ev.local_involved;
+            let atk_raw = sanitize_display_name(&ev.killer_name);
+            let ast_raw = sanitize_display_name(&ev.assister_name);
+            let vic_raw = sanitize_display_name(&ev.victim_name);
 
             let neutral_c = if is_local {
                 cfg.local_player_color
@@ -2573,8 +3832,306 @@ impl Tf2VguiHud {
                 }
             };
 
-            let mut cx = x + x_margin;
+            let y = base_y as f32 + (line_h + line_sp) * i as f32;
             let ty = y + (line_h - text_h) * 0.5;
+            let bg_col = if is_local { cfg.local_bg } else { cfg.base_bg };
+
+            match ev.kind {
+                HudFeedKind::Domination | HudFeedKind::Revenge => {
+                    let mid_phrase = if ev.kind == HudFeedKind::Domination {
+                        " is DOMINATING "
+                    } else {
+                        " got REVENGE on "
+                    };
+                    let icon_opt = self.lookup_kill_icon("leaderboard_dominated", is_local, icon_h * 0.9);
+                    let icon_w = icon_opt.map(|(_, _, w, _)| w + gap).unwrap_or(0.0);
+                    let (kw, _) = self.surface.fonts.measure_text(&fspec, &atk_raw);
+                    let (mw, _) = self.surface.fonts.measure_text(&fspec, mid_phrase);
+                    let (vw_t, _) = self.surface.fonts.measure_text(&fspec, &vic_raw);
+                    let total_w = icon_w + kw + mw + vw_t + x_margin * 2.0;
+                    let x = if cfg.right_justify {
+                        (base_x + wide) as f32 - total_w
+                    } else {
+                        base_x as f32
+                    };
+                    self.surface
+                        .draw_rounded_rect(x, y, total_w, line_h, corner_r, 15, bg_col);
+                    let mut cx = x + x_margin;
+                    if let Some((tid, uv, iw, ih)) = icon_opt {
+                        self.surface.draw_textured_rect(
+                            cx,
+                            y + (line_h - ih) * 0.5,
+                            iw,
+                            ih,
+                            uv,
+                            tid,
+                            VguiColor::WHITE,
+                            VguiBlendMode::Alpha,
+                        );
+                        cx += iw + gap;
+                    }
+                    self.surface.draw_text(&fspec, cx, ty, &atk_raw, team_c(ev.killer_team));
+                    cx += kw;
+                    self.surface.draw_text(&fspec, cx, ty, mid_phrase, neutral_c);
+                    cx += mw;
+                    self.surface.draw_text(&fspec, cx, ty, &vic_raw, team_c(ev.victim_team));
+                    continue;
+                }
+                HudFeedKind::PointCaptured | HudFeedKind::CaptureBlocked | HudFeedKind::FlagEvent => {
+                    let empty_vars = HashMap::new();
+                    let cp_localized =
+                        sanitize_display_name(&self.localize.resolve_text(&ev.victim_name, &empty_vars));
+                    let (icon_key, action_txt) = match ev.kind {
+                        HudFeedKind::PointCaptured => (
+                            if ev.killer_team == 2 {
+                                "redcapture"
+                            } else {
+                                "bluecapture"
+                            },
+                            format!(" captured {cp_localized}"),
+                        ),
+                        HudFeedKind::CaptureBlocked => (
+                            if ev.killer_team == 2 {
+                                "reddefend"
+                            } else {
+                                "bluedefend"
+                            },
+                            format!(" defended {cp_localized}"),
+                        ),
+                        HudFeedKind::FlagEvent => {
+                            let act = match ev.extra_int {
+                                1 => " picked up the intelligence!",
+                                2 => " captured the intelligence!",
+                                3 => " defended the intelligence!",
+                                4 => " dropped the intelligence!",
+                                _ => " returned the intelligence!",
+                            };
+                            let ik = if ev.extra_int == 3 {
+                                if ev.killer_team == 2 { "reddefend" } else { "bluedefend" }
+                            } else if ev.killer_team == 2 {
+                                "redcapture"
+                            } else {
+                                "bluecapture"
+                            };
+                            (ik, act.to_owned())
+                        }
+                        _ => unreachable!(),
+                    };
+                    // Exact Valve `CHudBaseDeathNotice::Paint` order:
+                    // `[player_name] [redcapture/bluecapture/reddefend/bluedefend] [captured/defended CP]`!
+                    let icon_opt = self.lookup_kill_icon(icon_key, is_local, icon_h);
+                    let icon_w = icon_opt.map(|(_, _, w, _)| w + gap * 2.0).unwrap_or(gap);
+                    let (kw, _) = self.surface.fonts.measure_text(&fspec, &atk_raw);
+                    let act_trimmed = action_txt.trim_start();
+                    let (aw, _) = self.surface.fonts.measure_text(&fspec, act_trimmed);
+                    let total_w = kw + icon_w + aw + x_margin * 2.0;
+                    let x = if cfg.right_justify {
+                        (base_x + wide) as f32 - total_w
+                    } else {
+                        base_x as f32
+                    };
+                    self.surface
+                        .draw_rounded_rect(x, y, total_w, line_h, corner_r, 15, bg_col);
+                    let mut cx = x + x_margin;
+                    self.surface.draw_text(&fspec, cx, ty, &atk_raw, team_c(ev.killer_team));
+                    cx += kw;
+                    if let Some((tid, uv, iw, ih)) = icon_opt {
+                        cx += gap;
+                        self.surface.draw_textured_rect(
+                            cx,
+                            y + (line_h - ih) * 0.5,
+                            iw,
+                            ih,
+                            uv,
+                            tid,
+                            VguiColor::WHITE,
+                            VguiBlendMode::Alpha,
+                        );
+                        cx += iw + gap;
+                    } else {
+                        cx += gap;
+                    }
+                    self.surface.draw_text(&fspec, cx, ty, act_trimmed, neutral_c);
+                    continue;
+                }
+                _ => {}
+            }
+
+            // Kill & ObjectDestroyed rows (`tf_hud_deathnotice.cpp:360-760`)
+            let is_obj = ev.kind == HudFeedKind::ObjectDestroyed;
+            let obj_vic_label = if is_obj {
+                let bname = match ev.extra_int {
+                    0 => "Dispenser",
+                    1 => "Teleporter",
+                    2 => "Sentry Gun",
+                    3 => "Sapper",
+                    _ => "Building",
+                };
+                if vic_raw.is_empty() {
+                    bname.to_owned()
+                } else {
+                    format!("{bname} ({vic_raw})")
+                }
+            } else {
+                String::new()
+            };
+
+            let is_world_or_suicide = !is_obj
+                && (ev.killer_entity == 0 || ev.killer_entity == ev.victim_entity || atk_raw.is_empty());
+            let is_fall_death = is_world_or_suicide && (ev.damage_bits & 32) != 0; // DMG_FALL
+            let is_plain_suicide = is_world_or_suicide
+                && !is_fall_death
+                && matches!(
+                    ev.weapon_or_info.to_ascii_lowercase().as_str(),
+                    "world" | "worldspawn" | "suicide" | "trigger_hurt"
+                );
+            let is_assisted_suicide =
+                is_world_or_suicide && !ast_raw.is_empty() && ev.assister_entity != ev.victim_entity;
+
+            let (left_primary, left_assister, right_primary, right_suffix, right_team) = if is_obj {
+                (
+                    atk_raw.as_str(),
+                    ast_raw.as_str(),
+                    obj_vic_label.as_str(),
+                    "",
+                    ev.victim_team,
+                )
+            } else if is_assisted_suicide {
+                (
+                    ast_raw.as_str(),
+                    "",
+                    vic_raw.as_str(),
+                    " finished off",
+                    ev.victim_team,
+                )
+            } else if is_fall_death {
+                (
+                    "",
+                    "",
+                    vic_raw.as_str(),
+                    " fell to a clumsy, painful death",
+                    ev.victim_team,
+                )
+            } else if is_plain_suicide {
+                (
+                    "",
+                    "",
+                    vic_raw.as_str(),
+                    " bid farewell, cruel world!",
+                    ev.victim_team,
+                )
+            } else if is_world_or_suicide {
+                ("", "", vic_raw.as_str(), "", ev.victim_team)
+            } else {
+                (
+                    atk_raw.as_str(),
+                    ast_raw.as_str(),
+                    vic_raw.as_str(),
+                    "",
+                    ev.victim_team,
+                )
+            };
+            let left_team = if is_assisted_suicide {
+                ev.assister_team
+            } else {
+                ev.killer_team
+            };
+
+            let (atk_w, _) = self.surface.fonts.measure_text(&fspec, left_primary);
+            let (ast_w, _) = if left_assister.is_empty() {
+                (0.0, 0.0)
+            } else {
+                self.surface.fonts.measure_text(&fspec, left_assister)
+            };
+            let (vic_w, _) = self.surface.fonts.measure_text(&fspec, right_primary);
+            let (suf_w, _) = if right_suffix.is_empty() {
+                (0.0, 0.0)
+            } else {
+                self.surface.fonts.measure_text(&fspec, right_suffix)
+            };
+
+            // Killstreak indicator (`<n> >`) displayed next to attacker (`tf_hud_deathnotice.cpp`)
+            let ks_str = if !is_world_or_suicide && ev.streak_count > 0 {
+                format!("{}", ev.streak_count)
+            } else {
+                String::new()
+            };
+            let ks_icon_opt = if !ks_str.is_empty() {
+                let ks_key = if is_local {
+                    "leaderboard_streak_dneg"
+                } else {
+                    "leaderboard_streak"
+                };
+                self.lookup_kill_icon(ks_key, is_local, (line_h * 0.72).max(10.0))
+            } else {
+                None
+            };
+            let (ks_txt_w, _) = if !ks_str.is_empty() {
+                self.surface.fonts.measure_text(&fspec, &ks_str)
+            } else {
+                (0.0, 0.0)
+            };
+            let ks_total_w = if !ks_str.is_empty() {
+                gap + ks_txt_w + ks_icon_opt.map(|(_, _, w, _)| w + 1.0).unwrap_or(0.0)
+            } else {
+                0.0
+            };
+
+            // Resolve weapon / custom_kill icon (`headshot`, `backstab`, `skull_tf`, etc.)
+            let resolved_key = resolve_kill_icon_key(
+                &ev.weapon_or_info,
+                ev.custom_kill,
+                ev.penetrate_count,
+                is_plain_suicide || is_fall_death,
+            );
+            let icon_opt = self
+                .lookup_kill_icon(&resolved_key, is_local, icon_h)
+                .or_else(|| self.lookup_kill_icon(&ev.weapon_or_info, is_local, icon_h))
+                .or_else(|| {
+                    if is_world_or_suicide {
+                        self.lookup_kill_icon("skull_tf", is_local, icon_h)
+                    } else {
+                        None
+                    }
+                });
+            let crit_opt = if ev.crit_type >= 1 {
+                self.lookup_kill_icon("crit", is_local, line_h * 1.15)
+            } else {
+                None
+            };
+            let fallback_txt = if icon_opt.is_none() {
+                format!("[{}]", ev.weapon_or_info)
+            } else {
+                String::new()
+            };
+            let (mid_w, _mid_h) = if let Some((_, _, iw, ih)) = icon_opt {
+                (iw, ih)
+            } else {
+                self.surface.fonts.measure_text(&fspec, &fallback_txt)
+            };
+
+            let left_total_w = if left_primary.is_empty() {
+                0.0
+            } else if left_assister.is_empty() {
+                atk_w + ks_total_w + gap
+            } else {
+                atk_w + plus_w + ast_w + ks_total_w + gap
+            };
+            let total_w = if is_assisted_suicide {
+                left_total_w + suf_w + gap + vic_w + x_margin * 2.0
+            } else {
+                left_total_w + mid_w + gap + vic_w + suf_w + x_margin * 2.0
+            };
+            let x = if cfg.right_justify {
+                (base_x + wide) as f32 - total_w
+            } else {
+                base_x as f32
+            };
+
+            self.surface
+                .draw_rounded_rect(x, y, total_w, line_h, corner_r, 15, bg_col);
+
+            let mut cx = x + x_margin;
             if !left_primary.is_empty() {
                 self.surface.draw_text(&fspec, cx, ty, left_primary, team_c(left_team));
                 cx += atk_w;
@@ -2582,13 +4139,62 @@ impl Tf2VguiHud {
                     self.surface.draw_text(&fspec, cx, ty, plus_str, neutral_c);
                     cx += plus_w;
                     self.surface
-                        .draw_text(&fspec, cx, ty, left_assister, team_c(k.assister_team));
+                        .draw_text(&fspec, cx, ty, left_assister, team_c(ev.assister_team));
                     cx += ast_w;
+                }
+                if !ks_str.is_empty() {
+                    cx += gap;
+                    self.surface.draw_text(&fspec, cx, ty, &ks_str, neutral_c);
+                    cx += ks_txt_w;
+                    if let Some((ktid, kuv, kiw, kih)) = ks_icon_opt {
+                        self.surface.draw_textured_rect(
+                            cx + 1.0,
+                            y + (line_h - kih) * 0.5,
+                            kiw,
+                            kih,
+                            kuv,
+                            ktid,
+                            VguiColor::WHITE,
+                            VguiBlendMode::Alpha,
+                        );
+                        cx += kiw + 1.0;
+                    }
                 }
                 cx += gap;
             }
+
+            if is_assisted_suicide {
+                self.surface
+                    .draw_text(&fspec, cx, ty, right_suffix.trim_start(), neutral_c);
+                cx += suf_w;
+                self.surface
+                    .draw_text(&fspec, cx, ty, right_primary, team_c(right_team));
+                continue;
+            }
+
+            // Crit glow behind weapon icon (`m_iconCrit`)
+            if let Some((ctid, cuv, ciw, cih)) = crit_opt {
+                let crit_x = cx + (mid_w - ciw) * 0.5;
+                let crit_y = y + (line_h - cih) * 0.5;
+                self.surface.draw_textured_rect(
+                    crit_x,
+                    crit_y,
+                    ciw,
+                    cih,
+                    cuv,
+                    ctid,
+                    VguiColor::WHITE,
+                    VguiBlendMode::Alpha,
+                );
+            }
+
             if let Some((tex_id, uv, iw, ih)) = icon_opt {
                 let iy = y + (line_h - ih) * 0.5;
+                let tint = if is_local && self.has_dneg_icon(&resolved_key) {
+                    VguiColor::WHITE
+                } else {
+                    neutral_c
+                };
                 self.surface.draw_textured_rect(
                     cx,
                     iy,
@@ -2596,7 +4202,7 @@ impl Tf2VguiHud {
                     ih,
                     uv,
                     tex_id,
-                    neutral_c,
+                    tint,
                     VguiBlendMode::Alpha,
                 );
             } else {
@@ -2609,6 +4215,277 @@ impl Tf2VguiHud {
                 cx += vic_w;
                 self.surface.draw_text(&fspec, cx, ty, right_suffix, neutral_c);
             }
+        }
+    }
+
+    fn has_dneg_icon(&self, key: &str) -> bool {
+        let k = key.trim().to_ascii_lowercase();
+        self.mod_textures
+            .get(&k)
+            .or_else(|| k.strip_prefix("tf_weapon_").and_then(|s| self.mod_textures.get(s)))
+            .map_or(false, |e| !e.dnegfile.is_empty())
+    }
+
+    /// Top-center Killstreak Milestone & Streak-Ended Banner (`resource/ui/hudkillstreaknotice.res`).
+    fn paint_killstreak_notice(&mut self, vw: i32, vh: i32, tl: &DemoTimeline, cur_time: f64) {
+        if tl.feed_events.is_empty() {
+            return;
+        }
+        let tick_dt = tl.tick_interval.max(0.001) as f64;
+        let max_t = (cur_time / tick_dt).floor() as i32;
+        let min_t = ((cur_time - 6.0) / tick_dt).floor() as i32;
+        let end = tl.feed_events.partition_point(|e| e.tick <= max_t);
+        let start = tl.feed_events[..end].partition_point(|e| e.tick < min_t);
+
+        let active_ev = tl.feed_events[start..end]
+            .iter()
+            .rev()
+            .find(|e| matches!(e.kind, HudFeedKind::StreakBanner | HudFeedKind::StreakEndedBanner))
+            .cloned();
+        let Some(ev) = active_ev else {
+            return;
+        };
+
+        let tier: u8 = if ev.streak_count >= 20 {
+            3
+        } else if ev.streak_count >= 15 {
+            2
+        } else if ev.streak_count >= 10 {
+            1
+        } else {
+            0
+        };
+        let duration = if ev.kind == HudFeedKind::StreakEndedBanner {
+            5.0f32
+        } else {
+            4.5 + tier as f32 * 0.5
+        };
+        let age = (cur_time - ev.tick as f64 * tick_dt) as f32;
+        if age < 0.0 || age >= duration {
+            return;
+        }
+        let fade_start = (duration - 1.5).max(0.0);
+        let alpha_f = if age <= fade_start {
+            1.0
+        } else {
+            (1.0 - (age - fade_start) / 1.5).clamp(0.0, 1.0)
+        };
+        let alpha = (alpha_f * 255.0).round() as u8;
+        if alpha == 0 {
+            return;
+        }
+
+        let empty_vars = HashMap::new();
+        self.killstreak_notice_root.solve_tree(
+            0,
+            0,
+            vw,
+            vh,
+            vw,
+            vh,
+            &self.scheme,
+            &mut self.surface,
+            &self.localize,
+            &empty_vars,
+        );
+
+        let (bx, by, bw, bh, font_name) = {
+            let sp = self.killstreak_notice_root.find_child("SplashLabel");
+            let bg = self.killstreak_notice_root.find_child("Background");
+            let bx = sp
+                .or(bg)
+                .map(|n| n.abs_x)
+                .unwrap_or((vw - VguiScheme::proportional_scale(vh, 500)) / 2);
+            let by = sp
+                .or(bg)
+                .map(|n| n.abs_y)
+                .unwrap_or(VguiScheme::proportional_scale(vh, 50));
+            let bw = sp
+                .or(bg)
+                .map(|n| n.wide)
+                .filter(|&w| w > 0)
+                .unwrap_or(VguiScheme::proportional_scale(vh, 500));
+            let bh = sp
+                .or(bg)
+                .map(|n| n.tall)
+                .filter(|&h| h > 0)
+                .unwrap_or(VguiScheme::proportional_scale(vh, 50));
+            let fn_name = sp
+                .map(|n| n.font_name.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "HudFontSmallestBold".to_owned());
+            (bx, by, bw, bh, fn_name)
+        };
+
+        let tier_col = match tier {
+            0 => VguiColor::rgba(112, 176, 74, 255),  // Green (5)
+            1 => VguiColor::rgba(207, 106, 50, 255),  // Orange (10)
+            2 => VguiColor::rgba(134, 80, 172, 255),  // Purple (15)
+            _ => VguiColor::rgba(255, 215, 0, 255),   // Gold (20+)
+        }
+        .scale_alpha(alpha);
+        let team_c = |t: u8| -> VguiColor {
+            match t {
+                2 => self.death_notice_cfg.team_red.scale_alpha(alpha),
+                3 => self.death_notice_cfg.team_blue.scale_alpha(alpha),
+                _ => VguiColor::rgba(235, 226, 202, alpha),
+            }
+        };
+        let tan = VguiColor::rgba(235, 226, 202, alpha);
+
+        let fspec = self.scheme.resolve_font(&font_name, vh, true);
+        let killer = sanitize_display_name(&ev.killer_name).to_uppercase();
+        let victim = sanitize_display_name(&ev.victim_name).to_uppercase();
+        let streak_txt = format!(" {}", ev.streak_count);
+
+        let spans: Vec<(String, VguiColor)> = if ev.kind == HudFeedKind::StreakEndedBanner {
+            vec![
+                (killer, team_c(ev.killer_team)),
+                (" ENDED ".to_owned(), tan),
+                (victim, team_c(ev.victim_team)),
+                ("'S KILLSTREAK".to_owned(), tier_col),
+                (streak_txt, tan),
+            ]
+        } else {
+            let phrase = match tier {
+                0 => " IS ON A KILLING SPREE",
+                1 => " IS UNSTOPPABLE",
+                2 => " IS ON A RAMPAGE",
+                _ => " IS GOD-LIKE",
+            };
+            vec![
+                (killer, team_c(ev.killer_team)),
+                (phrase.to_owned(), tier_col),
+                (streak_txt, tan),
+            ]
+        };
+
+        let (_, th) = self.surface.fonts.measure_text(&fspec, "A");
+        let icon_opt = self.lookup_kill_icon("leaderboard_streak", false, th * 1.05);
+        let mut total_w = icon_opt.map(|(_, _, iw, _)| iw + 3.0).unwrap_or(0.0);
+        let widths: Vec<f32> = spans
+            .iter()
+            .map(|(s, _)| {
+                let (w, _) = self.surface.fonts.measure_text(&fspec, s);
+                total_w += w;
+                w
+            })
+            .collect();
+
+        let mut cx = bx as f32 + (bw as f32 - total_w) * 0.5;
+        let cy = by as f32 + (bh as f32 - th) * 0.5;
+        let shadow_c = VguiColor::rgba(0, 0, 0, ((alpha as u16 * 200) / 255) as u8);
+        let sh_ofs = VguiScheme::proportional_scale(vh, 1).max(1) as f32;
+        for ((txt, col), w) in spans.iter().zip(widths.iter()) {
+            self.surface
+                .draw_text(&fspec, cx + sh_ofs, cy + sh_ofs, txt, shadow_c);
+            self.surface.draw_text(&fspec, cx, cy, txt, *col);
+            cx += *w;
+        }
+        if let Some((tid, uv, iw, ih)) = icon_opt {
+            self.surface.draw_textured_rect(
+                cx + 2.0,
+                by as f32 + (bh as f32 - ih) * 0.5,
+                iw,
+                ih,
+                uv,
+                tid,
+                VguiColor::WHITE.scale_alpha(alpha),
+                VguiBlendMode::Alpha,
+            );
+        }
+    }
+
+    /// Exact Valve `CHudDamageIndicator::Paint` (`tf_hud_damageindicator.cpp:150-300`):
+    /// rotated additive red directional damage arcs (`VGUI/damageindicator`).
+    fn paint_damage_indicators(&mut self, vw: i32, vh: i32, input: &HudRenderInput<'_>, cur_time: f64) {
+        let tl = input.timeline;
+        if tl.damage_indicators.is_empty() {
+            return;
+        }
+        let cfg = self.damage_ind_cfg.clone();
+        let tick_dt = tl.tick_interval.max(0.001) as f64;
+        let max_t = input.cur_tick.floor() as i32;
+        let min_t = (input.cur_tick - (cfg.max_time as f64 + 0.1) / tick_dt).floor() as i32;
+        let start = tl.damage_indicators.partition_point(|e| e.tick < min_t);
+        if start >= tl.damage_indicators.len() || tl.damage_indicators[start].tick > max_t {
+            return;
+        }
+        let Some(meta) = self
+            .surface
+            .load_vgui_texture(&self.fs, "vgui/damageindicator", false)
+        else {
+            return;
+        };
+
+        let sc_f = |v: f32| (v * vh as f32) / 480.0;
+        let min_w = sc_f(cfg.min_width);
+        let max_w = sc_f(cfg.max_width);
+        let min_h = sc_f(cfg.min_height);
+        let max_h = sc_f(cfg.max_height);
+        let start_r = sc_f(cfg.start_radius);
+        let end_r = sc_f(cfg.end_radius);
+
+        // Horizontal camera forward & right vectors (`tf_hud_damageindicator.cpp:156-160`)
+        let fwd_raw = source_angles_forward(input.cam_pitch, input.cam_yaw);
+        let flen = (fwd_raw[0] * fwd_raw[0] + fwd_raw[1] * fwd_raw[1]).sqrt().max(1e-5);
+        let fwd = [fwd_raw[0] / flen, fwd_raw[1] / flen];
+        // Cross(up(0,0,1), forward(fx,fy,0)) = (-fy, fx, 0) (matches Valve `CrossProduct(up, forward, right)`)
+        let right = [-fwd[1], fwd[0]];
+
+        for ev in &tl.damage_indicators[start..] {
+            if ev.tick > max_t {
+                break;
+            }
+            let start_time = ev.tick as f64 * tick_dt;
+            let dt = (cur_time - start_time) as f32;
+            if dt < 0.0 {
+                continue;
+            }
+            let dmg_f = (ev.damage as f32).clamp(0.0, cfg.max_damage);
+            let t_dmg = dmg_f / cfg.max_damage.max(1.0);
+            let lifetime = lerp_f32(cfg.min_time, cfg.max_time, t_dmg).max(0.1);
+            if dt >= lifetime {
+                continue;
+            }
+
+            let pct = (dt / lifetime).clamp(0.0, 1.0);
+            let alpha_f = if pct <= cfg.fade_out_pct {
+                1.0
+            } else {
+                1.0 - ((pct - cfg.fade_out_pct) / (1.0 - cfg.fade_out_pct).max(0.01)).clamp(0.0, 1.0)
+            };
+            let alpha = (alpha_f * 255.0).round() as u8;
+            if alpha == 0 {
+                continue;
+            }
+
+            let w = lerp_f32(min_w, max_w, t_dmg);
+            let h = lerp_f32(min_h, max_h, t_dmg);
+            let travel_t = (dt / cfg.travel_time.max(0.001)).clamp(0.0, 1.0);
+            let radius = lerp_f32(start_r, end_r, travel_t);
+
+            let front = ev.dir[0] * fwd[0] + ev.dir[1] * fwd[1];
+            let side = ev.dir[0] * right[0] + ev.dir[1] * right[1];
+            let dx = radius * -side;
+            let dy = radius * -front;
+            let rot_rad = dx.atan2(dy) + std::f32::consts::PI;
+            let yaw_rad = -rot_rad;
+            let (sa, ca) = yaw_rad.sin_cos();
+            let cx = vw as f32 * 0.5 + radius * sa;
+            let cy = vh as f32 * 0.5 - radius * ca;
+
+            self.surface.draw_textured_quad_rotated(
+                cx,
+                cy,
+                w,
+                h,
+                yaw_rad,
+                [0.0, 0.0, 1.0, 1.0],
+                meta.tex_id,
+                VguiColor::rgba(255, 255, 255, alpha),
+                VguiBlendMode::Additive,
+            );
         }
     }
 
@@ -2639,8 +4516,8 @@ impl Tf2VguiHud {
             })?
             .clone();
 
-        let mat = if pov_highlight && !entry.file.is_empty() {
-            &entry.file
+        let mat = if pov_highlight && !entry.dnegfile.is_empty() {
+            &entry.dnegfile
         } else if !entry.dfile.is_empty() {
             &entry.dfile
         } else {
@@ -2691,6 +4568,36 @@ fn class_base_hp(class_id: u8) -> i16 {
     }
 }
 
+fn class_display_name(class_id: u8) -> &'static str {
+    match class_id {
+        1 => "Scout",
+        2 => "Sniper",
+        3 => "Soldier",
+        4 => "Demoman",
+        5 => "Medic",
+        6 => "Heavy",
+        7 => "Pyro",
+        8 => "Spy",
+        9 => "Engineer",
+        _ => "Mercenary",
+    }
+}
+
+fn class_primary_weapon_name(class_id: u8) -> &'static str {
+    match class_id {
+        1 => "Scattergun",
+        2 => "Sniper Rifle",
+        3 => "Rocket Launcher",
+        4 => "Grenade Launcher",
+        5 => "Syringe Gun",
+        6 => "Minigun",
+        7 => "Flame Thrower",
+        8 => "Revolver",
+        9 => "Shotgun",
+        _ => "Weapon",
+    }
+}
+
 fn sanitize_display_name(s: &str) -> String {
     s.chars()
         .filter(|&c| !matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'))
@@ -2707,6 +4614,73 @@ fn collect_base_colors(panel: &VPanelNode) -> HashMap<String, (VguiColor, VguiCo
     }
     walk(panel, &mut out);
     out
+}
+
+fn parse_damage_ind_cfg(hudlayout: &KvNode) -> DamageIndicatorConfig {
+    let sec = hudlayout.find("HudDamageIndicator");
+    let get_f = |k: &str, def: f32| -> f32 { sec.map(|s| s.get_f32(k, def)).unwrap_or(def) };
+    DamageIndicatorConfig {
+        min_width: get_f("MinimumWidth", 10.0),
+        max_width: get_f("MaximumWidth", 100.0),
+        min_height: get_f("MinimumHeight", 20.0),
+        max_height: get_f("MaximumHeight", 100.0),
+        start_radius: get_f("StartRadius", 140.0),
+        end_radius: get_f("EndRadius", 120.0),
+        max_damage: get_f("MaximumDamage", 100.0).max(1.0),
+        min_time: get_f("MinimumTime", 1.0),
+        max_time: get_f("MaximumTime", 2.0),
+        travel_time: get_f("TravelTime", 0.1),
+        fade_out_pct: get_f("FadeOutPercentage", 0.7),
+    }
+}
+
+/// Exact Valve `CTFHudDeathNotice` customkill -> `mod_textures.txt` icon key mapping (`tf_hud_deathnotice.cpp:360-520`).
+pub(crate) fn resolve_kill_icon_key(
+    weapon: &str,
+    custom_kill: i32,
+    penetrate_count: u8,
+    is_suicide_or_fall: bool,
+) -> String {
+    if is_suicide_or_fall {
+        return "skull_tf".to_owned();
+    }
+    let w = weapon.trim().to_ascii_lowercase();
+    match custom_kill {
+        1 => {
+            // TF_CUSTOM_HEADSHOT
+            if w.contains("ambassador") {
+                "ambassador_headshot".to_owned()
+            } else if w.contains("arrow") || w.contains("huntsman") || w.contains("compound") {
+                "huntsman_headshot".to_owned()
+            } else if penetrate_count > 0 {
+                "headshot_player_penetration".to_owned()
+            } else {
+                "headshot".to_owned()
+            }
+        }
+        2 => {
+            // TF_CUSTOM_BACKSTAB
+            if w.contains("sharp_dresser") {
+                "sharp_dresser_backstab".to_owned()
+            } else {
+                "backstab".to_owned()
+            }
+        }
+        3 => {
+            // TF_CUSTOM_BURNING
+            if w.is_empty() || w == "world" {
+                "firedeath".to_owned()
+            } else {
+                w
+            }
+        }
+        11 => "huntsman_burning".to_owned(),
+        15 => "saw_kill".to_owned(),
+        16 => "pumpkindeath".to_owned(),
+        25 => "huntsman_headshot".to_owned(),
+        37 => "headshot_player_penetration".to_owned(),
+        _ => w,
+    }
 }
 
 fn parse_death_notice_cfg(hudlayout: &KvNode, scheme: &VguiScheme) -> DeathNoticeConfig {
@@ -2743,67 +4717,155 @@ fn parse_death_notice_cfg(hudlayout: &KvNode, scheme: &VguiScheme) -> DeathNotic
 
 fn load_mod_textures(fs: &VguiFs) -> HashMap<String, ModTexEntry> {
     let mut map = HashMap::with_capacity(512);
+    let insert_from_td = |td: &KvNode, map: &mut HashMap<String, ModTexEntry>| {
+        for item in td.children() {
+            if !item.is_section() {
+                continue;
+            }
+            let dfile = item.get_str("dfile").unwrap_or("").replace('\\', "/");
+            let dnegfile = item
+                .get_str("dnegfile")
+                .or_else(|| item.get_str("negfile"))
+                .unwrap_or("")
+                .replace('\\', "/");
+            let file = item.get_str("file").unwrap_or("").replace('\\', "/");
+            let x = item.get_f32("x", 0.0);
+            let y = item.get_f32("y", 0.0);
+            let w = item.get_f32("width", 0.0);
+            let h = item.get_f32("height", 0.0);
+            if w > 0.0 && h > 0.0 && (!dfile.is_empty() || !file.is_empty()) {
+                map.entry(item.key.to_ascii_lowercase())
+                    .or_insert(ModTexEntry {
+                        file,
+                        dfile,
+                        dnegfile,
+                        x,
+                        y,
+                        w,
+                        h,
+                    });
+            }
+        }
+    };
     // Load via `load_kv_file` so custom HUDs with `#base` in `scripts/mod_textures.txt` work!
     if let Some(root) = load_kv_file(fs, "scripts/mod_textures.txt") {
         if let Some(td) = root.find("TextureData") {
-            for item in td.children() {
-                if !item.is_section() {
-                    continue;
-                }
-                let dfile = item.get_str("dfile").unwrap_or("").replace('\\', "/");
-                let file = item.get_str("file").unwrap_or("").replace('\\', "/");
-                let x = item.get_f32("x", 0.0);
-                let y = item.get_f32("y", 0.0);
-                let w = item.get_f32("width", 0.0);
-                let h = item.get_f32("height", 0.0);
-                if w > 0.0 && h > 0.0 && (!dfile.is_empty() || !file.is_empty()) {
-                    map.entry(item.key.to_ascii_lowercase())
-                        .or_insert(ModTexEntry {
-                            file,
-                            dfile,
-                            x,
-                            y,
-                            w,
-                            h,
-                        });
-                }
-            }
+            insert_from_td(td, &mut map);
         }
     }
-    // Fallback raw text scan if custom HUD's `mod_textures.txt` didn't merge stock `d_images`
-    if map.len() < 16 {
+    // Always backfill missing stock entries from Vanilla `scripts/mod_textures.txt` so custom HUDs
+    // that only override a few killicons still resolve every stock `CIconPanel` & killicon!
+    if map.len() < 200 {
         let stock_fs = VguiFs::open(fs.tf_dir(), HudProfile::Vanilla);
         if let Some(loaded) = stock_fs.read_file("scripts/mod_textures.txt") {
             let txt = decode_source_text(&loaded.bytes);
             if let Some(root) = crate::vgui2::kv::parse_kv_str(&txt) {
                 if let Some(td) = root.find("TextureData") {
-                    for item in td.children() {
-                        if !item.is_section() {
-                            continue;
-                        }
-                        let dfile = item.get_str("dfile").unwrap_or("").replace('\\', "/");
-                        let file = item.get_str("file").unwrap_or("").replace('\\', "/");
-                        let x = item.get_f32("x", 0.0);
-                        let y = item.get_f32("y", 0.0);
-                        let w = item.get_f32("width", 0.0);
-                        let h = item.get_f32("height", 0.0);
-                        if w > 0.0 && h > 0.0 && (!dfile.is_empty() || !file.is_empty()) {
-                            map.entry(item.key.to_ascii_lowercase())
-                                .or_insert(ModTexEntry {
-                                    file,
-                                    dfile,
-                                    x,
-                                    y,
-                                    w,
-                                    h,
-                                });
-                        }
-                    }
+                    insert_from_td(td, &mut map);
                 }
             }
         }
     }
     map
+}
+
+#[inline]
+fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+fn apply_icon_key(node: &mut VPanelNode, key: &str, mod_textures: &HashMap<String, ModTexEntry>) {
+    node.icon_name = key.to_owned();
+    let k = key.trim().to_ascii_lowercase();
+    if let Some(e) = mod_textures.get(&k) {
+        let mat = if !e.file.is_empty() {
+            &e.file
+        } else {
+            &e.dfile
+        };
+        if !mat.is_empty() {
+            node.image = mat.clone();
+            node.icon_raw_mat = true;
+            node.icon_pixel_rect = Some([e.x, e.y, e.w, e.h]);
+        }
+    }
+}
+
+fn resolve_icon_panels(node: &mut VPanelNode, mod_textures: &HashMap<String, ModTexEntry>) {
+    if !node.icon_name.is_empty() {
+        let k = node.icon_name.clone();
+        apply_icon_key(node, &k, mod_textures);
+    }
+    for c in &mut node.children {
+        resolve_icon_panels(c, mod_textures);
+    }
+}
+
+fn resolve_cp_material(materials: &[String], idx: u16) -> Option<String> {
+    if idx == 0 {
+        return None;
+    }
+    let raw = materials.get(idx as usize)?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let norm = raw.replace('\\', "/");
+    let stripped = norm
+        .strip_prefix("materials/")
+        .or_else(|| norm.strip_prefix("MATERIALS/"))
+        .unwrap_or(&norm);
+    let stripped = stripped.strip_suffix(".vmt").unwrap_or(stripped);
+    if stripped.is_empty() {
+        None
+    } else {
+        Some(stripped.to_owned())
+    }
+}
+
+/// Parse `CTFObjectiveResource::m_pszCapLayoutInHUD` (e.g. `"3,0 1 2"` -> `[[3], [0, 1, 2]]`)
+/// matching `CHudControlPointIcons::PerformLayout` (`hud_controlpointicons.cpp:1020-1070`).
+pub(crate) fn parse_cp_layout_rows(obj: &ObjectiveResourceState) -> Vec<Vec<usize>> {
+    let count = (obj.num_control_points as usize).min(8);
+    let is_vis = |cp: usize| -> bool {
+        if cp >= count {
+            return false;
+        }
+        if obj.cp_visible != 0 && (obj.cp_visible & (1u8 << cp)) == 0 {
+            return false;
+        }
+        if obj.cp_in_mini_round != 0 && (obj.cp_in_mini_round & (1u8 << cp)) == 0 {
+            return false;
+        }
+        true
+    };
+
+    let layout = obj.cap_layout_str().trim();
+    if !layout.is_empty() {
+        let mut rows: Vec<Vec<usize>> = Vec::new();
+        for row_str in layout.split(',') {
+            let mut row = Vec::new();
+            for tok in row_str.split_whitespace() {
+                if let Ok(cp) = tok.parse::<usize>() {
+                    if is_vis(cp) {
+                        row.push(cp);
+                    }
+                }
+            }
+            if !row.is_empty() {
+                rows.push(row);
+            }
+        }
+        if !rows.is_empty() {
+            return rows;
+        }
+    }
+
+    let single: Vec<usize> = (0..count).filter(|&i| is_vis(i)).collect();
+    if single.is_empty() {
+        Vec::new()
+    } else {
+        vec![single]
+    }
 }
 
 fn is_builtin_hudlayout_element(name: &str) -> bool {

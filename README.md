@@ -4,10 +4,12 @@ From-scratch **Team Fortress 2** (`.dem`, protocol 3 / network protocol 24) bits
 
 ![koth_suijin courtyard comparison — TF2 mastercomfig ultra vs demforge-view](docs/comparisons/koth_suijin_courtyard.jpg)
 
-![pl_barnblitz payload comparison — TF2 mastercomfig ultra vs demforge-view](docs/comparisons/pl_barnblitz_payload.jpg)
+![pl_citadel HUD & killstreak comparison — TF2 mastercomfig ultra vs demforge-view](docs/comparisons/pl_citadel_killstreak.jpg)
+
+![cp_hadal custom objectives & character pose comparison — TF2 mastercomfig ultra vs demforge-view](docs/comparisons/cp_hadal_pyramid.jpg)
 
 Side-by-side captures of stock TF2 (**mastercomfig `ultra`**) vs **`demforge-view`** on the same `.dem` ticks.
-**[View all 6 comparisons & parity notes →](docs/visual-parity.md)**
+**[View all 12 comparisons & parity notes →](docs/visual-parity.md)**
 
 ---
 
@@ -16,7 +18,8 @@ Side-by-side captures of stock TF2 (**mastercomfig `ultra`**) vs **`demforge-vie
 - **Zero-dependency core (`demforge`)**: `mmap`-backed LSB bitstream parser, protocol 24 net-message & `PacketEntities` delta decoder, built-in Snappy/LZSS string tables, and parallel LPT highlight detection (`MultiKill`, `Airshot`, `AirHeadshot`, `UberDrop`, `FlickHeadshot`, `LongRangeDirect`, `MarketGarden`).
 - **Instant `.vdm` & JSON exports**: Generate native TF2 `.vdm` auto-jump/timescale scripts (with STV `spec_player`) and structured timeline/EDL JSON directly from the CLI or Studio.
 - **Native Vulkan 1.3 Studio (`demforge-view`)**: From-scratch Source asset stack (VPK v1/v2, BSP `LUMP_PAKFILE`, VTF, VBSP v19–21 with 4-layer VRAD HDR `$ssbump` lightmaps, StudioMDL skeletal animation + `EF_BONEMERGE` cosmetics, `items_game.txt`, and DMX/PCF combat particles) rendered with 4× MSAA linear HDR, quarter-res bloom, and a per-player depth shadow atlas.
-- **NLE workflow**: Fast 1072-byte header Media Pool, `<1 ms` random scrubbing across a zoomable multi-track timeline, POV / Free-Cam / Follow cameras, multi-demo Sequence EDL, authentic TF2 POV HUD, 3D damage numbers, and live killfeed.
+- **From-scratch VGUI2 HUD Engine**: Authentic Vanilla & custom `tf/custom/` TF2 HUDs parsed directly from Valve `.res`, `ClientScheme.res`, `HudLayout.res`, `hudanimations*.txt`, `mod_textures.txt`, and `tf_english.txt` — rendering class/mode HUDs, BSP-packed custom control point icons & circular progress rings, payload carts/recede timers, animated sniper scope & charge gauges, directional damage arcs, killstreaks, killfeeds, and 3D damage numbers via a dedicated Vulkan 1.3 pass.
+- **NLE workflow**: Fast 1072-byte header Media Pool, `<1 ms` random scrubbing across a zoomable multi-track timeline, POV / Free-Cam / Follow cameras, multi-demo Sequence EDL, and live HUD hot-reloading.
 
 ---
 
@@ -50,4 +53,4 @@ cargo build --release --features viewer --bin demforge-view
 | **[Studio Guide](docs/studio-guide.md)** | `demforge-view` CLI flags, UI workspace tour, camera modes, full keyboard/mouse controls, and GPU benchmarking |
 | **[Architecture](docs/architecture.md)** | Core parser, timeline & PCHIP smoothing, VPK/VTF/BSP/MDL/Anim/`items_game`/PCF stack, and CPU/mmap design |
 | **[Vulkan 1.3 Renderer](docs/renderer.md)** | 4-pass Dynamic Rendering frame graph, shading models, depth shadow atlas, bindless/ReBAR memory, and shader inventory |
-| **[Visual Parity Gallery](docs/visual-parity.md)** | All 6 `TF2 mastercomfig ultra` vs `demforge-view` side-by-side screenshots and known parity differences |
+| **[Visual Parity Gallery](docs/visual-parity.md)** | All 12 `TF2 mastercomfig ultra` vs `demforge-view` side-by-side screenshots and known parity differences |

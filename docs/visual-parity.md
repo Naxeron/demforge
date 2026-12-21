@@ -1,40 +1,70 @@
 # Visual Parity (`TF2 mastercomfig ultra` vs `demforge-view`)
 
-Side-by-side captures comparing stock Team Fortress 2 running **mastercomfig `ultra`** (`mat_hdr_level 2`, `mat_bumpmap 1`, `mat_specular 1`, `mat_forceaniso 16`, `fov_desired 90`, `viewmodel_fov 70`) against **`demforge-view`** on the exact same `.dem` ticks.
+Side-by-side captures comparing stock Team Fortress 2 running **mastercomfig `ultra`** (`mat_hdr_level 2`, `mat_bumpmap 1`, `mat_specular 1`, `mat_forceaniso 16`, `fov_desired 90`, `viewmodel_fov 70`, `cl_hud_minmode 1`) against **`demforge-view`** (`--hud vanilla --hud-minmode`) on the exact same `.dem` ticks.
 
 ---
 
 ## Comparisons
 
-### `pl_barnblitz` — Indoor Barn Lighting & Volumetrics
-4-layer VRAD `$ssbump` concrete, volumetric `point_spotlight` beams, `env_sprite` halos, and POV viewmodel.
+### `pl_citadel` — Killstreaks, Killfeed, Payload Recede & Sniper Crosshair
+Top-center `HudKillStreakNotice` banner, localized objective defense notice (`defended A`), killstreak chevrons (`5 >`), Payload `15` recede countdown, and weapon-specific `+` crosshair.
+
+![pl_citadel killstreak comparison](comparisons/pl_citadel_killstreak.jpg)
+
+### `pl_citadel` — Hardware `Multiply` Sniper Scope & Animated Charge Gauge
+4-quadrant `$refracttinttexture` Sniper scope lens, `UnlitTwoTexture` + `CProxySniperRifleCharge` additive scrolling charge gauge (`HudScopeCharge`), reticle crosshair, and local `dneg` killfeed badge.
+
+![pl_citadel sniper scope comparison](comparisons/pl_citadel_scope.jpg)
+
+### `cp_hadal` — BSP-Packed Custom CP Pyramid & Demoman Stance
+Multi-row `m_pszCapLayoutInHUD` (`3,0 1 2`) layout with BSP `LUMP_PAKFILE` custom `CORE` / `A` / `B` / `C` icons and overlays, third-person Demoman Loch-n-Load + Chargin' Targe pose, and suicide killfeed notice.
+
+![cp_hadal pyramid comparison](comparisons/cp_hadal_pyramid.jpg)
+
+### `cp_sunshine` — Stand-On-Point Circular Progress Ring & Capping Swipe
+`ControlPointProgressBar` teardrop with Valve's clockwise reversed pie ring, `x3` capper counter, `CControlPointIconCapArrow` swipe on mid, 5CP lock states, and HDR auto-exposure.
+
+![cp_sunshine capture ring comparison](comparisons/cp_sunshine_capring.jpg)
+
+### `koth_harvest_final` — Directional Damage Arc, Crit Killfeed & Combat Pose
+Rotated additive `VGUI/damageindicator` arc from `svc_UserMessage` `Damage`, jumping Demoman Grenade Launcher pose, crit-glow local killfeed notice, floating 3D damage number, and `$detailblendmode 5` glowing pumpkins.
+
+![koth_harvest combat comparison](comparisons/koth_harvest_combat.jpg)
+
+### `cp_snakewater_final1` — 5CP Midfight, Multi-Directional Damage Arcs & Cables
+Simultaneous `HudDamageIndicator` arcs, static `move_rope` catenary cables, 3D skybox lighting, weapon-specific circle crosshair, and 5CP lock bar.
+
+![cp_snakewater mid comparison](comparisons/cp_snakewater_mid.jpg)
+
+### `pl_barnblitz` — Indoor Barn Lighting, Volumetrics & Killstreaks
+4-layer VRAD `$ssbump` concrete, volumetric `point_spotlight` beams, `env_sprite` halos, POV viewmodel, payload `x2` cart bar, and killstreak killfeed.
 
 ![pl_barnblitz indoor comparison](comparisons/pl_barnblitz_barn.jpg)
 
-### `pl_swiftwater_final1` — Bumped Metal & Self-Illum Props
-Indoor 3D bumped diamond-plate metal (`$bumpmap`), `$ssbump` concrete, and `$selfillum` console details.
+### `pl_swiftwater_final1` — Bumped Metal, Building Destruction & Damage Indicator
+Indoor 3D bumped diamond-plate metal (`$bumpmap`), `$selfillum` console details, directional red damage arc, and `object_destroyed` killfeed (`Sentry Gun`).
 
 ![pl_swiftwater_final1 indoor comparison](comparisons/pl_swiftwater_indoor.jpg)
+
+### `pl_swiftwater_final1` — Outdoor Displacements, Killstreaks & Payload
+Sunlit `$ssbump` grass displacements, `cappoint_hologram` (`Additive` + `Mod2x`), payload cart, Demoman stickies HUD, and multi-row killstreak feed (`1 >`, `2 >`, `6 >`).
+
+![pl_swiftwater_final1 outdoor comparison](comparisons/pl_swiftwater_outdoor.jpg)
+
+### `koth_suijin` — Courtyard, Water, 3D Skybox & KOTH HUD
+Cherry blossoms, ceramic roofs, koi pond cubemap-blended water, 16× 3D skybox mountains, Rocket Jumper POV, KOTH timers, and dying-pulse health cross.
+
+![koth_suijin courtyard comparison](comparisons/koth_suijin_courtyard.jpg)
 
 ### `pl_barnblitz` — Third-Person Players, Cosmetics & Payload
 GPU-skinned mercenaries, multi-bone `EF_BONEMERGE` cosmetics, payload cart, snow displacements, and killfeed.
 
 ![pl_barnblitz payload comparison](comparisons/pl_barnblitz_payload.jpg)
 
-### `koth_suijin` — Courtyard, Water, 3D Skybox & POV Viewmodel
-Cherry blossoms, ceramic roofs, koi pond cubemap-blended water, 16× 3D skybox mountains, Rocket Jumper POV, and TF2 HUD.
-
-![koth_suijin courtyard comparison](comparisons/koth_suijin_courtyard.jpg)
-
 ### `koth_suijin` — Spectated `OBS_MODE_IN_EYE` & Range Fog
 Spectated POV viewmodel, glowing lanterns, health/ammo pickups, and Source PS2b squared range fog.
 
 ![koth_suijin spectate comparison](comparisons/koth_suijin_spectate.jpg)
-
-### `pl_swiftwater_final1` — Outdoor Displacements & Control Point Hologram
-Sunlit `$ssbump` grass displacements, `cappoint_hologram` (`Additive` + `Mod2x`), and payload cart.
-
-![pl_swiftwater_final1 outdoor comparison](comparisons/pl_swiftwater_outdoor.jpg)
 
 ---
 
@@ -47,4 +77,4 @@ These differences are expected given `.dem` format limits and current viewer sco
 - **Spy Cloak**: Fully cloaked (`TF_COND_STEALTHED`) non-POV players are hidden at draw submission rather than rendered through a refractive cloak shader pass.
 - **Whitelisted Combat Particles**: `demforge-view` simulates 12 whitelisted combat PCF packs (explosions, flamethrowers, Phlogistinator, burning players, rocket trails, Dragon's Fury, crits, muzzle flashes, bullet tracers, Medigun beams). Ambient map particles, blood/impact decals, and hat particles are not simulated.
 - **Facial Flexes & Lower LODs**: StudioMDL loads LOD 0 without facial flex morphs (`flexdesc`).
-- **`tf/custom/`**: Custom VPKs or loose asset overrides under `tf/custom/` are intentionally not mounted; only BSP `LUMP_PAKFILE`, stock TF2/HL2 VPKs, and `tf/` / `tf/download/` are read.
+- **3D World Assets vs Custom HUDs**: Custom VGUI2 HUDs under `tf/custom/` are fully supported via `--hud auto` or `--hud <name>`, while 3D world/model rendering intentionally reads only BSP `LUMP_PAKFILE`, stock TF2/HL2 VPKs, and loose `tf/` / `tf/download/` assets.

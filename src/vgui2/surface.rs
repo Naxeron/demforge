@@ -112,12 +112,19 @@ impl PixelRect {
     }
 }
 
-/// Stateful VGUI2 `ISurface` renderer backed by `VguiFontManager` and lazy VTF texture loading.
+    /// Stateful VGUI2 `ISurface` renderer backed by `VguiFontManager` and lazy VTF texture loading.
 pub struct VguiSurface {
     pub fonts: VguiFontManager,
     tex_cache: HashMap<String, Option<VguiTexMeta>>,
     next_tex_id: u32,
     pending_uploads: Vec<VguiTextureUpload>,
+    /// Cached source VTFs for Sniper `UnlitTwoTexture` `HUD/sniperscope_numbers` proxy.
+    scope_charge_src_loaded: bool,
+    scope_charge_num: Option<(u32, u32, Vec<u8>)>,
+    scope_charge_num_jar: Option<(u32, u32, Vec<u8>)>,
+    scope_charge_mask: Option<(u32, u32, Vec<u8>)>,
+    scope_charge_tex_id: Option<u32>,
+    scope_charge_last_key: Option<(bool, u8)>,
     /// Current frame's viewport origin `(vx, vy)` and dimensions `(vw, vh)` in framebuffer pixels.
     vp_x: i32,
     vp_y: i32,
@@ -143,6 +150,12 @@ impl VguiSurface {
             tex_cache: HashMap::with_capacity(128),
             next_tex_id: 2,
             pending_uploads,
+            scope_charge_src_loaded: false,
+            scope_charge_num: None,
+            scope_charge_num_jar: None,
+            scope_charge_mask: None,
+            scope_charge_tex_id: None,
+            scope_charge_last_key: None,
             vp_x: 0,
             vp_y: 0,
             vp_w: 1920,
@@ -219,6 +232,11 @@ impl VguiSurface {
         if self.clip_stack.len() > 1 {
             self.clip_stack.pop();
         }
+    }
+
+    /// Drop cached negative (`None`) texture lookups when a new BSP pakfile is mounted.
+    pub fn clear_missing_tex_cache(&mut self) {
+        self.tex_cache.retain(|_, v| v.is_some());
     }
 
     /// Resolve and lazily load a VGUI material image path (e.g. `"../hud/health_bg"`,
@@ -427,6 +445,192 @@ impl VguiSurface {
             VguiGpuVertex { pos: [ox, oy + h], uv: [uv[0], uv[3]], color: c },
         ];
         self.push_draw(tex_id, blend, false, &verts, &[0, 1, 2, 0, 2, 3]);
+    }
+
+    /// Draw a rotated textured quad centered at `(cx, cy)` with size `(w, h)` rotated clockwise
+    /// by `angle_rad` radians (used by `HudDamageIndicator` and CTF `CTFArrowPanel` compasses!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_textured_quad_rotated(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        w: f32,
+        h: f32,
+        angle_rad: f32,
+        uv: [f32; 4],
+        tex_id: u32,
+        color: VguiColor,
+        blend: VguiBlendMode,
+    ) {
+        if w <= 0.0 || h <= 0.0 || color.a == 0 {
+            return;
+        }
+        let ocx = self.vp_x as f32 + cx;
+        let ocy = self.vp_y as f32 + cy;
+        let (sa, ca) = angle_rad.sin_cos();
+        let hw = w * 0.5;
+        let hh = h * 0.5;
+        let rot = |lx: f32, ly: f32| -> [f32; 2] { [ocx + lx * ca - ly * sa, ocy + lx * sa + ly * ca] };
+        let c = color.to_rgba_u8();
+        let verts = [
+            VguiGpuVertex { pos: rot(-hw, -hh), uv: [uv[0], uv[1]], color: c },
+            VguiGpuVertex { pos: rot(hw, -hh), uv: [uv[2], uv[1]], color: c },
+            VguiGpuVertex { pos: rot(hw, hh), uv: [uv[2], uv[3]], color: c },
+            VguiGpuVertex { pos: rot(-hw, hh), uv: [uv[0], uv[3]], color: c },
+        ];
+        self.push_draw(tex_id, blend, false, &verts, &[0, 1, 2, 0, 2, 3]);
+    }
+
+    /// Exact Valve `CircularProgressBar::Paint` (`vgui_controls/CircularProgressBar.cpp`):
+    /// - Normal (`reverse_progress == false`): draws full `bg_tex`, then overlays `fg_tex` in the
+    ///   clockwise wedge `0.0..=progress`.
+    /// - Reversed (`reverse_progress == true`, used by `ControlPointProgressBar`): draws `fg_tex`
+    ///   (previous owner) in the remaining wedge `progress..=1.0`, which is equivalent to drawing
+    ///   full `fg_tex` and overlaying `bg_tex` (capping team) in the clockwise wedge `0.0..=progress`!
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_circular_textured_pie(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        progress: f32,
+        bg_tex: u32,
+        fg_tex: u32,
+        color: VguiColor,
+        reverse_progress: bool,
+    ) {
+        if w <= 0.0 || h <= 0.0 || color.a == 0 {
+            return;
+        }
+        let (full_tex, wedge_tex) = if reverse_progress {
+            (fg_tex, bg_tex)
+        } else {
+            (bg_tex, fg_tex)
+        };
+        self.draw_textured_rect(x, y, w, h, [0.0, 0.0, 1.0, 1.0], full_tex, color, VguiBlendMode::Alpha);
+        let frac = progress.clamp(0.0, 1.0);
+        if frac <= 0.001 {
+            return;
+        }
+        if frac >= 0.999 {
+            self.draw_textured_rect(x, y, w, h, [0.0, 0.0, 1.0, 1.0], wedge_tex, color, VguiBlendMode::Alpha);
+            return;
+        }
+        // 8-segment square-edge clockwise pie matching Valve's `CircularProgressBar::DrawCircleSegment`!
+        let ox = self.vp_x as f32 + x;
+        let oy = self.vp_y as f32 + y;
+        let cx = ox + w * 0.5;
+        let cy = oy + h * 0.5;
+        let c = color.to_rgba_u8();
+        let segs: [(f32, [f32; 2], [f32; 2]); 8] = [
+            (0.0,   [0.5, 0.0], [1.0, 0.0]),
+            (0.125, [1.0, 0.0], [1.0, 0.5]),
+            (0.25,  [1.0, 0.5], [1.0, 1.0]),
+            (0.375, [1.0, 1.0], [0.5, 1.0]),
+            (0.5,   [0.5, 1.0], [0.0, 1.0]),
+            (0.625, [0.0, 1.0], [0.0, 0.5]),
+            (0.75,  [0.0, 0.5], [0.0, 0.0]),
+            (0.875, [0.0, 0.0], [0.5, 0.0]),
+        ];
+        let mut verts = Vec::with_capacity(24);
+        let mut indices = Vec::with_capacity(24);
+        verts.push(VguiGpuVertex { pos: [cx, cy], uv: [0.5, 0.5], color: c });
+        for &(start_f, p0, p1) in &segs {
+            if frac <= start_f {
+                break;
+            }
+            let local_t = ((frac - start_f) / 0.125).clamp(0.0, 1.0);
+            let pe = [
+                p0[0] + (p1[0] - p0[0]) * local_t,
+                p0[1] + (p1[1] - p0[1]) * local_t,
+            ];
+            let v0 = verts.len() as u32;
+            verts.push(VguiGpuVertex {
+                pos: [ox + p0[0] * w, oy + p0[1] * h],
+                uv: p0,
+                color: c,
+            });
+            verts.push(VguiGpuVertex {
+                pos: [ox + pe[0] * w, oy + pe[1] * h],
+                uv: pe,
+                color: c,
+            });
+            indices.extend_from_slice(&[0, v0, v0 + 1]);
+        }
+        if !indices.is_empty() {
+            self.push_draw(wedge_tex, VguiBlendMode::Alpha, false, &verts, &indices);
+        }
+    }
+
+    /// Evaluate Valve's exact `UnlitTwoTexture` + `CProxySniperRifleCharge` (`tf_weapon_sniperrifle.cpp:1314`)
+    /// combining `HUD/sniperscope_numbers` (or `_jar`) scrolled vertically by `charge_pct` with
+    /// `HUD/sniperscope_numbers2` frame mask, returning an Additive texture ID ready to draw!
+    pub fn resolve_sniper_scope_charge_tex(
+        &mut self,
+        fs: &VguiFs,
+        jarate: bool,
+        charge_pct: u8,
+    ) -> Option<u32> {
+        if !self.scope_charge_src_loaded {
+            self.scope_charge_src_loaded = true;
+            let load_raw = |p: &str| -> Option<(u32, u32, Vec<u8>)> {
+                let loaded = fs.read_file(p)?;
+                decode_vtf_to_rgba8(&loaded.bytes)
+            };
+            self.scope_charge_num = load_raw("materials/hud/sniperscope_numbers.vtf");
+            self.scope_charge_num_jar = load_raw("materials/hud/sniperscope_numbers_jar.vtf");
+            self.scope_charge_mask = load_raw("materials/hud/sniperscope_numbers2.vtf");
+        }
+        let num_src = if jarate {
+            self.scope_charge_num_jar.as_ref().or(self.scope_charge_num.as_ref())
+        } else {
+            self.scope_charge_num.as_ref()
+        }?;
+        let mask_src = self.scope_charge_mask.as_ref()?;
+        let tex_id = *self.scope_charge_tex_id.get_or_insert_with(|| {
+            let id = self.next_tex_id;
+            self.next_tex_id += 1;
+            id
+        });
+        let q = charge_pct.min(100);
+        if self.scope_charge_last_key == Some((jarate, q)) {
+            return Some(tex_id);
+        }
+        self.scope_charge_last_key = Some((jarate, q));
+
+        // Exact `CProxySniperRifleCharge::OnBind`:
+        // `flChargeValue = ((1.0 - frac) * 0.8) + 0.6`, scale Y by 0.25 around 0.5, translate Y!
+        let frac = q as f32 / 100.0;
+        let charge_val = (1.0 - frac) * 0.8 + 0.6;
+        let (mw, mh, ref mrgba) = *mask_src;
+        let (nw, nh, ref nrgba) = *num_src;
+        let mut out = vec![0u8; (mw * mh * 4) as usize];
+        for y in 0..mh {
+            let v = (y as f32 + 0.5) / mh as f32;
+            let nv = ((v - 0.5) * 0.25 + 0.5 + charge_val).rem_euclid(1.0);
+            for x in 0..mw {
+                let u = (x as f32 + 0.5) / mw as f32;
+                let ns = sample_rgba_bilinear(nw, nh, nrgba, u, nv);
+                let mi = ((y * mw + x) * 4) as usize;
+                let mr = mrgba[mi] as f32 * (1.0 / 255.0);
+                let mg = mrgba[mi + 1] as f32 * (1.0 / 255.0);
+                let mb = mrgba[mi + 2] as f32 * (1.0 / 255.0);
+                let ma = mrgba[mi + 3] as f32 * (1.0 / 255.0);
+                out[mi] = (ns[0] * mr * 255.0).clamp(0.0, 255.0).round() as u8;
+                out[mi + 1] = (ns[1] * mg * 255.0).clamp(0.0, 255.0).round() as u8;
+                out[mi + 2] = (ns[2] * mb * 255.0).clamp(0.0, 255.0).round() as u8;
+                out[mi + 3] = (ns[3] * ma * 255.0).clamp(0.0, 255.0).round() as u8;
+            }
+        }
+        self.pending_uploads.push(VguiTextureUpload::Full {
+            tex_id,
+            width: mw,
+            height: mh,
+            rgba: out,
+            linear_filter: true,
+        });
+        Some(tex_id)
     }
 
     /// Draw a 9-slice scalable VGUI image (`ScalableImageBorder` & `ScalableImagePanel` & `CTFImagePanel`).

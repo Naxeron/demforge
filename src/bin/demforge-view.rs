@@ -66,6 +66,8 @@ struct CliOpts {
     start_tick: Option<i32>,
     hud_profile: Option<HudProfile>,
     hud_minmode: bool,
+    win_width: Option<u32>,
+    win_height: Option<u32>,
 }
 
 fn parse_cli() -> CliOpts {
@@ -82,6 +84,8 @@ fn parse_cli() -> CliOpts {
     let mut start_tick: Option<i32> = None;
     let mut hud_profile: Option<HudProfile> = Some(HudProfile::Vanilla);
     let mut hud_minmode = false;
+    let mut win_width: Option<u32> = None;
+    let mut win_height: Option<u32> = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -101,6 +105,8 @@ fn parse_cli() -> CliOpts {
                        --tick <N>             Start at specific tick\n  \
                        --hud <MODE>           VGUI2 HUD: vanilla (default), auto, off, or custom HUD name\n  \
                        --hud-minmode          Enable TF2 HUD minimal mode (cl_hud_minmode 1)\n  \
+                       --width <PX>           Initial window width in logical pixels (default 1600)\n  \
+                       --height <PX>          Initial window height in logical pixels (default 920/900)\n  \
                        --screenshot <FILE>    Save a rendered PPM screenshot and exit\n  \
                        --bench-frames <N>     Render N frames, print FPS/frame-time telemetry, and exit\n\n\
                      SHORTCUTS:\n  \
@@ -137,6 +143,8 @@ fn parse_cli() -> CliOpts {
                 }
             }
             "--hud-minmode" => hud_minmode = true,
+            "--width" => win_width = args.next().and_then(|s| s.parse().ok()),
+            "--height" => win_height = args.next().and_then(|s| s.parse().ok()),
             other if !other.starts_with('-') && demo_path.is_none() && browse_dir.is_none() => {
                 let p = PathBuf::from(other);
                 if p.is_dir() {
@@ -170,6 +178,8 @@ fn parse_cli() -> CliOpts {
         start_tick,
         hud_profile,
         hud_minmode,
+        win_width,
+        win_height,
     }
 }
 
@@ -604,6 +614,8 @@ struct ViewerApp {
     bench_frames: Option<u64>,
     screenshot: Option<PathBuf>,
     start_tick_override: Option<i32>,
+    win_width: Option<u32>,
+    win_height: Option<u32>,
 
     gui: GuiState,
 
@@ -889,6 +901,8 @@ impl ViewerApp {
             bench_frames: opts.bench_frames,
             screenshot: opts.screenshot.clone(),
             start_tick_override: opts.start_tick,
+            win_width: opts.win_width,
+            win_height: opts.win_height,
             gui,
             load_rx: None,
             scan_rx: None,
@@ -1148,8 +1162,9 @@ impl ViewerApp {
             self.gui.hud_assets = Tf2HudAssets::from_preloaded(&self.egui_ctx, pre);
             demforge::prof::mark("app.hud_assets_finalize", t);
         }
-        if let Some(vgui) = self.vgui_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+        if let Some(mut vgui) = self.vgui_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.vgui_rx = None;
+            vgui.set_bsp_pak(self.loaded_map_pak.clone());
             self.vgui_hud = Some(vgui);
             self.gui.vgui_hud_active = true;
             self.egui_dirty = true;
@@ -1213,6 +1228,9 @@ impl ViewerApp {
                                     } else {
                                         self.loaded_map_name = new_map;
                                         self.loaded_map_pak = res.pak.clone();
+                                        if let Some(vgui) = self.vgui_hud.as_mut() {
+                                            vgui.set_bsp_pak(self.loaded_map_pak.clone());
+                                        }
                                         self.gui.map_stats = stats;
                                         self.light_cache_gen = self.light_cache_gen.wrapping_add(1).max(1);
                                     }
@@ -1228,6 +1246,9 @@ impl ViewerApp {
                                 }
                                 self.loaded_map_name.clear();
                                 self.loaded_map_pak = None;
+                                if let Some(vgui) = self.vgui_hud.as_mut() {
+                                    vgui.set_bsp_pak(None);
+                                }
                                 self.light_cache_gen = self.light_cache_gen.wrapping_add(1).max(1);
                                 self.gui.map_stats = LoadedMapStats {
                                     map_name: new_map,
@@ -1890,11 +1911,13 @@ impl ViewerApp {
                 if let Some(r) = self.renderer.as_mut() {
                     r.clear_vgui_textures();
                 }
-                self.vgui_hud = Some(Tf2VguiHud::load(
+                let mut new_vgui = Tf2VguiHud::load(
                     &tf_dir,
                     self.gui.hud_profile.clone(),
                     self.gui.hud_minmode,
-                ));
+                );
+                new_vgui.set_bsp_pak(self.loaded_map_pak.clone());
+                self.vgui_hud = Some(new_vgui);
                 self.gui.vgui_hud_active = true;
                 self.gui.set_toast(format!(
                     "Reloaded VGUI2 HUD: {}",
@@ -4245,10 +4268,14 @@ impl ApplicationHandler for ViewerApp {
         } else {
             String::from("DemForge Studio")
         };
-        let win_h = if self.gui.visible { 920.0 } else { 900.0 };
+        let win_w = self.win_width.unwrap_or(1600).max(320) as f64;
+        let win_h = self
+            .win_height
+            .map(|h| h.max(240) as f64)
+            .unwrap_or(if self.gui.visible { 920.0 } else { 900.0 });
         let attrs = WindowAttributes::default()
             .with_title(title)
-            .with_inner_size(LogicalSize::new(1600.0, win_h));
+            .with_inner_size(LogicalSize::new(win_w, win_h));
         let t_win = Instant::now();
         let window = Arc::new(
             event_loop
@@ -4508,6 +4535,9 @@ impl ApplicationHandler for ViewerApp {
             self.free_pos = pos;
             self.loaded_map_name = if has_bsp { loaded_map_name } else { String::new() };
             self.loaded_map_pak = loaded_pak;
+            if let Some(vgui) = self.vgui_hud.as_mut() {
+                vgui.set_bsp_pak(self.loaded_map_pak.clone());
+            }
             self.gui.map_stats = LoadedMapStats {
                 map_name: tl.header.map_name.clone(),
                 has_bsp,

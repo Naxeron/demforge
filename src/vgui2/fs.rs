@@ -8,7 +8,7 @@
 //! like `!00_tf2fps_lean_technohud` override `technohud`'s `#base "hudlayout_base.res"`) AND
 //! cross-root upward `../../../cfg/<hud>/...` includes used by real-world custom TF2 HUDs.
 
-use crate::vpk::{shared_tf2_vpks, VpkArchive, VpkBundle};
+use crate::vpk::{shared_tf2_vpks, VpkArchive, VpkBundle, ZipPak};
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -168,6 +168,7 @@ pub struct VguiFs {
     custom_layers: Vec<CustomLayer>,
     custom_roots: Vec<PathBuf>,
     loose_resource_index: HashMap<String, PathBuf>,
+    bsp_pak: Option<Arc<ZipPak>>,
     base_vpks: Arc<VpkBundle>,
 }
 
@@ -248,8 +249,15 @@ impl VguiFs {
             custom_layers,
             custom_roots,
             loose_resource_index,
+            bsp_pak: None,
             base_vpks,
         }
+    }
+
+    /// Mount (or clear) the currently loaded BSP map's embedded `LUMP_PAKFILE` so custom map
+    /// VGUI2 sprites (e.g. `cp_hadal` `CORE` and `A/B/C` CP icons) resolve natively!
+    pub fn set_bsp_pak(&mut self, pak: Option<Arc<ZipPak>>) {
+        self.bsp_pak = pak;
     }
 
     pub fn profile(&self) -> &HudProfile {
@@ -387,6 +395,17 @@ impl VguiFs {
                     bytes,
                     virtual_path: norm,
                     disk_path: Some(p.clone()),
+                });
+            }
+        }
+
+        // 2b. Loaded BSP map's embedded `LUMP_PAKFILE` (custom map CP icons, HUD textures, etc.)
+        if let Some(pak) = &self.bsp_pak {
+            if let Some(bytes) = pak.read_file(&norm) {
+                return Some(LoadedFile {
+                    bytes,
+                    virtual_path: norm,
+                    disk_path: None,
                 });
             }
         }

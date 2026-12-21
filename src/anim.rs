@@ -1410,11 +1410,26 @@ pub fn classify_weapon_stance(class_id: usize, model_path_lower: &str) -> Weapon
     {
         return WeaponStance::Melee;
     }
+    // Demoman (`class_id == 4`) swaps PRIMARY and SECONDARY animation tables in Valve's
+    // `items_game.txt` (`weapon_grenade_launcher` -> `anim_slot = "secondary"`,
+    // `weapon_stickybomb_launcher` -> `anim_slot = "primary"`):
+    // Grenade Launchers use `ACT_MP_*_SECONDARY`, Stickybomb Launchers use `ACT_MP_*_PRIMARY`!
+    if class_id == 4 {
+        if p.contains("sticky") || p.contains("scottish") || p.contains("quickiebomb") {
+            return WeaponStance::Primary;
+        }
+        if p.contains("grenadelauncher")
+            || p.contains("lochnload")
+            || p.contains("iron_bomber")
+            || p.contains("quadball")
+            || p.contains("cannon")
+            || p.contains("demo_cannon")
+        {
+            return WeaponStance::Secondary;
+        }
+    }
     // Secondary weapons (note: Engineer Shotgun is Primary; Spy Revolver is Secondary!)
     if p.contains("medigun")
-        || p.contains("sticky")
-        || p.contains("scottish")
-        || p.contains("quickiebomb")
         || p.contains("pistol")
         || p.contains("winger")
         || p.contains("pocket_pistol")
@@ -7055,5 +7070,39 @@ mod tests {
             .flat_map(|c| (0..3).map(move |r| (mtb[c][r] - mta[c][r]).abs()))
             .sum();
         assert!(tp_diff > 1.0, "teleporter_light direction pose param must rotate arrow bone, diff={tp_diff}");
+    }
+
+    #[test]
+    fn demoman_weapon_stance_matches_valve_items_game_swap() {
+        // Valve `items_game.txt` swaps Demoman's animation slots:
+        // Grenade Launchers use `ACT_MP_*_SECONDARY`, Stickybomb Launchers use `ACT_MP_*_PRIMARY`!
+        assert_eq!(
+            classify_weapon_stance(4, "models/weapons/c_models/c_grenadelauncher/c_grenadelauncher.mdl"),
+            WeaponStance::Secondary
+        );
+        assert_eq!(
+            classify_weapon_stance(4, "models/weapons/c_models/c_lochnload/c_lochnload.mdl"),
+            WeaponStance::Secondary
+        );
+        assert_eq!(
+            classify_weapon_stance(4, "models/workshop/weapons/c_models/c_quadball/c_quadball.mdl"),
+            WeaponStance::Secondary
+        );
+        assert_eq!(
+            classify_weapon_stance(4, "models/weapons/c_models/c_demo_cannon/c_demo_cannon.mdl"),
+            WeaponStance::Secondary
+        );
+        assert_eq!(
+            classify_weapon_stance(4, "models/weapons/c_models/c_stickybomb_launcher/c_stickybomb_launcher.mdl"),
+            WeaponStance::Primary
+        );
+        assert_eq!(
+            classify_weapon_stance(4, "models/workshop/weapons/c_models/c_kingmaker_sticky/c_kingmaker_sticky.mdl"),
+            WeaponStance::Primary
+        );
+        assert_eq!(
+            classify_weapon_stance(4, "models/weapons/c_models/c_bottle/c_bottle.mdl"),
+            WeaponStance::Melee
+        );
     }
 }

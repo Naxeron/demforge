@@ -373,6 +373,7 @@ impl VguiScheme {
     ) -> ResolvedFontSpec {
         let key = font_name.trim().to_ascii_lowercase();
         if let Some(tiers) = self.fonts.get(&key) {
+            let mut chosen: Option<&SchemeFontTier> = None;
             for tier in tiers {
                 if tier.yres_min > 0 {
                     let y_max = if tier.yres_max > 0 {
@@ -384,15 +385,39 @@ impl VguiScheme {
                         continue;
                     }
                 }
+                chosen = Some(tier);
+                break;
+            }
+            // If `screen_tall` falls outside every explicit `yres` band (e.g. 1440p on a font
+            // whose highest tier ends at `1199`), pick the nearest tier in `tiers` instead of
+            // discarding the entire font face/weight/flags!
+            let tier = chosen.or_else(|| {
+                tiers.iter().min_by_key(|t| {
+                    let lo = t.yres_min;
+                    let hi = if t.yres_max > 0 { t.yres_max } else { t.yres_min };
+                    if screen_tall < lo {
+                        lo - screen_tall
+                    } else if screen_tall > hi {
+                        screen_tall - hi
+                    } else {
+                        0
+                    }
+                })
+            });
+            if let Some(tier) = tier {
                 let mut tall = tier.tall;
                 let mut blur = tier.blur;
-                // Only grow proportionally if NO `yres` filter was specified (`Scheme.cpp:881`)!
+                // Grow proportionally when NO `yres` filter was specified (`Scheme.cpp:881`), OR
+                // when `screen_tall` exceeds the highest explicit `yres` band!
+                let fell_above_yres = chosen.is_none() && tier.yres_max > 0 && screen_tall > tier.yres_max;
                 if tier.yres_min == 0 && tier.yres_max == 0 && proportional {
                     tall = Self::proportional_scale(screen_tall, tall);
                     blur = Self::proportional_scale(screen_tall, blur);
+                } else if fell_above_yres {
+                    let ratio = screen_tall as f64 / tier.yres_max.max(1) as f64;
+                    tall = (tall as f64 * ratio).round() as i32;
+                    blur = (blur as f64 * ratio).round() as i32;
                 }
-                // Valve clamps font tall at 127 in 32-bit VGUI2; on 1440p+ modern 64-bit TF2
-                // allows up to 256 so large 52pt custom HUD numbers don't clip prematurely.
                 let tall_px = tall.clamp(6, 256);
                 return ResolvedFontSpec {
                     face_name: tier.face_name.clone(),
