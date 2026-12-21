@@ -13,6 +13,7 @@ viewer = [
     "dep:winit",
     "dep:egui",
     "dep:egui-winit",
+    "dep:ab_glyph",
     "dep:lzma-rs",
     "dep:miniz_oxide",
 ]
@@ -33,6 +34,7 @@ raw-window-handle = { version = "0.6", optional = true }
 winit = { version = "0.30", optional = true }
 egui = { version = "=0.38.0", features = ["default_fonts"], optional = true }
 egui-winit = { version = "=0.38.0", default-features = false, features = ["wayland", "x11"], optional = true }
+ab_glyph = { version = "0.2", optional = true }
 lzma-rs = { version = "0.3", optional = true }
 miniz_oxide = { version = "0.8", optional = true }
 

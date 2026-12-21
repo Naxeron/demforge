@@ -85,6 +85,9 @@ pub enum ClassKind {
     Projectile,
     PlayerResource,
     ObjectiveResource,
+    RoundTimer,
+    TrainWatcher,
+    GameRules,
     Weapon,
     DynamicProp,
     Wearable,
@@ -350,6 +353,11 @@ pub enum TrackSlot {
     CarryingObject,  // DT_TFPlayerShared::m_bCarryingObject (Engineer hauling building, scene-tracked only)
     ObserverMode,    // DT_BasePlayer::m_iObserverMode (0..6 OBS_MODE_*, scene-tracked only)
     ObserverTarget,  // DT_BasePlayer::m_hObserverTarget (EHandle, scene-tracked only)
+    PlayerAmmo(u8),  // DT_LocalPlayerExclusive::m_iAmmo[0..6] (primary/secondary/metal/grenades)
+    CloakMeter,      // DT_TFPlayerShared::m_flCloakMeter (Spy cloak 0..100)
+    ChargeMeter,     // DT_TFPlayerShared::m_flChargeMeter (Demoman shield 0..100)
+    EnergyDrinkMeter,// DT_TFPlayerShared::m_flEnergyDrinkMeter / m_flHypeMeter (0..100)
+    RageMeter,       // DT_TFPlayerShared::m_flRageMeter (Banner / Phlog / Focus 0..100)
     // Medigun & weapon fields
     ChargeLevel,      // m_flChargeLevel
     ChargeRelease,    // CWeaponMedigun::m_bChargeRelease (active Uber/Kritz/QF/Vacc pop)
@@ -359,6 +367,10 @@ pub enum TrackSlot {
     HealingTarget,    // m_hHealingTarget
     WorldModelIndex, // m_iWorldModelIndex (weapons)
     WeaponClip1,     // m_iClip1 (live magazine clip for POV HUD, scene-tracked only)
+    PrimaryAmmoType, // DT_LocalWeaponData::m_iPrimaryAmmoType (1=primary, 2=secondary, 3=metal, -1=none)
+    PipebombCount,   // CTFPipebombLauncher::m_iPipebombCount (active stickies out)
+    ChargeBeginTime, // CTFPipebombLauncher / CTFCompoundBow::m_flChargeBeginTime
+    SniperChargedDmg,// CTFSniperRifle::m_flChargedDamage (0..150)
     WeaponState,     // m_iWeaponState (Flamethrower firing=2 / airblast=3, scene-tracked only)
     WeaponCritFire,  // CTFFlameThrower::m_bCritFire (live crit flame state, scene-tracked only)
     FlameIsFiring,   // CTFFlameManager::m_bIsFiring (Jungle Inferno+ flamethrower firing state)
@@ -379,6 +391,43 @@ pub enum TrackSlot {
     // CTFObjectiveResource (`FL_EDICT_ALWAYS` global control point owners)
     ObjNumControlPoints, // m_iNumControlPoints
     ObjCpOwner(u8),      // m_iOwner["000".."007"]
+    ObjCpCappingTeam(u8),// m_iCappingTeam["000".."007"]
+    ObjCpLocked(u8),     // m_bCPLocked["000".."007"]
+    ObjCpVisible(u8),    // m_bCPIsVisible["000".."007"]
+    ObjCpInMiniRound(u8),// m_bInMiniRound["000".."007"]
+    ObjCpPathDistance(u8), // m_flPathDistance["000".."007"]
+    ObjTeamCanCap(u8),   // m_bTeamCanCap[cp + team*8] (team 2=16..23, team 3=24..31)
+    ObjPrevPoint(u8),    // m_iPreviousPoints[k + cp*3 + team*24] (team 2=48..71, team 3=72..95)
+    // CTFPlayerResource (`FL_EDICT_ALWAYS` roster for top MatchStatus bar & max HP)
+    PrConnected(u8),     // m_bConnected["000".."033"]
+    PrTeam(u8),          // m_iTeam["000".."033"]
+    PrAlive(u8),         // m_bAlive["000".."033"]
+    PrClass(u8),         // m_iPlayerClass["000".."033"]
+    PrMaxHealth(u8),     // m_iMaxHealth["000".."033"]
+    PrRespawnTime(u8),   // m_flNextRespawnTime["000".."033"]
+    PrScore(u8),         // m_iTotalScore["000".."033"]
+    // CTeamRoundTimer
+    TimerEndTime,        // m_flTimerEndTime
+    TimerRemaining,      // m_flTimeRemaining
+    TimerMaxLength,      // m_nTimerMaxLength
+    TimerPaused,         // m_bTimerPaused
+    TimerIsDisabled,     // m_bIsDisabled
+    TimerInSetup,        // m_bInSetup
+    TimerShowInHud,      // m_bShowInHUD
+    TimerState,          // m_nState
+    // CTeamTrainWatcher (Payload cart HUD)
+    TrainProgress,       // m_flTotalProgress
+    TrainSpeedLevel,     // m_iTrainSpeedLevel
+    TrainNumCappers,     // m_nNumCappers
+    TrainRecedeTime,     // m_flRecedeTime
+    // CTFGameRulesProxy (KOTH timers & round state)
+    GrPlayingKoth,       // m_bPlayingKoth
+    GrRedKothTimer,      // m_hRedKothTimer
+    GrBlueKothTimer,     // m_hBlueKothTimer
+    GrInSetup,           // m_bInSetup
+    GrInOvertime,        // m_bInOvertime
+    GrRoundState,        // m_iRoundState
+    GrMatchGroupType,    // m_nMatchGroupType
     // Viewmodel & wearable fields
     Sequence,         // m_nSequence
     PlaybackRate,     // m_flPlaybackRate
@@ -1167,6 +1216,9 @@ pub struct CompiledClass {
     /// - `CObjectSentrygun`: bit 1 (`aim_yaw`, 360° loop; bit 0 `aim_pitch` does NOT loop)
     /// - `CObjectTeleporter`: bit 0 (`direction`, 360° loop)
     pub prop_pose_loop_mask: u8,
+    /// Precomputed TF2 HUD weapon class flags:
+    /// bit0=is_medigun, bit1=is_sniper_rifle, bit2=is_pipebomb_launcher, bit3=is_bow, bit4=is_melee.
+    pub weapon_hud_flags: u8,
     /// Hot 4-byte-per-prop skip/dispatch table (L1d-friendly).
     pub fast_props: Vec<FastProp>,
     /// Compact `Copy` L1d-hot decoders for tracked properties only (indexed by `K_TRACKED` payload).
@@ -1331,6 +1383,7 @@ impl DataTables {
                 prop_is_transient: false,
                 prop_is_building: false,
                 prop_pose_loop_mask: 0,
+                weapon_hud_flags: 0,
                 fast_props: Vec::new(),
                 tracked_props: Vec::new(),
                 props: Vec::new(),
@@ -1383,6 +1436,7 @@ impl DataTables {
                 "CObjectTeleporter" => 1 << 0, // direction (index 0) wraps 360°
                 _ => 0,
             };
+            let weapon_hud_flags = classify_weapon_hud_flags(&info.class_name);
             classes[info.class_id as usize] = CompiledClass {
                 class_id: info.class_id,
                 class_name: info.class_name,
@@ -1396,6 +1450,7 @@ impl DataTables {
                 prop_is_transient,
                 prop_is_building,
                 prop_pose_loop_mask,
+                weapon_hud_flags,
                 fast_props,
                 tracked_props,
                 props: flat,
@@ -1411,6 +1466,51 @@ impl DataTables {
     #[inline]
     pub fn get_class(&self, class_id: u16) -> Option<&CompiledClass> {
         self.classes.get(class_id as usize)
+    }
+}
+
+/// Precomputed TF2 HUD weapon class bitflags.
+pub const WEAPON_HUD_MEDIGUN: u8 = 1 << 0;
+pub const WEAPON_HUD_SNIPER_RIFLE: u8 = 1 << 1;
+pub const WEAPON_HUD_PIPEBOMB: u8 = 1 << 2;
+pub const WEAPON_HUD_BOW: u8 = 1 << 3;
+pub const WEAPON_HUD_MELEE: u8 = 1 << 4;
+pub const WEAPON_HUD_VACCINATOR: u8 = 1 << 5;
+
+fn classify_weapon_hud_flags(class_name: &str) -> u8 {
+    match class_name {
+        "CWeaponMedigun" => WEAPON_HUD_MEDIGUN,
+        "CTFSniperRifle" | "CTFSniperRifleDecap" | "CTFSniperRifleClassic" => {
+            WEAPON_HUD_SNIPER_RIFLE
+        }
+        "CTFPipebombLauncher" => WEAPON_HUD_PIPEBOMB,
+        "CTFCompoundBow" => WEAPON_HUD_BOW,
+        "CTFBat"
+        | "CTFBat_Wood"
+        | "CTFBat_Fish"
+        | "CTFBat_Giftwrap"
+        | "CTFShovel"
+        | "CTFBottle"
+        | "CTFSword"
+        | "CTFKatana"
+        | "CTFStickBomb"
+        | "CTFFireAxe"
+        | "CTFSlap"
+        | "CTFFists"
+        | "CTFWrench"
+        | "CTFRobotArm"
+        | "CTFBonesaw"
+        | "CTFClub"
+        | "CTFKnife"
+        | "CTFWeaponPDA"
+        | "CTFWeaponPDA_Engineer_Build"
+        | "CTFWeaponPDA_Engineer_Destroy"
+        | "CTFWeaponPDA_Spy"
+        | "CTFWeaponBuilder"
+        | "CTFWeaponSapper"
+        | "CTFBuffItem"
+        | "CTFParachute" => WEAPON_HUD_MELEE,
+        _ => 0,
     }
 }
 
@@ -1455,6 +1555,12 @@ fn classify_server_class(
         _ if track_scene => {
             if name == "CTFObjectiveResource" || name == "CBaseTeamObjectiveResource" {
                 ClassKind::ObjectiveResource
+            } else if name == "CTeamRoundTimer" {
+                ClassKind::RoundTimer
+            } else if name == "CTeamTrainWatcher" {
+                ClassKind::TrainWatcher
+            } else if name == "CTFGameRulesProxy" {
+                ClassKind::GameRules
             } else if name == "CTEPlayerAnimEvent" {
                 ClassKind::TempAnimEvent
             } else if name == "CTEFireBullets" {
@@ -1549,6 +1655,16 @@ fn classify_track_slot(
             (_, "m_iObserverMode", _) if track_scene => TrackSlot::ObserverMode,
             (_, "m_hObserverTarget", _) if track_scene => TrackSlot::ObserverTarget,
             (_, "m_flModelScale", _) if track_scene => TrackSlot::ModelScale,
+            ("m_iAmmo", p, _) if track_scene => match p.parse::<u8>() {
+                Ok(i) if i < 6 => TrackSlot::PlayerAmmo(i),
+                _ => TrackSlot::None,
+            },
+            (_, "m_flCloakMeter", _) if track_scene => TrackSlot::CloakMeter,
+            (_, "m_flChargeMeter", _) if track_scene => TrackSlot::ChargeMeter,
+            (_, "m_flEnergyDrinkMeter" | "m_flHypeMeter", _) if track_scene => {
+                TrackSlot::EnergyDrinkMeter
+            }
+            (_, "m_flRageMeter", _) if track_scene => TrackSlot::RageMeter,
             _ => TrackSlot::None,
         },
         ClassKind::Medigun => match prop {
@@ -1569,6 +1685,10 @@ fn classify_track_slot(
             "m_hOwnerEntity" | "m_hOwner" => TrackSlot::OwnerEntity,
             "m_iItemDefinitionIndex" if track_scene => TrackSlot::ItemDefIndex,
             "m_iClip1" if track_scene => TrackSlot::WeaponClip1,
+            "m_iPrimaryAmmoType" if track_scene => TrackSlot::PrimaryAmmoType,
+            "m_iPipebombCount" if track_scene => TrackSlot::PipebombCount,
+            "m_flChargeBeginTime" if track_scene => TrackSlot::ChargeBeginTime,
+            "m_flChargedDamage" if track_scene => TrackSlot::SniperChargedDmg,
             "m_iWeaponState" if track_scene => TrackSlot::WeaponState,
             "m_bCritFire" if track_scene => TrackSlot::WeaponCritFire,
             "m_nMuzzleFlashParity" if track_scene => TrackSlot::MuzzleFlashParity,
@@ -1639,6 +1759,93 @@ fn classify_track_slot(
                 Ok(i) if i < 8 => TrackSlot::ObjCpOwner(i),
                 _ => TrackSlot::None,
             },
+            ("m_iCappingTeam", p) => match p.parse::<u8>() {
+                Ok(i) if i < 8 => TrackSlot::ObjCpCappingTeam(i),
+                _ => TrackSlot::None,
+            },
+            ("m_bCPLocked", p) => match p.parse::<u8>() {
+                Ok(i) if i < 8 => TrackSlot::ObjCpLocked(i),
+                _ => TrackSlot::None,
+            },
+            ("m_bCPIsVisible", p) => match p.parse::<u8>() {
+                Ok(i) if i < 8 => TrackSlot::ObjCpVisible(i),
+                _ => TrackSlot::None,
+            },
+            ("m_bInMiniRound", p) => match p.parse::<u8>() {
+                Ok(i) if i < 8 => TrackSlot::ObjCpInMiniRound(i),
+                _ => TrackSlot::None,
+            },
+            ("m_flPathDistance", p) => match p.parse::<u8>() {
+                Ok(i) if i < 8 => TrackSlot::ObjCpPathDistance(i),
+                _ => TrackSlot::None,
+            },
+            ("m_bTeamCanCap", p) => match p.parse::<u16>() {
+                Ok(i) if (16..32).contains(&i) => TrackSlot::ObjTeamCanCap(i as u8),
+                _ => TrackSlot::None,
+            },
+            ("m_iPreviousPoints", p) => match p.parse::<u16>() {
+                Ok(i) if (48..96).contains(&i) => TrackSlot::ObjPrevPoint(i as u8),
+                _ => TrackSlot::None,
+            },
+            _ => TrackSlot::None,
+        },
+        ClassKind::PlayerResource if track_scene => match (table, prop) {
+            ("m_bConnected", p) => match p.parse::<u8>() {
+                Ok(i) if i < 34 => TrackSlot::PrConnected(i),
+                _ => TrackSlot::None,
+            },
+            ("m_iTeam", p) => match p.parse::<u8>() {
+                Ok(i) if i < 34 => TrackSlot::PrTeam(i),
+                _ => TrackSlot::None,
+            },
+            ("m_bAlive", p) => match p.parse::<u8>() {
+                Ok(i) if i < 34 => TrackSlot::PrAlive(i),
+                _ => TrackSlot::None,
+            },
+            ("m_iPlayerClass", p) => match p.parse::<u8>() {
+                Ok(i) if i < 34 => TrackSlot::PrClass(i),
+                _ => TrackSlot::None,
+            },
+            ("m_iMaxHealth", p) => match p.parse::<u8>() {
+                Ok(i) if i < 34 => TrackSlot::PrMaxHealth(i),
+                _ => TrackSlot::None,
+            },
+            ("m_flNextRespawnTime", p) => match p.parse::<u8>() {
+                Ok(i) if i < 34 => TrackSlot::PrRespawnTime(i),
+                _ => TrackSlot::None,
+            },
+            ("m_iTotalScore", p) => match p.parse::<u8>() {
+                Ok(i) if i < 34 => TrackSlot::PrScore(i),
+                _ => TrackSlot::None,
+            },
+            _ => TrackSlot::None,
+        },
+        ClassKind::RoundTimer => match prop {
+            "m_flTimerEndTime" => TrackSlot::TimerEndTime,
+            "m_flTimeRemaining" => TrackSlot::TimerRemaining,
+            "m_nTimerMaxLength" => TrackSlot::TimerMaxLength,
+            "m_bTimerPaused" => TrackSlot::TimerPaused,
+            "m_bIsDisabled" => TrackSlot::TimerIsDisabled,
+            "m_bInSetup" => TrackSlot::TimerInSetup,
+            "m_bShowInHUD" => TrackSlot::TimerShowInHud,
+            "m_nState" => TrackSlot::TimerState,
+            _ => TrackSlot::None,
+        },
+        ClassKind::TrainWatcher => match prop {
+            "m_flTotalProgress" => TrackSlot::TrainProgress,
+            "m_iTrainSpeedLevel" => TrackSlot::TrainSpeedLevel,
+            "m_nNumCappers" => TrackSlot::TrainNumCappers,
+            "m_flRecedeTime" => TrackSlot::TrainRecedeTime,
+            _ => TrackSlot::None,
+        },
+        ClassKind::GameRules => match prop {
+            "m_bPlayingKoth" => TrackSlot::GrPlayingKoth,
+            "m_hRedKothTimer" => TrackSlot::GrRedKothTimer,
+            "m_hBlueKothTimer" => TrackSlot::GrBlueKothTimer,
+            "m_bInSetup" => TrackSlot::GrInSetup,
+            "m_bInOvertime" => TrackSlot::GrInOvertime,
+            "m_iRoundState" => TrackSlot::GrRoundState,
+            "m_nMatchGroupType" => TrackSlot::GrMatchGroupType,
             _ => TrackSlot::None,
         },
         ClassKind::Wearable => match prop {

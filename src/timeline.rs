@@ -7,7 +7,7 @@ use crate::datatable::{BulletTracerStyle, ClassKind, DataTables, MuzzleFlashStyl
 use crate::demo::{parse_header, DemoError, DemoFrame, DemoHeader, FrameIter};
 use crate::entity::{
     decode_temp_entities, iter_u128_ones, read_usercmd_buttons, DecodedTempEvent, EntityWorld,
-    ObjectiveResourceState, ProjectileState, PropAnimOverlay,
+    MatchHudState, ObjectiveResourceState, PovHudSnapshot, ProjectileState, PropAnimOverlay,
 };
 use crate::gameevent::{
     parse_building_healed, parse_npc_hurt, parse_object_destroyed_index, parse_player_death,
@@ -400,11 +400,14 @@ pub struct SniperRailEvent {
 pub struct KillMarker {
     pub tick: i32,
     pub attacker: String,
+    pub assister: String,
     pub victim: String,
     pub weapon: String,
     pub attacker_entity: u8,
+    pub assister_entity: u8,
     pub victim_entity: u8,
     pub attacker_team: u8,
+    pub assister_team: u8,
     pub victim_team: u8,
 }
 
@@ -448,6 +451,7 @@ pub struct TimelineTick {
     pub beam_len: u16,
     pub pov_obs_mode: u8,
     pub pov_obs_target: u8,
+    pub pov_hud: PovHudSnapshot,
     pub vm: PovViewModelSnapshot,
 }
 
@@ -481,6 +485,7 @@ pub struct SampledFrame {
     pub pov_angles: [f32; 3],
     pub pov_obs_mode: u8,
     pub pov_obs_target: u8,
+    pub pov_hud: PovHudSnapshot,
     pub pov_viewmodel: PovViewModelSnapshot,
     pub pov_bob: PovViewModelBob,
     pub players: Vec<PlayerSnapshot>,
@@ -490,6 +495,8 @@ pub struct SampledFrame {
     pub medibeams: Vec<MediBeamSnapshot>,
     /// Globally networked `CTFObjectiveResource` control point owners at this tick (if present).
     pub objective: Option<ObjectiveResourceState>,
+    /// Globally networked match HUD state (`CTFPlayerResource`, round/KOTH timers, payload cart).
+    pub match_hud: Option<MatchHudState>,
     // Internal sequential playback cursors (always validated; fall back to binary search on seeks).
     cursor_tick_idx: usize,
     cursor_player_idx: Vec<usize>,
@@ -563,6 +570,9 @@ pub struct DemoTimeline {
     /// Sparse change-points of `CTFObjectiveResource` (`FL_EDICT_ALWAYS` global control point owners).
     pub objective_ticks: Vec<i32>,
     pub objective_states: Vec<ObjectiveResourceState>,
+    /// Sparse change-points of `MatchHudState` (`CTFPlayerResource`, round/KOTH timers, payload cart).
+    pub match_hud_ticks: Vec<i32>,
+    pub match_hud_states: Vec<MatchHudState>,
     pub wearables_flat: Vec<WearableSnapshot>,
     pub medibeams_flat: Vec<MediBeamSnapshot>,
     pub explosions: Vec<ExplosionEvent>,
@@ -780,6 +790,8 @@ impl DemoTimeline {
         let mut observed_prop_seeds: Vec<(u16, i32, [f32; 3])> = Vec::with_capacity(128);
         let mut objective_ticks: Vec<i32> = Vec::with_capacity(16);
         let mut objective_states: Vec<ObjectiveResourceState> = Vec::with_capacity(16);
+        let mut match_hud_ticks: Vec<i32> = Vec::with_capacity(128);
+        let mut match_hud_states: Vec<MatchHudState> = Vec::with_capacity(128);
         let mut ever_seen_players: u128 = 0;
         let mut wearables_flat: Vec<WearableSnapshot> = Vec::with_capacity((est_ticks / 4).max(4096).min(256_000));
         let mut medibeams_flat: Vec<MediBeamSnapshot> = Vec::with_capacity(est_ticks);
@@ -1382,8 +1394,16 @@ impl DemoTimeline {
                                             );
                                             if (ev.death_flags & 32) == 0 {
                                                 let atk_info = st.players_by_userid.get(&ev.attacker);
+                                                let ast_info = if ev.assister != 0 {
+                                                    st.players_by_userid.get(&ev.assister)
+                                                } else {
+                                                    None
+                                                };
                                                 let vic_info = st.players_by_userid.get(&ev.userid);
                                                 let atk_eid = atk_info
+                                                    .map(|p| p.entity_id as u8)
+                                                    .unwrap_or(0);
+                                                let ast_eid = ast_info
                                                     .map(|p| p.entity_id as u8)
                                                     .unwrap_or(0);
                                                 let vic_eid = vic_info
@@ -1392,6 +1412,11 @@ impl DemoTimeline {
                                                 let atk_team = world
                                                     .players
                                                     .get(atk_eid as usize)
+                                                    .map(|p| p.team as u8)
+                                                    .unwrap_or(0);
+                                                let ast_team = world
+                                                    .players
+                                                    .get(ast_eid as usize)
                                                     .map(|p| p.team as u8)
                                                     .unwrap_or(0);
                                                 let vic_team = world
@@ -1404,13 +1429,18 @@ impl DemoTimeline {
                                                     attacker: atk_info
                                                         .map(|p| p.name.clone())
                                                         .unwrap_or_default(),
+                                                    assister: ast_info
+                                                        .map(|p| p.name.clone())
+                                                        .unwrap_or_default(),
                                                     victim: vic_info
                                                         .map(|p| p.name.clone())
                                                         .unwrap_or_default(),
                                                     weapon: ev.weapon,
                                                     attacker_entity: atk_eid,
+                                                    assister_entity: ast_eid,
                                                     victim_entity: vic_eid,
                                                     attacker_team: atk_team,
+                                                    assister_team: ast_team,
                                                     victim_team: vic_team,
                                                 });
                                             }
@@ -2534,6 +2564,24 @@ impl DemoTimeline {
                             }
                         }
 
+                        if world.match_hud_dirty && world.match_hud.valid {
+                            world.match_hud_dirty = false;
+                            let mut mh = world.match_hud;
+                            if world.server_tick > 0 {
+                                mh.server_tick_offset = world.server_tick - tick;
+                            }
+                            if match_hud_ticks.last() == Some(&tick) {
+                                *match_hud_states.last_mut().unwrap() = mh;
+                            } else if match_hud_states.last() != Some(&mh) {
+                                match_hud_ticks.push(tick);
+                                match_hud_states.push(mh);
+                            }
+                        }
+
+                        let pov_hud = pov_entity_id
+                            .map(|pe| world.snapshot_pov_hud(pe as usize, tick, tick_interval))
+                            .unwrap_or_default();
+
                         if let Some(last) = ticks.last_mut() {
                             if last.tick == tick {
                                 *last = TimelineTick {
@@ -2548,6 +2596,7 @@ impl DemoTimeline {
                                     beam_len,
                                     pov_obs_mode,
                                     pov_obs_target,
+                                    pov_hud,
                                     vm: vm_snap,
                                 };
                                 continue;
@@ -2566,6 +2615,7 @@ impl DemoTimeline {
                             beam_len,
                             pov_obs_mode,
                             pov_obs_target,
+                            pov_hud,
                             vm: vm_snap,
                         });
                     } else if !world.fired_weapons.is_empty() {
@@ -2771,6 +2821,8 @@ impl DemoTimeline {
             observed_prop_seeds,
             objective_ticks,
             objective_states,
+            match_hud_ticks,
+            match_hud_states,
             wearables_flat,
             medibeams_flat,
             explosions,
@@ -2807,6 +2859,8 @@ impl DemoTimeline {
         out.wearables.clear();
         out.medibeams.clear();
         out.objective = None;
+        out.match_hud = None;
+        out.pov_hud = PovHudSnapshot::default();
         out.pov_viewmodel = PovViewModelSnapshot::default();
         out.pov_bob = PovViewModelBob::default();
         if self.ticks.is_empty() {
@@ -3116,6 +3170,7 @@ impl DemoTimeline {
             out.dynamic_props.push(snap);
         }
 
+        out.pov_hud = a.pov_hud;
         out.pov_viewmodel = a.vm;
         let wa = &self.wearables_flat
             [a.wearable_start as usize..a.wearable_start as usize + a.wearable_len as usize];
@@ -3129,6 +3184,12 @@ impl DemoTimeline {
             let pos = self.objective_ticks.partition_point(|&t| t <= a.tick);
             if pos > 0 {
                 out.objective = Some(self.objective_states[pos - 1]);
+            }
+        }
+        if !self.match_hud_ticks.is_empty() {
+            let pos = self.match_hud_ticks.partition_point(|&t| t <= a.tick);
+            if pos > 0 {
+                out.match_hud = Some(self.match_hud_states[pos - 1]);
             }
         }
     }
@@ -4571,6 +4632,7 @@ mod tests {
             beam_len: 0,
             pov_obs_mode: 0,
             pov_obs_target: 0,
+            pov_hud: PovHudSnapshot::default(),
             vm: PovViewModelSnapshot::default(),
         }
     }
@@ -4935,6 +4997,8 @@ mod tests {
             observed_prop_seeds: Vec::new(),
             objective_ticks: Vec::new(),
             objective_states: Vec::new(),
+            match_hud_ticks: Vec::new(),
+            match_hud_states: Vec::new(),
             wearables_flat: Vec::new(),
             medibeams_flat: Vec::new(),
             explosions: Vec::new(),
@@ -5144,6 +5208,8 @@ mod tests {
             observed_prop_seeds: Vec::new(),
             objective_ticks: Vec::new(),
             objective_states: Vec::new(),
+            match_hud_ticks: Vec::new(),
+            match_hud_states: Vec::new(),
             wearables_flat: Vec::new(),
             medibeams_flat: Vec::new(),
             explosions: Vec::new(),
@@ -5367,6 +5433,8 @@ mod tests {
             observed_prop_seeds: Vec::new(),
             objective_ticks: Vec::new(),
             objective_states: Vec::new(),
+            match_hud_ticks: Vec::new(),
+            match_hud_states: Vec::new(),
             wearables_flat: Vec::new(),
             medibeams_flat: Vec::new(),
             explosions: Vec::new(),
@@ -5531,6 +5599,8 @@ mod tests {
             observed_prop_seeds: Vec::new(),
             objective_ticks: Vec::new(),
             objective_states: Vec::new(),
+            match_hud_ticks: Vec::new(),
+            match_hud_states: Vec::new(),
             wearables_flat: Vec::new(),
             medibeams_flat: Vec::new(),
             explosions: Vec::new(),
@@ -5622,13 +5692,27 @@ mod tests {
                     valid: true,
                     num_control_points: 5,
                     owner: [3, 3, 0, 2, 2, 0, 0, 0],
+                    capping_team: [0; 8],
+                    cp_locked: 0,
+                    cp_visible: 0x1F,
+                    cp_in_mini_round: 0x1F,
+                    path_distance: [0.0; 8],
+                    ..ObjectiveResourceState::default()
                 },
                 ObjectiveResourceState {
                     valid: true,
                     num_control_points: 5,
                     owner: [3, 3, 2, 2, 2, 0, 0, 0],
+                    capping_team: [0; 8],
+                    cp_locked: 0,
+                    cp_visible: 0x1F,
+                    cp_in_mini_round: 0x1F,
+                    path_distance: [0.0; 8],
+                    ..ObjectiveResourceState::default()
                 },
             ],
+            match_hud_ticks: Vec::new(),
+            match_hud_states: Vec::new(),
             wearables_flat: Vec::new(),
             medibeams_flat: Vec::new(),
             explosions: Vec::new(),
@@ -5811,6 +5895,8 @@ mod tests {
             observed_prop_seeds: Vec::new(),
             objective_ticks: Vec::new(),
             objective_states: Vec::new(),
+            match_hud_ticks: Vec::new(),
+            match_hud_states: Vec::new(),
             wearables_flat: Vec::new(),
             medibeams_flat: Vec::new(),
             explosions: Vec::new(),

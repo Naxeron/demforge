@@ -16,6 +16,7 @@ use crate::bsp::BspTree;
 use crate::hud_assets::Tf2HudAssets;
 use crate::math::{project_world_to_screen, source_angles_forward, source_fov_43_to_fov_y, Mat4};
 use crate::timeline::{CombatTextKind, DemoTimeline, SampledFrame};
+use crate::vgui2::{DiscoveredHud, HudProfile};
 use egui::{
     Align, Color32, CornerRadius, FontFamily, FontId, Layout, Pos2, Rect, Sense, Stroke,
     StrokeKind, Vec2,
@@ -190,6 +191,11 @@ pub struct GuiState {
     pub show_combat_fx: bool,
     pub show_bloom: bool,
     pub show_tf2_hud: bool,
+    pub vgui_hud_active: bool,
+    pub hud_profile: HudProfile,
+    pub hud_minmode: bool,
+    pub hud_show_crosshair: bool,
+    pub discovered_huds: Vec<DiscoveredHud>,
     pub show_damage_numbers: bool,
     pub batch_damage_numbers: bool,
     pub damage_batch_window: f32,
@@ -253,6 +259,9 @@ pub struct GuiActions {
     pub navigate_dir: Option<PathBuf>,
     pub refresh_dir: bool,
     pub set_tf_dir: Option<PathBuf>,
+    pub set_hud_profile: Option<HudProfile>,
+    pub set_hud_minmode: Option<bool>,
+    pub reload_vgui_hud: bool,
     pub start_batch_scan: bool,
     pub resort_demos: bool,
     pub mark_in_now: bool,
@@ -308,28 +317,30 @@ pub fn build_ui(
 
     // Fullscreen monitor mode (`H` / `F1` hides chrome completely)
     if !gui.visible {
-        if let Some(tl) = timeline {
-            let r = root_ui.max_rect();
-            if gui.show_damage_numbers {
-                paint_world_damage_numbers(
-                    root_ui,
-                    r,
-                    tl,
-                    sampled,
-                    cur_tick,
-                    cam_mode,
-                    follow_entity,
-                    free_pose,
-                    gui,
-                    bsp_tree,
-                );
-            }
-            if gui.show_tf2_hud && cam_mode == CameraMode::Pov {
-                paint_tf2_hud_overlay(root_ui, r, tl, sampled, cur_tick, &gui.hud_assets);
-            }
-            // Paint only a whisper-quiet floating killfeed in fullscreen if enabled
-            if gui.show_killfeed {
-                paint_killfeed_overlay(root_ui, r, tl, cur_tick as i32, &gui.hud_assets);
+        if !gui.vgui_hud_active {
+            if let Some(tl) = timeline {
+                let r = root_ui.max_rect();
+                if gui.show_damage_numbers {
+                    paint_world_damage_numbers(
+                        root_ui,
+                        r,
+                        tl,
+                        sampled,
+                        cur_tick,
+                        cam_mode,
+                        follow_entity,
+                        free_pose,
+                        gui,
+                        bsp_tree,
+                    );
+                }
+                if gui.show_tf2_hud && cam_mode == CameraMode::Pov {
+                    paint_tf2_hud_overlay(root_ui, r, tl, sampled, cur_tick, &gui.hud_assets);
+                }
+                // Paint only a whisper-quiet floating killfeed in fullscreen if enabled
+                if gui.show_killfeed {
+                    paint_killfeed_overlay(root_ui, r, tl, cur_tick as i32, &gui.hud_assets);
+                }
             }
         }
         return actions;
@@ -651,30 +662,30 @@ pub fn build_ui(
                         StrokeKind::Outside,
                     );
 
-                    // Authentic TF2 in-world floating damage & healing numbers above enemies' heads
-                    if gui.show_damage_numbers {
-                        paint_world_damage_numbers(
-                            ui,
-                            monitor_rect,
-                            tl,
-                            sampled,
-                            cur_tick,
-                            cam_mode,
-                            follow_entity,
-                            free_pose,
-                            gui,
-                            bsp_tree,
-                        );
-                    }
+                    // Fallback egui HUD overlays only when native VGUI2 engine is inactive
+                    if !gui.vgui_hud_active {
+                        if gui.show_damage_numbers {
+                            paint_world_damage_numbers(
+                                ui,
+                                monitor_rect,
+                                tl,
+                                sampled,
+                                cur_tick,
+                                cam_mode,
+                                follow_entity,
+                                free_pose,
+                                gui,
+                                bsp_tree,
+                            );
+                        }
 
-                    // Optional authentic TF2 POV HUD (crosshair, HP cross, ammo/uber, sniper scope)
-                    if gui.show_tf2_hud && cam_mode == CameraMode::Pov {
-                        paint_tf2_hud_overlay(ui, monitor_rect, tl, sampled, cur_tick, &gui.hud_assets);
-                    }
+                        if gui.show_tf2_hud && cam_mode == CameraMode::Pov {
+                            paint_tf2_hud_overlay(ui, monitor_rect, tl, sampled, cur_tick, &gui.hud_assets);
+                        }
 
-                    // Optional live TF2 killfeed in top-right of monitor
-                    if gui.show_killfeed {
-                        paint_killfeed_overlay(ui, monitor_rect, tl, cur_tick as i32, &gui.hud_assets);
+                        if gui.show_killfeed {
+                            paint_killfeed_overlay(ui, monitor_rect, tl, cur_tick as i32, &gui.hud_assets);
+                        }
                     }
 
                     // Missing BSP notice (entity-only fallback still works cleanly!)
@@ -1294,7 +1305,67 @@ fn draw_inspector_tab(
                     ui.checkbox(&mut gui.show_combat_fx, "Combat FX");
                     ui.checkbox(&mut gui.show_bloom, "HDR Bloom");
                 });
-                ui.checkbox(&mut gui.show_tf2_hud, "TF2 HUD");
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut gui.show_tf2_hud, "VGUI2 TF2 HUD");
+                    ui.checkbox(&mut gui.hud_show_crosshair, "Crosshair");
+                });
+                if gui.show_tf2_hud && gui.tf_dir.is_some() {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("HUD:").small().color(TEXT_MUTED));
+                        let cur_label = gui.hud_profile.label();
+                        egui::ComboBox::from_id_salt("vgui2_hud_profile_combo")
+                            .selected_text(cur_label)
+                            .width(126.0)
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_label(
+                                        gui.hud_profile == HudProfile::Vanilla,
+                                        "Vanilla TF2",
+                                    )
+                                    .clicked()
+                                {
+                                    actions.set_hud_profile = Some(HudProfile::Vanilla);
+                                }
+                                if ui
+                                    .selectable_label(
+                                        gui.hud_profile == HudProfile::AutoCustom,
+                                        "Auto (tf/custom)",
+                                    )
+                                    .clicked()
+                                {
+                                    actions.set_hud_profile = Some(HudProfile::AutoCustom);
+                                }
+                                for dh in &gui.discovered_huds {
+                                    let prof = HudProfile::Custom(dh.name.clone());
+                                    let lbl = if dh.is_overlay {
+                                        format!("{} (overlay)", dh.name)
+                                    } else {
+                                        dh.name.clone()
+                                    };
+                                    if ui
+                                        .selectable_label(gui.hud_profile == prof, lbl)
+                                        .clicked()
+                                    {
+                                        actions.set_hud_profile = Some(prof);
+                                    }
+                                }
+                            });
+                        if ui
+                            .small_button("Reload")
+                            .on_hover_text("Hot-reload ClientScheme.res, HudLayout.res, & UI .res files")
+                            .clicked()
+                        {
+                            actions.reload_vgui_hud = true;
+                        }
+                    });
+                    let mut mm = gui.hud_minmode;
+                    if ui
+                        .checkbox(&mut mm, "HUD Minmode (cl_hud_minmode)")
+                        .changed()
+                    {
+                        actions.set_hud_minmode = Some(mm);
+                    }
+                }
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut gui.show_damage_numbers, "Damage Numbers");
                     ui.checkbox(&mut gui.batch_damage_numbers, "Batch");

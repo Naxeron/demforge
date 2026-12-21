@@ -17,6 +17,10 @@ use crate::models::{
     ClassModelPack, GpuModelMaterial, MeshSlice, ModelBlendPass, ModelVertex, MAX_CHAR_CUBEMAPS,
     MAX_CHAR_TEXTURES,
 };
+use crate::vgui2::surface::{
+    VguiBlendMode, VguiDrawCall, VguiFrameBatch, VguiGpuVertex, VguiTextureUpload,
+    VGUI_TEX_FONT_ATLAS,
+};
 use crate::vtf::GpuTexFormat;
 use ash::vk;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
@@ -35,6 +39,9 @@ const MAX_HUD_VERTS: usize = 16384;
 const MAX_EGUI_VERTS: usize = 65536;
 const MAX_EGUI_INDICES: usize = 196608;
 const MAX_EGUI_TEXTURES: u32 = 64;
+const MAX_VGUI_VERTS: usize = 65536;
+const MAX_VGUI_INDICES: usize = 196608;
+const MAX_VGUI_TEXTURES: u32 = 512;
 const SCENE_UBO_STRIDE: u64 = 1024; // 4x256B aligned, exact fit for 1024B SceneUniforms + 16 dlights + 16 cubemap probes
 pub const MAX_DYNAMIC_LIGHTS: usize = 16;
 pub const MAX_PLAYER_SHADOWS: usize = 32;
@@ -582,6 +589,10 @@ struct FrameSync {
     egui_calls: Vec<EguiDrawCall>,
     egui_gen: u64,
     egui_extent: (u32, u32),
+    vgui_vb: GpuBuffer,
+    vgui_ib: GpuBuffer,
+    vgui_calls: Vec<VguiDrawCall>,
+    vgui_screen: [f32; 2],
 }
 
 pub struct VkRenderer {
@@ -723,6 +734,15 @@ pub struct VkRenderer {
     egui_pipe_layout: vk::PipelineLayout,
     egui_pipeline: vk::Pipeline,
     egui_textures: HashMap<egui::TextureId, EguiTexture>,
+
+    // Native Vulkan 1.3 VGUI2 HUD pass (vanilla + custom TF2 HUDs)
+    vgui_desc_pool: vk::DescriptorPool,
+    vgui_pipe_layout: vk::PipelineLayout,
+    vgui_alpha_pipeline: vk::Pipeline,
+    vgui_additive_pipeline: vk::Pipeline,
+    vgui_multiply_pipeline: vk::Pipeline,
+    vgui_nearest_sampler: vk::Sampler,
+    vgui_textures: HashMap<u32, EguiTexture>,
 }
 
 impl VkRenderer {
@@ -978,6 +998,18 @@ impl VkRenderer {
                     (MAX_EGUI_INDICES * size_of::<u32>()) as u64,
                     vk::BufferUsageFlags::INDEX_BUFFER,
                 )?;
+                let vgui_vb = create_dynamic_mapped_buffer(
+                    &device,
+                    &mem_props,
+                    (MAX_VGUI_VERTS * size_of::<VguiGpuVertex>()) as u64,
+                    vk::BufferUsageFlags::VERTEX_BUFFER,
+                )?;
+                let vgui_ib = create_dynamic_mapped_buffer(
+                    &device,
+                    &mem_props,
+                    (MAX_VGUI_INDICES * size_of::<u32>()) as u64,
+                    vk::BufferUsageFlags::INDEX_BUFFER,
+                )?;
                 frames.push(FrameSync {
                     cmd,
                     image_available: device.create_semaphore(&sem_info, None).unwrap(),
@@ -993,6 +1025,10 @@ impl VkRenderer {
                     egui_calls: Vec::with_capacity(64),
                     egui_gen: 0,
                     egui_extent: (0, 0),
+                    vgui_vb,
+                    vgui_ib,
+                    vgui_calls: Vec::with_capacity(128),
+                    vgui_screen: [1.0, 1.0],
                 });
             }
             // Transition per-frame shadow atlases into `SHADER_READ_ONLY_OPTIMAL` so bound
@@ -1594,6 +1630,38 @@ impl VkRenderer {
                 .map_err(|e| format!("egui desc pool: {e}"))?;
             let (egui_pipe_layout, egui_pipeline) =
                 create_egui_pipeline(&device, egui_desc_layout, swapchain_format)?;
+
+            // Native VGUI2 HUD descriptor pool, crisp nearest sampler (for glyphs), & 3 blend pipelines
+            let vgui_pool_sizes = [vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(MAX_VGUI_TEXTURES)];
+            let vgui_desc_pool = device
+                .create_descriptor_pool(
+                    &vk::DescriptorPoolCreateInfo::default()
+                        .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET)
+                        .max_sets(MAX_VGUI_TEXTURES)
+                        .pool_sizes(&vgui_pool_sizes),
+                    None,
+                )
+                .map_err(|e| format!("vgui desc pool: {e}"))?;
+            let vgui_nearest_sampler = device
+                .create_sampler(
+                    &vk::SamplerCreateInfo::default()
+                        .mag_filter(vk::Filter::NEAREST)
+                        .min_filter(vk::Filter::NEAREST)
+                        .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+                        .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                        .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                        .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE),
+                    None,
+                )
+                .map_err(|e| format!("vgui sampler: {e}"))?;
+            let (
+                vgui_pipe_layout,
+                vgui_alpha_pipeline,
+                vgui_additive_pipeline,
+                vgui_multiply_pipeline,
+            ) = create_vgui_pipelines(&device, egui_desc_layout, swapchain_format)?;
             crate::prof::mark("vk.descriptors_and_pipelines", t_vk_pipe);
 
             Ok(Self {
@@ -1721,6 +1789,13 @@ impl VkRenderer {
                 egui_pipe_layout,
                 egui_pipeline,
                 egui_textures: HashMap::new(),
+                vgui_desc_pool,
+                vgui_pipe_layout,
+                vgui_alpha_pipeline,
+                vgui_additive_pipeline,
+                vgui_multiply_pipeline,
+                vgui_nearest_sampler,
+                vgui_textures: HashMap::new(),
             })
         }
     }
@@ -2935,6 +3010,143 @@ impl VkRenderer {
         }
     }
 
+    /// Apply pending VGUI2 texture & glyph-atlas uploads to Vulkan.
+    pub fn update_vgui_textures(&mut self, uploads: &[VguiTextureUpload]) -> Result<(), String> {
+        if uploads.is_empty() {
+            return Ok(());
+        }
+        unsafe {
+            let fences: [vk::Fence; FRAMES_IN_FLIGHT] =
+                std::array::from_fn(|i| self.frames[i].in_flight);
+            let _ = self.device.wait_for_fences(&fences, true, u64::MAX);
+
+            for up in uploads {
+                match up {
+                    VguiTextureUpload::Full {
+                        tex_id,
+                        width,
+                        height,
+                        rgba,
+                        linear_filter,
+                    } => {
+                        if let Some(old) = self.vgui_textures.remove(tex_id) {
+                            destroy_image(&self.device, &old.img);
+                            let _ = self
+                                .device
+                                .free_descriptor_sets(self.vgui_desc_pool, &[old.desc_set]);
+                        }
+                        if self.vgui_textures.len() >= (MAX_VGUI_TEXTURES as usize).saturating_sub(1) {
+                            continue;
+                        }
+                        let img = create_sampled_image(
+                            &self.device,
+                            &self.mem_props,
+                            *width,
+                            *height,
+                            vk::Format::R8G8B8A8_UNORM,
+                        )?;
+                        upload_image_full(
+                            &self.device,
+                            &self.mem_props,
+                            self.cmd_pool,
+                            self.queue,
+                            img.image,
+                            *width,
+                            *height,
+                            rgba,
+                        )?;
+                        let desc_set = self
+                            .device
+                            .allocate_descriptor_sets(
+                                &vk::DescriptorSetAllocateInfo::default()
+                                    .descriptor_pool(self.vgui_desc_pool)
+                                    .set_layouts(std::slice::from_ref(&self.egui_desc_layout)),
+                            )
+                            .map_err(|e| format!("alloc vgui desc set: {e}"))?[0];
+                        let sampler = if *linear_filter {
+                            self.lm_sampler
+                        } else {
+                            self.vgui_nearest_sampler
+                        };
+                        let img_info = [vk::DescriptorImageInfo::default()
+                            .sampler(sampler)
+                            .image_view(img.view)
+                            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+                        let write = [vk::WriteDescriptorSet::default()
+                            .dst_set(desc_set)
+                            .dst_binding(0)
+                            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                            .image_info(&img_info)];
+                        self.device.update_descriptor_sets(&write, &[]);
+                        self.vgui_textures
+                            .insert(*tex_id, EguiTexture { img, desc_set });
+                    }
+                    VguiTextureUpload::AtlasSubRect(r) => {
+                        if let Some(existing) = self.vgui_textures.get(&VGUI_TEX_FONT_ATLAS) {
+                            upload_image_subrect(
+                                &self.device,
+                                &self.mem_props,
+                                self.cmd_pool,
+                                self.queue,
+                                existing.img.image,
+                                r.x as i32,
+                                r.y as i32,
+                                r.w,
+                                r.h,
+                                &r.rgba,
+                            )?;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// Release all VGUI2 GPU textures (e.g. when switching or hot-reloading a TF2 HUD).
+    pub fn clear_vgui_textures(&mut self) {
+        unsafe {
+            let _ = self.device.device_wait_idle();
+            for (_, tex) in self.vgui_textures.drain() {
+                destroy_image(&self.device, &tex.img);
+                let _ = self
+                    .device
+                    .free_descriptor_sets(self.vgui_desc_pool, &[tex.desc_set]);
+            }
+        }
+    }
+
+    fn stage_vgui_frame(&mut self, fi: usize, vgui_data: Option<&VguiFrameBatch>) {
+        let frame = &mut self.frames[fi];
+        frame.vgui_calls.clear();
+        let Some(data) = vgui_data else {
+            return;
+        };
+        if data.calls.is_empty() || data.vertices.is_empty() || data.indices.is_empty() {
+            return;
+        }
+        let v_cnt = data.vertices.len().min(MAX_VGUI_VERTS);
+        let i_cnt = data.indices.len().min(MAX_VGUI_INDICES);
+        frame.vgui_screen = data.screen_size;
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                data.vertices.as_ptr(),
+                frame.vgui_vb.mapped as *mut VguiGpuVertex,
+                v_cnt,
+            );
+            std::ptr::copy_nonoverlapping(
+                data.indices.as_ptr(),
+                frame.vgui_ib.mapped as *mut u32,
+                i_cnt,
+            );
+        }
+        for call in &data.calls {
+            if (call.first_index + call.index_count) as usize <= i_cnt {
+                frame.vgui_calls.push(*call);
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     unsafe fn prepare_frame_uploads(
         &mut self,
@@ -2952,6 +3164,7 @@ impl VkRenderer {
         dlights: &[DynamicLight],
         instances: &[EntityInstance],
         hud_verts: &[HudVertex],
+        vgui_data: Option<&VguiFrameBatch>,
         egui_data: Option<&EguiDrawData<'_>>,
     ) -> PreparedFrame {
         unsafe {
@@ -2996,6 +3209,7 @@ impl VkRenderer {
                     hud_count * size_of::<HudVertex>(),
                 );
             }
+            self.stage_vgui_frame(fi, vgui_data);
             self.stage_egui_frame(fi, egui_data);
             let egui_screen = egui_data.map(|d| d.screen_size_points).unwrap_or([1.0, 1.0]);
 
@@ -3412,6 +3626,7 @@ impl VkRenderer {
         pov_invuln_overlay: u8,
         instances: &[EntityInstance],
         hud_verts: &[HudVertex],
+        vgui_data: Option<&VguiFrameBatch>,
         egui_data: Option<&EguiDrawData<'_>>,
         viewport_rect: Option<[f32; 4]>,
         render_scene: bool,
@@ -3473,6 +3688,7 @@ impl VkRenderer {
                 dlights,
                 instances,
                 hud_verts,
+                vgui_data,
                 egui_data,
             );
 
@@ -5189,6 +5405,107 @@ impl VkRenderer {
                 }
             }
 
+            if !frame.vgui_calls.is_empty() {
+                let full_vp = [vk::Viewport {
+                    x: 0.0,
+                    y: 0.0,
+                    width: self.swapchain_extent.width as f32,
+                    height: self.swapchain_extent.height as f32,
+                    min_depth: 0.0,
+                    max_depth: 1.0,
+                }];
+                self.device.cmd_set_viewport(cmd, 0, &full_vp);
+                self.device
+                    .cmd_bind_vertex_buffers(cmd, 0, &[frame.vgui_vb.buffer], &[0]);
+                self.device
+                    .cmd_bind_index_buffer(cmd, frame.vgui_ib.buffer, 0, vk::IndexType::UINT32);
+
+                #[repr(C)]
+                #[derive(Clone, Copy)]
+                struct VguiPush {
+                    screen_size: [f32; 2],
+                    mode_flags: u32,
+                    _pad: u32,
+                }
+
+                let mut bound_blend: Option<VguiBlendMode> = None;
+                let mut bound_tex: Option<u32> = None;
+                let mut bound_valid = false;
+                let mut bound_flags: u32 = u32::MAX;
+                let fb_w = self.swapchain_extent.width as i32;
+                let fb_h = self.swapchain_extent.height as i32;
+
+                for call in &frame.vgui_calls {
+                    if bound_blend != Some(call.blend) {
+                        bound_blend = Some(call.blend);
+                        let pipe = match call.blend {
+                            VguiBlendMode::Alpha => self.vgui_alpha_pipeline,
+                            VguiBlendMode::Additive => self.vgui_additive_pipeline,
+                            VguiBlendMode::Multiply => self.vgui_multiply_pipeline,
+                        };
+                        self.device
+                            .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipe);
+                    }
+                    let flags = (call.is_premul_tex as u32)
+                        | (((call.blend == VguiBlendMode::Multiply) as u32) << 1);
+                    if flags != bound_flags {
+                        bound_flags = flags;
+                        let pc = VguiPush {
+                            screen_size: frame.vgui_screen,
+                            mode_flags: flags,
+                            _pad: 0,
+                        };
+                        let bytes = std::slice::from_raw_parts(
+                            &pc as *const VguiPush as *const u8,
+                            size_of::<VguiPush>(),
+                        );
+                        self.device.cmd_push_constants(
+                            cmd,
+                            self.vgui_pipe_layout,
+                            vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                            0,
+                            bytes,
+                        );
+                    }
+                    if bound_tex != Some(call.tex_id) {
+                        bound_tex = Some(call.tex_id);
+                        if let Some(tex) = self.vgui_textures.get(&call.tex_id) {
+                            self.device.cmd_bind_descriptor_sets(
+                                cmd,
+                                vk::PipelineBindPoint::GRAPHICS,
+                                self.vgui_pipe_layout,
+                                0,
+                                std::slice::from_ref(&tex.desc_set),
+                                &[],
+                            );
+                            bound_valid = true;
+                        } else {
+                            bound_valid = false;
+                        }
+                    }
+                    if !bound_valid {
+                        continue;
+                    }
+                    let x0 = call.clip[0].clamp(0, fb_w);
+                    let y0 = call.clip[1].clamp(0, fb_h);
+                    let x1 = call.clip[2].clamp(x0, fb_w);
+                    let y1 = call.clip[3].clamp(y0, fb_h);
+                    if x1 <= x0 || y1 <= y0 {
+                        continue;
+                    }
+                    let sc = [vk::Rect2D {
+                        offset: vk::Offset2D { x: x0, y: y0 },
+                        extent: vk::Extent2D {
+                            width: (x1 - x0) as u32,
+                            height: (y1 - y0) as u32,
+                        },
+                    }];
+                    self.device.cmd_set_scissor(cmd, 0, &sc);
+                    self.device
+                        .cmd_draw_indexed(cmd, call.index_count, 1, call.first_index, 0, 0);
+                }
+            }
+
             if !frame.egui_calls.is_empty() {
                 let full_vp = [vk::Viewport {
                     x: 0.0,
@@ -5339,6 +5656,7 @@ impl VkRenderer {
         pov_invuln_overlay: u8,
         instances: &[EntityInstance],
         hud_verts: &[HudVertex],
+        vgui_data: Option<&VguiFrameBatch>,
         egui_data: Option<&EguiDrawData<'_>>,
         viewport_rect: Option<[f32; 4]>,
         render_scene: bool,
@@ -5380,6 +5698,7 @@ impl VkRenderer {
                 dlights,
                 instances,
                 hud_verts,
+                vgui_data,
                 egui_data,
             );
 
@@ -5492,6 +5811,8 @@ impl Drop for VkRenderer {
                 destroy_buffer(&self.device, &f.shadow_buf);
                 destroy_buffer(&self.device, &f.egui_vb);
                 destroy_buffer(&self.device, &f.egui_ib);
+                destroy_buffer(&self.device, &f.vgui_vb);
+                destroy_buffer(&self.device, &f.vgui_ib);
             }
             for &sem in &self.render_finished_sems {
                 self.device.destroy_semaphore(sem, None);
@@ -5499,6 +5820,15 @@ impl Drop for VkRenderer {
             for tex in self.egui_textures.values() {
                 destroy_image(&self.device, &tex.img);
             }
+            for tex in self.vgui_textures.values() {
+                destroy_image(&self.device, &tex.img);
+            }
+            self.device.destroy_pipeline(self.vgui_alpha_pipeline, None);
+            self.device.destroy_pipeline(self.vgui_additive_pipeline, None);
+            self.device.destroy_pipeline(self.vgui_multiply_pipeline, None);
+            self.device.destroy_pipeline_layout(self.vgui_pipe_layout, None);
+            self.device.destroy_sampler(self.vgui_nearest_sampler, None);
+            self.device.destroy_descriptor_pool(self.vgui_desc_pool, None);
             self.device.destroy_pipeline(self.egui_pipeline, None);
             self.device.destroy_pipeline_layout(self.egui_pipe_layout, None);
             self.device.destroy_descriptor_pool(self.egui_desc_pool, None);
@@ -8968,6 +9298,100 @@ unsafe fn create_egui_pipeline(
     }
 }
 
+unsafe fn create_vgui_pipelines(
+    device: &ash::Device,
+    desc_layout: vk::DescriptorSetLayout,
+    color_format: vk::Format,
+) -> Result<(vk::PipelineLayout, vk::Pipeline, vk::Pipeline, vk::Pipeline), String> {
+    unsafe {
+        let vert = load_shader_module(device, include_bytes!(concat!(env!("OUT_DIR"), "/vgui.vert.spv")))?;
+        let frag = load_shader_module(device, include_bytes!(concat!(env!("OUT_DIR"), "/vgui.frag.spv")))?;
+
+        let push = [vk::PushConstantRange {
+            stage_flags: vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+            offset: 0,
+            size: 16,
+        }];
+        let layout = device
+            .create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default()
+                    .set_layouts(std::slice::from_ref(&desc_layout))
+                    .push_constant_ranges(&push),
+                None,
+            )
+            .map_err(|e| format!("vgui pipe layout: {e}"))?;
+
+        let binding = [vk::VertexInputBindingDescription {
+            binding: 0,
+            stride: size_of::<VguiGpuVertex>() as u32,
+            input_rate: vk::VertexInputRate::VERTEX,
+        }];
+        let attrs = [
+            vk::VertexInputAttributeDescription {
+                location: 0,
+                binding: 0,
+                format: vk::Format::R32G32_SFLOAT,
+                offset: 0,
+            },
+            vk::VertexInputAttributeDescription {
+                location: 1,
+                binding: 0,
+                format: vk::Format::R32G32_SFLOAT,
+                offset: 8,
+            },
+            vk::VertexInputAttributeDescription {
+                location: 2,
+                binding: 0,
+                format: vk::Format::R8G8B8A8_UNORM,
+                offset: 16,
+            },
+        ];
+
+        let alpha = build_graphics_pipeline(
+            device,
+            layout,
+            vert,
+            frag,
+            &binding,
+            &attrs,
+            color_format,
+            vk::Format::UNDEFINED,
+            vk::SampleCountFlags::TYPE_1,
+            false,
+            BlendMode::Premultiplied,
+        )?;
+        let additive = build_graphics_pipeline(
+            device,
+            layout,
+            vert,
+            frag,
+            &binding,
+            &attrs,
+            color_format,
+            vk::Format::UNDEFINED,
+            vk::SampleCountFlags::TYPE_1,
+            false,
+            BlendMode::Additive,
+        )?;
+        let multiply = build_graphics_pipeline(
+            device,
+            layout,
+            vert,
+            frag,
+            &binding,
+            &attrs,
+            color_format,
+            vk::Format::UNDEFINED,
+            vk::SampleCountFlags::TYPE_1,
+            false,
+            BlendMode::Multiply,
+        )?;
+        device.destroy_shader_module(vert, None);
+        device.destroy_shader_module(frag, None);
+        Ok((layout, alpha, additive, multiply))
+    }
+}
+
 fn egui_image_to_rgba(img: &egui::ImageData) -> (u32, u32, Vec<u8>) {
     match img {
         egui::ImageData::Color(c) => {
@@ -9138,6 +9562,7 @@ enum BlendMode {
     Premultiplied,
     Additive,
     Mod2x,
+    Multiply,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -9265,6 +9690,15 @@ unsafe fn build_graphics_pipeline_ex(
                 .blend_enable(true)
                 .src_color_blend_factor(vk::BlendFactor::DST_COLOR)
                 .dst_color_blend_factor(vk::BlendFactor::SRC_COLOR)
+                .color_blend_op(vk::BlendOp::ADD)
+                .src_alpha_blend_factor(vk::BlendFactor::ZERO)
+                .dst_alpha_blend_factor(vk::BlendFactor::ONE)
+                .alpha_blend_op(vk::BlendOp::ADD)
+                .color_write_mask(vk::ColorComponentFlags::RGBA),
+            BlendMode::Multiply => vk::PipelineColorBlendAttachmentState::default()
+                .blend_enable(true)
+                .src_color_blend_factor(vk::BlendFactor::DST_COLOR)
+                .dst_color_blend_factor(vk::BlendFactor::ZERO)
                 .color_blend_op(vk::BlendOp::ADD)
                 .src_alpha_blend_factor(vk::BlendFactor::ZERO)
                 .dst_alpha_blend_factor(vk::BlendFactor::ONE)

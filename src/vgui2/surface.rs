@@ -1,0 +1,1248 @@
+//! VGUI2 `ISurface` 2D command builder, lazy VTF/VMT material texture cache, and GPU batch
+//! structures consumed directly by `VkRenderer`'s native Vulkan 1.3 VGUI2 pass.
+
+use crate::vgui2::font::{DirtyAtlasRect, VguiFontManager, ATLAS_H, ATLAS_W};
+use crate::vgui2::fs::{decode_source_text, VguiFs};
+use crate::vgui2::scheme::{ResolvedFontSpec, SchemeBorder, VguiColor, VguiScheme};
+use crate::vtf::decode_vtf_to_rgba8;
+use std::collections::HashMap;
+
+/// Dedicated texture IDs in VGUI2's Vulkan texture table:
+/// - `0`: 1x1 solid white RGBA8 (solid fills, borders, rounded rects)
+/// - `1`: dynamic `2048x2048` premultiplied RGBA8 font glyph atlas
+/// - `2..`: lazily loaded VGUI2/HUD VTF textures
+pub const VGUI_TEX_WHITE: u32 = 0;
+pub const VGUI_TEX_FONT_ATLAS: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum VguiBlendMode {
+    /// Standard premultiplied linear alpha blend (`ONE, ONE_MINUS_SRC_ALPHA`).
+    Alpha = 0,
+    /// Additive glow blend (`ONE, ONE`) for `$additive` VMTs and `additive` fonts.
+    Additive = 1,
+    /// Multiplicative tint (`DST_COLOR, ZERO`) for Valve's `$refracttinttexture` Sniper scope!
+    Multiply = 2,
+}
+
+/// 20-byte vertex layout matching `shaders/vgui.vert` (identical compactness to `egui::Vertex`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VguiGpuVertex {
+    pub pos: [f32; 2],   // window pixel coords
+    pub uv: [f32; 2],    // normalized texture UVs
+    pub color: [u8; 4],  // straight sRGB RGBA8
+}
+
+/// One indexed 2D draw call with scissor rect, texture ID, and blend mode.
+#[derive(Debug, Clone, Copy)]
+pub struct VguiDrawCall {
+    pub tex_id: u32,
+    pub blend: VguiBlendMode,
+    pub is_premul_tex: bool,
+    /// Pixel scissor rect `[min_x, min_y, max_x, max_y]`.
+    pub clip: [i32; 4],
+    pub first_index: u32,
+    pub index_count: u32,
+}
+
+/// Pending GPU texture upload emitted by `VguiSurface` for `VkRenderer`.
+pub enum VguiTextureUpload {
+    /// Full upload (create or replace) of texture slot `tex_id` (`RGBA8_UNORM`).
+    Full {
+        tex_id: u32,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+        linear_filter: bool,
+    },
+    /// Incremental sub-rectangle update on `VGUI_TEX_FONT_ATLAS`.
+    AtlasSubRect(DirtyAtlasRect),
+}
+
+/// Complete GPU draw batch for one frame's VGUI2 HUD pass.
+#[derive(Default)]
+pub struct VguiFrameBatch {
+    pub vertices: Vec<VguiGpuVertex>,
+    pub indices: Vec<u32>,
+    pub calls: Vec<VguiDrawCall>,
+    pub screen_size: [f32; 2],
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct VguiTexMeta {
+    pub tex_id: u32,
+    pub width: u32,
+    pub height: u32,
+    pub additive: bool,
+    pub multiply: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PixelRect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl PixelRect {
+    #[inline]
+    pub const fn new(x: i32, y: i32, w: i32, h: i32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    #[inline]
+    pub fn intersect(self, other: Self) -> Self {
+        let x0 = self.x.max(other.x);
+        let y0 = self.y.max(other.y);
+        let x1 = (self.x + self.w).min(other.x + other.w);
+        let y1 = (self.y + self.h).min(other.y + other.h);
+        Self {
+            x: x0,
+            y: y0,
+            w: (x1 - x0).max(0),
+            h: (y1 - y0).max(0),
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(self) -> bool {
+        self.w <= 0 || self.h <= 0
+    }
+}
+
+/// Stateful VGUI2 `ISurface` renderer backed by `VguiFontManager` and lazy VTF texture loading.
+pub struct VguiSurface {
+    pub fonts: VguiFontManager,
+    tex_cache: HashMap<String, Option<VguiTexMeta>>,
+    next_tex_id: u32,
+    pending_uploads: Vec<VguiTextureUpload>,
+    /// Current frame's viewport origin `(vx, vy)` and dimensions `(vw, vh)` in framebuffer pixels.
+    vp_x: i32,
+    vp_y: i32,
+    vp_w: i32,
+    vp_h: i32,
+    clip_stack: Vec<[i32; 4]>,
+    batch: VguiFrameBatch,
+}
+
+impl VguiSurface {
+    pub fn new(fonts: VguiFontManager) -> Self {
+        let mut pending_uploads = Vec::with_capacity(8);
+        // Reserve tex 0: 1x1 opaque white
+        pending_uploads.push(VguiTextureUpload::Full {
+            tex_id: VGUI_TEX_WHITE,
+            width: 1,
+            height: 1,
+            rgba: vec![255, 255, 255, 255],
+            linear_filter: false,
+        });
+        Self {
+            fonts,
+            tex_cache: HashMap::with_capacity(128),
+            next_tex_id: 2,
+            pending_uploads,
+            vp_x: 0,
+            vp_y: 0,
+            vp_w: 1920,
+            vp_h: 1080,
+            clip_stack: Vec::with_capacity(16),
+            batch: VguiFrameBatch::default(),
+        }
+    }
+
+    /// Begin a new VGUI2 frame mapped to framebuffer viewport `(vp_x, vp_y, vp_w, vp_h)` inside
+    /// a swapchain of `(fb_w, fb_h)` pixels.
+    pub fn begin_frame(&mut self, vp_x: i32, vp_y: i32, vp_w: i32, vp_h: i32, fb_w: u32, fb_h: u32) {
+        self.vp_x = vp_x;
+        self.vp_y = vp_y;
+        self.vp_w = vp_w.max(1);
+        self.vp_h = vp_h.max(1);
+        self.batch.vertices.clear();
+        self.batch.indices.clear();
+        self.batch.calls.clear();
+        self.batch.screen_size = [fb_w.max(1) as f32, fb_h.max(1) as f32];
+        self.clip_stack.clear();
+        self.clip_stack.push([
+            vp_x.max(0),
+            vp_y.max(0),
+            (vp_x + vp_w).min(fb_w as i32),
+            (vp_y + vp_h).min(fb_h as i32),
+        ]);
+    }
+
+    pub fn viewport_size(&self) -> (i32, i32) {
+        (self.vp_w, self.vp_h)
+    }
+
+    pub fn last_batch(&self) -> &VguiFrameBatch {
+        &self.batch
+    }
+
+    /// Flush font atlas dirty regions into `pending_uploads` and return `(batch, uploads)`.
+    pub fn finish_frame(&mut self) -> (&VguiFrameBatch, Vec<VguiTextureUpload>) {
+        let (full_opt, sub_rects) = self.fonts.take_atlas_updates();
+        if let Some(full_rgba) = full_opt {
+            self.pending_uploads.push(VguiTextureUpload::Full {
+                tex_id: VGUI_TEX_FONT_ATLAS,
+                width: ATLAS_W,
+                height: ATLAS_H,
+                rgba: full_rgba.to_vec(),
+                linear_filter: false, // crisp pixel-aligned VGUI2 glyphs!
+            });
+        } else {
+            for r in sub_rects {
+                self.pending_uploads.push(VguiTextureUpload::AtlasSubRect(r));
+            }
+        }
+        let uploads = std::mem::take(&mut self.pending_uploads);
+        (&self.batch, uploads)
+    }
+
+    #[inline]
+    pub fn current_clip(&self) -> [i32; 4] {
+        self.clip_stack.last().copied().unwrap_or([0, 0, 0, 0])
+    }
+
+    /// Push a viewport-relative scissor rect intersected with the active clip rect.
+    pub fn push_clip(&mut self, x: i32, y: i32, w: i32, h: i32) {
+        let cur = self.current_clip();
+        let nx0 = (self.vp_x + x).max(cur[0]);
+        let ny0 = (self.vp_y + y).max(cur[1]);
+        let nx1 = (self.vp_x + x + w).min(cur[2]).max(nx0);
+        let ny1 = (self.vp_y + y + h).min(cur[3]).max(ny0);
+        self.clip_stack.push([nx0, ny0, nx1, ny1]);
+    }
+
+    pub fn pop_clip(&mut self) {
+        if self.clip_stack.len() > 1 {
+            self.clip_stack.pop();
+        }
+    }
+
+    /// Resolve and lazily load a VGUI material image path (e.g. `"../hud/health_bg"`,
+    /// `"hud/health_color"`, `"vgui/crosshairs/crosshair5"`, `"replay/thumbnails/bg"`).
+    /// Note: in VGUI2, `ImagePanel` & `ScalableImageBorder` prepend `"vgui/"` unless the path
+    /// already starts with `"vgui/"` or `"hud/"`!
+    pub fn load_vgui_texture(
+        &mut self,
+        fs: &VguiFs,
+        raw_name: &str,
+        prepend_vgui: bool,
+    ) -> Option<VguiTexMeta> {
+        let trimmed = raw_name.trim().replace('\\', "/");
+        if trimmed.is_empty() {
+            return None;
+        }
+        let cache_key = format!(
+            "{}:{}",
+            if prepend_vgui { 'v' } else { 'r' },
+            trimmed.to_ascii_lowercase()
+        );
+        if let Some(&cached) = self.tex_cache.get(&cache_key) {
+            return cached;
+        }
+
+        let resolved = resolve_vgui_material_image(fs, &trimmed, prepend_vgui);
+        let meta = resolved.map(|(w, h, rgba, additive, multiply)| {
+            let tex_id = self.next_tex_id;
+            self.next_tex_id += 1;
+            self.pending_uploads.push(VguiTextureUpload::Full {
+                tex_id,
+                width: w,
+                height: h,
+                rgba,
+                linear_filter: true,
+            });
+            VguiTexMeta {
+                tex_id,
+                width: w,
+                height: h,
+                additive,
+                multiply,
+            }
+        });
+        self.tex_cache.insert(cache_key, meta);
+        meta
+    }
+
+    fn push_draw(
+        &mut self,
+        tex_id: u32,
+        blend: VguiBlendMode,
+        is_premul_tex: bool,
+        verts: &[VguiGpuVertex],
+        indices: &[u32],
+    ) {
+        let clip = self.current_clip();
+        if clip[2] <= clip[0] || clip[3] <= clip[1] || verts.is_empty() || indices.is_empty() {
+            return;
+        }
+        let base_v = self.batch.vertices.len() as u32;
+        let first_i = self.batch.indices.len() as u32;
+        self.batch.vertices.extend_from_slice(verts);
+        self.batch
+            .indices
+            .extend(indices.iter().map(|&idx| base_v + idx));
+
+        // Coalesce consecutive draw calls sharing `(tex_id, blend, is_premul_tex, clip)`!
+        if let Some(last) = self.batch.calls.last_mut() {
+            if last.tex_id == tex_id
+                && last.blend == blend
+                && last.is_premul_tex == is_premul_tex
+                && last.clip == clip
+                && last.first_index + last.index_count == first_i
+            {
+                last.index_count += indices.len() as u32;
+                return;
+            }
+        }
+        self.batch.calls.push(VguiDrawCall {
+            tex_id,
+            blend,
+            is_premul_tex,
+            clip,
+            first_index: first_i,
+            index_count: indices.len() as u32,
+        });
+    }
+
+    /// Draw a solid colored rectangle in viewport coordinates.
+    pub fn draw_filled_rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: VguiColor) {
+        if w <= 0.0 || h <= 0.0 || color.a == 0 {
+            return;
+        }
+        let ox = self.vp_x as f32 + x;
+        let oy = self.vp_y as f32 + y;
+        let c = color.to_rgba_u8();
+        let verts = [
+            VguiGpuVertex { pos: [ox, oy], uv: [0.0, 0.0], color: c },
+            VguiGpuVertex { pos: [ox + w, oy], uv: [1.0, 0.0], color: c },
+            VguiGpuVertex { pos: [ox + w, oy + h], uv: [1.0, 1.0], color: c },
+            VguiGpuVertex { pos: [ox, oy + h], uv: [0.0, 1.0], color: c },
+        ];
+        self.push_draw(
+            VGUI_TEX_WHITE,
+            VguiBlendMode::Alpha,
+            false,
+            &verts,
+            &[0, 1, 2, 0, 2, 3],
+        );
+    }
+
+    /// Draw a filled rectangle with optional rounded corners (`paintbackgroundtype 2` & `HudDeathNotice`).
+    /// `corner_mask`: bit0=TL, bit1=TR, bit2=BL, bit3=BR (matches `Panel::m_roundedCorners`).
+    pub fn draw_rounded_rect(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        corner_mask: u8,
+        color: VguiColor,
+    ) {
+        if w <= 0.0 || h <= 0.0 || color.a == 0 {
+            return;
+        }
+        let r = radius.min(w * 0.5).min(h * 0.5);
+        if r <= 0.5 || corner_mask == 0 {
+            self.draw_filled_rect(x, y, w, h, color);
+            return;
+        }
+        let ox = self.vp_x as f32 + x;
+        let oy = self.vp_y as f32 + y;
+        let c = color.to_rgba_u8();
+        let segs = 6usize;
+        let mut ring: Vec<[f32; 2]> = Vec::with_capacity(4 * (segs + 1));
+
+        let corners = [
+            // (center_x, center_y, start_angle, end_angle, rounded)
+            (ox + r, oy + r, std::f32::consts::PI, 1.5 * std::f32::consts::PI, (corner_mask & 1) != 0, [ox, oy]),
+            (ox + w - r, oy + r, 1.5 * std::f32::consts::PI, std::f32::consts::TAU, (corner_mask & 2) != 0, [ox + w, oy]),
+            (ox + w - r, oy + h - r, 0.0, std::f32::consts::FRAC_PI_2, (corner_mask & 8) != 0, [ox + w, oy + h]),
+            (ox + r, oy + h - r, std::f32::consts::FRAC_PI_2, std::f32::consts::PI, (corner_mask & 4) != 0, [ox, oy + h]),
+        ];
+        for (cx, cy, a0, a1, is_r, sharp) in corners {
+            if is_r {
+                for s in 0..=segs {
+                    let t = s as f32 / segs as f32;
+                    let ang = a0 + (a1 - a0) * t;
+                    ring.push([cx + r * ang.cos(), cy + r * ang.sin()]);
+                }
+            } else {
+                ring.push(sharp);
+            }
+        }
+        if ring.len() < 3 {
+            return;
+        }
+        let mut verts = Vec::with_capacity(ring.len() + 1);
+        verts.push(VguiGpuVertex {
+            pos: [ox + w * 0.5, oy + h * 0.5],
+            uv: [0.5, 0.5],
+            color: c,
+        });
+        for p in &ring {
+            verts.push(VguiGpuVertex {
+                pos: *p,
+                uv: [0.5, 0.5],
+                color: c,
+            });
+        }
+        let n = ring.len() as u32;
+        let mut indices = Vec::with_capacity(ring.len() * 3);
+        for i in 0..n {
+            indices.push(0);
+            indices.push(1 + i);
+            indices.push(1 + ((i + 1) % n));
+        }
+        self.push_draw(VGUI_TEX_WHITE, VguiBlendMode::Alpha, false, &verts, &indices);
+    }
+
+    /// Draw a textured quad in viewport coordinates with explicit UVs and blend mode.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_textured_rect(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        uv: [f32; 4],
+        tex_id: u32,
+        color: VguiColor,
+        blend: VguiBlendMode,
+    ) {
+        if w <= 0.0 || h <= 0.0 || (color.a == 0 && blend != VguiBlendMode::Multiply) {
+            return;
+        }
+        let ox = self.vp_x as f32 + x;
+        let oy = self.vp_y as f32 + y;
+        let c = color.to_rgba_u8();
+        let verts = [
+            VguiGpuVertex { pos: [ox, oy], uv: [uv[0], uv[1]], color: c },
+            VguiGpuVertex { pos: [ox + w, oy], uv: [uv[2], uv[1]], color: c },
+            VguiGpuVertex { pos: [ox + w, oy + h], uv: [uv[2], uv[3]], color: c },
+            VguiGpuVertex { pos: [ox, oy + h], uv: [uv[0], uv[3]], color: c },
+        ];
+        self.push_draw(tex_id, blend, false, &verts, &[0, 1, 2, 0, 2, 3]);
+    }
+
+    /// Draw a 9-slice scalable VGUI image (`ScalableImageBorder` & `ScalableImagePanel` & `CTFImagePanel`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_9slice(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        meta: VguiTexMeta,
+        src_cw: i32,
+        src_ch: i32,
+        draw_cw: f32,
+        draw_ch: f32,
+        color: VguiColor,
+    ) {
+        let blend = if meta.multiply {
+            VguiBlendMode::Multiply
+        } else if meta.additive {
+            VguiBlendMode::Additive
+        } else {
+            VguiBlendMode::Alpha
+        };
+        if src_cw <= 0 || src_ch <= 0 || draw_cw <= 0.0 || draw_ch <= 0.0 || meta.width == 0 || meta.height == 0 {
+            self.draw_textured_rect(x, y, w, h, [0.0, 0.0, 1.0, 1.0], meta.tex_id, color, blend);
+            return;
+        }
+        let u_c = (src_cw as f32 / meta.width as f32).clamp(0.0, 0.5);
+        let v_c = (src_ch as f32 / meta.height as f32).clamp(0.0, 0.5);
+        let dw = draw_cw.min(w * 0.5);
+        let dh = draw_ch.min(h * 0.5);
+        let xs = [x, x + dw, x + w - dw, x + w];
+        let ys = [y, y + dh, y + h - dh, y + h];
+        let us = [0.0, u_c, 1.0 - u_c, 1.0];
+        let vs = [0.0, v_c, 1.0 - v_c, 1.0];
+        for row in 0..3 {
+            let rh = ys[row + 1] - ys[row];
+            if rh <= 0.0 {
+                continue;
+            }
+            for col in 0..3 {
+                let cw = xs[col + 1] - xs[col];
+                if cw <= 0.0 {
+                    continue;
+                }
+                self.draw_textured_rect(
+                    xs[col],
+                    ys[row],
+                    cw,
+                    rh,
+                    [us[col], vs[row], us[col + 1], vs[row + 1]],
+                    meta.tex_id,
+                    color,
+                    blend,
+                );
+            }
+        }
+    }
+
+    /// Draw a VGUI2 `SchemeBorder` around `(x, y, w, h)` (`Border`, `ImageBorder`, `ScalableImageBorder`).
+    pub fn draw_border(
+        &mut self,
+        fs: &VguiFs,
+        border: &SchemeBorder,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        screen_tall: i32,
+        alpha_mod: u8,
+    ) {
+        if w <= 0 || h <= 0 || alpha_mod == 0 {
+            return;
+        }
+        match border {
+            SchemeBorder::Lines {
+                left,
+                top,
+                right,
+                bottom,
+                ..
+            } => {
+                for (i, line) in left.iter().enumerate() {
+                    let c = line.color.scale_alpha(alpha_mod);
+                    let y0 = y + line.start_offset;
+                    let y1 = y + h - line.end_offset;
+                    self.draw_filled_rect((x + i as i32) as f32, y0 as f32, 1.0, (y1 - y0) as f32, c);
+                }
+                for (i, line) in top.iter().enumerate() {
+                    let c = line.color.scale_alpha(alpha_mod);
+                    let x0 = x + line.start_offset;
+                    let x1 = x + w - line.end_offset;
+                    self.draw_filled_rect(x0 as f32, (y + i as i32) as f32, (x1 - x0) as f32, 1.0, c);
+                }
+                for (i, line) in right.iter().enumerate() {
+                    let c = line.color.scale_alpha(alpha_mod);
+                    let y0 = y + line.start_offset;
+                    let y1 = y + h - line.end_offset;
+                    self.draw_filled_rect(
+                        (x + w - 1 - i as i32) as f32,
+                        y0 as f32,
+                        1.0,
+                        (y1 - y0) as f32,
+                        c,
+                    );
+                }
+                for (i, line) in bottom.iter().enumerate() {
+                    let c = line.color.scale_alpha(alpha_mod);
+                    let x0 = x + line.start_offset;
+                    let x1 = x + w - line.end_offset;
+                    self.draw_filled_rect(
+                        x0 as f32,
+                        (y + h - 1 - i as i32) as f32,
+                        (x1 - x0) as f32,
+                        1.0,
+                        c,
+                    );
+                }
+            }
+            SchemeBorder::Image { image, tiled, .. } => {
+                if let Some(meta) = self.load_vgui_texture(fs, image, true) {
+                    let col = VguiColor::WHITE.scale_alpha(alpha_mod);
+                    let blend = if meta.additive {
+                        VguiBlendMode::Additive
+                    } else {
+                        VguiBlendMode::Alpha
+                    };
+                    if *tiled && meta.width > 0 && meta.height > 0 {
+                        let tw = meta.width as i32;
+                        let th = meta.height as i32;
+                        let mut cy = 0;
+                        while cy < h {
+                            let mut cx = 0;
+                            while cx < w {
+                                self.draw_textured_rect(
+                                    (x + cx) as f32,
+                                    (y + cy) as f32,
+                                    tw as f32,
+                                    th as f32,
+                                    [0.0, 0.0, 1.0, 1.0],
+                                    meta.tex_id,
+                                    col,
+                                    blend,
+                                );
+                                cx += tw;
+                            }
+                            cy += th;
+                        }
+                    } else {
+                        self.draw_textured_rect(
+                            x as f32,
+                            y as f32,
+                            w as f32,
+                            h as f32,
+                            [0.0, 0.0, 1.0, 1.0],
+                            meta.tex_id,
+                            col,
+                            blend,
+                        );
+                    }
+                }
+            }
+            SchemeBorder::ScalableImage {
+                image,
+                color,
+                src_corner_width,
+                src_corner_height,
+                draw_corner_width,
+                draw_corner_height,
+                ..
+            } => {
+                if let Some(meta) = self.load_vgui_texture(fs, image, true) {
+                    let dcw = VguiScheme::proportional_scale(screen_tall, *draw_corner_width) as f32;
+                    let dch = VguiScheme::proportional_scale(screen_tall, *draw_corner_height) as f32;
+                    self.draw_9slice(
+                        x as f32,
+                        y as f32,
+                        w as f32,
+                        h as f32,
+                        meta,
+                        *src_corner_width,
+                        *src_corner_height,
+                        dcw,
+                        dch,
+                        color.scale_alpha(alpha_mod),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Draw a radial pie progress circle (`CTFProgressBar`, used for TF2's round timer clock).
+    pub fn draw_radial_pie(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        fraction: f32,
+        bg_color: VguiColor,
+        fg_color: VguiColor,
+    ) {
+        let cx = self.vp_x as f32 + x + w * 0.5;
+        let cy = self.vp_y as f32 + y + h * 0.5;
+        let rx = w * 0.5;
+        let ry = h * 0.5;
+        let segs = 24usize;
+        let draw_sector = |this: &mut Self, frac: f32, col: VguiColor| {
+            let f = frac.clamp(0.0, 1.0);
+            if f <= 0.001 || col.a == 0 {
+                return;
+            }
+            let steps = ((segs as f32 * f).ceil() as usize).max(1);
+            let c = col.to_rgba_u8();
+            let mut verts = Vec::with_capacity(steps + 2);
+            verts.push(VguiGpuVertex { pos: [cx, cy], uv: [0.5, 0.5], color: c });
+            for i in 0..=steps {
+                let t = (i as f32 / steps as f32) * f;
+                let ang = -std::f32::consts::FRAC_PI_2 + t * std::f32::consts::TAU;
+                verts.push(VguiGpuVertex {
+                    pos: [cx + rx * ang.cos(), cy + ry * ang.sin()],
+                    uv: [0.5, 0.5],
+                    color: c,
+                });
+            }
+            let mut idx = Vec::with_capacity(steps * 3);
+            for i in 0..steps as u32 {
+                idx.push(0);
+                idx.push(1 + i);
+                idx.push(2 + i);
+            }
+            this.push_draw(VGUI_TEX_WHITE, VguiBlendMode::Alpha, false, &verts, &idx);
+        };
+        draw_sector(self, 1.0, bg_color);
+        draw_sector(self, fraction, fg_color);
+    }
+
+    /// Draw single-line text at top-left `(x, y)` using `ResolvedFontSpec`.
+    pub fn draw_text(
+        &mut self,
+        spec: &ResolvedFontSpec,
+        x: f32,
+        y: f32,
+        text: &str,
+        color: VguiColor,
+    ) {
+        if text.is_empty() || color.a == 0 {
+            return;
+        }
+        let baseline = self.fonts.baseline_y(spec);
+        let blend = if spec.flags.additive {
+            VguiBlendMode::Additive
+        } else {
+            VguiBlendMode::Alpha
+        };
+        let c = color.to_rgba_u8();
+        let mut pen_x = self.vp_x as f32 + x.round();
+        let base_y = self.vp_y as f32 + (y + baseline).round();
+        let mut prev_ch: Option<char> = None;
+
+        let mut verts = Vec::with_capacity(text.len() * 4);
+        let mut indices = Vec::with_capacity(text.len() * 6);
+
+        for ch in text.chars() {
+            if let Some(prev) = prev_ch {
+                pen_x += self.fonts.kern(spec, prev, ch);
+            }
+            if let Some(g) = self.fonts.get_or_rasterize(spec, ch) {
+                if g.size[0] > 0.0 && g.size[1] > 0.0 {
+                    let gx = (pen_x + g.offset[0]).round();
+                    let gy = (base_y + g.offset[1]).round();
+                    let gw = g.size[0];
+                    let gh = g.size[1];
+                    let b = verts.len() as u32;
+                    verts.push(VguiGpuVertex { pos: [gx, gy], uv: [g.uv[0], g.uv[1]], color: c });
+                    verts.push(VguiGpuVertex { pos: [gx + gw, gy], uv: [g.uv[2], g.uv[1]], color: c });
+                    verts.push(VguiGpuVertex { pos: [gx + gw, gy + gh], uv: [g.uv[2], g.uv[3]], color: c });
+                    verts.push(VguiGpuVertex { pos: [gx, gy + gh], uv: [g.uv[0], g.uv[3]], color: c });
+                    indices.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
+                }
+                pen_x += g.advance;
+            }
+            prev_ch = Some(ch);
+        }
+
+        if !verts.is_empty() {
+            self.push_draw(VGUI_TEX_FONT_ATLAS, blend, true, &verts, &indices);
+        }
+    }
+}
+
+/// Resolve a VGUI material path (e.g. `"../hud/health_bg"` or `"hud/health_color"`) through
+/// `VguiFs`, parsing `.vmt` (`$basetexture`, `$additive`, `$refracttinttexture`) and decoding `.vtf`.
+fn resolve_vgui_material_image(
+    fs: &VguiFs,
+    raw_name: &str,
+    prepend_vgui: bool,
+) -> Option<(u32, u32, Vec<u8>, bool, bool)> {
+    let mut name = raw_name.trim().replace('\\', "/");
+    // Strip optional `.vmt` / `.vtf` suffix
+    if let Some(s) = name.strip_suffix(".vmt").or_else(|| name.strip_suffix(".VMT")) {
+        name = s.to_owned();
+    } else if let Some(s) = name.strip_suffix(".vtf").or_else(|| name.strip_suffix(".VTF")) {
+        name = s.to_owned();
+    }
+
+    let mut candidates: Vec<String> = Vec::with_capacity(3);
+    let lower = name.to_ascii_lowercase();
+    if lower.starts_with("materials/") {
+        candidates.push(lower);
+    } else if prepend_vgui && !lower.starts_with("vgui/") {
+        let joined = format!("materials/vgui/{lower}");
+        let (norm, _) = VguiFs::normalize_virtual_path(&joined);
+        candidates.push(norm);
+        let direct = format!("materials/{lower}");
+        let (norm2, _) = VguiFs::normalize_virtual_path(&direct);
+        if !candidates.contains(&norm2) {
+            candidates.push(norm2);
+        }
+    } else {
+        let joined = format!("materials/{lower}");
+        let (norm, _) = VguiFs::normalize_virtual_path(&joined);
+        candidates.push(norm);
+        if !lower.starts_with("vgui/") {
+            let vgui_alt = format!("materials/vgui/{lower}");
+            let (norm2, _) = VguiFs::normalize_virtual_path(&vgui_alt);
+            if !candidates.contains(&norm2) {
+                candidates.push(norm2);
+            }
+        }
+    }
+
+    for mat_base in candidates {
+        // Try `.vmt` first so `$basetexture`, `$additive`, `$refracttinttexture`, AND Valve's
+        // `$distancealpha` / `$detail` SDF HUD plates (`character_*_bg`, `ammo_*_bg`, etc.) work!
+        let vmt_path = format!("{mat_base}.vmt");
+        if let Some(loaded_vmt) = fs.read_file(&vmt_path) {
+            let txt = decode_source_text(&loaded_vmt.bytes);
+            let parsed = parse_vgui_vmt(&txt);
+
+            if parsed.is_refract {
+                if let Some(rt) = &parsed.refract_tint_tex {
+                    let p = vtf_material_path(rt);
+                    if let Some(loaded_vtf) = fs.read_file(&p) {
+                        if let Some((w, h, rgba)) = decode_vtf_to_rgba8(&loaded_vtf.bytes) {
+                            return Some((w, h, rgba, false, true));
+                        }
+                    }
+                }
+            }
+
+            if let Some(bt) = &parsed.basetex {
+                let p = vtf_material_path(bt);
+                if let Some(loaded_vtf) = fs.read_file(&p) {
+                    if let Some((bw, bh, base_rgba)) = decode_vtf_to_rgba8(&loaded_vtf.bytes) {
+                        if parsed.distance_alpha {
+                            let detail_img = parsed.detail_tex.as_deref().and_then(|dt| {
+                                let dp = vtf_material_path(dt);
+                                let d_vtf = fs.read_file(&dp)?;
+                                decode_vtf_to_rgba8(&d_vtf.bytes)
+                            });
+                            let (ow, oh, out_rgba) = evaluate_valve_distance_alpha(
+                                bw,
+                                bh,
+                                &base_rgba,
+                                detail_img
+                                    .as_ref()
+                                    .map(|(dw, dh, dr)| (*dw, *dh, dr.as_slice())),
+                                &parsed.sdf,
+                            );
+                            return Some((ow, oh, out_rgba, parsed.additive, false));
+                        }
+                        return Some((bw, bh, base_rgba, parsed.additive, false));
+                    }
+                }
+            }
+        }
+
+        // Direct `.vtf` fallback (many VGUI materials have no VMT or same-name VTF)
+        let vtf_path = format!("{mat_base}.vtf");
+        if let Some(loaded_vtf) = fs.read_file(&vtf_path) {
+            if let Some((w, h, rgba)) = decode_vtf_to_rgba8(&loaded_vtf.bytes) {
+                return Some((w, h, rgba, false, false));
+            }
+        }
+    }
+    None
+}
+
+/// Parameters for Valve's `UnlitGeneric` `$distancealpha` SDF HUD pipeline
+/// (`tf2_src/materialsystem/stdshaders/vertexlit_and_unlit_generic_ps2x.fxc:257-328`
+/// & `vertexlitgeneric_dx9_helper.cpp:971-1035`).
+#[derive(Debug, Clone)]
+pub struct ValveSdfParams {
+    pub detail_blend_mode: i32,
+    pub detail_blend_factor: f32,
+    pub detail_tint: [f32; 3],
+    pub distance_alpha_from_detail: bool,
+    pub soft_edges: bool,
+    pub edge_softness_start: f32,
+    pub edge_softness_end: f32,
+    pub scale_edges_res: bool,
+    pub outline: bool,
+    pub outline_color: [f32; 3],
+    pub outline_alpha: f32,
+    pub outline_start0: f32,
+    pub outline_start1: f32,
+    pub outline_end0: f32,
+    pub outline_end1: f32,
+    pub scale_outline_res: bool,
+    pub glow: bool,
+    pub glow_color: [f32; 3],
+    pub glow_alpha: f32,
+    pub glow_start: f32,
+    pub glow_end: f32,
+    pub glow_x: f32,
+    pub glow_y: f32,
+}
+
+impl Default for ValveSdfParams {
+    fn default() -> Self {
+        Self {
+            detail_blend_mode: 0,
+            detail_blend_factor: 1.0,
+            detail_tint: [1.0, 1.0, 1.0],
+            distance_alpha_from_detail: false,
+            soft_edges: false,
+            edge_softness_start: 0.5,
+            edge_softness_end: 0.5,
+            scale_edges_res: false,
+            outline: false,
+            outline_color: [1.0, 1.0, 1.0],
+            outline_alpha: 1.0,
+            outline_start0: 0.0,
+            outline_start1: 0.0,
+            outline_end0: 0.0,
+            outline_end1: 0.0,
+            scale_outline_res: false,
+            glow: false,
+            glow_color: [0.0, 0.0, 0.0],
+            glow_alpha: 1.0,
+            glow_start: 0.0,
+            glow_end: 0.5,
+            glow_x: 0.0,
+            glow_y: 0.0,
+        }
+    }
+}
+
+struct ParsedVguiVmt {
+    basetex: Option<String>,
+    detail_tex: Option<String>,
+    refract_tint_tex: Option<String>,
+    additive: bool,
+    is_refract: bool,
+    distance_alpha: bool,
+    sdf: ValveSdfParams,
+}
+
+fn parse_vgui_vmt(txt: &str) -> ParsedVguiVmt {
+    let mut out = ParsedVguiVmt {
+        basetex: None,
+        detail_tex: None,
+        refract_tint_tex: None,
+        additive: false,
+        is_refract: false,
+        distance_alpha: false,
+        sdf: ValveSdfParams::default(),
+    };
+
+    // Track brace nesting depth so `<dx90 { ... }`, `<=dx90 { ... }`, `Proxies { ... }`, etc.
+    // sub-blocks are cleanly skipped and ONLY top-level DX9 shader params (depth == 1) apply!
+    let mut depth: i32 = 0;
+    let mut seen_shader = false;
+    for raw_line in txt.lines() {
+        let line = match raw_line.find("//") {
+            Some(i) => raw_line[..i].trim(),
+            None => raw_line.trim(),
+        };
+        if line.is_empty() {
+            continue;
+        }
+        // Count braces outside quoted strings
+        let mut opens = 0i32;
+        let mut closes = 0i32;
+        let mut in_q = false;
+        for ch in line.chars() {
+            if ch == '"' {
+                in_q = !in_q;
+            } else if !in_q {
+                if ch == '{' {
+                    opens += 1;
+                } else if ch == '}' {
+                    closes += 1;
+                }
+            }
+        }
+        if !seen_shader && depth == 0 && opens == 0 && closes == 0 {
+            let clean = line.trim_matches('"').to_ascii_lowercase();
+            if clean == "refract" || clean.starts_with("refract_") {
+                out.is_refract = true;
+            }
+            seen_shader = true;
+        }
+        let line_depth = depth;
+        depth = (depth + opens - closes).max(0);
+
+        if line_depth != 1 || opens > 0 || closes > 0 {
+            continue;
+        }
+        let Some((k, v)) = split_two_vmt_tokens(line) else {
+            continue;
+        };
+        let kl = k.to_ascii_lowercase();
+        let vt = v.trim();
+        let pf = |s: &str, d: f32| s.trim().parse::<f32>().unwrap_or(d);
+        let pi = |s: &str, d: i32| s.trim().parse::<i32>().unwrap_or(d);
+        let pb = |s: &str| pi(s, 0) != 0;
+        match kl.as_str() {
+            "$basetexture" => out.basetex = Some(v),
+            "$detail" => out.detail_tex = Some(v),
+            "$refracttinttexture" => out.refract_tint_tex = Some(v),
+            "$additive" => out.additive = pb(vt),
+            "$distancealpha" => out.distance_alpha = pb(vt),
+            "$distancealphafromdetail" => out.sdf.distance_alpha_from_detail = pb(vt),
+            "$detailblendmode" => out.sdf.detail_blend_mode = pi(vt, 0),
+            "$detailblendfactor" => out.sdf.detail_blend_factor = pf(vt, 1.0),
+            "$detailtint" => out.sdf.detail_tint = parse_vmt_vec3(vt, [1.0, 1.0, 1.0]),
+            "$softedges" => out.sdf.soft_edges = pb(vt),
+            "$edgesoftnessstart" => out.sdf.edge_softness_start = pf(vt, 0.5),
+            "$edgesoftnessend" => out.sdf.edge_softness_end = pf(vt, 0.5),
+            "$scaleedgesoftnessbasedonscreenres" => out.sdf.scale_edges_res = pb(vt),
+            "$outline" => out.sdf.outline = pb(vt),
+            "$outlinecolor" => out.sdf.outline_color = parse_vmt_vec3(vt, [1.0, 1.0, 1.0]),
+            "$outlinealpha" => out.sdf.outline_alpha = pf(vt, 1.0),
+            "$outlinestart0" => out.sdf.outline_start0 = pf(vt, 0.0),
+            "$outlinestart1" => out.sdf.outline_start1 = pf(vt, 0.0),
+            "$outlineend0" => out.sdf.outline_end0 = pf(vt, 0.0),
+            "$outlineend1" => out.sdf.outline_end1 = pf(vt, 0.0),
+            "$scaleoutlinesoftnessbasedonscreenres" => out.sdf.scale_outline_res = pb(vt),
+            "$glow" => out.sdf.glow = pb(vt),
+            "$glowcolor" => out.sdf.glow_color = parse_vmt_vec3(vt, [0.0, 0.0, 0.0]),
+            "$glowalpha" => out.sdf.glow_alpha = pf(vt, 1.0),
+            "$glowstart" => out.sdf.glow_start = pf(vt, 0.0),
+            "$glowend" => out.sdf.glow_end = pf(vt, 0.5),
+            "$glowx" => out.sdf.glow_x = pf(vt, 0.0),
+            "$glowy" => out.sdf.glow_y = pf(vt, 0.0),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn parse_vmt_vec3(s: &str, default: [f32; 3]) -> [f32; 3] {
+    let trimmed = s.trim();
+    let is_255 = trimmed.starts_with('{');
+    let inner = trimmed.trim_matches(|c| matches!(c, '[' | ']' | '{' | '}' | ' ' | '\t'));
+    let mut vals = inner.split_whitespace().filter_map(|p| p.parse::<f32>().ok());
+    let Some(r) = vals.next() else {
+        return default;
+    };
+    let g = vals.next().unwrap_or(r);
+    let b = vals.next().unwrap_or(g);
+    let scale = if is_255 || r > 1.0 || g > 1.0 || b > 1.0 {
+        1.0 / 255.0
+    } else {
+        1.0
+    };
+    [
+        (r * scale).clamp(0.0, 1.0),
+        (g * scale).clamp(0.0, 1.0),
+        (b * scale).clamp(0.0, 1.0),
+    ]
+}
+
+#[inline]
+fn hlsl_smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let denom = edge1 - edge0;
+    if denom.abs() < 1e-6 {
+        return if x >= edge1 { 1.0 } else { 0.0 };
+    }
+    let t = ((x - edge0) / denom).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+#[inline]
+fn sample_rgba_bilinear(w: u32, h: u32, rgba: &[u8], u: f32, v: f32) -> [f32; 4] {
+    let wf = w as f32;
+    let hf = h as f32;
+    let fx = (u.clamp(0.0, 1.0) * wf - 0.5).clamp(0.0, (wf - 1.0).max(0.0));
+    let fy = (v.clamp(0.0, 1.0) * hf - 0.5).clamp(0.0, (hf - 1.0).max(0.0));
+    let x0 = fx.floor() as u32;
+    let y0 = fy.floor() as u32;
+    let x1 = (x0 + 1).min(w - 1);
+    let y1 = (y0 + 1).min(h - 1);
+    let tx = fx - x0 as f32;
+    let ty = fy - y0 as f32;
+
+    let read = |x: u32, y: u32| -> [f32; 4] {
+        let i = ((y * w + x) * 4) as usize;
+        [
+            rgba[i] as f32 / 255.0,
+            rgba[i + 1] as f32 / 255.0,
+            rgba[i + 2] as f32 / 255.0,
+            rgba[i + 3] as f32 / 255.0,
+        ]
+    };
+    let c00 = read(x0, y0);
+    let c10 = read(x1, y0);
+    let c01 = read(x0, y1);
+    let c11 = read(x1, y1);
+
+    let mut out = [0.0f32; 4];
+    for ch in 0..4 {
+        let top = c00[ch] + (c10[ch] - c00[ch]) * tx;
+        let bot = c01[ch] + (c11[ch] - c01[ch]) * tx;
+        out[ch] = top + (bot - top) * ty;
+    }
+    out
+}
+
+/// Exact CPU evaluation of Valve's `$distancealpha` / `$distancealphafromdetail` / `$softedges` /
+/// `$outline` / `$glow` pixel shader (`vertexlit_and_unlit_generic_ps2x.fxc:257-328` +
+/// `vertexlitgeneric_dx9_helper.cpp:971-1035`). Cached once per VGUI material load!
+pub fn evaluate_valve_distance_alpha(
+    bw: u32,
+    bh: u32,
+    base_rgba: &[u8],
+    detail: Option<(u32, u32, &[u8])>,
+    p: &ValveSdfParams,
+) -> (u32, u32, Vec<u8>) {
+    let (out_w, out_h) = match detail {
+        Some((dw, dh, _)) => (bw.max(dw), bh.max(dh)),
+        None => (bw, bh),
+    };
+    if out_w == 0 || out_h == 0 {
+        return (bw, bh, base_rgba.to_vec());
+    }
+
+    // Match Valve's `flResScale = max(0.5, max(1024/W, 768/H))` at HD (`1080p` -> ~0.711)
+    let res_scale = 0.711f32;
+    let mut soft_start = p.edge_softness_start;
+    let mut soft_end = p.edge_softness_end;
+    if p.scale_edges_res {
+        let mid = 0.5 * (soft_start + soft_end);
+        soft_start = (mid + res_scale * (soft_start - mid)).clamp(0.05, 0.99);
+        soft_end = (mid + res_scale * (soft_end - mid)).clamp(0.05, 0.99);
+    }
+
+    let outline_start0 = p.outline_start0;
+    let mut outline_start1 = p.outline_start1;
+    let outline_end0 = p.outline_end0;
+    let mut outline_end1 = p.outline_end1;
+    if p.scale_outline_res {
+        let mid_s = 0.5 * (outline_start1 + outline_start0);
+        outline_start1 = (mid_s + res_scale * (outline_start1 - mid_s)).clamp(0.05, 0.99);
+        let mid_e = 0.5 * (outline_end1 + outline_end0);
+        outline_end1 = (mid_e + res_scale * (outline_end1 - mid_e)).clamp(0.05, 0.99);
+    }
+
+    let mut out = vec![0u8; (out_w * out_h * 4) as usize];
+    for y in 0..out_h {
+        let v = (y as f32 + 0.5) / out_h as f32;
+        for x in 0..out_w {
+            let u = (x as f32 + 0.5) / out_w as f32;
+            let mut base = sample_rgba_bilinear(bw, bh, base_rgba, u, v);
+            let mut dist_alpha = base[3];
+
+            if let Some((dw, dh, drgba)) = detail {
+                let mut det = sample_rgba_bilinear(dw, dh, drgba, u, v);
+                det[0] *= p.detail_tint[0];
+                det[1] *= p.detail_tint[1];
+                det[2] *= p.detail_tint[2];
+                if p.distance_alpha_from_detail {
+                    dist_alpha = det[3];
+                    det[3] = 1.0;
+                }
+                let f = p.detail_blend_factor;
+                match p.detail_blend_mode {
+                    8 => {
+                        // TCOMBINE_MULTIPLY: base = lerp(base, base * detail, f)
+                        for ch in 0..4 {
+                            base[ch] = base[ch] + (base[ch] * det[ch] - base[ch]) * f;
+                        }
+                    }
+                    9 => {
+                        // TCOMBINE_MASK_BASE_BY_DETAIL_ALPHA
+                        base[3] = base[3] + (base[3] * det[3] - base[3]) * f;
+                    }
+                    0 => {
+                        // TCOMBINE_RGB_EQUALS_BASE_x_DETAILx2
+                        for ch in 0..3 {
+                            let m = 1.0 + (2.0 * det[ch] - 1.0) * f;
+                            base[ch] = (base[ch] * m).clamp(0.0, 1.0);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            if p.outline {
+                // `float4 oFactors = smoothstep(g_OutlineParams.xyzw, g_OutlineParams.wzyx, distAlphaMask);`
+                // `oFactors.x = smoothstep(outline_start0, outline_start1, d)`
+                // `oFactors.y = smoothstep(outline_end1, outline_end0, d)`
+                let ox = hlsl_smoothstep(outline_start0, outline_start1, dist_alpha);
+                let oy = hlsl_smoothstep(outline_end1, outline_end0, dist_alpha);
+                let ofac = (ox * oy).clamp(0.0, 1.0);
+                let oc = [
+                    p.outline_color[0],
+                    p.outline_color[1],
+                    p.outline_color[2],
+                    p.outline_alpha,
+                ];
+                for ch in 0..4 {
+                    base[ch] = base[ch] + (oc[ch] - base[ch]) * ofac;
+                }
+            }
+
+            // `SOFT_MASK_MIN = c7.y = soft_end`, `SOFT_MASK_MAX = c7.x = soft_start`
+            let msk_used = if p.soft_edges {
+                let m = hlsl_smoothstep(soft_end, soft_start, dist_alpha);
+                base[3] *= m;
+                m
+            } else {
+                let m = if dist_alpha >= 0.5 { 1.0 } else { 0.0 };
+                if detail.is_some() {
+                    base[3] *= m;
+                } else {
+                    base[3] = m;
+                }
+                m
+            };
+
+            if p.glow {
+                let gu = u + p.glow_x;
+                let gv = v + p.glow_y;
+                let glow_a = if p.distance_alpha_from_detail {
+                    if let Some((dw, dh, drgba)) = detail {
+                        sample_rgba_bilinear(dw, dh, drgba, gu, gv)[3]
+                    } else {
+                        dist_alpha
+                    }
+                } else {
+                    sample_rgba_bilinear(bw, bh, base_rgba, gu, gv)[3]
+                };
+                let gfac = hlsl_smoothstep(p.glow_start, p.glow_end, glow_a);
+                let glowc = [
+                    p.glow_color[0] * gfac,
+                    p.glow_color[1] * gfac,
+                    p.glow_color[2] * gfac,
+                    p.glow_alpha * gfac,
+                ];
+                for ch in 0..4 {
+                    base[ch] = glowc[ch] + (base[ch] - glowc[ch]) * msk_used;
+                }
+            }
+
+            let dst = ((y * out_w + x) * 4) as usize;
+            out[dst] = (base[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+            out[dst + 1] = (base[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+            out[dst + 2] = (base[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+            out[dst + 3] = (base[3].clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+    }
+    (out_w, out_h, out)
+}
+
+fn vtf_material_path(tex: &str) -> String {
+    let mut s = tex.trim().replace('\\', "/").to_ascii_lowercase();
+    if let Some(stripped) = s.strip_prefix("materials/") {
+        s = stripped.to_owned();
+    }
+    if !s.ends_with(".vtf") {
+        s.push_str(".vtf");
+    }
+    let (norm, _) = VguiFs::normalize_virtual_path(&format!("materials/{s}"));
+    norm
+}
+
+fn split_two_vmt_tokens(line: &str) -> Option<(String, String)> {
+    let mut toks = Vec::with_capacity(2);
+    let mut chars = line.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        if c.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        if c == '"' {
+            chars.next();
+            let mut s = String::new();
+            for ch in chars.by_ref() {
+                if ch == '"' {
+                    break;
+                }
+                s.push(ch);
+            }
+            toks.push(s);
+        } else {
+            let mut s = String::new();
+            while let Some(&ch) = chars.peek() {
+                if ch.is_whitespace() || ch == '"' {
+                    break;
+                }
+                s.push(ch);
+                chars.next();
+            }
+            toks.push(s);
+        }
+        if toks.len() == 2 {
+            break;
+        }
+    }
+    if toks.len() == 2 {
+        Some((toks.remove(0), toks.remove(0)))
+    } else {
+        None
+    }
+}

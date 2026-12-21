@@ -33,6 +33,7 @@ use demforge::timeline::{
     add_tf2_viewmodel_bob, CombatTextKind, DemoTimeline, ExplosionKind, ModelStreamBatch,
     PlayerAnimEventKind, SampledFrame,
 };
+use demforge::vgui2::{HudProfile, HudRenderInput, Tf2VguiHud, VguiFs};
 use demforge::vpk::ZipPak;
 use demforge::vtf::DecodedVtf;
 use demforge::vk_renderer::{
@@ -63,6 +64,8 @@ struct CliOpts {
     bench_frames: Option<u64>,
     screenshot: Option<PathBuf>,
     start_tick: Option<i32>,
+    hud_profile: Option<HudProfile>,
+    hud_minmode: bool,
 }
 
 fn parse_cli() -> CliOpts {
@@ -77,6 +80,8 @@ fn parse_cli() -> CliOpts {
     let mut bench_frames: Option<u64> = None;
     let mut screenshot: Option<PathBuf> = None;
     let mut start_tick: Option<i32> = None;
+    let mut hud_profile: Option<HudProfile> = Some(HudProfile::Vanilla);
+    let mut hud_minmode = false;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -94,6 +99,8 @@ fn parse_cli() -> CliOpts {
                        --uncapped             Run uncapped (IMMEDIATE present mode)\n  \
                        --no-gui               Start in fullscreen 3D monitor mode (press H to toggle)\n  \
                        --tick <N>             Start at specific tick\n  \
+                       --hud <MODE>           VGUI2 HUD: vanilla (default), auto, off, or custom HUD name\n  \
+                       --hud-minmode          Enable TF2 HUD minimal mode (cl_hud_minmode 1)\n  \
                        --screenshot <FILE>    Save a rendered PPM screenshot and exit\n  \
                        --bench-frames <N>     Render N frames, print FPS/frame-time telemetry, and exit\n\n\
                      SHORTCUTS:\n  \
@@ -120,6 +127,16 @@ fn parse_cli() -> CliOpts {
             "--bench-frames" => bench_frames = args.next().and_then(|s| s.parse().ok()),
             "--screenshot" => screenshot = args.next().map(PathBuf::from),
             "--tick" => start_tick = args.next().and_then(|s| s.parse().ok()),
+            "--hud" => {
+                if let Some(s) = args.next() {
+                    if s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("none") {
+                        hud_profile = None;
+                    } else {
+                        hud_profile = Some(HudProfile::from_cli(&s));
+                    }
+                }
+            }
+            "--hud-minmode" => hud_minmode = true,
             other if !other.starts_with('-') && demo_path.is_none() && browse_dir.is_none() => {
                 let p = PathBuf::from(other);
                 if p.is_dir() {
@@ -151,6 +168,8 @@ fn parse_cli() -> CliOpts {
         bench_frames,
         screenshot,
         start_tick,
+        hud_profile,
+        hud_minmode,
     }
 }
 
@@ -504,6 +523,20 @@ fn spawn_hud_preload(tf_dir: PathBuf) -> Receiver<PreloadedHudAssets> {
     rx
 }
 
+fn spawn_vgui_preload(
+    tf_dir: PathBuf,
+    profile: HudProfile,
+    minmode: bool,
+) -> Receiver<Tf2VguiHud> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _guard = demforge::sched::restrict_worker_live();
+        let hud = Tf2VguiHud::load(&tf_dir, profile, minmode);
+        let _ = tx.send(hud);
+    });
+    rx
+}
+
 fn spawn_particle_preload(tf_dir: PathBuf) -> Receiver<ParticleBank> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
@@ -556,6 +589,8 @@ struct ViewerApp {
     startup_demo_path: Option<PathBuf>,
     startup_stream_rx: Option<Receiver<StreamLoadMsg>>,
     hud_rx: Option<Receiver<PreloadedHudAssets>>,
+    vgui_rx: Option<Receiver<Tf2VguiHud>>,
+    vgui_hud: Option<Tf2VguiHud>,
     particle_rx: Option<Receiver<ParticleBank>>,
     browser_scan_rx: Option<Receiver<FolderScan>>,
 
@@ -736,6 +771,7 @@ impl ViewerApp {
         startup_t0: Instant,
         startup_stream_rx: Option<Receiver<StreamLoadMsg>>,
         hud_rx: Option<Receiver<PreloadedHudAssets>>,
+        vgui_rx: Option<Receiver<Tf2VguiHud>>,
         particle_rx: Option<Receiver<ParticleBank>>,
         browser_dir: PathBuf,
         browser_scan_rx: Option<Receiver<FolderScan>>,
@@ -791,7 +827,16 @@ impl ViewerApp {
             show_player_shadows: true,
             show_combat_fx: true,
             show_bloom: true,
-            show_tf2_hud: true,
+            show_tf2_hud: opts.hud_profile.is_some(),
+            vgui_hud_active: false,
+            hud_profile: opts.hud_profile.clone().unwrap_or(HudProfile::Vanilla),
+            hud_minmode: opts.hud_minmode,
+            hud_show_crosshair: true,
+            discovered_huds: opts
+                .tf_dir
+                .as_deref()
+                .map(VguiFs::discover_custom_huds)
+                .unwrap_or_default(),
             show_damage_numbers: true,
             batch_damage_numbers: false,
             damage_batch_window: 0.5,
@@ -832,6 +877,8 @@ impl ViewerApp {
             startup_demo_path: opts.demo_path.clone(),
             startup_stream_rx,
             hud_rx,
+            vgui_rx,
+            vgui_hud: None,
             particle_rx,
             browser_scan_rx,
             renderer: None,
@@ -1100,6 +1147,12 @@ impl ViewerApp {
             let t = Instant::now();
             self.gui.hud_assets = Tf2HudAssets::from_preloaded(&self.egui_ctx, pre);
             demforge::prof::mark("app.hud_assets_finalize", t);
+        }
+        if let Some(vgui) = self.vgui_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.vgui_rx = None;
+            self.vgui_hud = Some(vgui);
+            self.gui.vgui_hud_active = true;
+            self.egui_dirty = true;
         }
         if let Some(bank) = self.particle_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.particle_rx = None;
@@ -1782,6 +1835,16 @@ impl ViewerApp {
         }
         if let Some(new_tf) = actions.set_tf_dir {
             self.gui.hud_assets = Tf2HudAssets::load(&self.egui_ctx, &new_tf);
+            self.gui.discovered_huds = VguiFs::discover_custom_huds(&new_tf);
+            if let Some(r) = self.renderer.as_mut() {
+                r.clear_vgui_textures();
+            }
+            self.vgui_hud = Some(Tf2VguiHud::load(
+                &new_tf,
+                self.gui.hud_profile.clone(),
+                self.gui.hud_minmode,
+            ));
+            self.gui.vgui_hud_active = true;
             self.particle_rx = Some(spawn_particle_preload(new_tf.clone()));
             self.gui.tf_dir = Some(new_tf.clone());
             self.gui.tf_dir_input = new_tf.to_string_lossy().into_owned();
@@ -1789,6 +1852,55 @@ impl ViewerApp {
             self.navigate_browser(dir);
             self.spawn_class_model_loader(new_tf);
             self.gui.set_toast("Updated TF2 assets directory");
+        }
+        if let Some(new_prof) = actions.set_hud_profile {
+            self.gui.hud_profile = new_prof.clone();
+            if let Some(tf_dir) = self.gui.tf_dir.clone() {
+                if let Some(r) = self.renderer.as_mut() {
+                    r.clear_vgui_textures();
+                }
+                self.vgui_hud = Some(Tf2VguiHud::load(&tf_dir, new_prof.clone(), self.gui.hud_minmode));
+                self.gui.vgui_hud_active = true;
+                self.gui
+                    .set_toast(format!("Loaded VGUI2 HUD: {}", new_prof.label()));
+            }
+        }
+        if let Some(mm) = actions.set_hud_minmode {
+            self.gui.hud_minmode = mm;
+            if let Some(tf_dir) = self.gui.tf_dir.clone() {
+                if let Some(r) = self.renderer.as_mut() {
+                    r.clear_vgui_textures();
+                }
+                self.vgui_hud = Some(Tf2VguiHud::load(
+                    &tf_dir,
+                    self.gui.hud_profile.clone(),
+                    mm,
+                ));
+                self.gui.vgui_hud_active = true;
+                self.gui.set_toast(if mm {
+                    "VGUI2 HUD: Minmode ON"
+                } else {
+                    "VGUI2 HUD: Minmode OFF"
+                });
+            }
+        }
+        if actions.reload_vgui_hud {
+            if let Some(tf_dir) = self.gui.tf_dir.clone() {
+                self.gui.discovered_huds = VguiFs::discover_custom_huds(&tf_dir);
+                if let Some(r) = self.renderer.as_mut() {
+                    r.clear_vgui_textures();
+                }
+                self.vgui_hud = Some(Tf2VguiHud::load(
+                    &tf_dir,
+                    self.gui.hud_profile.clone(),
+                    self.gui.hud_minmode,
+                ));
+                self.gui.vgui_hud_active = true;
+                self.gui.set_toast(format!(
+                    "Reloaded VGUI2 HUD: {}",
+                    self.gui.hud_profile.label()
+                ));
+            }
         }
         if actions.resort_demos {
             sort_demos(&mut self.gui.demo_entries, self.gui.sort_mode);
@@ -1892,10 +2004,11 @@ impl ViewerApp {
         let Some(renderer) = self.renderer.as_mut() else {
             return;
         };
-        if let Some(ref delta) = egui_textures_delta {
-            if let Err(e) = renderer.update_egui_textures(delta) {
+        if let Some(mut delta) = egui_textures_delta {
+            if let Err(e) = renderer.update_egui_textures(&delta) {
                 eprintln!("egui texture upload error: {e}");
             }
+            delta.clear();
         }
         let egui_ns = t_egui.map_or(0, |t| t.elapsed().as_nanos() as u64);
 
@@ -3839,6 +3952,66 @@ impl ViewerApp {
             0
         };
 
+        // Paint native VGUI2 TF2 HUD directly into Vulkan batch (clipped to 3D viewport!)
+        let vgui_has_batch = if render_scene {
+            if let (Some(tl), Some(vgui)) = (self.timeline.as_ref(), self.vgui_hud.as_mut()) {
+                let (vx, vy, vw_i, vh_i) = if let Some(vp) = viewport_px {
+                    (
+                        vp[0].round() as i32,
+                        vp[1].round() as i32,
+                        vp[2].round().max(1.0) as i32,
+                        vp[3].round().max(1.0) as i32,
+                    )
+                } else {
+                    (0, 0, fb_w.max(1) as i32, fb_h.max(1) as i32)
+                };
+                let rgb_ov = if self.gui.damage_text_rgb != [255, 0, 0] {
+                    Some(self.gui.damage_text_rgb)
+                } else {
+                    None
+                };
+                let hud_input = HudRenderInput {
+                    timeline: tl,
+                    sampled: &self.sampled,
+                    cur_tick: self.cur_tick,
+                    view_proj,
+                    cam_pos,
+                    cam_pitch,
+                    cam_yaw,
+                    is_pov_camera: self.cam_mode == CameraMode::Pov,
+                    show_hud: self.gui.show_tf2_hud,
+                    show_killfeed: self.gui.show_killfeed,
+                    show_damage_numbers: self.gui.show_damage_numbers,
+                    batch_damage_numbers: self.gui.batch_damage_numbers,
+                    damage_batch_window: self.gui.damage_batch_window,
+                    damage_text_rgb_override: rgb_ov,
+                    show_crosshair: self.gui.hud_show_crosshair,
+                    bsp_tree: self.gui.map_stats.has_bsp.then_some(renderer.bsp_tree()),
+                };
+                let (_batch, uploads) =
+                    vgui.paint_frame(vx, vy, vw_i, vh_i, fb_w, fb_h, &hud_input);
+                self.gui.has_active_damage_numbers = vgui.has_active_damage_numbers;
+                if !uploads.is_empty() {
+                    if let Err(e) = renderer.update_vgui_textures(&uploads) {
+                        eprintln!("vgui texture upload error: {e}");
+                    }
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let vgui_draw = if vgui_has_batch {
+            self.vgui_hud.as_ref().map(|v| {
+                // Re-borrow finished frame batch cleanly
+                v.surface.last_batch()
+            })
+        } else {
+            None
+        };
+
         let egui_draw = if !self.cached_egui_prims.is_empty() {
             Some(EguiDrawData {
                 primitives: &self.cached_egui_prims,
@@ -3872,6 +4045,7 @@ impl ViewerApp {
                     pov_invuln_overlay,
                     &self.instances,
                     &self.hud_verts,
+                    vgui_draw,
                     egui_draw.as_ref(),
                     viewport_px,
                     render_scene,
@@ -3909,6 +4083,7 @@ impl ViewerApp {
             pov_invuln_overlay,
             &self.instances,
             &self.hud_verts,
+            vgui_draw,
             egui_draw.as_ref(),
             viewport_px,
             render_scene,
@@ -4017,6 +4192,7 @@ impl ViewerApp {
                             pov_invuln_overlay,
                             &self.instances,
                             &self.hud_verts,
+                            vgui_draw,
                             egui_draw.as_ref(),
                             viewport_px,
                             render_scene,
@@ -4114,6 +4290,12 @@ impl ApplicationHandler for ViewerApp {
                     let t_h = Instant::now();
                     self.gui.hud_assets = Tf2HudAssets::from_preloaded(&self.egui_ctx, pre);
                     demforge::prof::mark("app.hud_assets_finalize", t_h);
+                }
+            }
+            if let Some(vrx) = self.vgui_rx.take() {
+                if let Ok(vgui) = vrx.recv() {
+                    self.vgui_hud = Some(vgui);
+                    self.gui.vgui_hud_active = true;
                 }
             }
             if let Some(prx) = self.particle_rx.take() {
@@ -4667,6 +4849,10 @@ fn main() {
     };
 
     let hud_rx = opts.tf_dir.clone().map(spawn_hud_preload);
+    let vgui_rx = match (opts.tf_dir.clone(), opts.hud_profile.clone()) {
+        (Some(tf), Some(prof)) => Some(spawn_vgui_preload(tf, prof, opts.hud_minmode)),
+        _ => None,
+    };
     let particle_rx = opts.tf_dir.clone().map(spawn_particle_preload);
     let browser_dir = opts
         .browse_dir
@@ -4685,6 +4871,7 @@ fn main() {
         t_startup,
         startup_stream_rx,
         hud_rx,
+        vgui_rx,
         particle_rx,
         browser_dir,
         browser_scan_rx,

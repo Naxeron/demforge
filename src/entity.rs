@@ -186,6 +186,16 @@ pub struct PlayerEntityState {
     pub observer_mode: u8,
     /// Entity index extracted from `DT_BasePlayer::m_hObserverTarget` (`0` = none).
     pub observer_target: u16,
+    /// `DT_LocalPlayerExclusive::m_iAmmo[0..6]` (1=primary reserve, 2=secondary reserve, 3=metal).
+    pub ammo: [i16; 6],
+    /// `DT_TFPlayerShared::m_flCloakMeter` (0..100).
+    pub cloak_meter: f32,
+    /// `DT_TFPlayerShared::m_flChargeMeter` (Demoman shield 0..100).
+    pub charge_meter: f32,
+    /// `DT_TFPlayerShared::m_flEnergyDrinkMeter` / `m_flHypeMeter` (0..100).
+    pub energy_drink_meter: f32,
+    /// `DT_TFPlayerShared::m_flRageMeter` (Banner / Phlog / Focus 0..100).
+    pub rage_meter: f32,
 }
 
 impl Default for PlayerEntityState {
@@ -221,6 +231,11 @@ impl Default for PlayerEntityState {
             model_scale: 1.0,
             observer_mode: 0,
             observer_target: 0,
+            ammo: [-1; 6],
+            cloak_meter: 100.0,
+            charge_meter: 100.0,
+            energy_drink_meter: 0.0,
+            rage_meter: 0.0,
         }
     }
 }
@@ -300,6 +315,16 @@ pub struct WeaponState {
     pub owner_entity: u16,
     pub item_def_index: u16,
     pub clip1: i16,
+    /// `DT_LocalWeaponData::m_iPrimaryAmmoType` (1=primary, 2=secondary, 3=metal, -1=none).
+    pub primary_ammo_type: i8,
+    /// Precomputed `WEAPON_HUD_*` class flags.
+    pub weapon_hud_flags: u8,
+    /// `CTFPipebombLauncher::m_iPipebombCount` (active stickies).
+    pub pipebomb_count: u8,
+    /// `CTFPipebombLauncher` / `CTFCompoundBow::m_flChargeBeginTime`.
+    pub charge_begin_time: f32,
+    /// `CTFSniperRifle::m_flChargedDamage` (0..150).
+    pub sniper_charged_dmg: f32,
     /// `CTFWeaponFlameThrower::m_iWeaponState` / `CTFMinigun::m_iWeaponState` (2=firing, 3=airblast/spun).
     pub weapon_state: u8,
     /// `CTFFlameThrower::m_bCritFire` (live crit flame state for normal & Phlogistinator flamethrowers).
@@ -319,6 +344,11 @@ impl Default for WeaponState {
             owner_entity: 0,
             item_def_index: 0,
             clip1: -1,
+            primary_ammo_type: -1,
+            weapon_hud_flags: 0,
+            pipebomb_count: 0,
+            charge_begin_time: 0.0,
+            sniper_charged_dmg: 0.0,
             weapon_state: 0,
             crit_fire: false,
             muzzle_style: MuzzleFlashStyle::None,
@@ -460,12 +490,208 @@ impl Default for DynamicPropState {
 }
 
 /// Globally transmitted (`FL_EDICT_ALWAYS`) `CTFObjectiveResource` control point state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ObjectiveResourceState {
     pub valid: bool,
     pub num_control_points: u8,
     /// `m_iOwner[0..8]` (0 = neutral/unassigned, 2 = RED, 3 = BLU).
     pub owner: [u8; 8],
+    /// `m_iCappingTeam[0..8]` (0 = none, 2 = RED, 3 = BLU).
+    pub capping_team: [u8; 8],
+    /// Bitmask of `m_bCPLocked[0..8]`.
+    pub cp_locked: u8,
+    /// Bitmask of `m_bCPIsVisible[0..8]` (1 = visible).
+    pub cp_visible: u8,
+    /// Bitmask of `m_bInMiniRound[0..8]` (1 = active in current mini-round).
+    pub cp_in_mini_round: u8,
+    /// `m_flPathDistance[0..8]` (`0.0..=1.0` normalized Payload track position).
+    pub path_distance: [f32; 8],
+    /// Bitmask of `m_bTeamCanCap[cp + team*8]` for RED (`[0]`) and BLU (`[1]`).
+    pub team_can_cap: [u8; 2],
+    /// Whether `m_bTeamCanCap` has been populated from the wire.
+    pub team_can_cap_valid: bool,
+    /// `m_iPreviousPoints[k + cp*3 + team*24]` for RED (`[0]`) and BLU (`[1]`), `-1` = none.
+    pub prev_points: [[[i8; 3]; 8]; 2],
+}
+
+impl Default for ObjectiveResourceState {
+    fn default() -> Self {
+        Self {
+            valid: false,
+            num_control_points: 0,
+            owner: [0; 8],
+            capping_team: [0; 8],
+            cp_locked: 0,
+            cp_visible: 0,
+            cp_in_mini_round: 0,
+            path_distance: [0.0; 8],
+            team_can_cap: [0xFF, 0xFF],
+            team_can_cap_valid: false,
+            prev_points: [[[-1; 3]; 8]; 2],
+        }
+    }
+}
+
+impl ObjectiveResourceState {
+    /// Exact Valve `CControlPointIcon::IsPointLocked()` (`hud_controlpointicons.cpp:410-429`) +
+    /// `CTFGameRules::TeamMayCapturePoint()` (`tf_gamerules.cpp:16142-16185`)!
+    pub fn is_point_locked(&self, cp: usize) -> bool {
+        let num_cp = (self.num_control_points as usize).min(8);
+        if cp >= num_cp {
+            return false;
+        }
+        if (self.cp_locked & (1u8 << cp)) != 0 {
+            return true;
+        }
+        if !self.team_can_cap_valid {
+            return false;
+        }
+        let mut any_team_can_cap = false;
+        for (ti, team_num) in [(0usize, 2u8), (1usize, 3u8)] {
+            if self.owner[cp] == team_num {
+                continue;
+            }
+            if (self.team_can_cap[ti] & (1u8 << cp)) == 0 {
+                continue;
+            }
+            let first_prev = self.prev_points[ti][cp][0];
+            if first_prev == cp as i8 {
+                // Points set to require themselves are always cappable!
+                any_team_can_cap = true;
+                break;
+            }
+            if first_prev == -1 {
+                // No custom previous point -> Valve linear 5CP rule (`tf_gamerules.cpp:16182-16183`):
+                // `abs(GetFarthestOwnedControlPoint(team) - cp) <= 1`
+                let farthest: i32 = if team_num == 3 {
+                    // BLU advances 0 -> num_cp-1
+                    (0..num_cp)
+                        .rev()
+                        .find(|&i| self.owner[i] == 3)
+                        .map(|i| i as i32)
+                        .unwrap_or(-1)
+                } else {
+                    // RED advances num_cp-1 -> 0
+                    (0..num_cp)
+                        .find(|&i| self.owner[i] == 2)
+                        .map(|i| i as i32)
+                        .unwrap_or(num_cp as i32)
+                };
+                if (farthest - cp as i32).abs() <= 1 {
+                    any_team_can_cap = true;
+                    break;
+                }
+            } else {
+                // Explicit `m_iPreviousPoints`: all valid prerequisite points must be owned by `team_num`
+                let mut prereqs_met = true;
+                for &prev in &self.prev_points[ti][cp] {
+                    if prev >= 0 && (prev as usize) < num_cp && (prev as usize) != cp {
+                        if self.owner[prev as usize] != team_num {
+                            prereqs_met = false;
+                            break;
+                        }
+                    }
+                }
+                if prereqs_met {
+                    any_team_can_cap = true;
+                    break;
+                }
+            }
+        }
+        !any_team_can_cap
+    }
+}
+
+/// Live `CTeamRoundTimer` state for round & KOTH clocks.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct RoundTimerState {
+    pub active: bool,
+    pub end_time: f32,
+    pub time_remaining: f32,
+    pub max_length: i16,
+    pub paused: bool,
+    pub is_disabled: bool,
+    pub in_setup: bool,
+    pub show_in_hud: bool,
+    pub state: u8,
+}
+
+/// Live `CTeamTrainWatcher` state for Payload cart progress HUD (`ObjectiveStatusEscort`).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct TrainWatcherState {
+    pub active: bool,
+    pub progress: f32,
+    pub speed_level: i8,
+    pub num_cappers: u8,
+    pub recede_time: f32,
+}
+
+/// Compact `CTFPlayerResource` + Round/KOTH/Payload snapshot for VGUI2 HUD elements
+/// (`HudMatchStatus`, `TeamStatus`, `ObjectiveStatusTimePanel`, `HudKothTimeStatus`, `ObjectiveStatusEscort`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MatchHudState {
+    pub valid: bool,
+    pub is_koth: bool,
+    pub in_setup: bool,
+    pub in_overtime: bool,
+    pub round_state: u8,
+    /// `CTFGameRulesProxy::m_nMatchGroupType` (`-1` = invalid/community classic HUD; `> 0` = Casual/Comp match HUD).
+    pub match_group_type: i8,
+    /// `server_tick - demo_tick` so `gpGlobals->curtime = (cur_tick + server_tick_offset) * tick_interval`!
+    pub server_tick_offset: i32,
+    pub main_timer: RoundTimerState,
+    pub red_koth_timer: RoundTimerState,
+    pub blu_koth_timer: RoundTimerState,
+    pub escort: TrainWatcherState,
+    /// `CTFPlayerResource` per player slot `1..=33`.
+    pub pr_connected_mask: u64,
+    pub pr_team: [u8; 34],
+    pub pr_class: [u8; 34],
+    pub pr_alive_mask: u64,
+    pub pr_max_health: [i16; 34],
+    pub pr_respawn_time: [f32; 34],
+    pub pr_score: [i16; 34],
+}
+
+impl Default for MatchHudState {
+    fn default() -> Self {
+        Self {
+            valid: false,
+            is_koth: false,
+            in_setup: false,
+            in_overtime: false,
+            round_state: 0,
+            match_group_type: -1,
+            server_tick_offset: 0,
+            main_timer: RoundTimerState::default(),
+            red_koth_timer: RoundTimerState::default(),
+            blu_koth_timer: RoundTimerState::default(),
+            escort: TrainWatcherState::default(),
+            pr_connected_mask: 0,
+            pr_team: [0; 34],
+            pr_class: [0; 34],
+            pr_alive_mask: 0,
+            pr_max_health: [0; 34],
+            pr_respawn_time: [0.0; 34],
+            pr_score: [0; 34],
+        }
+    }
+}
+
+/// Per-tick compact POV HUD telemetry (ammo reserve, metal, cloak/charge/rage meters, stickies, max HP).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PovHudSnapshot {
+    pub reserve_ammo: i16,
+    pub metal: u16,
+    pub active_ammo_type: i8,
+    pub weapon_hud_flags: u8,
+    pub item_def_index: u16,
+    pub active_pipes: u8,
+    pub cloak_pct: u8,
+    pub effect_meter_pct: u8,
+    pub charge_pct: u8,
+    pub medigun_target: u8,
+    pub max_health: i16,
 }
 
 /// Tracked live projectile state (rockets, pipes, stickies, arrows, flares, etc.).
@@ -628,6 +854,13 @@ pub struct EntityWorld {
     /// Globally transmitted (`FL_EDICT_ALWAYS`) `CTFObjectiveResource` control point owners.
     pub objective_resource: ObjectiveResourceState,
     pub objective_dirty: bool,
+    /// Global match HUD state (`CTFPlayerResource`, `CTeamRoundTimer`, `CTeamTrainWatcher`, `CTFGameRulesProxy`).
+    pub match_hud: MatchHudState,
+    pub match_hud_dirty: bool,
+    round_timers: Vec<(u16, RoundTimerState)>,
+    red_koth_timer_eid: u16,
+    blu_koth_timer_eid: u16,
+    train_watcher_eid: u16,
     /// Compact active-entity bitsets so per-tick snapshotting runs in O(active) instead of O(2048)!
     active_slots: BitSet2048,
     pub active_players: u128,
@@ -689,6 +922,12 @@ impl EntityWorld {
             flame_managers: vec![FlameManagerState::default(); MAX_EDICTS],
             objective_resource: ObjectiveResourceState::default(),
             objective_dirty: false,
+            match_hud: MatchHudState::default(),
+            match_hud_dirty: false,
+            round_timers: Vec::with_capacity(4),
+            red_koth_timer_eid: 0,
+            blu_koth_timer_eid: 0,
+            train_watcher_eid: 0,
             active_slots: BitSet2048::default(),
             active_players: 0,
             active_mediguns: BitSet2048::default(),
@@ -1336,6 +1575,7 @@ impl EntityWorld {
                         let w = &mut self.weapons[eid];
                         w.muzzle_style = class.muzzle_style;
                         w.tracer_style = class.tracer_style;
+                        w.weapon_hud_flags = class.weapon_hud_flags;
                         if let Some((prev_p, prev_t)) = prev_weapon_mf {
                             if w.muzzle_parity != prev_p {
                                 w.last_muzzle_tick = tick;
@@ -1552,6 +1792,10 @@ impl EntityWorld {
             ClassKind::WearableVm => self.wearable_vms[eid].active,
             ClassKind::FlameManager => self.flame_managers[eid].active,
             ClassKind::ObjectiveResource => self.objective_resource.valid,
+            ClassKind::PlayerResource
+            | ClassKind::RoundTimer
+            | ClassKind::TrainWatcher
+            | ClassKind::GameRules => self.match_hud.valid,
             _ => false,
         }
     }
@@ -1604,6 +1848,20 @@ impl EntityWorld {
                 self.wearable_vms[eid].active = false;
                 self.active_wearable_vms.remove(eid);
             }
+            ClassKind::RoundTimer => {
+                let eid16 = eid as u16;
+                if let Some(pos) = self.round_timers.iter().position(|(id, _)| *id == eid16) {
+                    self.round_timers.remove(pos);
+                    self.sync_round_timers_into_match_hud();
+                }
+            }
+            ClassKind::TrainWatcher => {
+                if self.train_watcher_eid == eid as u16 {
+                    self.train_watcher_eid = 0;
+                    self.match_hud.escort.active = false;
+                    self.match_hud_dirty = true;
+                }
+            }
             ClassKind::FlameManager => {
                 self.flame_managers[eid].active = false;
                 self.active_flame_managers.remove(eid);
@@ -1625,6 +1883,7 @@ impl EntityWorld {
                 self.mediguns[eid].get_or_insert_with(MedigunState::default);
                 self.active_mediguns.insert(eid);
                 self.weapons[eid].active = true;
+                self.weapons[eid].weapon_hud_flags = crate::datatable::WEAPON_HUD_MEDIGUN;
             }
             ClassKind::Weapon => {
                 self.weapons[eid].active = true;
@@ -1977,6 +2236,20 @@ impl EntityWorld {
                 self.wearable_vms[eid].active = false;
                 self.active_wearable_vms.remove(eid);
             }
+            ClassKind::RoundTimer => {
+                let eid16 = eid as u16;
+                if let Some(pos) = self.round_timers.iter().position(|(id, _)| *id == eid16) {
+                    self.round_timers.remove(pos);
+                    self.sync_round_timers_into_match_hud();
+                }
+            }
+            ClassKind::TrainWatcher => {
+                if self.train_watcher_eid == eid as u16 {
+                    self.train_watcher_eid = 0;
+                    self.match_hud.escort.active = false;
+                    self.match_hud_dirty = true;
+                }
+            }
             ClassKind::FlameManager => {
                 self.flame_managers[eid].active = false;
                 self.active_flame_managers.remove(eid);
@@ -2166,6 +2439,24 @@ impl EntityWorld {
                         p.model_scale = s;
                     }
                 }
+                TrackSlot::PlayerAmmo(slot) => {
+                    let a = hp.decoder.decode_i32(&mut br, cold)?.clamp(-1, 9999) as i16;
+                    if (slot as usize) < p.ammo.len() {
+                        p.ammo[slot as usize] = a;
+                    }
+                }
+                TrackSlot::CloakMeter => {
+                    p.cloak_meter = hp.decoder.decode_f32(&mut br, cold)?.clamp(0.0, 100.0);
+                }
+                TrackSlot::ChargeMeter => {
+                    p.charge_meter = hp.decoder.decode_f32(&mut br, cold)?.clamp(0.0, 100.0);
+                }
+                TrackSlot::EnergyDrinkMeter => {
+                    p.energy_drink_meter = hp.decoder.decode_f32(&mut br, cold)?.clamp(0.0, 100.0);
+                }
+                TrackSlot::RageMeter => {
+                    p.rage_meter = hp.decoder.decode_f32(&mut br, cold)?.clamp(0.0, 100.0);
+                }
                 _ => {
                     let _ = hp.decoder.skip(&mut br, cold)?;
                 }
@@ -2236,6 +2527,18 @@ impl EntityWorld {
                     // Valve `SendPropIntWithMinusOneFlag` / `RecvProxy_IntSubOne`
                     // (`basecombatweapon_shared.cpp:2837,2852`): wire encodes `clip + 1` (`0` => `-1`).
                     w.clip1 = (hp.decoder.decode_i32(&mut br, cold)? - 1).clamp(-1, 999) as i16;
+                }
+                TrackSlot::PrimaryAmmoType => {
+                    w.primary_ammo_type = hp.decoder.decode_i32(&mut br, cold)?.clamp(-1, 32) as i8;
+                }
+                TrackSlot::PipebombCount => {
+                    w.pipebomb_count = hp.decoder.decode_i32(&mut br, cold)?.clamp(0, 255) as u8;
+                }
+                TrackSlot::ChargeBeginTime => {
+                    w.charge_begin_time = hp.decoder.decode_f32(&mut br, cold)?;
+                }
+                TrackSlot::SniperChargedDmg => {
+                    w.sniper_charged_dmg = hp.decoder.decode_f32(&mut br, cold)?.clamp(0.0, 200.0);
                 }
                 TrackSlot::WeaponState => {
                     w.weapon_state = hp.decoder.decode_i32(&mut br, cold)?.clamp(0, 255) as u8;
@@ -2901,6 +3204,23 @@ impl EntityWorld {
                             p.model_scale = s;
                         }
                     }
+                    (TrackSlot::PlayerAmmo(slot), DecodedValue::Int(a)) => {
+                        if (slot as usize) < p.ammo.len() {
+                            p.ammo[slot as usize] = a.clamp(-1, 9999) as i16;
+                        }
+                    }
+                    (TrackSlot::CloakMeter, DecodedValue::Float(v)) => {
+                        p.cloak_meter = v.clamp(0.0, 100.0);
+                    }
+                    (TrackSlot::ChargeMeter, DecodedValue::Float(v)) => {
+                        p.charge_meter = v.clamp(0.0, 100.0);
+                    }
+                    (TrackSlot::EnergyDrinkMeter, DecodedValue::Float(v)) => {
+                        p.energy_drink_meter = v.clamp(0.0, 100.0);
+                    }
+                    (TrackSlot::RageMeter, DecodedValue::Float(v)) => {
+                        p.rage_meter = v.clamp(0.0, 100.0);
+                    }
                     _ => {}
                 }
             }
@@ -2948,6 +3268,18 @@ impl EntityWorld {
                     }
                     (TrackSlot::WeaponClip1, DecodedValue::Int(c)) => {
                         w.clip1 = (c - 1).clamp(-1, 999) as i16;
+                    }
+                    (TrackSlot::PrimaryAmmoType, DecodedValue::Int(a)) => {
+                        w.primary_ammo_type = a.clamp(-1, 32) as i8;
+                    }
+                    (TrackSlot::PipebombCount, DecodedValue::Int(c)) => {
+                        w.pipebomb_count = c.clamp(0, 255) as u8;
+                    }
+                    (TrackSlot::ChargeBeginTime, DecodedValue::Float(t)) => {
+                        w.charge_begin_time = t;
+                    }
+                    (TrackSlot::SniperChargedDmg, DecodedValue::Float(d)) => {
+                        w.sniper_charged_dmg = d.clamp(0.0, 200.0);
                     }
                     (TrackSlot::WeaponState, DecodedValue::Int(ws)) => {
                         w.weapon_state = ws.clamp(0, 255) as u8;
@@ -3422,11 +3754,400 @@ impl EntityWorld {
                             self.objective_dirty = true;
                         }
                     }
+                    (TrackSlot::ObjCpCappingTeam(cp_idx), DecodedValue::Int(team)) => {
+                        let idx = cp_idx as usize;
+                        let v = team.clamp(0, 255) as u8;
+                        if idx < 8 && obj.capping_team[idx] != v {
+                            obj.capping_team[idx] = v;
+                            self.objective_dirty = true;
+                        }
+                    }
+                    (TrackSlot::ObjCpLocked(cp_idx), DecodedValue::Int(locked)) => {
+                        if cp_idx < 8 {
+                            let mask = 1u8 << cp_idx;
+                            let next = if locked != 0 {
+                                obj.cp_locked | mask
+                            } else {
+                                obj.cp_locked & !mask
+                            };
+                            if obj.cp_locked != next {
+                                obj.cp_locked = next;
+                                self.objective_dirty = true;
+                            }
+                        }
+                    }
+                    (TrackSlot::ObjCpVisible(cp_idx), DecodedValue::Int(vis)) => {
+                        if cp_idx < 8 {
+                            let mask = 1u8 << cp_idx;
+                            let next = if vis != 0 {
+                                obj.cp_visible | mask
+                            } else {
+                                obj.cp_visible & !mask
+                            };
+                            if obj.cp_visible != next {
+                                obj.cp_visible = next;
+                                self.objective_dirty = true;
+                            }
+                        }
+                    }
+                    (TrackSlot::ObjCpInMiniRound(cp_idx), DecodedValue::Int(in_mr)) => {
+                        if cp_idx < 8 {
+                            let mask = 1u8 << cp_idx;
+                            let next = if in_mr != 0 {
+                                obj.cp_in_mini_round | mask
+                            } else {
+                                obj.cp_in_mini_round & !mask
+                            };
+                            if obj.cp_in_mini_round != next {
+                                obj.cp_in_mini_round = next;
+                                self.objective_dirty = true;
+                            }
+                        }
+                    }
+                    (TrackSlot::ObjCpPathDistance(cp_idx), DecodedValue::Float(dist)) => {
+                        let idx = cp_idx as usize;
+                        if idx < 8 && (obj.path_distance[idx] - dist).abs() > 1e-4 {
+                            obj.path_distance[idx] = dist;
+                            self.objective_dirty = true;
+                        }
+                    }
+                    (TrackSlot::ObjTeamCanCap(flat_idx), DecodedValue::Int(can_cap)) => {
+                        let team_idx = ((flat_idx - 16) / 8) as usize;
+                        let cp_idx = (flat_idx - 16) % 8;
+                        if team_idx < 2 && cp_idx < 8 {
+                            if !obj.team_can_cap_valid {
+                                obj.team_can_cap = [0, 0];
+                                obj.team_can_cap_valid = true;
+                            }
+                            let mask = 1u8 << cp_idx;
+                            let next = if can_cap != 0 {
+                                obj.team_can_cap[team_idx] | mask
+                            } else {
+                                obj.team_can_cap[team_idx] & !mask
+                            };
+                            if obj.team_can_cap[team_idx] != next {
+                                obj.team_can_cap[team_idx] = next;
+                                self.objective_dirty = true;
+                            }
+                        }
+                    }
+                    (TrackSlot::ObjPrevPoint(flat_idx), DecodedValue::Int(prev)) => {
+                        let rel = (flat_idx - 48) as usize;
+                        let team_idx = rel / 24;
+                        let rem = rel % 24;
+                        let cp_idx = rem / 3;
+                        let k = rem % 3;
+                        if team_idx < 2 && cp_idx < 8 && k < 3 {
+                            let v = prev.clamp(-1, 7) as i8;
+                            if obj.prev_points[team_idx][cp_idx][k] != v {
+                                obj.prev_points[team_idx][cp_idx][k] = v;
+                                self.objective_dirty = true;
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
+            ClassKind::PlayerResource => {
+                let mh = &mut self.match_hud;
+                mh.valid = true;
+                match (slot, val) {
+                    (TrackSlot::PrConnected(idx), DecodedValue::Int(c)) if idx < 64 => {
+                        let bit = 1u64 << idx;
+                        let next = if c != 0 {
+                            mh.pr_connected_mask | bit
+                        } else {
+                            mh.pr_connected_mask & !bit
+                        };
+                        if mh.pr_connected_mask != next {
+                            mh.pr_connected_mask = next;
+                            self.match_hud_dirty = true;
+                        }
+                    }
+                    (TrackSlot::PrTeam(idx), DecodedValue::Int(t)) if (idx as usize) < 34 => {
+                        let v = t.clamp(0, 255) as u8;
+                        if mh.pr_team[idx as usize] != v {
+                            mh.pr_team[idx as usize] = v;
+                            self.match_hud_dirty = true;
+                        }
+                    }
+                    (TrackSlot::PrAlive(idx), DecodedValue::Int(a)) if idx < 64 => {
+                        let bit = 1u64 << idx;
+                        let next = if a != 0 {
+                            mh.pr_alive_mask | bit
+                        } else {
+                            mh.pr_alive_mask & !bit
+                        };
+                        if mh.pr_alive_mask != next {
+                            mh.pr_alive_mask = next;
+                            self.match_hud_dirty = true;
+                        }
+                    }
+                    (TrackSlot::PrClass(idx), DecodedValue::Int(c)) if (idx as usize) < 34 => {
+                        let v = c.clamp(0, 255) as u8;
+                        if mh.pr_class[idx as usize] != v {
+                            mh.pr_class[idx as usize] = v;
+                            self.match_hud_dirty = true;
+                        }
+                    }
+                    (TrackSlot::PrMaxHealth(idx), DecodedValue::Int(h)) if (idx as usize) < 34 => {
+                        let v = h.clamp(0, 32767) as i16;
+                        if mh.pr_max_health[idx as usize] != v {
+                            mh.pr_max_health[idx as usize] = v;
+                            self.match_hud_dirty = true;
+                        }
+                    }
+                    (TrackSlot::PrRespawnTime(idx), DecodedValue::Float(rt))
+                        if (idx as usize) < 34 =>
+                    {
+                        if (mh.pr_respawn_time[idx as usize] - rt).abs() > 0.2 {
+                            mh.pr_respawn_time[idx as usize] = rt;
+                            self.match_hud_dirty = true;
+                        }
+                    }
+                    (TrackSlot::PrScore(idx), DecodedValue::Int(s)) if (idx as usize) < 34 => {
+                        let v = s.clamp(-32768, 32767) as i16;
+                        if mh.pr_score[idx as usize] != v {
+                            mh.pr_score[idx as usize] = v;
+                            self.match_hud_dirty = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ClassKind::RoundTimer => {
+                let eid16 = eid as u16;
+                let rt = if let Some((_, existing)) =
+                    self.round_timers.iter_mut().find(|(id, _)| *id == eid16)
+                {
+                    existing
+                } else {
+                    self.round_timers.push((
+                        eid16,
+                        RoundTimerState {
+                            active: true,
+                            ..Default::default()
+                        },
+                    ));
+                    &mut self.round_timers.last_mut().unwrap().1
+                };
+                rt.active = true;
+                match (slot, val) {
+                    (TrackSlot::TimerEndTime, DecodedValue::Float(v)) => rt.end_time = v,
+                    (TrackSlot::TimerRemaining, DecodedValue::Float(v)) => rt.time_remaining = v,
+                    (TrackSlot::TimerMaxLength, DecodedValue::Int(v)) => {
+                        rt.max_length = v.clamp(0, 32767) as i16;
+                    }
+                    (TrackSlot::TimerPaused, DecodedValue::Int(v)) => rt.paused = v != 0,
+                    (TrackSlot::TimerIsDisabled, DecodedValue::Int(v)) => rt.is_disabled = v != 0,
+                    (TrackSlot::TimerInSetup, DecodedValue::Int(v)) => rt.in_setup = v != 0,
+                    (TrackSlot::TimerShowInHud, DecodedValue::Int(v)) => rt.show_in_hud = v != 0,
+                    (TrackSlot::TimerState, DecodedValue::Int(v)) => {
+                        rt.state = v.clamp(0, 255) as u8;
+                        // `RT_STATE_SETUP == 0` in `teamplay_round_timer.h`!
+                        rt.in_setup = rt.state == 0;
+                    }
+                    _ => {}
+                }
+                self.sync_round_timers_into_match_hud();
+            }
+            ClassKind::TrainWatcher => {
+                // Multi-stage payload maps can have multiple `CTeamTrainWatcher` entities;
+                // switch active watcher if a different watcher reports live progress or cappers!
+                let switch_to_this = self.train_watcher_eid == 0
+                    || self.train_watcher_eid == eid as u16
+                    || matches!(
+                        (slot, &val),
+                        (TrackSlot::TrainProgress, DecodedValue::Float(p)) if *p > 0.001
+                    )
+                    || matches!(
+                        (slot, &val),
+                        (TrackSlot::TrainNumCappers, DecodedValue::Int(n)) if *n > 0
+                    );
+                if switch_to_this {
+                    self.train_watcher_eid = eid as u16;
+                    let esc = &mut self.match_hud.escort;
+                    esc.active = true;
+                    self.match_hud.valid = true;
+                    match (slot, val) {
+                        (TrackSlot::TrainProgress, DecodedValue::Float(p)) => {
+                            esc.progress = p.clamp(0.0, 1.0);
+                        }
+                        (TrackSlot::TrainSpeedLevel, DecodedValue::Int(s)) => {
+                            esc.speed_level = s.clamp(-128, 127) as i8;
+                        }
+                        (TrackSlot::TrainNumCappers, DecodedValue::Int(n)) => {
+                            esc.num_cappers = n.clamp(0, 255) as u8;
+                        }
+                        (TrackSlot::TrainRecedeTime, DecodedValue::Float(t)) => {
+                            esc.recede_time = t;
+                        }
+                        _ => {}
+                    }
+                    self.match_hud_dirty = true;
+                }
+            }
+            ClassKind::GameRules => {
+                self.match_hud.valid = true;
+                match (slot, val) {
+                    (TrackSlot::GrPlayingKoth, DecodedValue::Int(v)) => {
+                        self.match_hud.is_koth = v != 0;
+                    }
+                    (TrackSlot::GrRedKothTimer, DecodedValue::Int(h)) => {
+                        let u = h as u32;
+                        self.red_koth_timer_eid =
+                            if u == 0 || u == 0x1F_FFFF || (u & 0x7FF) == 0x7FF {
+                                0
+                            } else {
+                                (u & 0x7FF) as u16
+                            };
+                    }
+                    (TrackSlot::GrBlueKothTimer, DecodedValue::Int(h)) => {
+                        let u = h as u32;
+                        self.blu_koth_timer_eid =
+                            if u == 0 || u == 0x1F_FFFF || (u & 0x7FF) == 0x7FF {
+                                0
+                            } else {
+                                (u & 0x7FF) as u16
+                            };
+                    }
+                    (TrackSlot::GrInSetup, DecodedValue::Int(v)) => {
+                        self.match_hud.in_setup = v != 0;
+                    }
+                    (TrackSlot::GrInOvertime, DecodedValue::Int(v)) => {
+                        self.match_hud.in_overtime = v != 0;
+                    }
+                    (TrackSlot::GrRoundState, DecodedValue::Int(v)) => {
+                        self.match_hud.round_state = v.clamp(0, 255) as u8;
+                    }
+                    (TrackSlot::GrMatchGroupType, DecodedValue::Int(v)) => {
+                        self.match_hud.match_group_type = v.clamp(-128, 127) as i8;
+                    }
+                    _ => {}
+                }
+                self.sync_round_timers_into_match_hud();
+            }
             _ => {}
         }
+    }
+
+    fn sync_round_timers_into_match_hud(&mut self) {
+        self.match_hud.valid = true;
+        if self.red_koth_timer_eid != 0 {
+            if let Some((_, rt)) = self
+                .round_timers
+                .iter()
+                .find(|(id, _)| *id == self.red_koth_timer_eid)
+            {
+                self.match_hud.red_koth_timer = *rt;
+            }
+        }
+        if self.blu_koth_timer_eid != 0 {
+            if let Some((_, rt)) = self
+                .round_timers
+                .iter()
+                .find(|(id, _)| *id == self.blu_koth_timer_eid)
+            {
+                self.match_hud.blu_koth_timer = *rt;
+            }
+        }
+        if let Some((_, rt)) = self
+            .round_timers
+            .iter()
+            .find(|(id, t)| {
+                t.active
+                    && !t.is_disabled
+                    && t.show_in_hud
+                    && *id != self.red_koth_timer_eid
+                    && *id != self.blu_koth_timer_eid
+            })
+            .or_else(|| {
+                self.round_timers.iter().find(|(id, t)| {
+                    t.active
+                        && !t.is_disabled
+                        && *id != self.red_koth_timer_eid
+                        && *id != self.blu_koth_timer_eid
+                })
+            })
+            .or_else(|| {
+                self.round_timers.iter().find(|(id, t)| {
+                    t.active && *id != self.red_koth_timer_eid && *id != self.blu_koth_timer_eid
+                })
+            })
+        {
+            self.match_hud.main_timer = *rt;
+        }
+        self.match_hud_dirty = true;
+    }
+
+    /// Snapshot live POV HUD telemetry (reserve ammo, metal, meters, stickies, max HP).
+    pub fn snapshot_pov_hud(&self, pov_eid: usize, tick: i32, tick_interval: f32) -> PovHudSnapshot {
+        let mut out = PovHudSnapshot {
+            reserve_ammo: -1,
+            active_ammo_type: -1,
+            ..Default::default()
+        };
+        if pov_eid == 0 || pov_eid >= self.players.len() {
+            return out;
+        }
+        let p = &self.players[pov_eid];
+        out.metal = p.ammo[3].max(0) as u16;
+        out.cloak_pct = p.cloak_meter.round().clamp(0.0, 100.0) as u8;
+        let max_eff = p.charge_meter.max(p.energy_drink_meter).max(p.rage_meter);
+        out.effect_meter_pct = max_eff.round().clamp(0.0, 100.0) as u8;
+        if pov_eid < self.match_hud.pr_max_health.len() && self.match_hud.pr_max_health[pov_eid] > 0 {
+            out.max_health = self.match_hud.pr_max_health[pov_eid];
+        }
+
+        let wh = p.active_weapon_ehandle;
+        let weid = if wh == 0 || wh == 0x1F_FFFF || (wh & 0x7FF) == 0x7FF {
+            0
+        } else {
+            (wh & 0x7FF) as usize
+        };
+        if weid > 0 && weid < self.weapons.len() && self.weapons[weid].active {
+            let w = &self.weapons[weid];
+            out.active_ammo_type = w.primary_ammo_type;
+            out.weapon_hud_flags = w.weapon_hud_flags;
+            out.item_def_index = w.item_def_index;
+            if w.item_def_index == 998 {
+                out.weapon_hud_flags |= crate::datatable::WEAPON_HUD_VACCINATOR;
+            }
+            if w.primary_ammo_type >= 0 && (w.primary_ammo_type as usize) < p.ammo.len() {
+                out.reserve_ammo = p.ammo[w.primary_ammo_type as usize];
+            }
+            if (w.weapon_hud_flags & crate::datatable::WEAPON_HUD_SNIPER_RIFLE) != 0 {
+                out.charge_pct = ((w.sniper_charged_dmg / 150.0) * 100.0)
+                    .round()
+                    .clamp(0.0, 100.0) as u8;
+            } else if w.charge_begin_time > 0.0 {
+                let cur_t = tick as f32 * tick_interval;
+                let max_charge = if (w.weapon_hud_flags & crate::datatable::WEAPON_HUD_BOW) != 0 {
+                    1.0
+                } else {
+                    4.0
+                };
+                let frac = ((cur_t - w.charge_begin_time) / max_charge).clamp(0.0, 1.0);
+                out.charge_pct = (frac * 100.0).round() as u8;
+            }
+        }
+
+        for (eid, w) in self.weapons.iter().enumerate() {
+            if w.active && w.owner_entity as usize == pov_eid {
+                if (w.weapon_hud_flags & crate::datatable::WEAPON_HUD_PIPEBOMB) != 0 {
+                    out.active_pipes = w.pipebomb_count;
+                }
+                if let Some(m) = self.mediguns[eid] {
+                    if m.healing_target > 0 && m.healing_target < 128 {
+                        out.medigun_target = m.healing_target as u8;
+                    }
+                    if m.item_def_index == 998 {
+                        out.weapon_hud_flags |= crate::datatable::WEAPON_HUD_VACCINATOR;
+                    }
+                }
+            }
+        }
+        out
     }
 }
 
@@ -3934,6 +4655,7 @@ mod tests {
                     prop_is_transient: false,
                     prop_is_building: false,
                     prop_pose_loop_mask: 0,
+                    weapon_hud_flags: 0,
                     fast_props: anim_fast,
                     tracked_props: anim_tracked,
                     props: anim_props,
@@ -3951,6 +4673,7 @@ mod tests {
                     prop_is_transient: false,
                     prop_is_building: false,
                     prop_pose_loop_mask: 0,
+                    weapon_hud_flags: 0,
                     fast_props: fb_fast,
                     tracked_props: fb_tracked,
                     props: fb_props,
@@ -4134,6 +4857,7 @@ mod tests {
                 prop_is_transient: false,
                 prop_is_building: false,
                 prop_pose_loop_mask: 0,
+                weapon_hud_flags: 0,
                 fast_props: rkt_fast,
                 tracked_props: rkt_tracked,
                 props: rkt_props,
@@ -4274,6 +4998,7 @@ mod tests {
                     prop_is_transient: false,
                     prop_is_building: false,
                     prop_pose_loop_mask: 0,
+                    weapon_hud_flags: 0,
                     fast_props: wep_fast,
                     tracked_props: wep_tracked,
                     props: wep_props,
@@ -4291,6 +5016,7 @@ mod tests {
                     prop_is_transient: false,
                     prop_is_building: false,
                     prop_pose_loop_mask: 0,
+                    weapon_hud_flags: 0,
                     fast_props: ply_fast,
                     tracked_props: ply_tracked,
                     props: ply_props,
@@ -4405,6 +5131,7 @@ mod tests {
                     prop_is_transient: false,
                     prop_is_building: false,
                     prop_pose_loop_mask: 0,
+                    weapon_hud_flags: 0,
                     fast_props: dp_fast.clone(),
                     tracked_props: dp_tracked.clone(),
                     props: dp_props.clone(),
@@ -4422,6 +5149,7 @@ mod tests {
                     prop_is_transient: true,
                     prop_is_building: true,
                     prop_pose_loop_mask: 1 << 1,
+                    weapon_hud_flags: 0,
                     fast_props: dp_fast,
                     tracked_props: dp_tracked,
                     props: dp_props,
@@ -4439,6 +5167,7 @@ mod tests {
                     prop_is_transient: false,
                     prop_is_building: false,
                     prop_pose_loop_mask: 0,
+                    weapon_hud_flags: 0,
                     fast_props: obj_fast,
                     tracked_props: obj_tracked,
                     props: obj_props,

@@ -44,6 +44,8 @@ fn main() {
         "shaders/composite.frag",
         "shaders/egui.vert",
         "shaders/egui.frag",
+        "shaders/vgui.vert",
+        "shaders/vgui.frag",
     ];
 
     for src in shaders {
