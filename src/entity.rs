@@ -924,7 +924,16 @@ impl EntityWorld {
         let mut depth = 0;
         while parent > 0 && parent < MAX_EDICTS && depth < 4 {
             depth += 1;
-            let (p_orig, p_ang, next_parent) = if parent < self.players.len() {
+            // Check active non-player parents FIRST! On 24/32-player TF2 servers, entity slots
+            // `34..127` (`< self.players.len()`) hold regular map entities like `CFuncTrackTrain`
+            // (e.g. `pl_frontier_final` Lil' Chew-Chew `minecart_tracktrain` at eid=56!).
+            let (p_orig, p_ang, next_parent) = if self.dynamic_props[parent].active {
+                let pd = &self.dynamic_props[parent];
+                (pd.origin, pd.angles, pd.move_parent as usize)
+            } else if parent < self.players.len()
+                && (self.slots[parent].kind == ClassKind::Player
+                    || (!self.slots[parent].active && parent <= 33))
+            {
                 had_player_parent = true;
                 if self.players[parent].in_pvs {
                     let pl = &self.players[parent];
@@ -933,9 +942,6 @@ impl EntityWorld {
                     // Parent player left PVS: hide player-attached prop instead of detaching at local origin!
                     return None;
                 }
-            } else if self.dynamic_props[parent].active {
-                let pd = &self.dynamic_props[parent];
-                (pd.origin, pd.angles, pd.move_parent as usize)
             } else {
                 break;
             };
@@ -4551,5 +4557,49 @@ mod tests {
 
         // OBS_MODE_IN_EYE spectating target 15 (who has no VM): MUST return None, NOT dead POV's stale VM!
         assert!(world.resolve_pov_viewmodel(24, Some(15)).is_none());
+    }
+
+    #[test]
+    fn resolve_dynamic_prop_parented_to_low_eid_map_entity_resolves_world_transform() {
+        let mut world = EntityWorld::new();
+        // Simulate `pl_frontier_final` Lil' Chew-Chew: `minecart_tracktrain` at eid=56 (< 128!)
+        // and `minecart_prop` at eid=53 parented to eid=56.
+        world.dynamic_props[56] = super::DynamicPropState {
+            active: true,
+            in_pvs: true,
+            model_index: 6,
+            render_mode: 10,
+            origin: [2294.0, 384.0, 236.0],
+            angles: [0.0, 180.0, 0.0],
+            ..Default::default()
+        };
+        world.dynamic_props[53] = super::DynamicPropState {
+            active: true,
+            in_pvs: true,
+            model_index: 1141,
+            move_parent: 56,
+            origin: [92.0, -1.0, -8.0],
+            angles: [0.0, 0.0, 0.0],
+            ..Default::default()
+        };
+        let (orig, ang, had_player) = world
+            .resolve_dynamic_prop_world_ex(53)
+            .expect("prop parented to eid=56 CFuncTrackTrain must resolve");
+        assert!(!had_player);
+        assert!((orig[0] - (2294.0 - 92.0)).abs() < 1e-2, "orig={orig:?}");
+        assert!((orig[1] - (384.0 + 1.0)).abs() < 1e-2, "orig={orig:?}");
+        assert!((orig[2] - (236.0 - 8.0)).abs() < 1e-2, "orig={orig:?}");
+        assert!((ang[1] - 180.0).abs() < 1e-2);
+
+        // Meanwhile a prop attached to an out-of-PVS player (eid=7) still hides cleanly!
+        world.dynamic_props[200] = super::DynamicPropState {
+            active: true,
+            in_pvs: true,
+            model_index: 500,
+            move_parent: 7,
+            origin: [0.0, 0.0, 10.0],
+            ..Default::default()
+        };
+        assert!(world.resolve_dynamic_prop_world_ex(200).is_none());
     }
 }

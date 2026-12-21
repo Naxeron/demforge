@@ -6141,8 +6141,8 @@ fn emit_map_light_fx(
         let angle_fade = (1.0 - ((axis_dot - 0.80) / 0.20).clamp(0.0, 1.0)).max(0.15);
         let dist_fade = (1.0 - ((dist - 1200.0) / 1000.0).clamp(0.0, 1.0)).clamp(0.0, 1.0);
         let near_fade = ((dist - 24.0) / 48.0).clamp(0.0, 1.0);
-        let alpha = sp.alpha * 0.12 * angle_fade * dist_fade * near_fade;
-        if alpha <= 0.004 {
+        let alpha = sp.alpha * 0.042 * angle_fade * dist_fade * near_fade;
+        if alpha <= 0.003 {
             continue;
         }
         let col = [sp.color[0], sp.color[1], sp.color[2], alpha];
@@ -6194,20 +6194,24 @@ fn emit_map_light_fx(
                     };
                     let h_dist_fade = (1.0 - ((h_dist - 1400.0) / 1000.0).clamp(0.0, 1.0)).clamp(0.0, 1.0);
                     let h_near_fade = ((h_dist - 20.0) / 48.0).clamp(0.0, 1.0);
-                    let h_gain = 0.58 * sp.alpha * color_fade * h_dist_fade * h_near_fade;
+                    let h_gain = 1.10 * sp.alpha * color_fade * h_dist_fade * h_near_fade;
                     if h_gain > 0.004 {
-                        let halo_rad = (30.0 * (sp.width / 96.0).clamp(0.55, 1.25) * (0.75 + 0.30 * axis_boost))
-                            .clamp(20.0, 62.0);
+                        // Valve's `SetHaloScale(60)` stays generous even for narrow spotlight cones
+                        // (e.g. `cp_hadal` submarine headlights `width=30`), scaling 1x..2x on-axis!
+                        let halo_rad = (36.0
+                            * (0.75 + 0.25 * (sp.width / 96.0).clamp(0.4, 1.3))
+                            * (0.78 + 0.34 * axis_boost))
+                            .clamp(26.0, 68.0);
                         let nudged = [
                             sp.origin[0] + local_dir[0] * 5.0,
                             sp.origin[1] + local_dir[1] * 5.0,
                             sp.origin[2] + local_dir[2] * 5.0,
                         ];
-                        // Linearize sRGB `rendercolor` into HDR linear space so warm bulbs stay golden-warm
+                        // `sp.color` is already linearized by `parse_rgb255` in `bsp.rs`!
                         let h_col = [
-                            sp.color[0].max(0.0).powf(2.2) * h_gain,
-                            sp.color[1].max(0.0).powf(2.2) * h_gain,
-                            sp.color[2].max(0.0).powf(2.2) * h_gain,
+                            sp.color[0].max(0.0) * h_gain,
+                            sp.color[1].max(0.0) * h_gain,
+                            sp.color[2].max(0.0) * h_gain,
                             0.0,
                         ];
                         push_fx_billboard(nudged, halo_rad, cam_right, cam_up, h_col, 0, out);

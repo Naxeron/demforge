@@ -37,18 +37,21 @@ void main() {
         vec3 s3 = texture(u_tex0, clamp(center + vec2( d.x,  d.y), uv_min, uv_max)).rgb;
         vec3 avg = (soft_bright(s0, pc.params.y) + soft_bright(s1, pc.params.y)
                   + soft_bright(s2, pc.params.y) + soft_bright(s3, pc.params.y)) * 0.25;
-        out_color = vec4(avg, 1.0);
+        // Pack unthresholded linear HDR luminance in `.a` so the existing H/V blur produces a
+        // zero-cost smooth full-frame luminance field for Valve Source HDR auto-exposure!
+        float lum = clamp(dot((s0 + s1 + s2 + s3) * 0.25, vec3(0.2126, 0.7152, 0.0722)), 0.0, 16.0);
+        out_color = vec4(avg, lum);
     } else {
-        // Wide smooth 9-tap separable Gaussian blur (linearly sampled)
+        // Wide smooth 9-tap separable Gaussian blur (linearly sampled; blurs both bloom RGB & HDR lum A)
         vec2 dir = (mode == 1) ? vec2(texel.x, 0.0) : vec2(0.0, texel.y);
         const float w[5] = float[5](0.204164, 0.180174, 0.123832, 0.066282, 0.027630);
         const float o[5] = float[5](0.0, 1.384615, 3.230769, 5.076923, 6.923077);
-        vec3 sum = texture(u_tex0, v_uv).rgb * w[0];
+        vec4 sum = texture(u_tex0, v_uv) * w[0];
         for (int i = 1; i < 5; ++i) {
             vec2 off = dir * o[i];
-            sum += texture(u_tex0, clamp(v_uv + off, vec2(0.002), vec2(0.998))).rgb * w[i];
-            sum += texture(u_tex0, clamp(v_uv - off, vec2(0.002), vec2(0.998))).rgb * w[i];
+            sum += texture(u_tex0, clamp(v_uv + off, vec2(0.002), vec2(0.998))) * w[i];
+            sum += texture(u_tex0, clamp(v_uv - off, vec2(0.002), vec2(0.998))) * w[i];
         }
-        out_color = vec4(sum, 1.0);
+        out_color = sum;
     }
 }

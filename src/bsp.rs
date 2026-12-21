@@ -1973,6 +1973,8 @@ pub struct BspEnvironment {
     pub has_skybox: bool,
     pub has_hdr_skybox: bool,
     pub has_cubemaps: bool,
+    pub tonemap_min: f32,
+    pub tonemap_max: f32,
     pub tonemap_exposure: f32,
     pub tonemap_bloom_scale: f32,
     pub lm_scale: f32,
@@ -2007,7 +2009,9 @@ impl Default for BspEnvironment {
             has_skybox: false,
             has_hdr_skybox: false,
             has_cubemaps: false,
-            tonemap_exposure: 0.88,
+            tonemap_min: 0.55,
+            tonemap_max: 1.00,
+            tonemap_exposure: 0.85,
             tonemap_bloom_scale: 0.50,
             lm_scale: 1.0,
             color_lut_weight: 0.0,
@@ -2190,6 +2194,15 @@ struct BrushEntityInstance {
     angles: [f32; 3],
 }
 
+struct MapRope {
+    p0: [f32; 3],
+    p1: [f32; 3],
+    slack: f32,
+    width: f32,
+    subdiv: u8,
+    color: [f32; 3],
+}
+
 struct ParsedEntities {
     skyname: String,
     env: BspEnvironment,
@@ -2201,6 +2214,7 @@ struct ParsedEntities {
     prop_lighting_origins: Vec<([f32; 3], [f32; 3])>,
     map_spotlights: Vec<MapSpotlight>,
     map_light_glows: Vec<MapLightGlow>,
+    map_ropes: Vec<MapRope>,
 }
 
 /// 6-sided VRAD ambient light cube decoded to linear HDR RGB (`+X, -X, +Y, -Y, +Z, -Z`).
@@ -4113,7 +4127,14 @@ where
         } else if has_albedo && !vmt.is_water && vmt.detail_blend_factor > 0.02 {
             if let Some(p) = vmt.detail.as_deref() {
                 if assets.has_file(p) {
-                    queue_vtf(p, VtfJobKind::Linear);
+                    queue_vtf(
+                        p,
+                        if vmt.detail_blend_mode == 5 {
+                            VtfJobKind::Srgb
+                        } else {
+                            VtfJobKind::Linear
+                        },
+                    );
                 }
             }
         }
@@ -4147,7 +4168,14 @@ where
                 if vmt.detail_blend_factor > 0.02 {
                     if let Some(p) = vmt.detail.as_deref() {
                         if assets.has_file(p) {
-                            queue_vtf(p, VtfJobKind::Linear);
+                            queue_vtf(
+                                p,
+                                if vmt.detail_blend_mode == 5 {
+                                    VtfJobKind::Srgb
+                                } else {
+                                    VtfJobKind::Linear
+                                },
+                            );
                         }
                     }
                 }
@@ -4435,7 +4463,7 @@ where
         {
             vmt.detail
                 .as_deref()
-                .and_then(|p| lookup_vtf(p, true))
+                .and_then(|p| lookup_vtf(p, vmt.detail_blend_mode != 5))
                 .unwrap_or(0)
         } else {
             0
@@ -4508,11 +4536,12 @@ where
         if blend_mod_slot != 0 {
             flags |= WORLD_FLAG_BLEND_MODULATE;
         } else if detail_slot != 0 {
-            if vmt.detail_blend_factor < 0.70 {
-                flags |= WORLD_FLAG_DETAIL_SOFT;
-            }
-            if vmt.detail_blend_mode == 1 {
+            if vmt.detail_blend_mode == 5 {
+                flags |= WORLD_FLAG_DETAIL_ADDITIVE | WORLD_FLAG_DETAIL_SOFT;
+            } else if vmt.detail_blend_mode == 1 {
                 flags |= WORLD_FLAG_DETAIL_ADDITIVE;
+            } else if vmt.detail_blend_factor < 0.70 {
+                flags |= WORLD_FLAG_DETAIL_SOFT;
             }
         }
 
@@ -4586,7 +4615,7 @@ where
                 let detail_slot = if albedo_slot != 0 && vmt.detail_blend_factor > 0.02 {
                     vmt.detail
                         .as_deref()
-                        .and_then(|p| lookup_vtf(p, true))
+                        .and_then(|p| lookup_vtf(p, vmt.detail_blend_mode != 5))
                         .unwrap_or(0)
                 } else {
                     0
@@ -4631,11 +4660,12 @@ where
                     flags |= WORLD_FLAG_SSBUMP;
                 }
                 if detail_slot != 0 {
-                    if vmt.detail_blend_factor < 0.70 {
-                        flags |= WORLD_FLAG_DETAIL_SOFT;
-                    }
-                    if vmt.detail_blend_mode == 1 {
+                    if vmt.detail_blend_mode == 5 {
+                        flags |= WORLD_FLAG_DETAIL_ADDITIVE | WORLD_FLAG_DETAIL_SOFT;
+                    } else if vmt.detail_blend_mode == 1 {
                         flags |= WORLD_FLAG_DETAIL_ADDITIVE;
+                    } else if vmt.detail_blend_factor < 0.70 {
+                        flags |= WORLD_FLAG_DETAIL_SOFT;
                     }
                 }
                 let bucket = if vmt.translucent || vmt.additive || vmt.is_refract {
@@ -5335,6 +5365,18 @@ where
         &mut stage_buckets,
         &mut sky3d_buckets,
     );
+
+    // 4b. Bake static `move_rope` / `keyframe_rope` overhead cables & catenary wires!
+    if !parsed_ents.map_ropes.is_empty() {
+        bake_ropes(
+            &parsed_ents.map_ropes,
+            &bsp_tree,
+            &parsed_ents.env,
+            &mut vertices,
+            &mut stage_buckets,
+            &mut sky3d_buckets,
+        );
+    }
 
     // 5. Append pre-baked Static Prop vertices + pack ALL stage/sky3d/submodel indices IN PARALLEL!
     //    Writing 150-230 MiB of static-prop vertices & 30-40 MiB of indices across worker threads
@@ -7545,7 +7587,17 @@ fn parse_entities(raw: &[u8]) -> ParsedEntities {
     let mut target_origins: FxHashMap<String, [f32; 3]> = FxHashMap::default();
     let mut pending_lighting_origins: Vec<([f32; 3], String)> = Vec::new();
     let mut map_spotlights: Vec<MapSpotlight> = Vec::new();
-    let mut map_light_glows: Vec<MapLightGlow> = Vec::new();
+    let mut pending_light_glows: Vec<(MapLightGlow, bool)> = Vec::new();
+    struct PendingRopeNode {
+        origin: [f32; 3],
+        next_key: String,
+        slack: f32,
+        width: f32,
+        subdiv: u8,
+        color: [f32; 3],
+    }
+    let mut rope_origins: FxHashMap<String, [f32; 3]> = FxHashMap::default();
+    let mut pending_ropes: Vec<PendingRopeNode> = Vec::new();
     let mut got_light_env = false;
     let mut got_fog = false;
     let mut got_shadow_ctrl = false;
@@ -7615,7 +7667,12 @@ fn parse_entities(raw: &[u8]) -> ParsedEntities {
                         .and_then(|v| v.trim().parse::<f32>().ok())
                         .unwrap_or(1.0)
                         .clamp(0.0, 1.0);
-                    let fog_enable = cur.get("fogenable").map(|v| v != "0").unwrap_or(true);
+                    // Exact Valve `CSkyCamera` default (`game/server/SkyCamera.cpp`): `m_skyboxData.fog.enable`
+                    // starts `false`; maps omitting `fogenable` (e.g. `cp_snakewater_final1`) have NO 3D skybox fog!
+                    let fog_enable = cur
+                        .get("fogenable")
+                        .map(|v| v.trim() != "0")
+                        .unwrap_or(false);
                     let tname = cur.get("targetname").cloned().unwrap_or_default();
                     sky_cameras.push((
                         tname,
@@ -7695,7 +7752,11 @@ fn parse_entities(raw: &[u8]) -> ParsedEntities {
                 }
                 "env_fog_controller" if !got_fog => {
                     got_fog = true;
-                    let enabled = cur.get("fogenable").map(|v| v != "0").unwrap_or(true);
+                    // Exact Valve `CFogController` constructor default (`game/server/fogcontroller.cpp:104`): `false`
+                    let enabled = cur
+                        .get("fogenable")
+                        .map(|v| v.trim() != "0")
+                        .unwrap_or(false);
                     if let Some(rgb) = cur.get("fogcolor").and_then(|v| parse_rgb255(v)) {
                         env.fog_color = rgb;
                     }
@@ -8142,13 +8203,16 @@ fn parse_entities(raw: &[u8]) -> ParsedEntities {
                                 .clamp(0.1, 4.0);
                             let sc = amt * hdr_sc;
                             if sc > 0.02 {
-                                map_light_glows.push(MapLightGlow {
-                                    origin,
-                                    radius: (scale * 32.0).clamp(10.0, 96.0),
-                                    color: [rgb[0] * sc, rgb[1] * sc, rgb[2] * sc],
-                                    max_dist: 1800.0,
-                                    outer_max_dist: 2800.0,
-                                });
+                                pending_light_glows.push((
+                                    MapLightGlow {
+                                        origin,
+                                        radius: (scale * 32.0).clamp(10.0, 96.0),
+                                        color: [rgb[0] * sc, rgb[1] * sc, rgb[2] * sc],
+                                        max_dist: 1800.0,
+                                        outer_max_dist: 2800.0,
+                                    },
+                                    rm == 9,
+                                ));
                             }
                         }
                     }
@@ -8188,13 +8252,66 @@ fn parse_entities(raw: &[u8]) -> ParsedEntities {
                                 .filter(|v| v.is_finite() && *v > 0.0)
                                 .unwrap_or(1.0)
                                 .clamp(0.1, 4.0);
-                            map_light_glows.push(MapLightGlow {
-                                origin,
-                                radius,
-                                color: [rgb[0] * hdr_sc, rgb[1] * hdr_sc, rgb[2] * hdr_sc],
-                                max_dist,
-                                outer_max_dist,
-                            });
+                            pending_light_glows.push((
+                                MapLightGlow {
+                                    origin,
+                                    radius,
+                                    color: [rgb[0] * hdr_sc, rgb[1] * hdr_sc, rgb[2] * hdr_sc],
+                                    max_dist,
+                                    outer_max_dist,
+                                },
+                                false,
+                            ));
+                        }
+                    }
+                }
+                "move_rope" | "keyframe_rope" => {
+                    let has_parent = cur.get("parentname").is_some_and(|p| !p.trim().is_empty());
+                    if !has_parent {
+                        if let Some(origin) = cur.get("origin").and_then(|v| parse_vec3(v)) {
+                            if let Some(tn) = cur.get("targetname").filter(|t| !t.trim().is_empty()) {
+                                rope_origins.insert(tn.trim().to_ascii_lowercase(), origin);
+                            }
+                            if let Some(nk) = cur.get("nextkey").filter(|t| !t.trim().is_empty()) {
+                                let slack = cur
+                                    .get("slack")
+                                    .and_then(|v| v.trim().parse::<f32>().ok())
+                                    .filter(|v| v.is_finite())
+                                    .unwrap_or(25.0);
+                                let width = cur
+                                    .get("width")
+                                    .and_then(|v| v.trim().parse::<f32>().ok())
+                                    .filter(|v| v.is_finite() && *v > 0.1)
+                                    .unwrap_or(2.0)
+                                    .clamp(0.8, 10.0);
+                                let subdiv = cur
+                                    .get("subdiv")
+                                    .and_then(|v| v.trim().parse::<u8>().ok())
+                                    .unwrap_or(4);
+                                let mat_l = cur
+                                    .get("ropematerial")
+                                    .map(|m| m.to_ascii_lowercase())
+                                    .unwrap_or_default();
+                                let color = if mat_l.contains("red") {
+                                    [0.30, 0.035, 0.035]
+                                } else if mat_l.contains("blue") {
+                                    [0.035, 0.08, 0.24]
+                                } else if mat_l.contains("chain") {
+                                    [0.14, 0.14, 0.15]
+                                } else if mat_l.contains("rope") {
+                                    [0.22, 0.16, 0.095]
+                                } else {
+                                    [0.035, 0.037, 0.042]
+                                };
+                                pending_ropes.push(PendingRopeNode {
+                                    origin,
+                                    next_key: nk.trim().to_ascii_lowercase(),
+                                    slack,
+                                    width,
+                                    subdiv,
+                                    color,
+                                });
+                            }
                         }
                     }
                 }
@@ -8212,11 +8329,18 @@ fn parse_entities(raw: &[u8]) -> ParsedEntities {
         }
     }
 
-    if let (Some(lo), Some(hi)) = (tonemap_min, tonemap_max) {
-        env.tonemap_exposure = ((lo + hi) * 0.61).clamp(0.55, 1.35);
-    } else if let Some(hi) = tonemap_max {
-        env.tonemap_exposure = (hi * 0.94).clamp(0.55, 1.35);
-    }
+    // Exact Valve `GetExposureRange` (`game/client/viewpostprocess.cpp:778-810`):
+    // if `AutoExposureMin > AutoExposureMax` (e.g. `cp_sunshine` [0.8, 0.6]), clamp `max = min`!
+    let (tm_lo, tm_hi) = match (tonemap_min, tonemap_max) {
+        (Some(lo), Some(hi)) => (lo, hi.max(lo)),
+        (Some(lo), None) => (lo, lo.max(1.0)),
+        (None, Some(hi)) => (hi.min(0.55), hi),
+        (None, None) => (0.55, 1.00),
+    };
+    env.tonemap_min = tm_lo.clamp(0.25, 2.5);
+    env.tonemap_max = tm_hi.clamp(env.tonemap_min, 3.0);
+    env.tonemap_exposure = (0.5 * (env.tonemap_min + env.tonemap_max))
+        .clamp(env.tonemap_min, env.tonemap_max);
     if let Some(bs) = tonemap_bloom {
         env.tonemap_bloom_scale = bs;
     }
@@ -8283,6 +8407,40 @@ fn parse_entities(raw: &[u8]) -> ParsedEntities {
         seed_props.push(sp);
     }
 
+    // Filter `kRenderWorldGlow` (`rendermode = 9`) `env_sprite`s embedded directly inside opaque
+    // `prop_dynamic` meshes (e.g. `cp_snakewater_final1` / `cp_outpost` `lantern001.mdl` at dz=+9..11 HU),
+    // which Source's hardware occlusion query (`PixelVisibility_FractionVisible`, `glowproxysize=4`)
+    // depth-occludes inside the opaque lantern body!
+    let mut map_light_glows = Vec::with_capacity(pending_light_glows.len());
+    for (g, is_world_glow) in pending_light_glows {
+        if is_world_glow {
+            let inside_prop = seed_props.iter().any(|sp| {
+                let dx = g.origin[0] - sp.origin[0];
+                let dy = g.origin[1] - sp.origin[1];
+                let dz = g.origin[2] - sp.origin[2];
+                dx * dx + dy * dy < 10.0 * 10.0 && dz >= -2.0 && dz <= 18.0
+            });
+            if inside_prop {
+                continue;
+            }
+        }
+        map_light_glows.push(g);
+    }
+
+    let mut map_ropes = Vec::with_capacity(pending_ropes.len());
+    for rn in pending_ropes {
+        if let Some(&p1) = rope_origins.get(&rn.next_key) {
+            map_ropes.push(MapRope {
+                p0: rn.origin,
+                p1,
+                slack: rn.slack,
+                width: rn.width,
+                subdiv: rn.subdiv,
+                color: rn.color,
+            });
+        }
+    }
+
     ParsedEntities {
         skyname,
         env,
@@ -8294,6 +8452,136 @@ fn parse_entities(raw: &[u8]) -> ParsedEntities {
         prop_lighting_origins,
         map_spotlights,
         map_light_glows,
+        map_ropes,
+    }
+}
+
+/// Bake static `move_rope` / `keyframe_rope` catenary cables into 3-sided tubular geometry
+/// using Valve's `ROPESLACK_FUDGEFACTOR = -100` (`public/rope_shared.h:45`) and VRAD ambient lighting.
+fn bake_ropes(
+    ropes: &[MapRope],
+    bsp_tree: &BspTree,
+    env: &BspEnvironment,
+    vertices: &mut Vec<WorldVertex>,
+    stage_buckets: &mut [StageIndexBuckets],
+    sky3d_buckets: &mut StageIndexBuckets,
+) {
+    if ropes.is_empty() || stage_buckets.is_empty() {
+        return;
+    }
+    const RING_ANGLES: [(f32, f32); 3] = [
+        (1.0, 0.0),
+        (-0.5, 0.8660254),
+        (-0.5, -0.8660254),
+    ];
+    let num_stages = stage_buckets.len();
+    for rope in ropes {
+        let d = sub3(rope.p1, rope.p0);
+        let chord = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        if !chord.is_finite() || chord < 4.0 || chord > 16384.0 {
+            continue;
+        }
+        // Valve `c_rope.cpp:1254`: `total_length = chord + slack + ROPESLACK_FUDGEFACTOR(-100)`
+        let extra = (rope.slack - 100.0).max(0.0);
+        let sag = if extra > 0.5 {
+            (0.375 * chord * extra).sqrt().min(chord * 0.45)
+        } else {
+            (chord * 0.015).min(6.0)
+        };
+        let mid = [
+            0.5 * (rope.p0[0] + rope.p1[0]),
+            0.5 * (rope.p0[1] + rope.p1[1]),
+            0.5 * (rope.p0[2] + rope.p1[2]) - sag,
+        ];
+        let raw_st = {
+            let s0 = bsp_tree.raw_stage_for_pos(mid);
+            if s0 != STAGE_INVALID {
+                s0
+            } else {
+                let s1 = bsp_tree.raw_stage_for_pos(rope.p0);
+                if s1 != STAGE_INVALID {
+                    s1
+                } else {
+                    bsp_tree.raw_stage_for_pos(rope.p1)
+                }
+            }
+        };
+        let dst_idx: &mut Vec<u32> = if raw_st == STAGE_SKY3D {
+            &mut sky3d_buckets.nocull
+        } else {
+            let si = if raw_st >= 0 && (raw_st as usize) < num_stages {
+                raw_st as usize
+            } else {
+                0
+            };
+            &mut stage_buckets[si].nocull
+        };
+
+        let (amb_top, amb_bot, sun_vis) = bsp_tree.sample_entity_lighting(mid, env);
+        let color = [
+            (rope.color[0] * (amb_top[0] * 0.65 + amb_bot[0] * 0.35 + env.sun_color[0] * sun_vis * 0.35))
+                .max(0.010),
+            (rope.color[1] * (amb_top[1] * 0.65 + amb_bot[1] * 0.35 + env.sun_color[1] * sun_vis * 0.35))
+                .max(0.010),
+            (rope.color[2] * (amb_top[2] * 0.65 + amb_bot[2] * 0.35 + env.sun_color[2] * sun_vis * 0.35))
+                .max(0.010),
+        ];
+
+        let segs = (rope.subdiv as usize).clamp(6, 12);
+        let radius = (rope.width * 0.5).clamp(0.75, 5.0);
+        let blend_flags = WORLD_FLAG_IS_PROP | WORLD_FLAG_NOCULL | 0xFFFF;
+        let base_v = vertices.len() as u32;
+
+        for i in 0..=segs {
+            let t = i as f32 / segs as f32;
+            let c = [
+                rope.p0[0] + d[0] * t,
+                rope.p0[1] + d[1] * t,
+                rope.p0[2] + d[2] * t - 4.0 * sag * t * (1.0 - t),
+            ];
+            let tang = norm3([d[0], d[1], d[2] - 4.0 * sag * (1.0 - 2.0 * t)]);
+            let ref_up = if tang[2].abs() < 0.92 {
+                [0.0, 0.0, 1.0]
+            } else {
+                [1.0, 0.0, 0.0]
+            };
+            let u = norm3(cross3(tang, ref_up));
+            let v = cross3(u, tang);
+            for &(ca, sa) in &RING_ANGLES {
+                let n = [
+                    u[0] * ca + v[0] * sa,
+                    u[1] * ca + v[1] * sa,
+                    u[2] * ca + v[2] * sa,
+                ];
+                vertices.push(WorldVertex {
+                    pos: [
+                        c[0] + n[0] * radius,
+                        c[1] + n[1] * radius,
+                        c[2] + n[2] * radius,
+                    ],
+                    normal: n,
+                    uv: [t, 0.5],
+                    lm_uv: [0.0, 0.0],
+                    color,
+                    tex_id: 0,
+                    tex_id2: 0,
+                    blend_flags,
+                });
+            }
+        }
+        for i in 0..segs {
+            let r0 = base_v + (i * 3) as u32;
+            let r1 = base_v + ((i + 1) * 3) as u32;
+            for k in 0..3u32 {
+                let kn = (k + 1) % 3;
+                dst_idx.push(r0 + k);
+                dst_idx.push(r0 + kn);
+                dst_idx.push(r1 + k);
+                dst_idx.push(r0 + kn);
+                dst_idx.push(r1 + kn);
+                dst_idx.push(r1 + k);
+            }
+        }
     }
 }
 
@@ -9242,5 +9530,86 @@ mod tests {
         assert!(BspTree::is_cluster_in_pvs(&bits, 66));
         assert!(!BspTree::is_cluster_in_pvs(&bits, 67));
         assert!(!BspTree::is_cluster_in_pvs(&bits, 500));
+    }
+
+    #[test]
+    fn parse_entities_pass5_sky_fog_default_tonemap_clamp_prop_sprite_and_ropes() {
+        let ents = br#"
+{
+"classname" "sky_camera"
+"origin" "-4374 -3786 229.5"
+"scale" "16"
+"fogcolor" "255 255 255"
+"fogstart" "500"
+"fogend" "2000"
+}
+{
+"classname" "env_fog_controller"
+"fogcolor" "255 255 255"
+"fogstart" "100"
+"fogend" "1000"
+}
+{
+"classname" "logic_auto"
+"OnMapSpawn" "tonemap_global,SetAutoExposureMin,0.8,0,-1"
+"OnMapSpawn" "tonemap_global,SetAutoExposureMax,0.6,0,-1"
+}
+{
+"classname" "prop_dynamic"
+"origin" "-408.6 1327.6 157.7"
+"model" "models/props_2fort/lantern001.mdl"
+}
+{
+"classname" "env_sprite"
+"origin" "-408.1 1328.3 168.5"
+"rendermode" "9"
+"scale" "1"
+"rendercolor" "255 255 255"
+}
+{
+"classname" "env_sprite"
+"origin" "200 300 400"
+"rendermode" "9"
+"scale" "0.75"
+"rendercolor" "255 200 120"
+}
+{
+"classname" "move_rope"
+"targetname" "wire_a"
+"nextkey" "wire_b"
+"origin" "0 0 300"
+"slack" "125"
+"width" "2"
+"subdiv" "6"
+"ropematerial" "cable/cable.vmt"
+}
+{
+"classname" "keyframe_rope"
+"targetname" "wire_b"
+"origin" "400 0 300"
+}
+"#;
+        let parsed = parse_entities(ents);
+        // 1. Omitted `fogenable` defaults to false on both `sky_camera` and `env_fog_controller`
+        assert_eq!(parsed.sky_cameras.len(), 1);
+        assert!(
+            !parsed.sky_cameras[0].1.fog_enable,
+            "sky_camera omitting fogenable must default to disabled (cp_snakewater_final1)"
+        );
+        assert_eq!(parsed.env.fog_max_density, 0.0);
+
+        // 2. Inverted tonemap range [0.8, 0.6] clamps max = min = 0.8 (cp_sunshine)
+        assert!((parsed.env.tonemap_min - 0.8).abs() < 1e-5);
+        assert!((parsed.env.tonemap_max - 0.8).abs() < 1e-5);
+        assert!((parsed.env.tonemap_exposure - 0.8).abs() < 1e-5);
+
+        // 3. Prop-embedded kRenderWorldGlow env_sprite (lantern001) is occluded, unobstructed sprite kept
+        assert_eq!(parsed.map_light_glows.len(), 1);
+        assert!((parsed.map_light_glows[0].origin[0] - 200.0).abs() < 1e-3);
+
+        // 4. Static move_rope -> keyframe_rope chain resolves into MapRope
+        assert_eq!(parsed.map_ropes.len(), 1);
+        assert!((parsed.map_ropes[0].p1[0] - 400.0).abs() < 1e-3);
+        assert!((parsed.map_ropes[0].slack - 125.0).abs() < 1e-3);
     }
 }

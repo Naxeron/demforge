@@ -8,8 +8,8 @@ layout(set = 0, binding = 4) uniform sampler2D u_invuln_tint;
 
 layout(push_constant) uniform CompositePush {
     vec4 uv_bounds;     // xy = vp_uv_min, zw = vp_uv_max
-    vec4 params;        // x = bloom_strength, y = exposure, z = color_lut_weight, w = 0
-    vec4 overlay;       // x = pov_invuln_overlay (0=none, 1=RED, 2=BLU), y = time_secs, zw = 0
+    vec4 params;        // x = bloom_strength, y = fallback_exposure, z = color_lut_weight, w = 0
+    vec4 overlay;       // x = pov_invuln_overlay (0=none, 1=RED, 2=BLU), y = time_secs, z = tonemap_min, w = tonemap_max
 } pc;
 
 layout(location = 0) in vec2 v_uv;
@@ -72,7 +72,40 @@ void main() {
         vec3 bloom = texture(u_bloom, clamp(v_uv, vec2(0.002), vec2(0.998))).rgb;
         hdr += bloom * pc.params.x;
     }
-    vec3 mapped = tonemap_source_hdr(hdr * pc.params.y);
+
+    // Authentic Valve Source HDR auto-exposure (`viewpostprocess.cpp` `mat_tonemap_algorithm 1`):
+    // sample a fixed 6x4 grid of the Gaussian-blurred HDR luminance field in `u_bloom.a`
+    // (24 L0-cached texels shared across every fragment!) and clamp strictly inside
+    // `[AutoExposureMin, AutoExposureMax]` (`pc.overlay.zw`).
+    float exposure = pc.params.y;
+    if (pc.params.x > 0.001 && pc.overlay.w > pc.overlay.z + 1e-4) {
+        float top1 = 0.0;
+        float top2 = 0.0;
+        float lum_sum = 0.0;
+        for (int iy = 0; iy < 4; ++iy) {
+            float sy = (float(iy) + 0.5) * 0.25;
+            for (int ix = 0; ix < 6; ++ix) {
+                float sx = (float(ix) + 0.5) * (1.0 / 6.0);
+                float l = texture(u_bloom, vec2(sx, sy)).a;
+                lum_sum += l;
+                if (l > top1) {
+                    top2 = top1;
+                    top1 = l;
+                } else if (l > top2) {
+                    top2 = l;
+                }
+            }
+        }
+        float p95_lum = max(0.5 * (top1 + top2), 0.01);
+        float avg_lum = max(lum_sum * (1.0 / 24.0), 0.004);
+        // Valve `mat_tonemap_percent_target = 60%` sRGB (`0.325` linear on raw pixels ≈ `0.42` after
+        // 64px Gaussian blur) + `mat_tonemap_min_avglum` floor so dark rooms never under-expose!
+        float exp_bright = 0.42 / p95_lum;
+        float exp_floor = 0.085 / avg_lum;
+        exposure = clamp(max(exp_bright, exp_floor), pc.overlay.z, pc.overlay.w);
+    }
+
+    vec3 mapped = tonemap_source_hdr(hdr * exposure);
 
     // Optional map-authentic `color_correction` 32x32x32 `.raw` 3D LUT (applied in sRGB space like Source!)
     if (pc.params.z > 0.001) {

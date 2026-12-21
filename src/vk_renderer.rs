@@ -5158,7 +5158,12 @@ impl VkRenderer {
                         self.bsp_env.color_lut_weight,
                         0.0,
                     ],
-                    overlay: [pov_invuln_overlay as f32, time_secs, 0.0, 0.0],
+                    overlay: [
+                        pov_invuln_overlay as f32,
+                        time_secs,
+                        self.bsp_env.tonemap_min,
+                        self.bsp_env.tonemap_max,
+                    ],
                 };
                 self.device.cmd_push_constants(
                     cmd,
@@ -5931,11 +5936,14 @@ unsafe fn create_hdr_targets(
             width: (extent.width / 4).max(1),
             height: (extent.height / 4).max(1),
         };
+        // Quarter-res bloom targets use `RGBA16F` (`HDR_FALLBACK_FORMAT`) so `.a` carries
+        // the Gaussian-blurred HDR scene luminance field for Valve Source auto-exposure,
+        // while full-res 4x MSAA `hdr_msaa` + `hdr_resolve` keep 32-bit `B10G11R11` bandwidth!
         let bloom_a = create_color_target_image(
             device,
             mem_props,
             bloom_extent,
-            hdr_format,
+            HDR_FALLBACK_FORMAT,
             vk::SampleCountFlags::TYPE_1,
             vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
         )?;
@@ -5943,7 +5951,7 @@ unsafe fn create_hdr_targets(
             device,
             mem_props,
             bloom_extent,
-            hdr_format,
+            HDR_FALLBACK_FORMAT,
             vk::SampleCountFlags::TYPE_1,
             vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
         )?;
@@ -6241,6 +6249,7 @@ unsafe fn create_post_pipelines(
                 None,
             )
             .map_err(|e| format!("post pipe layout: {e}"))?;
+        let _ = hdr_format;
         let bloom_pipe = build_graphics_pipeline_ex(
             device,
             layout,
@@ -6248,7 +6257,7 @@ unsafe fn create_post_pipelines(
             Some(bloom_frag),
             &[],
             &[],
-            hdr_format,
+            HDR_FALLBACK_FORMAT,
             vk::Format::UNDEFINED,
             vk::SampleCountFlags::TYPE_1,
             false,

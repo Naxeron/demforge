@@ -359,7 +359,11 @@ void main() {
         }
     }
 
-    // Authentic Source `$detail` painterly brushstroke surface grain (`overlays/detail001..006`)!
+    // Authentic Source `$detail` painterly brushstroke surface grain (`overlays/detail001..006`)
+    // plus `$detailblendmode 5` (`TCOMBINE_RGB_ADDITIVE_SELFILLUM`, encoded as `detail_add && detail_soft`,
+    // e.g. glowing Halloween pumpkins in `koth_harvest_final`)!
+    bool detail_add_si = detail_add && detail_soft;
+    vec3 detail_si_emit = vec3(0.0);
     if (detail_id != 0u && !is_water) {
         const float DETAIL_SCALES[16] = float[16](
             1.0, 1.2, 1.5, 1.9, 2.0, 2.5, 3.0, 4.0,
@@ -367,11 +371,14 @@ void main() {
         );
         vec2 duv = uv * DETAIL_SCALES[detail_sc];
         vec3 det = texture(sampler2D(u_textures[nonuniformEXT(detail_id)], u_world_sampler), duv).rgb;
-        float dfac = detail_soft ? 0.48 : 0.88;
-        if (detail_add) {
-            albedo.rgb += det * (dfac * 0.45);
+        if (detail_add_si) {
+            // Unlit sRGB additive self-illumination added after world lighting (`common_ps_fxc.h:730`)
+            detail_si_emit = det * 1.15;
+        } else if (detail_add) {
+            albedo.rgb += det * (0.88 * 0.45);
         } else {
             // Source `TCOMBINE_RGB_EQUALS_BASE_x_DETAILx2`: linear UNORM 0.5 * 2.0 = 1.0 neutral!
+            float dfac = detail_soft ? 0.48 : 0.88;
             albedo.rgb *= mix(vec3(1.0), det * 2.0, dfac);
         }
     }
@@ -535,6 +542,9 @@ void main() {
                 lit = mix(lit, albedo.rgb * 1.65, glow);
             }
         }
+        if (detail_add_si) {
+            lit += detail_si_emit;
+        }
 #ifndef OPAQUE_ONLY
         if (is_translucent || is_overlay) {
             out_alpha = clamp(albedo.a * mat_alpha, 0.0, 1.0);
@@ -592,6 +602,9 @@ void main() {
             // Exact Valve `$selfillum`: alpha 0.0 = unlit dark body, 1.0 = glowing emissive mask
             float glow = clamp(albedo.a, 0.0, 1.0);
             lit = mix(lit, albedo.rgb * 1.65, glow);
+        }
+        if (detail_add_si) {
+            lit += detail_si_emit;
         }
 #ifndef OPAQUE_ONLY
         if (is_translucent) {

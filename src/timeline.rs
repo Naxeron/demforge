@@ -1947,11 +1947,13 @@ impl DemoTimeline {
                             world.dirty_props.for_each_union(&world.parented_props, |eid| {
                                 let dp = &world.dynamic_props[eid];
                                 // Fast skip: if a parented prop is NOT itself dirty and its direct
-                                // move_parent is a non-player prop that is also NOT dirty (and has
-                                // no player/dirty ancestor), skip trig + world transform completely!
-                                if !world.dirty_props.contains(eid) && dp.move_parent >= 128 {
+                                // move_parent is an active non-player prop that is also NOT dirty
+                                // (and has no further ancestor), skip trig + world transform!
+                                if !world.dirty_props.contains(eid) && dp.move_parent != 0 {
                                     let p1 = dp.move_parent as usize;
-                                    if !world.dirty_props.contains(p1)
+                                    if p1 < world.dynamic_props.len()
+                                        && world.dynamic_props[p1].active
+                                        && !world.dirty_props.contains(p1)
                                         && world.dynamic_props[p1].move_parent == 0
                                     {
                                         return;
