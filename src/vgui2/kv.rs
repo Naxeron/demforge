@@ -124,6 +124,28 @@ impl KvNode {
             return;
         };
 
+        // Avoid O(N*M) scans when merging large sections (e.g. localization files with #base).
+        if self_children.len() > 64 && base_children.len() > 64 {
+            let mut index: std::collections::HashMap<String, usize> =
+                std::collections::HashMap::with_capacity(self_children.len() + base_children.len());
+            for (i, c) in self_children.iter().enumerate() {
+                index.entry(c.key.to_ascii_lowercase()).or_insert(i);
+            }
+            for base_child in base_children {
+                let key_l = base_child.key.to_ascii_lowercase();
+                if let Some(&idx) = index.get(&key_l) {
+                    if self_children[idx].is_section() && base_child.is_section() {
+                        self_children[idx].merge_from_base(base_child);
+                    }
+                } else {
+                    let idx = self_children.len();
+                    self_children.push(base_child.clone());
+                    index.insert(key_l, idx);
+                }
+            }
+            return;
+        }
+
         for base_child in base_children {
             // Match Valve's `Q_strcmp` / case-insensitive merge of matching keys:
             // if a section with the same name exists in `self`, merge recursively;
@@ -441,6 +463,7 @@ struct Token {
 }
 
 struct KvTokenizer<'a> {
+    src: &'a str,
     bytes: &'a [u8],
     pos: usize,
 }
@@ -448,6 +471,7 @@ struct KvTokenizer<'a> {
 impl<'a> KvTokenizer<'a> {
     fn new(src: &'a str) -> Self {
         Self {
+            src,
             bytes: src.as_bytes(),
             pos: 0,
         }
@@ -498,7 +522,7 @@ impl<'a> KvTokenizer<'a> {
                 }
                 if self.pos < b.len() && b[self.pos] == b']' {
                     self.pos += 1;
-                    return Some(String::from_utf8_lossy(&b[start..self.pos]).into_owned());
+                    return Some(self.src[start..self.pos].to_owned());
                 }
             }
             break;
@@ -524,50 +548,63 @@ impl<'a> KvTokenizer<'a> {
         }
         if c == b'"' {
             self.pos += 1;
-            let mut out = String::new();
+            let start = self.pos;
+            // Fast path: scan directly until `"` or `\` (both ASCII < 0x80, so every stop
+            // position is guaranteed to be a valid UTF-8 char boundary in `self.src`!).
+            while self.pos < b.len() {
+                let ch = b[self.pos];
+                if ch == b'"' || ch == b'\\' {
+                    break;
+                }
+                self.pos += 1;
+            }
+            if self.pos < b.len() && b[self.pos] == b'"' {
+                let text = self.src[start..self.pos].to_owned();
+                self.pos += 1;
+                return Some(Token {
+                    text,
+                    quoted: true,
+                    is_conditional: false,
+                });
+            }
+            if self.pos >= b.len() {
+                return Some(Token {
+                    text: self.src[start..self.pos].to_owned(),
+                    quoted: true,
+                    is_conditional: false,
+                });
+            }
+            // Escaped-string path: still strictly O(N), slicing valid UTF-8 chunks directly.
+            let mut out = String::from(&self.src[start..self.pos]);
+            let mut chunk_start = self.pos;
             while self.pos < b.len() {
                 let ch = b[self.pos];
                 if ch == b'"' {
+                    out.push_str(&self.src[chunk_start..self.pos]);
                     self.pos += 1;
+                    chunk_start = self.pos;
                     break;
                 }
                 if ch == b'\\' && self.pos + 1 < b.len() {
-                    let next = b[self.pos + 1];
-                    match next {
-                        b'"' => {
-                            out.push('"');
-                            self.pos += 2;
-                            continue;
-                        }
-                        b'n' => {
-                            out.push('\n');
-                            self.pos += 2;
-                            continue;
-                        }
-                        b't' => {
-                            out.push('\t');
-                            self.pos += 2;
-                            continue;
-                        }
-                        b'\\' => {
-                            out.push('\\');
-                            self.pos += 2;
-                            continue;
-                        }
-                        _ => {}
-                    }
-                }
-                // Preserve multi-byte UTF-8 sequences cleanly
-                let rest = &b[self.pos..];
-                if let Ok(s) = std::str::from_utf8(rest) {
-                    if let Some(uc) = s.chars().next() {
-                        out.push(uc);
-                        self.pos += uc.len_utf8();
+                    let esc = match b[self.pos + 1] {
+                        b'"' => Some('"'),
+                        b'n' => Some('\n'),
+                        b't' => Some('\t'),
+                        b'\\' => Some('\\'),
+                        _ => None,
+                    };
+                    if let Some(ec) = esc {
+                        out.push_str(&self.src[chunk_start..self.pos]);
+                        out.push(ec);
+                        self.pos += 2;
+                        chunk_start = self.pos;
                         continue;
                     }
                 }
-                out.push(ch as char);
                 self.pos += 1;
+            }
+            if chunk_start < self.pos && self.pos >= b.len() {
+                out.push_str(&self.src[chunk_start..self.pos]);
             }
             return Some(Token {
                 text: out,
@@ -585,7 +622,7 @@ impl<'a> KvTokenizer<'a> {
                 self.pos += 1;
             }
             return Some(Token {
-                text: String::from_utf8_lossy(&b[start..self.pos]).into_owned(),
+                text: self.src[start..self.pos].to_owned(),
                 quoted: false,
                 is_conditional: true,
             });
@@ -603,7 +640,7 @@ impl<'a> KvTokenizer<'a> {
             self.pos += 1;
         }
         Some(Token {
-            text: String::from_utf8_lossy(&b[start..self.pos]).into_owned(),
+            text: self.src[start..self.pos].to_owned(),
             quoted: false,
             is_conditional: false,
         })

@@ -353,4 +353,29 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn kv_tokenizer_preserves_utf8_escapes_and_parses_large_tables_linearly() {
+        let mut big = String::from("\"lang\"\n{\n\"Tokens\"\n{\n");
+        for i in 0..8000 {
+            big.push_str(&format!(
+                "\"TF_Key_{i}\" \"ÜBERCHARGE #{i}: \\\"100%\\\"\\npath\\\\sub\\tval\"\n"
+            ));
+        }
+        big.push_str("}\n}\n");
+        let t0 = std::time::Instant::now();
+        let root = parse_kv_str(&big).unwrap();
+        let elapsed_ms = t0.elapsed().as_millis();
+        let toks = root.find("Tokens").unwrap();
+        assert_eq!(toks.children().len(), 8000);
+        assert_eq!(
+            toks.get_str("TF_Key_0"),
+            Some("ÜBERCHARGE #0: \"100%\"\npath\\sub\tval")
+        );
+        // Must stay strictly O(N) — previously O(N^2) took tens of seconds!
+        assert!(
+            elapsed_ms < 2000,
+            "large KV parse regressed to superlinear: {elapsed_ms}ms"
+        );
+    }
 }

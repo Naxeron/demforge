@@ -533,16 +533,22 @@ fn spawn_hud_preload(tf_dir: PathBuf) -> Receiver<PreloadedHudAssets> {
     rx
 }
 
+struct LoadedVguiHud {
+    hud: Tf2VguiHud,
+    toast: Option<String>,
+}
+
 fn spawn_vgui_preload(
     tf_dir: PathBuf,
     profile: HudProfile,
     minmode: bool,
-) -> Receiver<Tf2VguiHud> {
+    toast: Option<String>,
+) -> Receiver<LoadedVguiHud> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let _guard = demforge::sched::restrict_worker_live();
         let hud = Tf2VguiHud::load(&tf_dir, profile, minmode);
-        let _ = tx.send(hud);
+        let _ = tx.send(LoadedVguiHud { hud, toast });
     });
     rx
 }
@@ -599,7 +605,7 @@ struct ViewerApp {
     startup_demo_path: Option<PathBuf>,
     startup_stream_rx: Option<Receiver<StreamLoadMsg>>,
     hud_rx: Option<Receiver<PreloadedHudAssets>>,
-    vgui_rx: Option<Receiver<Tf2VguiHud>>,
+    vgui_rx: Option<Receiver<LoadedVguiHud>>,
     vgui_hud: Option<Tf2VguiHud>,
     particle_rx: Option<Receiver<ParticleBank>>,
     browser_scan_rx: Option<Receiver<FolderScan>>,
@@ -783,7 +789,7 @@ impl ViewerApp {
         startup_t0: Instant,
         startup_stream_rx: Option<Receiver<StreamLoadMsg>>,
         hud_rx: Option<Receiver<PreloadedHudAssets>>,
-        vgui_rx: Option<Receiver<Tf2VguiHud>>,
+        vgui_rx: Option<Receiver<LoadedVguiHud>>,
         particle_rx: Option<Receiver<ParticleBank>>,
         browser_dir: PathBuf,
         browser_scan_rx: Option<Receiver<FolderScan>>,
@@ -840,7 +846,7 @@ impl ViewerApp {
             show_combat_fx: true,
             show_bloom: true,
             show_tf2_hud: opts.hud_profile.is_some(),
-            vgui_hud_active: false,
+            vgui_hud_active: vgui_rx.is_some(),
             hud_profile: opts.hud_profile.clone().unwrap_or(HudProfile::Vanilla),
             hud_minmode: opts.hud_minmode,
             hud_show_crosshair: true,
@@ -1162,11 +1168,20 @@ impl ViewerApp {
             self.gui.hud_assets = Tf2HudAssets::from_preloaded(&self.egui_ctx, pre);
             demforge::prof::mark("app.hud_assets_finalize", t);
         }
-        if let Some(mut vgui) = self.vgui_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+        if let Some(loaded) = self.vgui_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.vgui_rx = None;
+            if self.vgui_hud.is_some() {
+                if let Some(r) = self.renderer.as_mut() {
+                    r.clear_vgui_textures();
+                }
+            }
+            let mut vgui = loaded.hud;
             vgui.set_bsp_pak(self.loaded_map_pak.clone());
             self.vgui_hud = Some(vgui);
             self.gui.vgui_hud_active = true;
+            if let Some(msg) = loaded.toast {
+                self.gui.set_toast(msg);
+            }
             self.egui_dirty = true;
         }
         if let Some(bank) = self.particle_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
@@ -1855,15 +1870,13 @@ impl ViewerApp {
             self.navigate_browser(dir);
         }
         if let Some(new_tf) = actions.set_tf_dir {
-            self.gui.hud_assets = Tf2HudAssets::load(&self.egui_ctx, &new_tf);
+            self.hud_rx = Some(spawn_hud_preload(new_tf.clone()));
             self.gui.discovered_huds = VguiFs::discover_custom_huds(&new_tf);
-            if let Some(r) = self.renderer.as_mut() {
-                r.clear_vgui_textures();
-            }
-            self.vgui_hud = Some(Tf2VguiHud::load(
-                &new_tf,
+            self.vgui_rx = Some(spawn_vgui_preload(
+                new_tf.clone(),
                 self.gui.hud_profile.clone(),
                 self.gui.hud_minmode,
+                None,
             ));
             self.gui.vgui_hud_active = true;
             self.particle_rx = Some(spawn_particle_preload(new_tf.clone()));
@@ -1877,52 +1890,55 @@ impl ViewerApp {
         if let Some(new_prof) = actions.set_hud_profile {
             self.gui.hud_profile = new_prof.clone();
             if let Some(tf_dir) = self.gui.tf_dir.clone() {
-                if let Some(r) = self.renderer.as_mut() {
-                    r.clear_vgui_textures();
-                }
-                self.vgui_hud = Some(Tf2VguiHud::load(&tf_dir, new_prof.clone(), self.gui.hud_minmode));
+                self.vgui_rx = Some(spawn_vgui_preload(
+                    tf_dir,
+                    new_prof.clone(),
+                    self.gui.hud_minmode,
+                    Some(format!("Loaded VGUI2 HUD: {}", new_prof.label())),
+                ));
                 self.gui.vgui_hud_active = true;
-                self.gui
-                    .set_toast(format!("Loaded VGUI2 HUD: {}", new_prof.label()));
             }
         }
         if let Some(mm) = actions.set_hud_minmode {
             self.gui.hud_minmode = mm;
             if let Some(tf_dir) = self.gui.tf_dir.clone() {
-                if let Some(r) = self.renderer.as_mut() {
-                    r.clear_vgui_textures();
-                }
-                self.vgui_hud = Some(Tf2VguiHud::load(
-                    &tf_dir,
+                self.vgui_rx = Some(spawn_vgui_preload(
+                    tf_dir,
                     self.gui.hud_profile.clone(),
                     mm,
+                    Some(if mm {
+                        "VGUI2 HUD: Minmode ON".to_owned()
+                    } else {
+                        "VGUI2 HUD: Minmode OFF".to_owned()
+                    }),
                 ));
                 self.gui.vgui_hud_active = true;
-                self.gui.set_toast(if mm {
-                    "VGUI2 HUD: Minmode ON"
-                } else {
-                    "VGUI2 HUD: Minmode OFF"
-                });
             }
         }
         if actions.reload_vgui_hud {
             if let Some(tf_dir) = self.gui.tf_dir.clone() {
                 self.gui.discovered_huds = VguiFs::discover_custom_huds(&tf_dir);
-                if let Some(r) = self.renderer.as_mut() {
-                    r.clear_vgui_textures();
-                }
-                let mut new_vgui = Tf2VguiHud::load(
-                    &tf_dir,
+                self.vgui_rx = Some(spawn_vgui_preload(
+                    tf_dir,
                     self.gui.hud_profile.clone(),
                     self.gui.hud_minmode,
-                );
-                new_vgui.set_bsp_pak(self.loaded_map_pak.clone());
-                self.vgui_hud = Some(new_vgui);
-                self.gui.vgui_hud_active = true;
-                self.gui.set_toast(format!(
-                    "Reloaded VGUI2 HUD: {}",
-                    self.gui.hud_profile.label()
+                    Some(format!(
+                        "Reloaded VGUI2 HUD: {}",
+                        self.gui.hud_profile.label()
+                    )),
                 ));
+                self.gui.vgui_hud_active = true;
+            }
+        }
+        if self.gui.show_tf2_hud && self.vgui_hud.is_none() && self.vgui_rx.is_none() {
+            if let Some(tf_dir) = self.gui.tf_dir.clone() {
+                self.vgui_rx = Some(spawn_vgui_preload(
+                    tf_dir,
+                    self.gui.hud_profile.clone(),
+                    self.gui.hud_minmode,
+                    None,
+                ));
+                self.gui.vgui_hud_active = true;
             }
         }
         if actions.resort_demos {
@@ -4320,8 +4336,8 @@ impl ApplicationHandler for ViewerApp {
                 }
             }
             if let Some(vrx) = self.vgui_rx.take() {
-                if let Ok(vgui) = vrx.recv() {
-                    self.vgui_hud = Some(vgui);
+                if let Ok(loaded) = vrx.recv() {
+                    self.vgui_hud = Some(loaded.hud);
                     self.gui.vgui_hud_active = true;
                 }
             }
@@ -4880,7 +4896,7 @@ fn main() {
 
     let hud_rx = opts.tf_dir.clone().map(spawn_hud_preload);
     let vgui_rx = match (opts.tf_dir.clone(), opts.hud_profile.clone()) {
-        (Some(tf), Some(prof)) => Some(spawn_vgui_preload(tf, prof, opts.hud_minmode)),
+        (Some(tf), Some(prof)) => Some(spawn_vgui_preload(tf, prof, opts.hud_minmode, None)),
         _ => None,
     };
     let particle_rx = opts.tf_dir.clone().map(spawn_particle_preload);

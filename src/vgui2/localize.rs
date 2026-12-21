@@ -22,6 +22,7 @@ impl LocalizeTable {
         ] {
             if let Some(root) = load_kv_file(fs, path) {
                 if let Some(toks) = root.find("Tokens") {
+                    table.tokens.reserve(toks.children().len());
                     for child in toks.children() {
                         if let KvValue::String(ref v) = child.value {
                             table
