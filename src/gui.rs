@@ -9,6 +9,7 @@
 //! - Bottom Panel: Multi-track zoomable NLE timeline (Time Ruler, V1 Demo, S1 Clips, E1 Events)
 
 use crate::analyzer::HighlightKind;
+use crate::audio::{AudioConfig, AudioTelemetry, HitsoundPreset, KillsoundPreset};
 use crate::browser::{
     format_unix_date, DemoEntry, DemoSort, DirEntryItem, SequenceClip,
 };
@@ -252,6 +253,10 @@ pub struct GuiState {
 
     // Live vanilla TF2 HUD assets (fonts, killfeed icons, sniper scope)
     pub hud_assets: Tf2HudAssets,
+
+    // Native low-latency audio mixer configuration & live RT telemetry
+    pub audio: AudioConfig,
+    pub audio_telemetry: AudioTelemetry,
 
     // Status toast & telemetry
     pub status_toast: Option<String>,
@@ -538,6 +543,30 @@ pub fn build_ui(
                     let vs_label = if vsync { "VSync: ON" } else { "Uncapped" };
                     if ui.selectable_label(vsync, vs_label).clicked() {
                         actions.toggle_vsync = true;
+                    }
+
+                    // Compact live Audio Mute + stereo VU bar + volume popover
+                    if gui.audio_telemetry.backend != "Disabled" {
+                        ui.separator();
+                        let muted = gui.audio.muted;
+                        let vol_pct = (gui.audio.master_vol * 100.0).round() as i32;
+                        let lbl = if muted {
+                            "Mute".to_string()
+                        } else {
+                            format!("Vol {vol_pct}%")
+                        };
+                        if ui
+                            .selectable_label(!muted, egui::RichText::new(lbl).small().monospace())
+                            .on_hover_text("Click to mute/unmute audio (shortcut: M) — adjust mixer in Inspector")
+                            .clicked()
+                        {
+                            gui.audio.muted = !gui.audio.muted;
+                        }
+                        draw_mini_vu_meter(
+                            ui,
+                            if muted { 0.0 } else { gui.audio_telemetry.peak_l },
+                            if muted { 0.0 } else { gui.audio_telemetry.peak_r },
+                        );
                     }
 
                     if timeline.is_some() {
@@ -1513,6 +1542,159 @@ fn draw_inspector_tab(
                 ui.checkbox(&mut gui.show_sightlines, "Player Aim Sightlines");
                 if timeline.is_some() && ui.button("Snap Free-Cam to POV").clicked() {
                     actions.snap_free_to_pov = true;
+                }
+            });
+
+            ui.add_space(6.0);
+
+            // 2b. Native Low-Latency Audio Mixer
+            section_card(ui, "AUDIO MIXER (M = MUTE)", |ui| {
+                let t = gui.audio_telemetry;
+                let lat_ms = if t.sample_rate > 0 {
+                    t.quantum_frames as f32 * 1000.0 / t.sample_rate as f32
+                } else {
+                    0.0
+                };
+                ui.horizontal(|ui| {
+                    let status_col = if t.backend == "Disabled" {
+                        TEXT_MUTED
+                    } else if gui.audio.muted {
+                        ACCENT_AMBER
+                    } else {
+                        ACCENT_EMERALD
+                    };
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} · {}f ({:.1}ms)",
+                            t.backend, t.quantum_frames, lat_ms
+                        ))
+                        .monospace()
+                        .small()
+                        .color(status_col),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let m_lbl = if gui.audio.muted { "Unmute" } else { "Mute" };
+                        if ui.small_button(m_lbl).clicked() {
+                            gui.audio.muted = !gui.audio.muted;
+                        }
+                    });
+                });
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Voices: {}/64 · Cache: {} ({:.1} MiB){}",
+                            t.active_voices,
+                            t.cached_clips,
+                            t.cached_mib,
+                            if t.mp3_enabled { " · MP3" } else { "" }
+                        ))
+                        .monospace()
+                        .small()
+                        .color(TEXT_MUTED),
+                    );
+                });
+                draw_stereo_vu_bars(
+                    ui,
+                    if gui.audio.muted { 0.0 } else { t.peak_l },
+                    if gui.audio.muted { 0.0 } else { t.peak_r },
+                );
+                ui.add_space(3.0);
+
+                ui.add(
+                    egui::Slider::new(&mut gui.audio.master_vol, 0.0..=1.5)
+                        .fixed_decimals(2)
+                        .text("Master"),
+                );
+                ui.add(
+                    egui::Slider::new(&mut gui.audio.sfx_vol, 0.0..=1.5)
+                        .fixed_decimals(2)
+                        .text("World SFX"),
+                );
+                ui.add(
+                    egui::Slider::new(&mut gui.audio.voice_vol, 0.0..=1.5)
+                        .fixed_decimals(2)
+                        .text("Voicelines"),
+                );
+                ui.add(
+                    egui::Slider::new(&mut gui.audio.music_vol, 0.0..=1.5)
+                        .fixed_decimals(2)
+                        .text("Music"),
+                );
+
+                ui.add_space(3.0);
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut gui.audio.spatial_enabled, "3D Spatial");
+                    ui.checkbox(&mut gui.audio.occlusion_enabled, "Wall Occlusion");
+                });
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut gui.audio.pitch_scale_with_speed, "Slow-Mo Pitch");
+                    ui.checkbox(&mut gui.audio.explosion_sounds, "Explosions");
+                });
+                ui.checkbox(&mut gui.audio.pov_synth_weapons, "POV Predicted Weapon Audio");
+
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut gui.audio.hitsound_enabled, "Hitsound");
+                    if gui.audio.hitsound_enabled {
+                        egui::ComboBox::from_id_salt("hitsound_preset_cb")
+                            .selected_text(gui.audio.hitsound_preset.label())
+                            .width(126.0)
+                            .show_ui(ui, |ui| {
+                                for &p in HitsoundPreset::ALL {
+                                    ui.selectable_value(
+                                        &mut gui.audio.hitsound_preset,
+                                        p,
+                                        p.label(),
+                                    );
+                                }
+                            });
+                    }
+                });
+                if gui.audio.hitsound_enabled {
+                    ui.add(
+                        egui::Slider::new(&mut gui.audio.hitsound_vol, 0.0..=1.5)
+                            .fixed_decimals(2)
+                            .text("Hit Vol"),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Pitch (10..150 dmg):").small().color(TEXT_MUTED));
+                        ui.add(
+                            egui::DragValue::new(&mut gui.audio.hitsound_pitch_min)
+                                .range(20..=255)
+                                .speed(1),
+                        );
+                        ui.label(egui::RichText::new("->").small().color(TEXT_MUTED));
+                        ui.add(
+                            egui::DragValue::new(&mut gui.audio.hitsound_pitch_max)
+                                .range(20..=255)
+                                .speed(1),
+                        );
+                    });
+                }
+
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut gui.audio.killsound_enabled, "Killsound");
+                    if gui.audio.killsound_enabled {
+                        egui::ComboBox::from_id_salt("killsound_preset_cb")
+                            .selected_text(gui.audio.killsound_preset.label())
+                            .width(122.0)
+                            .show_ui(ui, |ui| {
+                                for &p in KillsoundPreset::ALL {
+                                    ui.selectable_value(
+                                        &mut gui.audio.killsound_preset,
+                                        p,
+                                        p.label(),
+                                    );
+                                }
+                            });
+                    }
+                });
+                if gui.audio.killsound_enabled {
+                    ui.add(
+                        egui::Slider::new(&mut gui.audio.killsound_vol, 0.0..=1.5)
+                            .fixed_decimals(2)
+                            .text("Kill Vol"),
+                    );
                 }
             });
 
@@ -4550,4 +4732,61 @@ pub fn fmt_mmss(secs: f64) -> String {
     let mins = total / 60;
     let rem = total % 60;
     format!("{mins:02}:{rem:02}")
+}
+
+/// Compact 34x12px stereo peak VU meter for the top studio bar.
+fn draw_mini_vu_meter(ui: &mut egui::Ui, peak_l: f32, peak_r: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(36.0, 12.0), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(2), BG_TRACK);
+    let draw_ch = |y0: f32, y1: f32, lvl: f32| {
+        let norm = (lvl.clamp(0.0, 1.0)).powf(0.6); // perceptual dB-like curve
+        let w = (rect.width() - 2.0) * norm;
+        if w > 0.5 {
+            let col = if lvl > 0.90 {
+                ACCENT_RED
+            } else if lvl > 0.70 {
+                ACCENT_AMBER
+            } else {
+                ACCENT_EMERALD
+            };
+            p.rect_filled(
+                Rect::from_min_max(Pos2::new(rect.min.x + 1.0, y0), Pos2::new(rect.min.x + 1.0 + w, y1)),
+                CornerRadius::same(1),
+                col,
+            );
+        }
+    };
+    draw_ch(rect.min.y + 1.5, rect.min.y + 5.0, peak_l);
+    draw_ch(rect.min.y + 7.0, rect.min.y + 10.5, peak_r);
+}
+
+/// Full-width L/R studio VU bar for the Inspector Audio Mixer card.
+fn draw_stereo_vu_bars(ui: &mut egui::Ui, peak_l: f32, peak_r: f32) {
+    let w = ui.available_width().max(80.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 12.0), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(2), BG_TRACK);
+    p.rect_stroke(rect, CornerRadius::same(2), Stroke::new(1.0, BORDER_SUBTLE), StrokeKind::Inside);
+    let inner_w = (rect.width() - 4.0).max(1.0);
+    for (idx, lvl) in [peak_l, peak_r].into_iter().enumerate() {
+        let y0 = rect.min.y + 2.0 + idx as f32 * 4.5;
+        let y1 = y0 + 3.5;
+        let norm = lvl.clamp(0.0, 1.0).powf(0.55);
+        let fill_w = inner_w * norm;
+        if fill_w > 0.5 {
+            let col = if lvl > 0.90 {
+                ACCENT_RED
+            } else if lvl > 0.72 {
+                ACCENT_AMBER
+            } else {
+                ACCENT_EMERALD
+            };
+            p.rect_filled(
+                Rect::from_min_max(Pos2::new(rect.min.x + 2.0, y0), Pos2::new(rect.min.x + 2.0 + fill_w, y1)),
+                CornerRadius::same(1),
+                col,
+            );
+        }
+    }
 }

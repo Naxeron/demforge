@@ -423,6 +423,11 @@ fn is_kept_vpk_ext(ext: &[u8]) -> bool {
         || ext.eq_ignore_ascii_case(b"pcf")
 }
 
+#[inline]
+fn is_audio_vpk_ext(ext: &[u8]) -> bool {
+    ext.eq_ignore_ascii_case(b"wav") || ext.eq_ignore_ascii_case(b"mp3")
+}
+
 #[inline(always)]
 fn push_ascii_lower_arena(dst: &mut Vec<u8>, src: &[u8]) {
     dst.reserve(src.len());
@@ -434,6 +439,15 @@ fn push_ascii_lower_arena(dst: &mut Vec<u8>, src: &[u8]) {
 impl VpkArchive {
     /// Open and index a `*_dir.vpk` archive with zero-copy `mmap` and zero per-entry heap allocations.
     pub fn open(dir_path: &Path) -> std::io::Result<Self> {
+        Self::open_filtered(dir_path, is_kept_vpk_ext)
+    }
+
+    /// Open and index only audio entries (`.wav`, `.mp3`) from a sound `*_dir.vpk` archive.
+    pub fn open_audio(dir_path: &Path) -> std::io::Result<Self> {
+        Self::open_filtered(dir_path, is_audio_vpk_ext)
+    }
+
+    fn open_filtered(dir_path: &Path, ext_filter: fn(&[u8]) -> bool) -> std::io::Result<Self> {
         let data = SharedBytes::open_file(dir_path)?;
         if data.len() < 12 {
             return Err(std::io::Error::new(
@@ -484,7 +498,7 @@ impl VpkArchive {
             if ext.is_empty() {
                 break;
             }
-            let keep_ext = is_kept_vpk_ext(ext);
+            let keep_ext = ext_filter(ext);
             if keep_ext {
                 ext_lower.clear();
                 push_ascii_lower_arena(&mut ext_lower, ext);

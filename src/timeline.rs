@@ -2,7 +2,7 @@
 //! forward/backward scrubbing and smooth high-refresh (360Hz+) sub-tick interpolation.
 
 use crate::analyzer::{AnalyzerConfig, ClipWindow, Highlight, HighlightTracker, ScanMode};
-use crate::bitreader::PaddedBuf;
+use crate::bitreader::{BitReader, PaddedBuf};
 use crate::datatable::{BulletTracerStyle, ClassKind, DataTables, MuzzleFlashStyle};
 use crate::demo::{parse_header, DemoError, DemoFrame, DemoHeader, FrameIter};
 use crate::entity::{
@@ -347,7 +347,7 @@ pub enum ExplosionKind {
     Jumper = 5,
 }
 
-/// Recorded projectile / building detonation for authentic TF2 `.pcf` explosion FX.
+/// Recorded projectile / building detonation for authentic TF2 `.pcf` explosion FX & audio.
 #[derive(Debug, Clone, Copy)]
 pub struct ExplosionEvent {
     pub tick: i32,
@@ -357,6 +357,243 @@ pub struct ExplosionEvent {
     pub is_crit: bool,
     pub radius_scale: f32,
     pub kind: ExplosionKind,
+    /// Valve `ETFWeaponType` (`DT_TETFExplosion::m_iWeaponID`, `0` if synthesized).
+    pub weapon_id: u16,
+    /// Weapon econ item def index (`DT_TETFExplosion::m_nDefID`, `-1` if none).
+    pub item_def_index: i16,
+    /// Valve `WeaponSound_t` (`DT_TETFExplosion::m_nSound`, e.g. `SPECIAL1 = 11`).
+    pub sound_type: u8,
+}
+
+// Source Engine `SoundFlags_t` (`tf2_src/public/soundflags.h`).
+pub const SND_CHANGE_VOL: u16 = 1 << 0;
+pub const SND_CHANGE_PITCH: u16 = 1 << 1;
+pub const SND_STOP: u16 = 1 << 2;
+pub const SND_SPAWNING: u16 = 1 << 3;
+pub const SND_DELAY: u16 = 1 << 4;
+pub const SND_STOP_LOOPING: u16 = 1 << 5;
+pub const SND_SPEAKER: u16 = 1 << 6;
+pub const SND_SHOULDPAUSE: u16 = 1 << 7;
+pub const SND_IGNORE_PHONEMES: u16 = 1 << 8;
+pub const SND_IGNORE_NAME: u16 = 1 << 9;
+pub const SND_DO_NOT_OVERWRITE_EXISTING_ON_CHANNEL: u16 = 1 << 10;
+
+// Source Engine `CHAN_*` (`tf2_src/public/soundflags.h`).
+pub const CHAN_AUTO: u8 = 0;
+pub const CHAN_WEAPON: u8 = 1;
+pub const CHAN_VOICE: u8 = 2;
+pub const CHAN_ITEM: u8 = 3;
+pub const CHAN_BODY: u8 = 4;
+pub const CHAN_STREAM: u8 = 5;
+pub const CHAN_STATIC: u8 = 6;
+pub const CHAN_VOICE2: u8 = 7;
+
+/// Bitmask flags on `DemoSoundEvent::meta`.
+pub const DEMO_SOUND_AMBIENT: u8 = 1 << 0;
+pub const DEMO_SOUND_SENTENCE: u8 = 1 << 1;
+
+/// Compact 32-byte server-emitted `svc_Sounds` event decoded bit-for-bit from `SoundInfo_t::ReadDelta`.
+#[derive(Debug, Clone, Copy)]
+pub struct DemoSoundEvent {
+    pub tick: i32,
+    /// Sub-tick delay or skipahead in seconds (`SoundInfo_t::fDelay`, negative = seek ahead).
+    pub delay_secs: f32,
+    pub entity_index: u16,
+    /// Index into `DemoTimeline::sound_precache`.
+    pub sound_index: u16,
+    pub flags: u16,
+    /// Source `soundlevel_t` (`0` = unattenuated, `1..=255` = dB, `256..=511` = GoldSrc compat).
+    pub soundlevel: u16,
+    pub channel: u8,
+    pub pitch: u8,
+    /// Volume quantized `0..=255` (`(fVolume * 255.0).round()`).
+    pub volume: u8,
+    pub meta: u8,
+    pub origin: [f32; 3],
+}
+
+#[derive(Clone, Copy)]
+struct RawSoundInfo {
+    entity_index: u16,
+    sound_num: u16,
+    flags: u16,
+    channel: u8,
+    is_ambient: bool,
+    is_sentence: bool,
+    seq: u16,
+    volume: f32,
+    soundlevel: u16,
+    pitch: u8,
+    special_dsp: u8,
+    delay: f32,
+    origin: [f32; 3],
+    speaker_entity: i32,
+}
+
+impl RawSoundInfo {
+    #[inline]
+    fn default_valve() -> Self {
+        Self {
+            entity_index: 0,
+            sound_num: 0,
+            flags: 0,
+            channel: CHAN_STATIC,
+            is_ambient: false,
+            is_sentence: false,
+            seq: 0,
+            volume: 1.0,
+            soundlevel: 75, // SNDLVL_NORM
+            pitch: 100,     // PITCH_NORM
+            special_dsp: 0,
+            delay: 0.0,
+            origin: [0.0; 3],
+            speaker_entity: -1,
+        }
+    }
+
+    #[inline]
+    fn clear_stop_fields(&mut self) {
+        self.volume = 0.0;
+        self.soundlevel = 0;
+        self.pitch = 100;
+        self.special_dsp = 0;
+        self.delay = 0.0;
+        self.seq = 0;
+        self.origin = [0.0; 3];
+        self.speaker_entity = -1;
+    }
+
+    /// Exact Valve `SoundInfo_t::ReadDelta` (`tf2_src/public/soundinfo.h:269-370`).
+    #[inline]
+    fn read_delta(delta: &Self, r: &mut BitReader<'_>, proto: u16) -> Result<Self, DemoError> {
+        let mut s = *delta;
+        if r.read_bit()? {
+            s.entity_index = if r.read_bit()? {
+                r.read_u32(5)? as u16
+            } else {
+                r.read_u32(11)? as u16
+            };
+        }
+        if r.read_bit()? {
+            let bits = if proto > 22 { 14 } else { 13 };
+            s.sound_num = r.read_u32(bits)? as u16;
+        }
+        if r.read_bit()? {
+            let bits = if proto > 18 { 11 } else { 9 };
+            s.flags = r.read_u32(bits)? as u16;
+        }
+        if r.read_bit()? {
+            s.channel = r.read_u32(3)? as u8;
+        }
+        s.is_ambient = r.read_bit()?;
+        s.is_sentence = r.read_bit()?;
+
+        if s.flags != SND_STOP {
+            if r.read_bit()? {
+                // seq unchanged
+            } else if r.read_bit()? {
+                s.seq = s.seq.wrapping_add(1);
+            } else {
+                s.seq = r.read_u32(10)? as u16;
+            }
+            if r.read_bit()? {
+                s.volume = r.read_u32(7)? as f32 / 127.0;
+            }
+            if r.read_bit()? {
+                s.soundlevel = r.read_u32(9)? as u16;
+            }
+            if r.read_bit()? {
+                s.pitch = r.read_u32(8)? as u8;
+            }
+            if proto > 21 && r.read_bit()? {
+                s.special_dsp = r.read_u32(8)? as u8;
+            }
+            if r.read_bit()? {
+                let mut d = r.read_i32(13)? as f32 / 1000.0;
+                if d < 0.0 {
+                    d *= 10.0;
+                }
+                d -= 0.100; // SOUND_DELAY_OFFSET
+                s.delay = d;
+            }
+            for axis in 0..3 {
+                if r.read_bit()? {
+                    s.origin[axis] = 8.0 * r.read_i32(12)? as f32; // COORD_INTEGER_BITS - 2 = 12
+                }
+            }
+            if r.read_bit()? {
+                s.speaker_entity = r.read_i32(12)?; // MAX_EDICT_BITS + 1 = 12
+            }
+        } else {
+            s.clear_stop_fields();
+        }
+        Ok(s)
+    }
+}
+
+/// Decode a `svc_Sounds` payload into `DemoSoundEvent`s, matching Valve's `CClientState::ProcessSounds`.
+/// Returns the number of decoded sounds (0 if protocol/bit-length verification failed cleanly).
+pub fn decode_svc_sounds(
+    tick: i32,
+    reliable: bool,
+    num_sounds: u8,
+    proto: u16,
+    data: BitReader<'_>,
+    out: &mut Vec<DemoSoundEvent>,
+) -> usize {
+    let try_proto = |p: u16, mut r: BitReader<'_>, tmp: &mut Vec<RawSoundInfo>| -> bool {
+        tmp.clear();
+        let mut delta = RawSoundInfo::default_valve();
+        for _ in 0..num_sounds {
+            let Ok(s) = RawSoundInfo::read_delta(&delta, &mut r, p) else {
+                return false;
+            };
+            delta = s;
+            tmp.push(s);
+        }
+        r.bits_left() == 0
+    };
+
+    let mut tmp = Vec::with_capacity(num_sounds as usize);
+    let ok = if try_proto(proto, data, &mut tmp) {
+        true
+    } else if proto == 18 {
+        try_proto(19, data, &mut tmp)
+    } else if proto == 19 {
+        try_proto(18, data, &mut tmp)
+    } else {
+        false
+    };
+    if !ok {
+        return 0;
+    }
+
+    let _ = reliable; // sequence numbers are monotonic per reliable packet; unused in timeline seek
+    let mut added = 0usize;
+    for s in tmp {
+        let mut meta = 0u8;
+        if s.is_ambient {
+            meta |= DEMO_SOUND_AMBIENT;
+        }
+        if s.is_sentence {
+            meta |= DEMO_SOUND_SENTENCE;
+        }
+        out.push(DemoSoundEvent {
+            tick,
+            delay_secs: s.delay,
+            entity_index: s.entity_index,
+            sound_index: s.sound_num,
+            flags: s.flags,
+            soundlevel: s.soundlevel,
+            channel: s.channel,
+            pitch: if s.pitch == 0 { 100 } else { s.pitch },
+            volume: (s.volume.clamp(0.0, 1.0) * 255.0).round() as u8,
+            meta,
+            origin: s.origin,
+        });
+        added += 1;
+    }
+    added
 }
 
 /// Recorded `CTETFBlood` blood impact event for projected world blood splatters (`decals/blood1..4`).
@@ -717,6 +954,10 @@ pub struct DemoTimeline {
     pub dynamic_models: Vec<String>, // indexed by unified mi - DYNAMIC_MODEL_INDEX_BASE (4096..8192)
     /// Precached `"Materials"` string table (`GetMaterialNameFromIndex`, e.g. custom CP icons & overlays!).
     pub materials: Vec<String>,
+    /// Precached `"soundprecache"` string table indexed by `DemoSoundEvent::sound_index`.
+    pub sound_precache: Vec<String>,
+    /// All server-emitted `svc_Sounds` events ordered chronologically by tick.
+    pub sounds: Vec<DemoSoundEvent>,
     pub ticks: Vec<TimelineTick>,
     /// Deduplicated POV HUD telemetry states indexed by `TimelineTick::pov_hud_idx`.
     pub pov_hud_states: Vec<PovHudSnapshot>,
@@ -940,6 +1181,7 @@ impl DemoTimeline {
         let mut world = EntityWorld::new();
 
         let mut tick_interval = 0.015f32;
+        let mut net_protocol: u16 = 24;
         let mut is_stv = false;
         let mut pov_entity_id: Option<u16> = None;
 
@@ -974,6 +1216,7 @@ impl DemoTimeline {
         let mut wearables_flat: Vec<WearableSnapshot> = Vec::with_capacity((est_ticks / 4).max(4096).min(256_000));
         let mut medibeams_flat: Vec<MediBeamSnapshot> = Vec::with_capacity(est_ticks);
         let mut explosions: Vec<ExplosionEvent> = Vec::with_capacity(256);
+        let mut sounds: Vec<DemoSoundEvent> = Vec::with_capacity((est_ticks / 2).max(256));
         let mut blood_events: Vec<BloodEvent> = Vec::with_capacity(512);
         let mut ragdolls: Vec<RagdollEvent> = Vec::with_capacity(128);
         let mut damage_numbers: Vec<DamageNumberEvent> = Vec::with_capacity(1024);
@@ -1101,12 +1344,31 @@ impl DemoTimeline {
                                 }
                             }
                             NetMessage::ServerInfo(info) => {
+                                if info.protocol > 0 {
+                                    net_protocol = info.protocol;
+                                }
                                 if info.tick_interval > 0.0 {
                                     tick_interval = info.tick_interval;
                                 }
                                 is_stv = info.is_hltv || info.is_replay;
                                 if !is_stv {
                                     pov_entity_id = Some(info.player_slot as u16 + 1);
+                                }
+                            }
+                            NetMessage::Sounds {
+                                reliable,
+                                num_sounds,
+                                data,
+                            } => {
+                                if !is_signon && tick >= 0 && num_sounds > 0 {
+                                    decode_svc_sounds(
+                                        tick,
+                                        reliable,
+                                        num_sounds,
+                                        net_protocol,
+                                        data,
+                                        &mut sounds,
+                                    );
                                 }
                             }
                             NetMessage::GameEventList {
@@ -1301,6 +1563,8 @@ impl DemoTimeline {
                                                     weapon_id,
                                                     ent_index,
                                                     custom_particle_idx,
+                                                    def_id,
+                                                    sound_type,
                                                     delay_cs,
                                                 } => {
                                                     let delay_t = if delay_cs != 0 && tick_interval > 0.0 {
@@ -1367,6 +1631,9 @@ impl DemoTimeline {
                                                         is_crit,
                                                         radius_scale: r_scale,
                                                         kind,
+                                                        weapon_id,
+                                                        item_def_index: def_id,
+                                                        sound_type,
                                                     });
                                                 }
                                                 DecodedTempEvent::TfParticleEffect {
@@ -1443,6 +1710,9 @@ impl DemoTimeline {
                                                                 is_crit: false,
                                                                 radius_scale: r_scale,
                                                                 kind,
+                                                                weapon_id: 0,
+                                                                item_def_index: -1,
+                                                                sound_type: 0,
                                                             });
                                                         }
                                                     }
@@ -2908,6 +3178,9 @@ impl DemoTimeline {
                                                 } else {
                                                     ExplosionKind::MidAir
                                                 },
+                                                weapon_id: 0,
+                                                item_def_index: -1,
+                                                sound_type: 0,
                                             });
                                         }
                                     }
@@ -3569,6 +3842,7 @@ impl DemoTimeline {
             tracers.truncate(write);
         }
         sniper_rails.sort_by_key(|e| e.tick);
+        sounds.sort_by_key(|e| e.tick);
 
         let mut player_track_by_eid = [u16::MAX; 128];
         for (ti, tr) in player_tracks.iter().enumerate() {
@@ -3587,6 +3861,8 @@ impl DemoTimeline {
             model_precache: st.model_precache,
             dynamic_models: st.dynamic_models,
             materials: st.materials,
+            sound_precache: st.sound_precache,
+            sounds,
             ticks,
             pov_hud_states,
             pov_bob_keys,
@@ -6279,6 +6555,8 @@ mod tests {
             model_precache: Vec::new(),
             dynamic_models: Vec::new(),
             materials: Vec::new(),
+            sound_precache: Vec::new(),
+            sounds: Vec::new(),
             ticks: vec![mk_tick(10), mk_tick(11), mk_tick(12), mk_tick(13)],
             pov_hud_states: Vec::new(),
             pov_bob_keys: Vec::new(),
@@ -6526,6 +6804,8 @@ mod tests {
             model_precache: Vec::new(),
             dynamic_models: Vec::new(),
             materials: Vec::new(),
+            sound_precache: Vec::new(),
+            sounds: Vec::new(),
             ticks,
             pov_hud_states: Vec::new(),
             pov_bob_keys,
@@ -6758,6 +7038,8 @@ mod tests {
             model_precache: Vec::new(),
             dynamic_models: Vec::new(),
             materials: Vec::new(),
+            sound_precache: Vec::new(),
+            sounds: Vec::new(),
             ticks,
             pov_hud_states: Vec::new(),
             pov_bob_keys: Vec::new(),
@@ -6931,6 +7213,8 @@ mod tests {
             model_precache: Vec::new(),
             dynamic_models: Vec::new(),
             materials: Vec::new(),
+            sound_precache: Vec::new(),
+            sounds: Vec::new(),
             ticks: Vec::new(),
             pov_hud_states: Vec::new(),
             pov_bob_keys: Vec::new(),
@@ -7027,6 +7311,8 @@ mod tests {
             model_precache: Vec::new(),
             dynamic_models: Vec::new(),
             materials: Vec::new(),
+            sound_precache: Vec::new(),
+            sounds: Vec::new(),
             ticks,
             pov_hud_states: Vec::new(),
             pov_bob_keys: Vec::new(),
@@ -7235,6 +7521,8 @@ mod tests {
             model_precache: Vec::new(),
             dynamic_models: Vec::new(),
             materials: Vec::new(),
+            sound_precache: Vec::new(),
+            sounds: Vec::new(),
             ticks: (10..=14).map(mk_tick).collect(),
             pov_hud_states: Vec::new(),
             pov_bob_keys: Vec::new(),
@@ -7354,6 +7642,8 @@ mod tests {
             model_precache: Vec::new(),
             dynamic_models: Vec::new(),
             materials: Vec::new(),
+            sound_precache: Vec::new(),
+            sounds: Vec::new(),
             ticks: vec![t0, t1, t2],
             pov_hud_states,
             pov_bob_keys: Vec::new(),
@@ -7809,6 +8099,8 @@ mod cloak_tests {
             model_precache: Vec::new(),
             dynamic_models: Vec::new(),
             materials: Vec::new(),
+            sound_precache: Vec::new(),
+            sounds: Vec::new(),
             ticks: (100..=110)
                 .enumerate()
                 .map(|(i, t)| make_tick(t, (t - 100) as f32 * 10.0, i as u32))
@@ -7994,5 +8286,102 @@ mod cloak_tests {
             fov_at(102)
         );
         assert!((fov_at(106) - 20.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn decode_svc_sounds_real_tf2_demos() {
+        use super::*;
+        let tf_dir = Path::new("/home/naxeron/.local/share/Steam/steamapps/common/Team Fortress 2/tf");
+        let demos = [
+            tf_dir.join("suijin.dem"),
+            tf_dir.join("swift.dem"),
+            tf_dir.join("demos/naxeron2026-12-13_20-15-12.dem"),
+        ];
+        for path in &demos {
+            if !path.is_file() {
+                continue;
+            }
+            let tl = DemoTimeline::load(path, false).expect("timeline parse failed");
+            let mut pov_weapon_snd = 0usize;
+            let mut remote_weapon_snd = 0usize;
+            let mut stop_snd = 0usize;
+            let mut ambient_snd = 0usize;
+            let mut resolved = 0usize;
+            let mut mp3_hits = 0usize;
+            let mut wav_hits = 0usize;
+            for s in &tl.sounds {
+                if (s.flags & SND_STOP) != 0 {
+                    stop_snd += 1;
+                }
+                if (s.meta & DEMO_SOUND_AMBIENT) != 0 {
+                    ambient_snd += 1;
+                }
+                if let Some(name) = tl.sound_precache.get(s.sound_index as usize) {
+                    if !name.is_empty() {
+                        resolved += 1;
+                        if name.to_ascii_lowercase().ends_with(".mp3") {
+                            mp3_hits += 1;
+                        } else if name.to_ascii_lowercase().ends_with(".wav") {
+                            wav_hits += 1;
+                        }
+                    }
+                }
+                if s.channel == CHAN_WEAPON {
+                    if tl.pov_entity_id == Some(s.entity_index) {
+                        pov_weapon_snd += 1;
+                    } else {
+                        remote_weapon_snd += 1;
+                    }
+                }
+            }
+            let pov_mf = tl
+                .muzzle_flashes
+                .iter()
+                .filter(|m| tl.pov_entity_id == Some(m.entity_id as u16))
+                .count();
+            eprintln!(
+                "[SOUND TEST] {}: is_stv={} pov={:?} precache={} sounds={} (resolved={} wav={} mp3={} stop={} amb={} pov_wpn={} remote_wpn={} pov_mf={} explosions={} dmg_ev={})",
+                path.file_name().unwrap().to_string_lossy(),
+                tl.is_stv,
+                tl.pov_entity_id,
+                tl.sound_precache.len(),
+                tl.sounds.len(),
+                resolved,
+                wav_hits,
+                mp3_hits,
+                stop_snd,
+                ambient_snd,
+                pov_weapon_snd,
+                remote_weapon_snd,
+                pov_mf,
+                tl.explosions.len(),
+                tl.damage_numbers.len(),
+            );
+            let mut sample_names: Vec<&str> = tl
+                .sounds
+                .iter()
+                .filter_map(|s| tl.sound_precache.get(s.sound_index as usize).map(|x| x.as_str()))
+                .filter(|s| !s.is_empty())
+                .take(12)
+                .collect();
+            sample_names.dedup();
+            eprintln!("  sample sounds: {:?}", sample_names);
+            assert!(
+                tl.sound_precache.len() > 20,
+                "expected populated soundprecache in {}",
+                path.display()
+            );
+            assert!(
+                tl.sounds.len() > 50,
+                "expected decoded svc_Sounds in {}",
+                path.display()
+            );
+            assert!(
+                resolved * 100 >= tl.sounds.len() * 80,
+                "expected >=80% sound_index resolution in {} ({resolved}/{})",
+                path.display(),
+                tl.sounds.len()
+            );
+        }
     }
 }

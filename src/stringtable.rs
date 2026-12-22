@@ -86,12 +86,14 @@ const TRACK_MODELS: u8 = 1 << 2;
 const TRACK_DYNAMIC_MODELS: u8 = 1 << 3;
 const TRACK_PARTICLES: u8 = 1 << 4;
 const TRACK_MATERIALS: u8 = 1 << 5;
+const TRACK_SOUNDS: u8 = 1 << 6;
 const TRACK_ALL: u8 = TRACK_USERINFO
     | TRACK_BASELINE
     | TRACK_MODELS
     | TRACK_DYNAMIC_MODELS
     | TRACK_PARTICLES
-    | TRACK_MATERIALS;
+    | TRACK_MATERIALS
+    | TRACK_SOUNDS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -103,6 +105,7 @@ enum TableKind {
     DynamicModels = 4,
     ParticleEffectNames = 5,
     Materials = 6,
+    SoundPrecache = 7,
 }
 
 impl TableKind {
@@ -120,6 +123,8 @@ impl TableKind {
             if (track_mask & TRACK_PARTICLES) != 0 { Self::ParticleEffectNames } else { Self::Other }
         } else if name == "Materials" {
             if (track_mask & TRACK_MATERIALS) != 0 { Self::Materials } else { Self::Other }
+        } else if name == "soundprecache" {
+            if (track_mask & TRACK_SOUNDS) != 0 { Self::SoundPrecache } else { Self::Other }
         } else {
             Self::Other
         }
@@ -172,6 +177,8 @@ pub struct StringTableStore {
     /// `Materials` precached material paths indexed by `GetMaterialNameFromIndex(nIndex)`
     /// (used by `CTFObjectiveResource::m_iTeamIcons` / `m_iTeamOverlays` for map-specific CP icons!).
     pub materials: Vec<String>,
+    /// `soundprecache` sound paths indexed by `SoundInfo_t::nSoundNum` (`svc_Sounds`).
+    pub sound_precache: Vec<String>,
 }
 
 impl Default for StringTableStore {
@@ -198,6 +205,7 @@ impl StringTableStore {
             dynamic_models_rev: 0,
             particle_effect_names: Vec::new(),
             materials: Vec::new(),
+            sound_precache: Vec::new(),
         }
     }
 
@@ -372,6 +380,13 @@ impl StringTableStore {
                         }
                         self.materials[slot].clear();
                         self.materials[slot].push_str(&key_buf);
+                    }
+                    TableKind::SoundPrecache => {
+                        if slot >= self.sound_precache.len() {
+                            self.sound_precache.resize(slot + 1, String::new());
+                        }
+                        self.sound_precache[slot].clear();
+                        self.sound_precache[slot].push_str(&key_buf);
                     }
                     TableKind::Other => {}
                 }
@@ -646,6 +661,15 @@ impl StringTableStore {
                         }
                         self.materials[idx].clear();
                         self.materials[idx].push_str(entry_key);
+                    }
+                }
+                TableKind::SoundPrecache => {
+                    if !entry_key.is_empty() {
+                        if idx >= self.sound_precache.len() {
+                            self.sound_precache.resize(idx + 1, String::new());
+                        }
+                        self.sound_precache[idx].clear();
+                        self.sound_precache[idx].push_str(entry_key);
                     }
                 }
                 TableKind::Other => {}

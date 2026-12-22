@@ -4,6 +4,7 @@ use demforge::anim::{
     mat3x4_to_col_major_mat4, mul_mat3x4, ActionGestureKind, AirMode, BoneMergeResult,
     JumpGestureKind, PlayerAnimState, PlayerGestureInput, WeaponStance,
 };
+use demforge::audio::{AudioConfig, AudioEngine, AudioFrameInput, AudioTelemetry};
 use demforge::browser::{
     auto_detect_tf_dir, default_demo_dir, locate_map_bsp, scan_demo_dir, sort_demos, DemoSort,
     FolderScan, SequenceClip,
@@ -86,6 +87,9 @@ struct CliOpts {
     visual_custom: VisualConfig,
     win_width: Option<u32>,
     win_height: Option<u32>,
+    no_audio: bool,
+    start_muted: bool,
+    master_vol: f32,
 }
 
 fn parse_cli() -> CliOpts {
@@ -110,6 +114,9 @@ fn parse_cli() -> CliOpts {
     let mut pt_spp_override: Option<u32> = None;
     let mut win_width: Option<u32> = None;
     let mut win_height: Option<u32> = None;
+    let mut no_audio = false;
+    let mut start_muted = false;
+    let mut master_vol: f32 = 0.70;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -137,6 +144,9 @@ fn parse_cli() -> CliOpts {
                        --post-shader <FILE>   Load a custom GLSL 460 fragment post shader (activates Custom if on Vanilla)\n  \
                        --width <PX>           Initial window width in logical pixels (default 1600)\n  \
                        --height <PX>          Initial window height in logical pixels (default 920/900)\n  \
+                       --no-audio             Disable audio output engine completely\n  \
+                       --mute                 Start muted (press M to unmute)\n  \
+                       --volume <0..1.5>      Initial master volume (default 0.70)\n  \
                        --screenshot <FILE>    Save a rendered PPM screenshot and exit\n  \
                        --bench-frames <N>     Render N frames, print FPS/frame-time telemetry, and exit\n\n\
                      SHORTCUTS:\n  \
@@ -146,6 +156,7 @@ fn parse_cli() -> CliOpts {
                        1 / 2 / 3        Camera: POV / Free-Cam / Follow Player\n  \
                        WASD + Space/Q   Fly in Free-Cam (Shift = 3x speed, RMB or Tab = mouse look)\n  \
                        Space / K        Play / Pause (J / L = slower / faster)\n  \
+                       M                Mute / Unmute audio\n  \
                        Left / Right     Seek +/- 1s (Shift = +/- 1 tick)\n  \
                        I / O            Mark Cut In / Out on timeline\n  \
                        N / P            Jump to Next / Previous highlight (<1 ms)\n  \
@@ -196,6 +207,15 @@ fn parse_cli() -> CliOpts {
             "--post-shader" => post_shader_override = args.next(),
             "--width" => win_width = args.next().and_then(|s| s.parse().ok()),
             "--height" => win_height = args.next().and_then(|s| s.parse().ok()),
+            "--no-audio" => no_audio = true,
+            "--mute" => start_muted = true,
+            "--volume" => {
+                if let Some(v) = args.next().and_then(|s| s.parse::<f32>().ok()) {
+                    if v.is_finite() {
+                        master_vol = v.clamp(0.0, 1.5);
+                    }
+                }
+            }
             other if !other.starts_with('-') && demo_path.is_none() && browse_dir.is_none() => {
                 let p = PathBuf::from(other);
                 if p.is_dir() {
@@ -266,6 +286,9 @@ fn parse_cli() -> CliOpts {
         visual_custom,
         win_width,
         win_height,
+        no_audio,
+        start_muted,
+        master_vol,
     }
 }
 
@@ -711,6 +734,7 @@ struct ViewerApp {
     win_height: Option<u32>,
 
     gui: GuiState,
+    audio: AudioEngine,
 
     // Background worker channels
     load_rx: Option<Receiver<AsyncLoadResult>>,
@@ -1439,6 +1463,12 @@ impl ViewerApp {
             timeline_scroll: 0.0,
             timeline_follow_playhead: true,
             hud_assets: Tf2HudAssets::default(),
+            audio: AudioConfig {
+                muted: opts.start_muted,
+                master_vol: opts.master_vol,
+                ..AudioConfig::default()
+            },
+            audio_telemetry: AudioTelemetry::default(),
             status_toast: None,
             toast_age_secs: 0.0,
             fps: 0.0,
@@ -1448,6 +1478,10 @@ impl ViewerApp {
             damage_los_tl_ptr: 0,
             tf_demos_dir_cache: None,
         };
+
+        let audio_enabled =
+            !opts.no_audio && opts.bench_frames.is_none() && opts.screenshot.is_none();
+        let audio = AudioEngine::new(opts.tf_dir.as_deref(), audio_enabled);
 
         let mut app = Self {
             map_override: opts.map_override.clone(),
@@ -1478,6 +1512,7 @@ impl ViewerApp {
             win_width: opts.win_width,
             win_height: opts.win_height,
             gui,
+            audio,
             load_rx: None,
             scan_rx: None,
             models_rx: None,
@@ -1693,6 +1728,7 @@ impl ViewerApp {
     }
 
     fn request_load_demo(&mut self, path: PathBuf, jump_to_tick: Option<f64>) {
+        self.audio.stop_all();
         let fname = path
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
@@ -1820,6 +1856,7 @@ impl ViewerApp {
                                     } else {
                                         self.loaded_map_name = new_map;
                                         self.loaded_map_pak = res.pak.clone();
+                                        self.audio.set_map_pak(self.loaded_map_pak.clone());
                                         if let Some(vgui) = self.vgui_hud.as_mut() {
                                             vgui.set_bsp_pak(self.loaded_map_pak.clone());
                                         }
@@ -1841,6 +1878,7 @@ impl ViewerApp {
                                 }
                                 self.loaded_map_name.clear();
                                 self.loaded_map_pak = None;
+                                self.audio.set_map_pak(None);
                                 if let Some(vgui) = self.vgui_hud.as_mut() {
                                     vgui.set_bsp_pak(None);
                                 }
@@ -2671,6 +2709,7 @@ impl ViewerApp {
             self.particle_rx = Some(spawn_particle_preload(new_tf.clone()));
             self.gui.tf_dir = Some(new_tf.clone());
             self.gui.tf_dir_input = new_tf.to_string_lossy().into_owned();
+            self.audio.set_tf_dir(&new_tf);
             let dir = self.gui.browser_dir.clone();
             self.navigate_browser(dir);
             self.spawn_class_model_loader(new_tf);
@@ -2920,6 +2959,33 @@ impl ViewerApp {
                 cam_pos[2] - cam_fwd[2] * (chase_dist * frac),
             ];
         }
+
+        // Update native low-latency PipeWire/ALSA audio engine with exact current camera pose!
+        if let Some(tl) = &self.timeline {
+            let eff_speed = if self.gui.playing_sequence && !self.gui.sequence.is_empty() {
+                let idx = self.gui.seq_play_index.min(self.gui.sequence.len() - 1);
+                self.gui.sequence[idx].speed
+            } else {
+                SPEEDS[self.speed_idx] as f32
+            };
+            self.audio.update(AudioFrameInput {
+                timeline: tl,
+                sampled: &self.sampled,
+                cur_tick: self.cur_tick,
+                playing: self.playing,
+                playback_speed: eff_speed,
+                cam_pos,
+                cam_yaw,
+                cam_mode: self.cam_mode,
+                follow_entity: self.follow_entity,
+                item_schema: &self.model_pack.item_schema,
+                bsp_tree: Some(renderer.bsp_tree()),
+                config: &self.gui.audio,
+            });
+        } else {
+            self.audio.poll_idle();
+        }
+        self.gui.audio_telemetry = self.audio.telemetry();
 
         let view = Mat4::look_from_source_angles(cam_pos, cam_pitch, cam_yaw);
         let proj = Mat4::perspective_reverse_z_vk(active_fov, aspect, 4.0);
@@ -6838,6 +6904,7 @@ impl ApplicationHandler for ViewerApp {
             self.free_pos = pos;
             self.loaded_map_name = if has_bsp { loaded_map_name } else { String::new() };
             self.loaded_map_pak = loaded_pak;
+            self.audio.set_map_pak(self.loaded_map_pak.clone());
             if let Some(vgui) = self.vgui_hud.as_mut() {
                 vgui.set_bsp_pak(self.loaded_map_pak.clone());
             }
@@ -7086,6 +7153,14 @@ impl ApplicationHandler for ViewerApp {
                                 if let Some(r) = self.renderer.as_mut() {
                                     r.set_vsync(self.vsync);
                                 }
+                            }
+                            KeyCode::KeyM => {
+                                self.gui.audio.muted = !self.gui.audio.muted;
+                                self.gui.set_toast(if self.gui.audio.muted {
+                                    "Audio muted"
+                                } else {
+                                    "Audio unmuted"
+                                });
                             }
                             _ => {}
                         }

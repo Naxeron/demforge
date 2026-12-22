@@ -13,6 +13,8 @@ pub mod timeline;
 #[cfg(feature = "viewer")]
 pub mod anim;
 #[cfg(feature = "viewer")]
+pub mod audio;
+#[cfg(feature = "viewer")]
 pub mod bsp;
 #[cfg(feature = "viewer")]
 pub mod gui;

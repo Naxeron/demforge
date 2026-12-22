@@ -64,6 +64,16 @@ pub struct ItemStyleInfo {
     pub bodygroup_submodel: u16,
 }
 
+/// Per-item weapon soundscript overrides from `items_game.txt` `visuals`.
+#[derive(Debug, Clone, Default)]
+pub struct ItemSoundOverrides {
+    pub single_shot: Option<String>,
+    pub burst: Option<String>,
+    pub special1: Option<String>,
+    pub melee_miss: Option<String>,
+    pub double_shot: Option<String>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ItemCosmeticInfo {
     /// Bitmask of player StudioMDL bodygroups to hide (`SetBodygroup(bg, 1)`) when equipped.
@@ -75,6 +85,8 @@ pub struct ItemCosmeticInfo {
     pub skin_blu: Option<i8>,
     /// Optional per-style overrides indexed by `style` (`item style override` attr 542).
     pub styles: Vec<ItemStyleInfo>,
+    /// Optional weapon soundscript overrides (`sound_single_shot`, `sound_burst`, `sound_special1`, ...).
+    pub sounds: Option<Box<ItemSoundOverrides>>,
 }
 
 /// Session-cached cosmetic bodygroup/skin/style schema parsed from `tf/scripts/items/items_game.txt`.
@@ -152,6 +164,7 @@ impl ItemSchema {
                 || acc.skin_red.is_some()
                 || acc.skin_blu.is_some()
                 || !acc.styles.is_empty()
+                || acc.sounds.is_some()
             {
                 items.insert(
                     def_id,
@@ -161,12 +174,19 @@ impl ItemSchema {
                         skin_red: acc.skin_red,
                         skin_blu: acc.skin_blu,
                         styles: acc.styles,
+                        sounds: acc.sounds,
                     },
                 );
             }
         }
 
         Self { items }
+    }
+
+    /// Return weapon soundscript overrides for `item_def_index` (`visuals.sound_*`), if any.
+    #[inline]
+    pub fn weapon_sounds(&self, item_def_index: u16) -> Option<&ItemSoundOverrides> {
+        self.items.get(&item_def_index)?.sounds.as_deref()
     }
 
     /// Bitmask of player StudioMDL bodygroups hidden by `(item_def_index, style)`.
@@ -250,6 +270,7 @@ struct RawItemEntry {
     skin_red: Option<i8>,
     skin_blu: Option<i8>,
     styles: Vec<ItemStyleInfo>,
+    sounds: Option<Box<ItemSoundOverrides>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -260,6 +281,29 @@ struct ResolvedRaw {
     skin_red: Option<i8>,
     skin_blu: Option<i8>,
     styles: Vec<ItemStyleInfo>,
+    sounds: Option<Box<ItemSoundOverrides>>,
+}
+
+fn merge_sounds(dst: &mut Option<Box<ItemSoundOverrides>>, src: &Option<Box<ItemSoundOverrides>>) {
+    let Some(s) = src.as_deref() else {
+        return;
+    };
+    let d = dst.get_or_insert_with(|| Box::new(ItemSoundOverrides::default()));
+    if s.single_shot.is_some() {
+        d.single_shot = s.single_shot.clone();
+    }
+    if s.burst.is_some() {
+        d.burst = s.burst.clone();
+    }
+    if s.special1.is_some() {
+        d.special1 = s.special1.clone();
+    }
+    if s.melee_miss.is_some() {
+        d.melee_miss = s.melee_miss.clone();
+    }
+    if s.double_shot.is_some() {
+        d.double_shot = s.double_shot.clone();
+    }
 }
 
 impl ResolvedRaw {
@@ -276,6 +320,7 @@ impl ResolvedRaw {
         if !parent.styles.is_empty() {
             self.styles = parent.styles.clone();
         }
+        merge_sounds(&mut self.sounds, &parent.sounds);
     }
 
     fn apply_raw(&mut self, raw: &RawItemEntry) {
@@ -291,6 +336,7 @@ impl ResolvedRaw {
         if !raw.styles.is_empty() {
             self.styles = raw.styles.clone();
         }
+        merge_sounds(&mut self.sounds, &raw.sounds);
     }
 }
 
@@ -430,6 +476,26 @@ fn parse_visuals_block(p: &mut KvCursor<'_>, out: &mut RawItemEntry, team: Visua
                         VisualTeam::Blu => out.skin_blu = Some(s),
                     }
                 }
+            } else if key.eq_ignore_ascii_case("sound_single_shot") {
+                out.sounds
+                    .get_or_insert_with(|| Box::new(ItemSoundOverrides::default()))
+                    .single_shot = Some(val.to_string());
+            } else if key.eq_ignore_ascii_case("sound_burst") {
+                out.sounds
+                    .get_or_insert_with(|| Box::new(ItemSoundOverrides::default()))
+                    .burst = Some(val.to_string());
+            } else if key.eq_ignore_ascii_case("sound_special1") {
+                out.sounds
+                    .get_or_insert_with(|| Box::new(ItemSoundOverrides::default()))
+                    .special1 = Some(val.to_string());
+            } else if key.eq_ignore_ascii_case("sound_melee_miss") {
+                out.sounds
+                    .get_or_insert_with(|| Box::new(ItemSoundOverrides::default()))
+                    .melee_miss = Some(val.to_string());
+            } else if key.eq_ignore_ascii_case("sound_double_shot") {
+                out.sounds
+                    .get_or_insert_with(|| Box::new(ItemSoundOverrides::default()))
+                    .double_shot = Some(val.to_string());
             }
         }
     }

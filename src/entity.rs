@@ -5592,6 +5592,8 @@ pub enum DecodedTempEvent {
         weapon_id: u16,
         ent_index: u16,
         custom_particle_idx: i32,
+        def_id: i16,
+        sound_type: u8,
         delay_cs: i8,
     },
     /// `CTETFParticleEffect` (`DT_TETFParticleEffect`): explicit server particle burst (building explosions, flares, Machina/Classic sniper rails).
@@ -5654,6 +5656,8 @@ pub fn decode_temp_entities(
     let mut te_weapon_id: u16 = 0;
     let mut te_ent_index: u16 = 0;
     let mut te_custom_particle: i32 = -1;
+    let mut te_def_id: i16 = -1;
+    let mut te_sound_type: u8 = 0;
     let mut te_particle_idx: u16 = 0;
     let mut te_attach_type: u8 = 0;
 
@@ -5694,6 +5698,8 @@ pub fn decode_temp_entities(
             te_weapon_id = 0;
             te_ent_index = 0;
             te_custom_particle = -1;
+            te_def_id = -1;
+            te_sound_type = 0;
             te_particle_idx = 0;
             te_attach_type = 0;
         }
@@ -5820,6 +5826,12 @@ pub fn decode_temp_entities(
                         (TrackSlot::TeCustomParticle, DecodedValue::Int(v)) => {
                             te_custom_particle = v;
                         }
+                        (TrackSlot::TeDefId, DecodedValue::Int(v)) => {
+                            te_def_id = v.clamp(-1, i16::MAX as i32) as i16;
+                        }
+                        (TrackSlot::TeSound, DecodedValue::Int(v)) => {
+                            te_sound_type = v.clamp(0, 255) as u8;
+                        }
                         _ => {}
                     }
                 }
@@ -5829,6 +5841,8 @@ pub fn decode_temp_entities(
                     weapon_id: te_weapon_id,
                     ent_index: te_ent_index,
                     custom_particle_idx: te_custom_particle,
+                    def_id: te_def_id,
+                    sound_type: te_sound_type,
                     delay_cs,
                 });
             }

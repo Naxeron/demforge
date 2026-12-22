@@ -505,6 +505,8 @@ pub enum TrackSlot {
     TeNormal,         // m_vecNormal (Vector)
     TeEntIndex,       // entindex
     TeCustomParticle, // m_iCustomParticleIndex
+    TeDefId,          // CTETFExplosion::m_nDefID (weapon item_def_index)
+    TeSound,          // CTETFExplosion::m_nSound (WeaponSound_t)
     TeParticleIndex,  // m_iParticleSystemIndex
     TeAngles,         // m_vecAngles (QAngle/Vector)
     TeAttachType,     // m_iAttachType
@@ -2150,6 +2152,8 @@ fn classify_track_slot(
             "m_iWeaponID" => TrackSlot::TeWeaponId,
             "entindex" => TrackSlot::TeEntIndex,
             "m_iCustomParticleIndex" => TrackSlot::TeCustomParticle,
+            "m_nDefID" => TrackSlot::TeDefId,
+            "m_nSound" => TrackSlot::TeSound,
             _ => TrackSlot::None,
         },
         ClassKind::TempBlood => match prop {
