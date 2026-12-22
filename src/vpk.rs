@@ -1058,6 +1058,9 @@ pub struct VmtInfo {
     pub is_refract: bool,
     pub is_eye: bool,
     pub half_height_sky: bool,
+    /// Affine 2x3 UV matrix `[m00, m01, m02, m10, m11, m12]` parsed from `$basetexturetransform`
+    /// (`center CX CY scale SX SY rotate DEG translate TX TY`).
+    pub base_tex_transform: Option<[f32; 6]>,
     pub has_scroll: bool,
     /// `TextureScroll` proxy velocity `[du/dt, dv/dt]` for `$basetexturetransform`.
     pub scroll1_vel: [f32; 2],
@@ -1894,6 +1897,9 @@ fn parse_vmt_text_into(text: &str, out: &mut VmtInfo) -> Option<String> {
                     if vl.contains("scale 1 2") || vl.contains("scale 1.0 2.0") {
                         out.half_height_sky = true;
                     }
+                    if let Some(m) = parse_vmt_tex_transform(v) {
+                        out.base_tex_transform = Some(m);
+                    }
                 }
                 "$color" | "$color2" => {
                     if let Some(c) = parse_vmt_color(v) {
@@ -1938,6 +1944,85 @@ fn normalize_vtf_path(v: &str) -> String {
 fn parse_vmt_bool(v: &str) -> bool {
     let t = v.trim();
     t == "1" || t.eq_ignore_ascii_case("true")
+}
+
+/// Parse Source Engine VMT `$basetexturetransform` string
+/// (`"center CX CY scale SX SY rotate DEG translate TX TY"`) into a 2x3 affine UV matrix
+/// `[m00, m01, m02, m10, m11, m12]` where `u' = m00*u + m01*v + m02`, `v' = m10*u + m11*v + m12`.
+/// Returns `None` if the transform is identity or malformed.
+pub(crate) fn parse_vmt_tex_transform(v: &str) -> Option<[f32; 6]> {
+    let mut cx = 0.5f32;
+    let mut cy = 0.5f32;
+    let mut sx = 1.0f32;
+    let mut sy = 1.0f32;
+    let mut rot_deg = 0.0f32;
+    let mut tx = 0.0f32;
+    let mut ty = 0.0f32;
+    let mut parsed_any = false;
+
+    let tokens: Vec<&str> = v.split_whitespace().collect();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        match tokens[i].to_ascii_lowercase().as_str() {
+            "center" if i + 2 < tokens.len() => {
+                if let (Ok(x), Ok(y)) = (tokens[i + 1].parse::<f32>(), tokens[i + 2].parse::<f32>())
+                {
+                    cx = x;
+                    cy = y;
+                    parsed_any = true;
+                }
+                i += 3;
+            }
+            "scale" if i + 2 < tokens.len() => {
+                if let (Ok(x), Ok(y)) = (tokens[i + 1].parse::<f32>(), tokens[i + 2].parse::<f32>())
+                {
+                    sx = x;
+                    sy = y;
+                    parsed_any = true;
+                }
+                i += 3;
+            }
+            "rotate" if i + 1 < tokens.len() => {
+                if let Ok(deg) = tokens[i + 1].parse::<f32>() {
+                    rot_deg = deg;
+                    parsed_any = true;
+                }
+                i += 2;
+            }
+            "translate" if i + 2 < tokens.len() => {
+                if let (Ok(x), Ok(y)) = (tokens[i + 1].parse::<f32>(), tokens[i + 2].parse::<f32>())
+                {
+                    tx = x;
+                    ty = y;
+                    parsed_any = true;
+                }
+                i += 3;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    if !parsed_any {
+        return None;
+    }
+    if (sx - 1.0).abs() < 1e-5
+        && (sy - 1.0).abs() < 1e-5
+        && rot_deg.abs() < 1e-4
+        && tx.abs() < 1e-5
+        && ty.abs() < 1e-5
+    {
+        return None;
+    }
+    // Exact Source Engine `MatrixFromString` order: T(cx+tx, cy+ty) * R(rot_deg) * S(sx, sy) * T(-cx, -cy)
+    let (s, c) = rot_deg.to_radians().sin_cos();
+    let m00 = c * sx;
+    let m01 = -s * sy;
+    let m02 = -m00 * cx - m01 * cy + cx + tx;
+    let m10 = s * sx;
+    let m11 = c * sy;
+    let m12 = -m10 * cx - m11 * cy + cy + ty;
+    Some([m00, m01, m02, m10, m11, m12])
 }
 
 fn parse_vmt_vec3(v: &str) -> Option<[f32; 3]> {
@@ -2223,6 +2308,32 @@ mod tests {
         assert_eq!(info.rimlight_boost, 5.0);
         assert_eq!(info.sine_color, None);
         assert_eq!(info.sine_alpha, None);
+    }
+
+    #[test]
+    fn parses_vmt_basetexturetransform_scale_and_rotate() {
+        let vmt = r#"
+"LightmappedGeneric"
+{
+    "$basetexture" "glass/glasswindow001a"
+    "$basetexturetransform" "center .5 .5 scale 4 4 rotate 45 translate 0 0"
+    "$translucent" 1
+}
+"#;
+        let info = parse_vmt(vmt);
+        let m = info.base_tex_transform.expect("should parse $basetexturetransform");
+        // Center (0.5, 0.5) must be a fixed point
+        let u_c = m[0] * 0.5 + m[1] * 0.5 + m[2];
+        let v_c = m[3] * 0.5 + m[4] * 0.5 + m[5];
+        assert!((u_c - 0.5).abs() < 1e-5 && (v_c - 0.5).abs() < 1e-5);
+        // Basis vector (1, 0) rotated 45 deg and scaled by 4 -> (2*sqrt(2), 2*sqrt(2))
+        let exp = 4.0 * std::f32::consts::FRAC_1_SQRT_2;
+        assert!((m[0] - exp).abs() < 1e-4);
+        assert!((m[3] - exp).abs() < 1e-4);
+        assert!((m[1] + exp).abs() < 1e-4);
+        assert!((m[4] - exp).abs() < 1e-4);
+        // Identity transform yields None
+        assert_eq!(parse_vmt_tex_transform("center .5 .5 scale 1 1 rotate 0 translate 0 0"), None);
     }
 
     #[test]

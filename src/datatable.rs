@@ -1829,6 +1829,7 @@ fn classify_track_slot(
             "m_nModelIndex" => TrackSlot::ModelIndex,
             "m_iClip1" if track_scene => TrackSlot::WeaponClip1,
             "m_iAttributeDefinitionIndex" if track_scene => TrackSlot::AttrDefIndex,
+            "m_iRawValue32" if track_scene => TrackSlot::AttrRawVal,
             _ => TrackSlot::None,
         },
         ClassKind::Weapon => match prop {
@@ -1845,6 +1846,7 @@ fn classify_track_slot(
             "m_bCritFire" if track_scene => TrackSlot::WeaponCritFire,
             "m_nMuzzleFlashParity" if track_scene => TrackSlot::MuzzleFlashParity,
             "m_iAttributeDefinitionIndex" if track_scene => TrackSlot::AttrDefIndex,
+            "m_iRawValue32" if track_scene => TrackSlot::AttrRawVal,
             _ => TrackSlot::None,
         },
         ClassKind::FlameManager => match prop {

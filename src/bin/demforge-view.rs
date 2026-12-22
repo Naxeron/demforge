@@ -4100,20 +4100,20 @@ impl ViewerApp {
                                     } else if dp.obj_kind == 6
                                         && pov_alive_for_glow
                                         && dp.item_def_index > 0
-                                        && dp.item_def_index != self.sampled.pov_hud.item_def_index
                                         && self
                                             .model_pack
                                             .item_schema
                                             .can_class_equip(dp.item_def_index, pov_class_for_glow)
                                     {
                                         // Dropped weapon (`CTFDroppedWeapon`, `tf_dropped_weapon.cpp:401-445`):
-                                        // bright TF2 yellow ONLY when unoccluded, usable by POV class,
-                                        // different from active weapon, and within pickup sight (~280 HU).
+                                        // bright TF2 yellow when unoccluded, usable by POV class (including
+                                        // matching item_def_index, e.g. dropped Original on koth_harvest),
+                                        // and within pickup sight (~420 HU).
                                         let dx = dp.origin[0] - cam_pos[0];
                                         let dy = dp.origin[1] - cam_pos[1];
                                         let dz = dp.origin[2] - cam_pos[2];
                                         let d2 = dx * dx + dy * dy + dz * dz;
-                                        if d2 < 280.0 * 280.0
+                                        if d2 < 420.0 * 420.0
                                             && bsp_tree.has_los(
                                                 cam_pos,
                                                 [dp.origin[0], dp.origin[1], dp.origin[2] + 8.0],
@@ -4368,6 +4368,7 @@ impl ViewerApp {
                         cam_fwd,
                         bsp_tree,
                         &bsp_env,
+                        self.particle_bank.decal_tex_ids,
                         &mut self.fx_verts,
                     );
                     emit_combat_fx(
@@ -6119,18 +6120,23 @@ fn emit_combat_fx(
             let dkey = EffectKey::TeleporterDir(dp.entity_id, dp.team, dp.obj_mode, lvl);
             let ckey = EffectKey::TeleporterCharged(dp.entity_id, dp.team, lvl);
             let base_seed = 0x7E1E_0000_u64.wrapping_add((dp.entity_id as u64) * 313);
-            pmgr.update_continuous(
-                pbank,
-                dkey,
-                dir_sys,
-                cp0,
-                sim_dt,
-                base_seed,
-                1.0,
-                0.85,
-                None,
-                None,
-            );
+            // Live TF2 active level-3 Teleporter Exits display the compact orange `charged_level*`
+            // ring stack without the tall crimson `exit_level*` rising hoops (those belong to
+            // entrances / active teleport bursts).
+            if !is_exit {
+                pmgr.update_continuous(
+                    pbank,
+                    dkey,
+                    dir_sys,
+                    cp0,
+                    sim_dt,
+                    base_seed,
+                    1.0,
+                    0.55,
+                    None,
+                    None,
+                );
+            }
             pmgr.update_continuous(
                 pbank,
                 ckey,
@@ -6139,7 +6145,7 @@ fn emit_combat_fx(
                 sim_dt,
                 base_seed ^ 0xC4A6,
                 1.0,
-                1.15,
+                0.76,
                 None,
                 None,
             );
@@ -6190,7 +6196,7 @@ fn emit_combat_fx(
                     sim_dt,
                     0xB001_u64.wrapping_add(p.entity_id as u64 * 131),
                     1.0,
-                    0.85,
+                    0.30,
                     bsp_opt,
                 );
             } else if p.is_burning() && !p.is_invulnerable() && is_local_pov_eye {
@@ -6344,24 +6350,25 @@ fn emit_combat_fx(
                     muzzle_pos[1] + lf[1] * 95.0,
                     muzzle_pos[2] + lf[2] * 95.0,
                 ]);
-                let light_col = if is_phlog {
+                let (light_col, light_rad) = if is_phlog {
                     if is_flame_crit {
-                        [2.25, 1.05, 0.22]
+                        ([1.15, 0.55, 0.14], 200.0)
                     } else {
-                        [1.95, 0.72, 0.14]
+                        ([0.95, 0.36, 0.08], 180.0)
                     }
                 } else if is_flame_crit {
                     if p.team == 3 {
-                        [0.65, 1.15, 2.10]
+                        ([0.38, 0.68, 1.25], 190.0)
                     } else {
-                        [2.20, 0.55, 0.35]
+                        ([1.25, 0.34, 0.22], 190.0)
                     }
                 } else {
-                    [1.85, 0.82, 0.18]
+                    // Subtle warm flicker matching stock TF2 (avoids flooding night streets & viewmodels orange)
+                    ([0.38, 0.17, 0.04], 150.0)
                 };
                 dlights.push(DynamicLight {
                     pos: light_pos,
-                    radius: 280.0,
+                    radius: light_rad,
                     color: light_col,
                 });
             }
@@ -7263,6 +7270,7 @@ fn push_ground_shadow(origin: [f32; 3], radius: f32, alpha: f32, out: &mut Vec<F
 
 /// Emit projected world blood splatters (`decals/blood1..4`) from `CTETFBlood` and blast scorch
 /// marks (`decals/scorch1`) from `CTETFExplosion`, ray-cast onto BSP surfaces and lit by VRAD.
+#[allow(clippy::too_many_arguments)]
 fn emit_world_decals(
     tl: &DemoTimeline,
     cur_tick: f64,
@@ -7270,10 +7278,11 @@ fn emit_world_decals(
     cam_fwd: [f32; 3],
     bsp_tree: &BspTree,
     bsp_env: &BspEnvironment,
+    decal_tex_ids: [u32; 5],
     out: &mut Vec<FxVertex>,
 ) {
-    let scorch_tex = bsp_env.decal_tex_ids[4];
-    let has_blood = bsp_env.decal_tex_ids[0..4].iter().any(|&t| t != 0);
+    let scorch_tex = decal_tex_ids[4];
+    let has_blood = decal_tex_ids[0..4].iter().any(|&t| t != 0);
     if scorch_tex == 0 && !has_blood {
         return;
     }
@@ -7569,9 +7578,9 @@ fn emit_world_decals(
                 let h = (be.tick as u32)
                     .wrapping_mul(2654435761)
                     .wrapping_add((be.entity_id as u32) * 97 + idx as u32);
-                let mut tex_id = bsp_env.decal_tex_ids[(h & 3) as usize];
+                let mut tex_id = decal_tex_ids[(h & 3) as usize];
                 if tex_id == 0 {
-                    tex_id = bsp_env.decal_tex_ids[0..4]
+                    tex_id = decal_tex_ids[0..4]
                         .iter()
                         .copied()
                         .find(|&t| t != 0)
@@ -7724,7 +7733,7 @@ fn emit_map_light_fx(
             (1.0 - (dist - g.max_dist) / span).clamp(0.0, 1.0)
         };
         let near_fade = ((dist - 20.0) / 48.0).clamp(0.0, 1.0);
-        let gain = 0.34 * dist_fade * near_fade;
+        let gain = 0.26 * dist_fade * near_fade;
         if gain <= 0.004 {
             continue;
         }

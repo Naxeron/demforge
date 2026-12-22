@@ -874,14 +874,9 @@ impl Tf2VguiHud {
         }
         for hide in [
             "BuyBackLabel",
-            "MapLabel",
-            "ClassOrTeamLabel",
+            "BottomBar",
             "SwitchCamModeKeyLabel",
             "SwitchCamModeLabel",
-            "CycleTargetFwdKeyLabel",
-            "CycleTargetFwdLabel",
-            "CycleTargetRevKeyLabel",
-            "CycleTargetRevLabel",
             "TipLabel",
             "itempanel",
             "spectator_extras",
@@ -890,12 +885,22 @@ impl Tf2VguiHud {
                 c.visible = false;
             }
         }
-        // In TF2 `CTFSpectatorGUI`, `TopBar` / `BottomBar` have translucent dark backgrounds
-        for bar_name in ["TopBar", "topbar", "BottomBar", "bottombarblank"] {
+        // In TF2 `ClientScheme.res`, `Label.TextColor` defaults to `TanLight` (`235 226 202 255`);
+        // `spectator.res` omits `fgcolor` on `ReinforcementsLabel`, `MapLabel`, and key hints.
+        let spec_tan_light = scheme.get_color("TanLight", VguiColor::rgba(235, 226, 202, 255));
+        for child in &mut spectator_root.children {
+            if !child.fgcolor_explicit {
+                child.fgcolor = spec_tan_light;
+            }
+        }
+        // In TF2 `CTFSpectatorGUI`, `TopBar` and `bottombarblank` are solid opaque dark warm gray
+        // `#312C29` (`49 44 41 255`). `TopBar` stays visible in minmode (`tall_minmode = 20`);
+        // `bottombarblank` already has `visible_minmode = 0` in `spectator.res`.
+        for bar_name in ["TopBar", "topbar", "bottombarblank"] {
             if let Some(bar) = spectator_root.find_child_mut(bar_name) {
                 if !bar.bgcolor_explicit {
-                    bar.bgcolor = VguiColor::rgba(0, 0, 0, if minmode { 0 } else { 196 });
-                    bar.paint_background = !minmode;
+                    bar.bgcolor = VguiColor::rgba(49, 44, 41, 255);
+                    bar.paint_background = true;
                 }
             }
         }
@@ -1132,6 +1137,10 @@ impl Tf2VguiHud {
             }
         }
 
+        let mut spectator_top_bar_h = 0i32;
+        let tick_dt = input.timeline.tick_interval.max(0.001) as f64;
+        let mut classic_koth_painted = false;
+
         // 2. Gameplay POV HUD Elements
         if input.show_hud && input.is_pov_camera {
             if let Some(pov) = pov {
@@ -1214,13 +1223,41 @@ impl Tf2VguiHud {
                     // 2k. Directional Damage Indicators (`HudDamageIndicator`)
                     self.paint_damage_indicators(vw, vh, input, cur_time);
                 } else {
-                    // Dead / Spectating: SpectatorGUI (`Respawn in: N seconds`) + `CSpectatorTargetID`!
-                    self.paint_spectator_hud(
+                    // Exact Valve Z-order: classic `HudKothTimeStatus` (`!use_match_hud`) paints
+                    // BEHIND `SpectatorGUI`'s opaque `TopBar` (so only "Overtime" peeks below it),
+                    // while `HudMatchStatus`, classic `ObjectiveStatusTimePanel`, `Escort`, and
+                    // `HudControlPointIcons` paint ON TOP of `SpectatorGUI` bars.
+                    if input.sampled.pov_obs_mode >= 3 {
+                        if let Some(mh) = input.sampled.match_hud {
+                            let use_match_hud = match input.match_hud_mode {
+                                1 => true,
+                                -1 => false,
+                                _ => mh.match_group_type > 0,
+                            };
+                            if mh.valid && mh.is_koth && !use_match_hud {
+                                let server_time =
+                                    (input.cur_tick + mh.server_tick_offset as f64) * tick_dt;
+                                self.paint_koth_timers(
+                                    vw,
+                                    vh,
+                                    &mh,
+                                    input.sampled.objective,
+                                    server_time,
+                                    false,
+                                );
+                                classic_koth_painted = true;
+                            }
+                        }
+                    }
+
+                    // Dead / Spectating: SpectatorGUI (`TopBar`, `bottombarblank`, `ReinforcementsLabel`)
+                    // + `CSpectatorTargetID`!
+                    spectator_top_bar_h = self.paint_spectator_hud(
                         vw,
                         vh,
                         pov,
                         input,
-                        input.timeline.tick_interval.max(0.001) as f64,
+                        tick_dt,
                         cur_time,
                     );
                 }
@@ -1232,14 +1269,21 @@ impl Tf2VguiHud {
                 vh,
                 pov,
                 input,
-                input.timeline.tick_interval.max(0.001) as f64,
+                tick_dt,
+                classic_koth_painted,
             );
         }
 
         // 4. HudDeathNotice (Killfeed) & HudKillStreakNotice (Top-Center Streak Banner)
         if input.show_killfeed {
             if self.death_notice_cfg.visible {
-                self.paint_death_notices(vw, vh, input.timeline, input.cur_tick as i32);
+                self.paint_death_notices(
+                    vw,
+                    vh,
+                    input.timeline,
+                    input.cur_tick as i32,
+                    spectator_top_bar_h,
+                );
             }
             self.paint_killstreak_notice(vw, vh, input.timeline, cur_time);
         }
@@ -1294,6 +1338,13 @@ impl Tf2VguiHud {
             self.surface
                 .draw_textured_rect(cx, cy, hw, hh, [1.0, 1.0, 0.0, 0.0], meta.tex_id, VguiColor::WHITE, blend);
         }
+
+        // Exact Valve `CHudScope::Paint` (`tf_hud_scope.cpp`): 1px solid black crosshair hairlines
+        // spanning the 4:3 scope aperture across center `(cx, cy)`.
+        self.surface
+            .draw_filled_rect(x0, cy.floor(), scope_w, 1.0, VguiColor::BLACK);
+        self.surface
+            .draw_filled_rect(cx.floor(), 0.0, 1.0, scope_h, VguiColor::BLACK);
 
         // Exact Valve `HudScopeCharge` (`HUD/sniperscope_numbers` + `HUD/sniperscope_numbers2`
         // `UnlitTwoTexture` + `CProxySniperRifleCharge` additive scrolling gauge!)
@@ -2430,18 +2481,21 @@ impl Tf2VguiHud {
     ) {
         let vp_min = [0.0f32, 0.0];
         let vp_size = [vw as f32, vh as f32];
-        let name_font = self.scheme.resolve_font("Default", vh, false);
+        // Valve `CTFHudSpectatorExtras` (`tf_hud_spectator_extras.cpp`): proportional `"DefaultSmall"`
+        // (regular weight Verdana, matching live TF2's unbolded teammate X-Ray labels) and a
+        // compact ~23x2 proportional-unit health bar (`~70x6 px` at 1440p).
+        let name_font = self.scheme.resolve_font("DefaultSmall", vh, true);
         let team_col = if pov.team == 3 {
-            VguiColor::rgba(125, 168, 196, 255)
+            VguiColor::rgba(148, 196, 232, 255)
         } else {
-            VguiColor::rgba(189, 59, 59, 255)
+            VguiColor::rgba(216, 68, 58, 255)
         };
-        let bg_bar_col = VguiColor::rgba(127, 127, 127, 255);
-        let scale = (vh as f32 / 720.0).clamp(0.75, 2.2);
-        let name_off_y = (26.0 * scale).round();
-        let bar_off_y = (9.0 * scale).round();
-        let bar_w = (62.0 * scale).round();
-        let bar_h = (5.0 * scale).round().max(3.0);
+        let bg_bar_col = VguiColor::rgba(118, 118, 118, 235);
+        let (_, name_h) = self.surface.fonts.measure_text(&name_font, "Ay");
+        let bar_w = VguiScheme::proportional_scale(vh, 23).max(24) as f32;
+        let bar_h = VguiScheme::proportional_scale(vh, 2).max(2) as f32;
+        let bar_off_y = VguiScheme::proportional_scale(vh, 3).max(2) as f32;
+        let name_off_y = bar_off_y + name_h + VguiScheme::proportional_scale(vh, 1).max(1) as f32;
 
         let obs_target = if !pov.is_alive() {
             input.sampled.pov_obs_target
@@ -2485,8 +2539,6 @@ impl Tf2VguiHud {
             let (tw, _) = self.surface.fonts.measure_text(&name_font, name);
             let tx = (sx - tw * 0.5).round();
             let ty = (sy - name_off_y).round();
-            self.surface
-                .draw_text(&name_font, tx + 1.0, ty + 1.0, name, VguiColor::rgba(0, 0, 0, 210));
             self.surface.draw_text(&name_font, tx, ty, name, team_col);
 
             let bx = (sx - bar_w * 0.5).round();
@@ -2550,8 +2602,6 @@ impl Tf2VguiHud {
             let (tw, _) = self.surface.fonts.measure_text(&name_font, &label);
             let tx = (sx - tw * 0.5).round();
             let ty = (sy - name_off_y).round();
-            self.surface
-                .draw_text(&name_font, tx + 1.0, ty + 1.0, &label, VguiColor::rgba(0, 0, 0, 210));
             self.surface.draw_text(&name_font, tx, ty, &label, team_col);
 
             let bx = (sx - bar_w * 0.5).round();
@@ -3300,8 +3350,9 @@ impl Tf2VguiHud {
     }
 
     /// Exact Valve `CTFSpectatorGUI::UpdateReinforcements` (`tf_spectatorgui.cpp:341-445`) +
-    /// `CSpectatorTargetID` (`tf_hud_target_id.cpp:1196-1360`): renders respawn timer banner
-    /// (`Respawn in: N seconds`) and spectated player's health+name TargetID box!
+    /// `CSpectatorTargetID` (`tf_hud_target_id.cpp:1196-1360`): renders top/bottom spectator bars,
+    /// respawn timer banner (`Respawn in: N seconds`), map/key hints, and spectated player's TargetID box.
+    /// Returns the solved pixel height of `TopBar` (used to offset `HudDeathNotice`).
     fn paint_spectator_hud(
         &mut self,
         vw: i32,
@@ -3310,11 +3361,11 @@ impl Tf2VguiHud {
         input: &HudRenderInput<'_>,
         tick_dt: f64,
         cur_time: f64,
-    ) {
+    ) -> i32 {
         // Hide during deathcam (`1`) and freeze-cam (`2`); SpectatorGUI only appears in
         // active spectator modes (`OBS_MODE_FIXED=3`, `IN_EYE=4`, `CHASE=5`, `ROAMING=6`).
         if input.sampled.pov_obs_mode <= 2 {
-            return;
+            return 0;
         }
         let empty_anim = HashMap::new();
         let empty_vars = HashMap::new();
@@ -3334,7 +3385,8 @@ impl Tf2VguiHud {
                         .resolve_text("#game_respawntime_stalemate", &empty_vars);
                 } else if let Some(&next_t) = mh.pr_respawn_time.get(pov.entity_id as usize) {
                     if next_t > 0.0 {
-                        let wait = (next_t as f64 - server_time).ceil() as i32;
+                        // Exact Valve `CTFSpectatorGUI::UpdateReinforcements`: truncates `(int)(flNextRespawn - curtime)`
+                        let wait = (next_t as f64 - server_time).floor() as i32;
                         if wait <= 0 {
                             respawn_text = self
                                 .localize
@@ -3357,6 +3409,47 @@ impl Tf2VguiHud {
             rl.visible = !respawn_text.is_empty();
             rl.label_text = respawn_text;
         }
+
+        // Populate standard non-minmode spectator labels (`MapLabel`, `ClassOrTeamLabel`, target-cycle hints).
+        // `spectator.res` already sets `visible_minmode 0` on all of these.
+        let pretty_map = pretty_map_display_name(&input.timeline.header.map_name);
+        if let Some(ml) = self.spectator_root.find_child_mut("MapLabel") {
+            ml.label_text = if pretty_map.is_empty() {
+                String::new()
+            } else {
+                format!("Map: {pretty_map}")
+            };
+        }
+        let mut spec_vars = HashMap::with_capacity(3);
+        spec_vars.insert("changeclass".to_owned(), ",".to_owned());
+        spec_vars.insert("attack".to_owned(), "MOUSE1".to_owned());
+        spec_vars.insert("attack2".to_owned(), "MOUSE2".to_owned());
+        if let Some(cl) = self.spectator_root.find_child_mut("ClassOrTeamLabel") {
+            cl.label_text = self
+                .localize
+                .resolve_text("#TF_Spectator_ChangeClass", &spec_vars);
+        }
+        if let Some(fk) = self.spectator_root.find_child_mut("CycleTargetFwdKeyLabel") {
+            fk.label_text = self
+                .localize
+                .resolve_text("#TF_Spectator_CycleTargetFwdKey", &spec_vars);
+        }
+        if let Some(fl) = self.spectator_root.find_child_mut("CycleTargetFwdLabel") {
+            fl.label_text = self
+                .localize
+                .resolve_text("#TF_Spectator_CycleTargetFwd", &spec_vars);
+        }
+        if let Some(rk) = self.spectator_root.find_child_mut("CycleTargetRevKeyLabel") {
+            rk.label_text = self
+                .localize
+                .resolve_text("#TF_Spectator_CycleTargetRevKey", &spec_vars);
+        }
+        if let Some(rl) = self.spectator_root.find_child_mut("CycleTargetRevLabel") {
+            rl.label_text = self
+                .localize
+                .resolve_text("#TF_Spectator_CycleTargetRev", &spec_vars);
+        }
+
         self.spectator_root.solve_tree(
             0,
             0,
@@ -3380,10 +3473,18 @@ impl Tf2VguiHud {
             false,
         );
 
+        let top_bar_h = self
+            .spectator_root
+            .find_child("TopBar")
+            .or_else(|| self.spectator_root.find_child("topbar"))
+            .filter(|n| n.visible && n.tall > 0)
+            .map(|n| n.tall)
+            .unwrap_or(0);
+
         // 2. `CSpectatorTargetID` (when spectating a living player in In-Eye / Chase / DeathCam)
         let obs_target = input.sampled.pov_obs_target;
         if obs_target == 0 || obs_target == pov.entity_id {
-            return;
+            return top_bar_h;
         }
         let Some(tp) = input
             .sampled
@@ -3392,7 +3493,7 @@ impl Tf2VguiHud {
             .find(|p| p.entity_id == obs_target && p.is_alive())
             .copied()
         else {
-            return;
+            return top_bar_h;
         };
 
         let raw_name = input
@@ -3430,6 +3531,7 @@ impl Tf2VguiHud {
             ks,
             cur_time,
         );
+        top_bar_h
     }
 
     fn paint_match_and_objectives(
@@ -3439,6 +3541,7 @@ impl Tf2VguiHud {
         pov: Option<PlayerSnapshot>,
         input: &HudRenderInput<'_>,
         tick_dt: f64,
+        classic_koth_painted: bool,
     ) {
         let timeline = input.timeline;
         let sampled = input.sampled;
@@ -3503,7 +3606,9 @@ impl Tf2VguiHud {
 
                 // Round Timer (Classic slanted plate vs Match centered text; KOTH uses HudKothTimeStatus)
                 if mh.is_koth {
-                    self.paint_koth_timers(vw, vh, &mh, obj, server_time, use_match_hud);
+                    if !classic_koth_painted {
+                        self.paint_koth_timers(vw, vh, &mh, obj, server_time, use_match_hud);
+                    }
                 } else if mh.main_timer.active {
                     self.paint_round_timer(vw, vh, pov, &mh, server_time, use_match_hud);
                 }
@@ -3928,7 +4033,9 @@ impl Tf2VguiHud {
 
                 // 1. Dead drop-down ribbon (`DeathPanel` + `SkullPanel` + `respawntime`,
                 //    `hudmatchstatus.res` + `TeamStatus_PlayerDead`: slides below portrait at `ypos = 19`!)
-                if !alive {
+                //    Only for players who have chosen a class (`1..=9`); unassigned black silhouettes
+                //    (`cls == 0`) never display a skull drop-down ribbon in Valve's `CTFTeamStatus`.
+                if !alive && (1..=9).contains(&cls) {
                     let dp_y = slot_y + portrait_h;
                     if let Some(meta) = self.surface.load_vgui_texture(&self.fs, death_ribbon_tex, true) {
                         self.surface.draw_textured_rect(
@@ -3962,21 +4069,23 @@ impl Tf2VguiHud {
                             VguiBlendMode::Alpha,
                         );
                     }
-                    // Respawn countdown seconds ONLY for teammates (`tf_teamstatus.cpp:259`), centered inside the ribbon!
+                    // Respawn countdown seconds ONLY for teammates (`tf_teamstatus.cpp:259`), truncated `(int)(resp - curtime)`
                     if same_team_as_pov && resp_time > cur_time as f32 {
                         let delta = resp_time - cur_time as f32;
                         if delta > 0.0 && delta <= 35.0 {
-                            let rem = delta.ceil() as i32;
-                            let txt = format!("{rem}");
-                            let (tw, th) = self.surface.fonts.measure_text(&resp_font, &txt);
-                            let rt_y = (slot_y + sc(28)) as f32 + (sc(10) as f32 - th) * 0.5;
-                            self.surface.draw_text(
-                                &resp_font,
-                                (x as f32 + (slot_w as f32 - tw) * 0.5).round(),
-                                rt_y.round(),
-                                &txt,
-                                VguiColor::rgba(235, 226, 202, 255),
-                            );
+                            let rem = delta.floor() as i32;
+                            if rem > 0 {
+                                let txt = format!("{rem}");
+                                let (tw, th) = self.surface.fonts.measure_text(&resp_font, &txt);
+                                let rt_y = (slot_y + sc(28)) as f32 + (sc(10) as f32 - th) * 0.5;
+                                self.surface.draw_text(
+                                    &resp_font,
+                                    (x as f32 + (slot_w as f32 - tw) * 0.5).round(),
+                                    rt_y.round(),
+                                    &txt,
+                                    VguiColor::rgba(235, 226, 202, 255),
+                                );
+                            }
                         }
                     }
                 }
@@ -4610,8 +4719,10 @@ impl Tf2VguiHud {
                 }
 
                 // 2. Capping progress swipe (`CControlPointIconCapArrow::Paint`, `hud_controlpointicons.cpp:1668-1740`)
+                // Exact Valve `C_BaseTeamObjectiveResource::GetCPCapPercentage(i)` (`c_team_objectiveresource.cpp:273-278`):
+                // `m_flLazyCapPerc` stores REMAINING cap fraction (`1.0 -> 0.0`), so progress is `1.0 - lazy_cap_perc`!
                 let is_capping = capping != 0 && capping != owner;
-                let cap_perc = obj.lazy_cap_perc[cp].clamp(0.0, 1.0);
+                let cap_perc = (1.0 - obj.lazy_cap_perc[cp]).clamp(0.0, 1.0);
                 if is_capping && cap_perc > 0.001 {
                     let swipe_mat = match (capping, swipe_up) {
                         (3, true) => "sprites/obj_icons/icon_obj_cap_blu_up",
@@ -4814,7 +4925,7 @@ impl Tf2VguiHud {
 
             if let Some(pb) = self.cp_progress_bar_root.find_child_mut("ProgressBar") {
                 pb.visible = show_ring;
-                pb.progress = obj.lazy_cap_perc[cp].clamp(0.0, 1.0);
+                pb.progress = (1.0 - obj.lazy_cap_perc[cp]).clamp(0.0, 1.0);
                 pb.reverse_progress = true;
                 pb.bg_image = match capping {
                     2 => "progress_bar_red",
@@ -4874,7 +4985,14 @@ impl Tf2VguiHud {
 
     /// Exact Valve `CHudBaseDeathNotice::Paint` (`hud_basedeathnotice.cpp:124-260`) +
     /// `CTFHudDeathNotice` (`tf_hud_deathnotice.cpp`) driven by `timeline.feed_events`!
-    fn paint_death_notices(&mut self, vw: i32, vh: i32, tl: &DemoTimeline, cur_tick: i32) {
+    fn paint_death_notices(
+        &mut self,
+        vw: i32,
+        vh: i32,
+        tl: &DemoTimeline,
+        cur_tick: i32,
+        spectator_top_bar_h: i32,
+    ) {
         let cfg = self.death_notice_cfg.clone();
         let tick_dt = tl.tick_interval.max(0.005);
         let base_window_ticks = (6.0 / tick_dt) as i32;
@@ -4979,7 +5097,7 @@ impl Tf2VguiHud {
             false,
         );
         let base_x = compute_pos(Some(&cfg.xpos), 0, wide, vw, vh, true);
-        let base_y = compute_pos(Some(&cfg.ypos), 0, tall, vh, vh, true);
+        let base_y = compute_pos(Some(&cfg.ypos), 0, tall, vh, vh, true) + spectator_top_bar_h;
         let line_h = VguiScheme::proportional_scale(vh, cfg.line_height).max(14) as f32;
         let line_sp = VguiScheme::proportional_scale(vh, cfg.line_spacing).max(2) as f32;
         let corner_r = VguiScheme::proportional_scale(vh, cfg.corner_radius).max(0) as f32;
@@ -5445,22 +5563,25 @@ impl Tf2VguiHud {
         } else {
             0
         };
+        // Exact Valve `cl_hud_killstreak_display_time` (default `3.0s`) and
+        // `cl_hud_killstreak_display_alpha` (default `200 / 255`): holds cleanly, then fades smoothly.
         let duration = if ev.kind == HudFeedKind::StreakEndedBanner {
-            5.0f32
+            4.0f32
         } else {
-            4.5 + tier as f32 * 0.5
+            4.0 + tier as f32 * 0.5
         };
         let age = (cur_time - ev.tick as f64 * tick_dt) as f32;
         if age < 0.0 || age >= duration {
             return;
         }
-        let fade_start = (duration - 1.5).max(0.0);
+        let fade_len = 2.0f32;
+        let fade_start = (duration - fade_len).max(0.0);
         let alpha_f = if age <= fade_start {
             1.0
         } else {
-            (1.0 - (age - fade_start) / 1.5).clamp(0.0, 1.0)
+            (1.0 - (age - fade_start) / fade_len).clamp(0.0, 1.0)
         };
-        let alpha = (alpha_f * 255.0).round() as u8;
+        let alpha = (alpha_f * 200.0).round() as u8;
         if alpha == 0 {
             return;
         }
@@ -5556,7 +5677,7 @@ impl Tf2VguiHud {
                 (killer, team_c(ev.killer_team)),
                 (mid_tan.to_owned(), tan),
                 (tier_word.to_owned(), tier_col),
-                (streak_txt, tan),
+                (streak_txt, tier_col),
             ]
         };
 
@@ -5658,7 +5779,9 @@ impl Tf2VguiHud {
             } else {
                 1.0 - ((pct - cfg.fade_out_pct) / (1.0 - cfg.fade_out_pct).max(0.01)).clamp(0.0, 1.0)
             };
-            let alpha = (alpha_f * 255.0).round() as u8;
+            // Linear-space additive blend is perceptually stronger than Source DX9 sRGB additive;
+            // attenuate curve to match live TF2's soft translucent red damage arcs.
+            let alpha = (alpha_f.powf(1.35) * 175.0).round() as u8;
             if alpha == 0 {
                 continue;
             }
@@ -6193,4 +6316,78 @@ fn is_builtin_hudlayout_element(name: &str) -> bool {
         || l.starts_with("hudmenu")
         || l.starts_with("hudarena")
         || l.starts_with("hudpasstime")
+}
+
+/// Convert a raw BSP map name (e.g. `"cp_outpost_rc5"`, `"pl_citadel"`, `"cp_snakewater_final1"`)
+/// into TF2's `SpectatorGUI` display name (`"Outpost"`, `"Citadel"`, `"Snakewater"`).
+pub(crate) fn pretty_map_display_name(raw: &str) -> String {
+    let trimmed = raw
+        .trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .strip_suffix(".bsp")
+        .unwrap_or_else(|| raw.trim().rsplit(['/', '\\']).next().unwrap_or(""));
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    const PREFIXES: &[&str] = &[
+        "koth_", "pass_", "arena_", "pl_", "plr_", "cp_", "ctf_", "mvm_", "sd_", "tc_", "rd_",
+        "pd_", "vsh_", "zi_", "tr_",
+    ];
+    let lower = trimmed.to_ascii_lowercase();
+    let mut stem = trimmed;
+    for pfx in PREFIXES {
+        if lower.starts_with(pfx) && trimmed.len() > pfx.len() {
+            stem = &trimmed[pfx.len()..];
+            break;
+        }
+    }
+    let parts: Vec<&str> = stem.split('_').filter(|s| !s.is_empty()).collect();
+    let mut end = parts.len();
+    while end > 1 {
+        let seg = parts[end - 1].to_ascii_lowercase();
+        let is_ver = seg.starts_with("final")
+            || (seg.starts_with("rc") && seg[2..].chars().all(|c| c.is_ascii_digit()))
+            || ((seg.starts_with('b') || seg.starts_with('a') || seg.starts_with('v'))
+                && seg.len() > 1
+                && seg[1..].chars().all(|c| c.is_ascii_digit()))
+            || (seg.starts_with("pro") && seg[3..].chars().all(|c| c.is_ascii_digit()));
+        if is_ver {
+            end -= 1;
+        } else {
+            break;
+        }
+    }
+    parts[..end]
+        .iter()
+        .map(|w| {
+            let mut ch = w.chars();
+            match ch.next() {
+                Some(first) => {
+                    let mut s = first.to_uppercase().to_string();
+                    s.push_str(&ch.as_str().to_ascii_lowercase());
+                    s
+                }
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(test)]
+mod parity_unit_tests {
+    use super::pretty_map_display_name;
+
+    #[test]
+    fn formats_tf2_spectator_map_display_names() {
+        assert_eq!(pretty_map_display_name("cp_outpost"), "Outpost");
+        assert_eq!(pretty_map_display_name("cp_outpost_rc5"), "Outpost");
+        assert_eq!(pretty_map_display_name("pl_citadel"), "Citadel");
+        assert_eq!(pretty_map_display_name("cp_snakewater_final1"), "Snakewater");
+        assert_eq!(pretty_map_display_name("koth_suijin"), "Suijin");
+        assert_eq!(pretty_map_display_name("pl_barnblitz_pro6"), "Barnblitz");
+        assert_eq!(pretty_map_display_name("maps/pl_swiftwater_final1.bsp"), "Swiftwater");
+    }
 }

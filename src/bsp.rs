@@ -2165,6 +2165,7 @@ struct ResolvedTex {
     flags: u32, // WORLD_FLAG_*
     bucket: BucketKind,
     skip: bool,
+    uv_xform: Option<[f32; 6]>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -4436,6 +4437,7 @@ where
         flags: 0,
         bucket: BucketKind::Opaque,
         skip: false,
+        uv_xform: None,
     };
     let skip_rt = ResolvedTex {
         slot: 0,
@@ -4445,6 +4447,7 @@ where
         flags: 0,
         bucket: BucketKind::Opaque,
         skip: true,
+        uv_xform: None,
     };
     let mut texdata_resolved: Vec<ResolvedTex> = vec![default_rt; texdatas.len()];
     for (td_idx, td) in texdatas.iter().enumerate() {
@@ -4617,6 +4620,7 @@ where
             flags,
             bucket,
             skip: false,
+            uv_xform: vmt.base_tex_transform,
         };
     }
 
@@ -4977,8 +4981,13 @@ where
                 break;
             };
 
-            let u = dot4(local_pos, ti.tex_vecs[0]) / td.width as f32;
-            let v = dot4(local_pos, ti.tex_vecs[1]) / td.height as f32;
+            let u0 = dot4(local_pos, ti.tex_vecs[0]) / td.width as f32;
+            let v0 = dot4(local_pos, ti.tex_vecs[1]) / td.height as f32;
+            let [u, v] = if let Some(m) = rt.uv_xform {
+                [m[0] * u0 + m[1] * v0 + m[2], m[3] * u0 + m[4] * v0 + m[5]]
+            } else {
+                [u0, v0]
+            };
 
             let lm_uv = if let Some((u0, v0, us, vs)) = lm_rect {
                 let lu =
@@ -5272,10 +5281,14 @@ where
                 }
                 grid_pos.push(pos);
                 grid_alpha.push(dv.alpha);
-                grid_uv.push([
-                    dot4(base_p, ti.tex_vecs[0]) / td.width as f32,
-                    dot4(base_p, ti.tex_vecs[1]) / td.height as f32,
-                ]);
+                let u0 = dot4(base_p, ti.tex_vecs[0]) / td.width as f32;
+                let v0 = dot4(base_p, ti.tex_vecs[1]) / td.height as f32;
+                let uv = if let Some(m) = rt.uv_xform {
+                    [m[0] * u0 + m[1] * v0 + m[2], m[3] * u0 + m[4] * v0 + m[5]]
+                } else {
+                    [u0, v0]
+                };
+                grid_uv.push(uv);
                 grid_lm.push(if let Some((u0, v0, us, vs)) = lm_rect {
                     [
                         u0 + ((0.5 + u_frac * (lw - 1) as f32) / lw as f32) * us,
@@ -8233,7 +8246,7 @@ fn parse_entities(raw: &[u8]) -> ParsedEntities {
                                 pending_light_glows.push((
                                     MapLightGlow {
                                         origin,
-                                        radius: (scale * 32.0).clamp(10.0, 96.0),
+                                        radius: (scale * 24.0).clamp(8.0, 72.0),
                                         color: [rgb[0] * sc, rgb[1] * sc, rgb[2] * sc],
                                         max_dist: 1800.0,
                                         outer_max_dist: 2800.0,

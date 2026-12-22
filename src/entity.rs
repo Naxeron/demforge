@@ -363,8 +363,10 @@ pub struct WeaponState {
     pub tracer_style: BulletTracerStyle,
     pub muzzle_parity: u8,
     pub last_muzzle_tick: i32,
-    /// True if `m_AttributeList` contains `killstreak_tier` (attr 2025).
+    /// True if `m_AttributeList` contains `killstreak_tier` (attr 2025) with non-zero tier value.
     pub has_killstreak_tier: bool,
+    /// Tracked `m_iRawValue32` prop index paired with attr `2025` so clearing/overwriting the slot resets `has_killstreak_tier`.
+    pub ks_attr_prop: i16,
 }
 
 impl Default for WeaponState {
@@ -388,6 +390,7 @@ impl Default for WeaponState {
             muzzle_parity: 0,
             last_muzzle_tick: i32::MIN / 2,
             has_killstreak_tier: false,
+            ks_attr_prop: -1,
         }
     }
 }
@@ -2902,8 +2905,21 @@ impl EntityWorld {
                     }
                 }
                 TrackSlot::AttrDefIndex => {
-                    if hp.decoder.decode_i32(&mut br, cold)? == 2025 {
+                    let def_id = hp.decoder.decode_i32(&mut br, cold)?;
+                    if def_id == 2025 {
+                        w.ks_attr_prop = (prop_idx + 1) as i16;
                         w.has_killstreak_tier = true;
+                    } else if w.ks_attr_prop == (prop_idx + 1) as i16 {
+                        w.ks_attr_prop = -1;
+                        w.has_killstreak_tier = false;
+                    }
+                }
+                TrackSlot::AttrRawVal => {
+                    let raw = hp.decoder.decode_i32(&mut br, cold)? as u32;
+                    if prop_idx as i16 == w.ks_attr_prop {
+                        let f = f32::from_bits(raw);
+                        w.has_killstreak_tier = (f.is_finite() && f >= 0.5 && f <= 10.0)
+                            || (1..=3).contains(&raw);
                     }
                 }
                 _ => {
@@ -3527,7 +3543,7 @@ impl EntityWorld {
 
             let hp = tracked[fp.payload()];
             let val = hp.decoder.decode(&mut br, cold)?;
-            self.apply_tracked_value(eid, class.kind, hp.track, tick, record_muzzle, val);
+            self.apply_tracked_value(eid, class.kind, hp.track, prop_idx, tick, record_muzzle, val);
         }
         *r = br;
         self.props_decoded += count;
@@ -3540,6 +3556,7 @@ impl EntityWorld {
         eid: usize,
         kind: ClassKind,
         slot: TrackSlot,
+        prop_idx: i32,
         tick: i32,
         record_muzzle: bool,
         val: DecodedValue,
@@ -3711,8 +3728,24 @@ impl EntityWorld {
                     (TrackSlot::WeaponClip1, DecodedValue::Int(c)) => {
                         self.weapons[eid].clip1 = (c - 1).clamp(-1, 999) as i16;
                     }
-                    (TrackSlot::AttrDefIndex, DecodedValue::Int(2025)) => {
-                        self.weapons[eid].has_killstreak_tier = true;
+                    (TrackSlot::AttrDefIndex, DecodedValue::Int(def_id)) => {
+                        let w = &mut self.weapons[eid];
+                        if def_id == 2025 {
+                            w.ks_attr_prop = (prop_idx + 1) as i16;
+                            w.has_killstreak_tier = true;
+                        } else if w.ks_attr_prop == (prop_idx + 1) as i16 {
+                            w.ks_attr_prop = -1;
+                            w.has_killstreak_tier = false;
+                        }
+                    }
+                    (TrackSlot::AttrRawVal, DecodedValue::Int(raw_i)) => {
+                        let w = &mut self.weapons[eid];
+                        if prop_idx as i16 == w.ks_attr_prop {
+                            let raw = raw_i as u32;
+                            let f = f32::from_bits(raw);
+                            w.has_killstreak_tier = (f.is_finite() && f >= 0.5 && f <= 10.0)
+                                || (1..=3).contains(&raw);
+                        }
                     }
                     _ => {}
                 }
@@ -3750,8 +3783,22 @@ impl EntityWorld {
                     (TrackSlot::WeaponCritFire, DecodedValue::Int(cf)) => {
                         w.crit_fire = cf != 0;
                     }
-                    (TrackSlot::AttrDefIndex, DecodedValue::Int(2025)) => {
-                        w.has_killstreak_tier = true;
+                    (TrackSlot::AttrDefIndex, DecodedValue::Int(def_id)) => {
+                        if def_id == 2025 {
+                            w.ks_attr_prop = (prop_idx + 1) as i16;
+                            w.has_killstreak_tier = true;
+                        } else if w.ks_attr_prop == (prop_idx + 1) as i16 {
+                            w.ks_attr_prop = -1;
+                            w.has_killstreak_tier = false;
+                        }
+                    }
+                    (TrackSlot::AttrRawVal, DecodedValue::Int(raw_i)) => {
+                        if prop_idx as i16 == w.ks_attr_prop {
+                            let raw = raw_i as u32;
+                            let f = f32::from_bits(raw);
+                            w.has_killstreak_tier = (f.is_finite() && f >= 0.5 && f <= 10.0)
+                                || (1..=3).contains(&raw);
+                        }
                     }
                     _ => {}
                 }

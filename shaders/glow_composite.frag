@@ -43,10 +43,9 @@ void main() {
 
     // Smooth 4-ring 32-tap 2D Gaussian halo reproducing Valve's `_rt_SmallFB0 -> _rt_SmallFB1`
     // quarter-res separable Gaussian blur (`glow_outline_effect.cpp` `halo_add_to_screen`):
-    // Pure Gaussian weighting (no `max_cov` step dilation!) gives TF2's delicate, feathered
-    // pure-team-color rim that never clips to harsh white-pink or white-cyan!
-    const float radii[4] = float[4](0.95, 1.95, 3.10, 4.35);
-    const float weights[4] = float[4](0.86, 0.54, 0.25, 0.09);
+    // Tight ~2.5-3.2px pure-team-color rim matching live TF2 crispness without bloated smudge.
+    const float radii[4] = float[4](0.65, 1.25, 1.95, 2.70);
+    const float weights[4] = float[4](1.00, 0.62, 0.24, 0.06);
 
     for (int r = 0; r < 4; ++r) {
         float rad = radii[r];
@@ -55,9 +54,10 @@ void main() {
         for (int i = 0; i < 8; ++i) {
             vec2 suv = clamp(uv + dirs[i] * (step_px * rad), uv_lo, uv_hi);
             vec4 s = textureLod(u_glow_mask, suv, 0.0);
-            // Only true glowing silhouettes (`rgb > 0.05`) emit halo; viewmodel/unoccluded cutouts (`rgb == 0`) are ignored.
-            if (max(s.r, max(s.g, s.b)) > 0.05 && s.a > 0.12) {
-                vec3 straight = s.rgb / max(s.a, 0.25);
+            // Reject MSAA-mixed edges between occluded silhouettes and unoccluded cutouts (`rgb == 0, a == 1`)
+            // so visible teammates/buildings never pick up faint ghost halos.
+            if (max(s.r, max(s.g, s.b)) > 0.28 && s.a > 0.38) {
+                vec3 straight = s.rgb / max(s.a, 0.38);
                 col_acc += straight * (s.a * rw);
                 w_acc += s.a * rw;
             }
@@ -69,8 +69,8 @@ void main() {
     }
 
     vec3 glow_srgb = clamp(col_acc / w_acc, 0.0, 1.0);
-    float cov = clamp(w_acc / max(total_kw * 0.48, 1e-4), 0.0, 1.0);
-    float halo = pow(cov, 0.85) * pc.params.w;
+    float cov = clamp(w_acc / max(total_kw * 0.42, 1e-4), 0.0, 1.0);
+    float halo = pow(cov, 0.80) * pc.params.w;
     vec3 glow_lin = srgb_to_linear(glow_srgb) * halo;
     out_color = vec4(glow_lin, 0.0);
 }

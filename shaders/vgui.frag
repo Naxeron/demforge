@@ -47,8 +47,10 @@ void main() {
     }
 
     if ((pc.mode_flags & 2u) != 0u) {
-        // Hardware multiplicative tint (Valve `$refracttinttexture` Sniper scope!)
-        vec3 tint = srgb_to_linear(clamp(tex.rgb * v_color.rgb, 0.0, 1.0));
+        // Hardware multiplicative tint (Valve `refract_ps2x.fxc:104`:
+        // `float3 refractTintColor = 2.0 * g_RefractTint * tex2D(RefractTintSampler, uv);`).
+        // `scope_sniper_ul.vtf` stores ~128/255 in its clear lens aperture so `2.0 *` yields 1.0!
+        vec3 tint = srgb_to_linear(clamp(tex.rgb * v_color.rgb * 2.0, 0.0, 1.0));
         out_color = vec4(tint, 1.0);
         return;
     }

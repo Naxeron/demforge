@@ -1017,6 +1017,9 @@ pub struct ParticleBank {
     /// Legacy FX texture slots inside `textures`:
     /// `[0]=softglow, [1]=largesmoke, [2]=fire_cloud2, [3]=medicbeam_curl, [4]=beam_generic_2, [5]=starflash01`.
     pub legacy_fx_tex_ids: [u32; 6],
+    /// Stock TF2 world combat decal slots inside `textures` (same descriptor set `fx_desc_set` used by `fx.frag` mode 8!):
+    /// `[0..4]=decals/blood1..4.vtf`, `[4]=decals/scorch1.vtf`.
+    pub decal_tex_ids: [u32; 5],
     /// Animated 121-frame `effects/tiledfire/fireLayeredSlowTiled512.vtf` atlas slot in `textures` (for POV `effects/imcookin`).
     pub burn_tiled_tex_id: u32,
     /// Packed atlas metadata `(cols << 16) | frame_count` for `burn_tiled_tex_id`.
@@ -1034,6 +1037,7 @@ impl ParticleBank {
         Self {
             textures: vec![DecodedVtf::solid_rgba8(1, 1, vec![255, 255, 255, 255], true)],
             legacy_fx_tex_ids: [0; 6],
+            decal_tex_ids: [0; 5],
             burn_tiled_tex_id: 0,
             burn_tiled_meta: 0,
             burn_screen_mask_tex_id: 0,
@@ -1103,6 +1107,20 @@ impl ParticleBank {
                     break;
                 }
             }
+        }
+
+        // Load stock TF2 world combat decals (`blood1..4.vtf` + `scorch1.vtf`) into `fx_desc_set`!
+        const DECAL_FX: [&str; 5] = [
+            "materials/decals/blood1.vtf",
+            "materials/decals/blood2.vtf",
+            "materials/decals/blood3.vtf",
+            "materials/decals/blood4.vtf",
+            "materials/decals/scorch1.vtf",
+        ];
+        let mut decal_tex_ids = [0u32; 5];
+        for (slot, &p) in DECAL_FX.iter().enumerate() {
+            let (id, _) = load_vtf_and_sheet(p);
+            decal_tex_ids[slot] = id;
         }
 
         // Load `effects/imcookin_2.vtf` border mask for authentic first-person burning screen overlay!
@@ -1360,6 +1378,7 @@ impl ParticleBank {
         Self {
             textures,
             legacy_fx_tex_ids,
+            decal_tex_ids,
             burn_tiled_tex_id,
             burn_tiled_meta,
             burn_screen_mask_tex_id,
@@ -10696,6 +10715,7 @@ mod tests {
         let bank = ParticleBank {
             textures: Vec::new(),
             legacy_fx_tex_ids: [0; 6],
+            decal_tex_ids: [0; 5],
             burn_tiled_tex_id: 0,
             burn_tiled_meta: 0,
             burn_screen_mask_tex_id: 0,
@@ -11004,6 +11024,7 @@ mod tests {
         let bank = ParticleBank {
             textures: Vec::new(),
             legacy_fx_tex_ids: [0; 6],
+            decal_tex_ids: [0; 5],
             burn_tiled_tex_id: 0,
             burn_tiled_meta: 0,
             burn_screen_mask_tex_id: 0,
@@ -11150,6 +11171,7 @@ mod tests {
         let bank = ParticleBank {
             textures: Vec::new(),
             legacy_fx_tex_ids: [0; 6],
+            decal_tex_ids: [0; 5],
             burn_tiled_tex_id: 0,
             burn_tiled_meta: 0,
             burn_screen_mask_tex_id: 0,

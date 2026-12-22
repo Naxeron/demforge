@@ -572,8 +572,8 @@ impl SceneUniforms {
         let sl = (sd[0] * sd[0] + sd[1] * sd[1] + sd[2] * sd[2]).sqrt().recip();
         Self {
             sun_dir_has_sky: [sd[0] * sl, sd[1] * sl, sd[2] * sl, 0.0],
-            sun_color_fog_start: [0.95, 0.92, 0.88, 10000.0],
-            ambient_fog_end: [0.46, 0.48, 0.52, 0.0001],
+            sun_color_fog_start: [0.82, 0.80, 0.77, 10000.0],
+            ambient_fog_end: [0.38, 0.40, 0.44, 0.0001],
             fog_color_density: [0.22, 0.24, 0.28, 0.0],
             sky_ids_0: [0; 4],
             sky_ids_1: [0; 4],
@@ -3721,7 +3721,7 @@ impl VkRenderer {
         let right = [r_raw[0] / r_len, r_raw[1] / r_len, r_raw[2] / r_len];
         let up = cross3(fwd, right);
 
-        let eff_dist = env.shadow_max_dist.clamp(40.0, 140.0);
+        let eff_dist = env.shadow_max_dist.clamp(45.0, 120.0);
         let max_d2 = SHADOW_MAX_CAM_DIST * SHADOW_MAX_CAM_DIST;
         let inv_fade_span = 1.0 / (SHADOW_MAX_CAM_DIST - SHADOW_FADE_START_DIST).max(1.0);
 
@@ -3750,7 +3750,10 @@ impl VkRenderer {
             let half_z_caster = hx * fwd[0].abs() + hy * fwd[1].abs() + hz * fwd[2].abs();
 
             let d_feet = -center_z * fwd[2];
-            let falloff_start_rel = half_z_caster.max(d_feet + 24.0);
+            // Keep `half_z_caster.max(d_feet + 20 HU)` so airborne jumpers (`koth_harvest`) cast
+            // grounded shadows cleanly; vertical-wall smearing on ledges (`cp_sunshine`) is handled
+            // smoothly by `vert_fade` in `world.frag`.
+            let falloff_start_rel = half_z_caster.max(d_feet + 20.0);
             let falloff_end_rel = falloff_start_rel + eff_dist;
             let z_near_rel = -half_z_caster - 8.0;
             let z_far_rel = falloff_end_rel + 4.0;
@@ -3823,7 +3826,7 @@ impl VkRenderer {
                     -z_near_abs * inv_zs,
                 ],
                 tile_falloff: [0.0, 0.0, falloff_start_z, inv_falloff_span_z],
-                params: [0.85 * inv_zs, dist_fade, vol_mins[2], vol_maxs[2]],
+                params: [0.85 * inv_zs, dist_fade * 0.86, vol_mins[2], vol_maxs[2]],
             };
 
             self.shadow_cands.push(ShadowCandidate {
@@ -6339,8 +6342,8 @@ impl VkRenderer {
                         params: [
                             1.0 / (self.swapchain_extent.width.max(1) as f32),
                             1.0 / (self.swapchain_extent.height.max(1) as f32),
-                            (vh as f32 / 720.0).clamp(0.85, 2.0),
-                            0.82,
+                            (vh as f32 / 1080.0).clamp(0.75, 1.35),
+                            0.94,
                         ],
                     };
                     self.device.cmd_bind_pipeline(
@@ -6922,8 +6925,8 @@ impl VkRenderer {
 
             // Exact Valve `CGlowObjectManager::ApplyEntityGlowEffects` 2nd pass
             // (`glow_outline_effect.cpp:215-240`): overwrite ALL unoccluded pixels of
-            // occluded-only (`mode == 0`) entities with cutout alpha (`0.4`, `rgb = 0`) so
-            // visible teammates/buildings/carts NEVER self-glow through overlapping arms/hats/weapons!
+            // occluded-only (`mode == 0`) entities with full cutout (`rgb = 0, a = 1.0`) so
+            // visible teammates/buildings/carts NEVER leak MSAA-edge ghost halos!
             if glow_draws
                 .iter()
                 .any(|g| g.mode == 0 && g.slice.index_count > 0)
@@ -6939,7 +6942,7 @@ impl VkRenderer {
                     }
                     let mp = ModelPush {
                         model: gd.model_mat,
-                        tint_uber: [0.0, 0.0, 0.0, 0.4],
+                        tint_uber: [0.0, 0.0, 0.0, 1.0],
                         amb_top_sun: [0.0; 4],
                         amb_bot_burn: [0.0; 4],
                         bone_offset: gd.bone_offset,

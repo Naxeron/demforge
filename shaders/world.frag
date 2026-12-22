@@ -293,8 +293,11 @@ vec3 eval_player_shadows(vec3 wp, vec3 geo_n) {
     if (max_cov <= 0.001) {
         return vec3(1.0);
     }
-    float n_fade = smoothstep(0.02, 0.22, ndotl_s);
-    return mix(vec3(1.0), u_shadows.shadow_col_pad.rgb, max_cov * n_fade);
+    float n_fade = smoothstep(0.08, 0.42, ndotl_s);
+    // Steep vertical walls under raised ledges (when sun casts mostly downward) soften smoothly
+    // so player shadows never streak darkly down vertical masonry below a ledge.
+    float vert_fade = mix(1.0, smoothstep(-0.05, 0.45, geo_n.z), smoothstep(-0.35, -0.75, u_shadows.shadow_dir_pad.z));
+    return mix(vec3(1.0), u_shadows.shadow_col_pad.rgb, max_cov * n_fade * vert_fade);
 }
 
 void main() {
