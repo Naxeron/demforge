@@ -162,6 +162,8 @@ pub struct PlayerEntityState {
     pub player_cond: u32,
     pub player_cond_ex: u32,
     pub player_cond_ex2: u32,
+    pub player_cond_ex3: u32,
+    pub glow_enabled: bool,
     pub condition_bits: u32,
     /// Spy disguise telemetry (`DT_TFPlayerShared`).
     pub disguise_team: u8,
@@ -196,12 +198,21 @@ pub struct PlayerEntityState {
     pub ammo: [i16; 6],
     /// `DT_TFPlayerShared::m_flCloakMeter` (0..100).
     pub cloak_meter: f32,
+    /// `DT_TFPlayerShared::m_flInvisChangeCompleteTime` (server curtime when cloak/uncloak completes).
+    pub invis_change_complete_time: f32,
     /// `DT_TFPlayerShared::m_flChargeMeter` (Demoman shield 0..100).
     pub charge_meter: f32,
     /// `DT_TFPlayerShared::m_flEnergyDrinkMeter` / `m_flHypeMeter` (0..100).
     pub energy_drink_meter: f32,
     /// `DT_TFPlayerShared::m_flRageMeter` (Banner / Phlog / Focus 0..100).
     pub rage_meter: f32,
+    /// `DT_BasePlayer::m_iFOV` / `m_iFOVStart` / `m_flFOVTime` / `m_flFOVRate`.
+    pub fov: u8,
+    pub fov_start: u8,
+    pub fov_time: f32,
+    pub fov_rate: f32,
+    /// `DT_TFPlayerShared::m_nStreaks[0]` (`kTFStreak_Kills`).
+    pub killstreak: u16,
 }
 
 impl Default for PlayerEntityState {
@@ -225,6 +236,8 @@ impl Default for PlayerEntityState {
             player_cond: 0,
             player_cond_ex: 0,
             player_cond_ex2: 0,
+            player_cond_ex3: 0,
+            glow_enabled: false,
             condition_bits: 0,
             disguise_team: 0,
             disguise_class: 0,
@@ -244,9 +257,15 @@ impl Default for PlayerEntityState {
             observer_target: 0,
             ammo: [-1; 6],
             cloak_meter: 100.0,
+            invis_change_complete_time: 0.0,
             charge_meter: 100.0,
             energy_drink_meter: 0.0,
             rage_meter: 0.0,
+            fov: 0,
+            fov_start: 0,
+            fov_time: 0.0,
+            fov_rate: 0.0,
+            killstreak: 0,
         }
     }
 }
@@ -344,6 +363,8 @@ pub struct WeaponState {
     pub tracer_style: BulletTracerStyle,
     pub muzzle_parity: u8,
     pub last_muzzle_tick: i32,
+    /// True if `m_AttributeList` contains `killstreak_tier` (attr 2025).
+    pub has_killstreak_tier: bool,
 }
 
 impl Default for WeaponState {
@@ -366,8 +387,25 @@ impl Default for WeaponState {
             tracer_style: BulletTracerStyle::None,
             muzzle_parity: 0,
             last_muzzle_tick: i32::MIN / 2,
+            has_killstreak_tier: false,
         }
     }
+}
+
+/// Decoded `CTFRagdoll` (`DT_TFRagdoll`) spawn state captured on `EnterPVS`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RagdollState {
+    pub origin: [f32; 3],
+    pub force: [f32; 3],
+    pub vel: [f32; 3],
+    pub player_index: u8,
+    pub team: u8,
+    pub class_id: u8,
+    pub gib: bool,
+    pub burning: bool,
+    pub gold: bool,
+    pub ice: bool,
+    pub cloaked: bool,
 }
 
 /// Tracked Jungle Inferno+ `CTFFlameManager` entity (links back to firing Pyro via `m_hAttacker`).
@@ -425,8 +463,9 @@ pub struct DynamicPropState {
     pub carried: bool,
     pub is_transient: bool,
     pub is_building: bool,
-    /// `0` = generic prop, `1` = Sentry, `2` = Dispenser, `3` = Teleporter, `4` = Sapper, `5` = CaptureFlag.
+    /// `0` = generic prop, `1` = Sentry, `2` = Dispenser, `3` = Teleporter, `4` = Sapper, `5` = CaptureFlag, `6` = DroppedWeapon.
     pub obj_kind: u8,
+    pub item_def_index: u16,
     pub health: i16,
     pub max_health: i16,
     pub constructed: f32,
@@ -495,6 +534,7 @@ impl Default for DynamicPropState {
             is_transient: false,
             is_building: false,
             obj_kind: 0,
+            item_def_index: 0,
             health: 0,
             max_health: 0,
             constructed: 1.0,
@@ -744,6 +784,8 @@ pub struct TrainWatcherState {
     pub speed_level: i8,
     pub num_cappers: u8,
     pub recede_time: f32,
+    pub glow_ent: u16,
+    pub team: u8,
 }
 
 /// Live `CCaptureFlag` intelligence briefcase state for CTF `HudObjectiveFlagPanel`.
@@ -788,6 +830,15 @@ pub struct MatchHudState {
     pub pr_max_health: [i16; 34],
     pub pr_respawn_time: [f32; 34],
     pub pr_score: [i16; 34],
+    pub pr_streaks: [u16; 34],
+    /// `CTFGameRulesProxy::m_flMapResetTime` (`gpGlobals->curtime` when map reset).
+    pub map_reset_time: f32,
+    /// Server `mp_timelimit` (in minutes, from `net_SetConVar`).
+    pub mp_timelimit_mins: i16,
+    /// Server `mp_winlimit` (from `net_SetConVar`, `0` = unlimited / no round dots).
+    pub mp_winlimit: u8,
+    /// Server `tf_attack_defend_map` (from `net_SetConVar`, hides round dots on Payload/A-D).
+    pub is_attack_defend_map: bool,
 }
 
 impl Default for MatchHudState {
@@ -816,6 +867,11 @@ impl Default for MatchHudState {
             pr_max_health: [0; 34],
             pr_respawn_time: [0.0; 34],
             pr_score: [0; 34],
+            pr_streaks: [0; 34],
+            map_reset_time: 0.0,
+            mp_timelimit_mins: 0,
+            mp_winlimit: 0,
+            is_attack_defend_map: false,
         }
     }
 }
@@ -856,6 +912,16 @@ pub struct PovHudSnapshot {
     pub disguise_class: u8,
     pub disguise_target: u8,
     pub disguise_health: i16,
+    pub has_pipebomb_launcher: bool,
+    pub has_demoman_shield: bool,
+    pub has_active_charge: bool,
+    pub killstreak_count: u16,
+    pub has_killstreak_weapon: bool,
+    pub healer_entity: u8,
+    pub healer_uber_pct: u8,
+    pub healer_medigun_def: u16,
+    /// Live interpolated 4:3 FOV (`m_iFOV` + `m_flFOVRate` spline), or `0.0` for default `fov_desired`.
+    pub active_fov_43: f32,
     pub buildings: [BuildingHudSlot; 4],
 }
 
@@ -1058,6 +1124,10 @@ pub struct EntityWorld {
     pub props_decoded: u64,
     /// Latest `net_Tick` server tick count (used to unwrap `m_flSimulationTime` and key `frame_transmits`).
     pub server_tick: i32,
+    /// Anchored FOV transition start time so client-predicted `m_flFOVTime` (~2-6 ticks ahead of
+    /// `net_tick`) begins its `SimpleSpline` smoothly on the exact tick `m_iFOV` changes with zero snap-back.
+    pov_last_fov_time: f32,
+    pov_eff_fov_time: f32,
     /// Recent `(server_tick, transmit_entity)` snapshots split SoA so ring probes only scan
     /// 512 bytes of `i32` ticks in L1D instead of copying 264-byte `BitSet2048` on every probe!
     frame_transmit_ticks: [i32; FRAME_TRANSMIT_RING_LEN],
@@ -1066,6 +1136,10 @@ pub struct EntityWorld {
     cur_transmit: BitSet2048,
     /// Weapon entities whose `m_nMuzzleFlashParity` changed during this packet (`(weapon_eid, style)`).
     pub fired_weapons: Vec<(u16, MuzzleFlashStyle)>,
+    /// Active `CTFRagdoll` edicts (`(eid, state)`).
+    ragdolls: Vec<(u16, RagdollState)>,
+    /// Newly entered non-gib `CTFRagdoll` spawns during this packet.
+    pub spawned_ragdolls: Vec<RagdollState>,
 }
 
 impl Default for EntityWorld {
@@ -1118,11 +1192,15 @@ impl EntityWorld {
             entities_decoded: 0,
             props_decoded: 0,
             server_tick: 0,
+            pov_last_fov_time: 0.0,
+            pov_eff_fov_time: 0.0,
             frame_transmit_ticks: [i32::MIN; FRAME_TRANSMIT_RING_LEN],
             frame_transmit_bits: Box::new([BitSet2048::default(); FRAME_TRANSMIT_RING_LEN]),
             frame_transmit_head: 0,
             cur_transmit: BitSet2048::default(),
             fired_weapons: Vec::with_capacity(8),
+            ragdolls: Vec::with_capacity(16),
+            spawned_ragdolls: Vec::with_capacity(4),
         }
     }
 
@@ -1741,6 +1819,18 @@ impl EntityWorld {
                     } else if class.kind == ClassKind::ObjectiveResource {
                         self.objective_resource.valid = true;
                         self.objective_dirty = true;
+                    } else if class.kind == ClassKind::Ragdoll {
+                        let eid16 = eid as u16;
+                        if let Some((_, rs)) = self.ragdolls.iter().find(|(id, _)| *id == eid16) {
+                            if !rs.gib
+                                && !rs.cloaked
+                                && (1..=9).contains(&rs.class_id)
+                                && (rs.team == 2 || rs.team == 3)
+                                && (rs.origin[0] != 0.0 || rs.origin[1] != 0.0 || rs.origin[2] != 0.0)
+                            {
+                                self.spawned_ragdolls.push(*rs);
+                            }
+                        }
                     } else if class.kind == ClassKind::Weapon {
                         let w = &mut self.weapons[eid];
                         w.muzzle_style = class.muzzle_style;
@@ -1854,6 +1944,29 @@ impl EntityWorld {
                             }
                             self.decode_projectile_prop_list(eid, class, tick, r)?;
                         }
+                        ClassKind::Ragdoll => {
+                            let eid16 = eid as u16;
+                            let prev_orig = self
+                                .ragdolls
+                                .iter()
+                                .find(|(id, _)| *id == eid16)
+                                .map(|(_, rs)| rs.origin)
+                                .unwrap_or([0.0; 3]);
+                            self.decode_prop_list(eid, class, tick, true, r)?;
+                            if let Some((_, rs)) = self.ragdolls.iter().find(|(id, _)| *id == eid16) {
+                                let d2 = (rs.origin[0] - prev_orig[0]).powi(2)
+                                    + (rs.origin[1] - prev_orig[1]).powi(2)
+                                    + (rs.origin[2] - prev_orig[2]).powi(2);
+                                if d2 > 4.0
+                                    && !rs.gib
+                                    && !rs.cloaked
+                                    && (1..=9).contains(&rs.class_id)
+                                    && (rs.team == 2 || rs.team == 3)
+                                {
+                                    self.spawned_ragdolls.push(*rs);
+                                }
+                            }
+                        }
                         other_kind => {
                             self.mark_in_pvs(eid, other_kind);
                             self.decode_prop_list(eid, class, tick, true, r)?;
@@ -1962,6 +2075,7 @@ impl EntityWorld {
             ClassKind::ViewModel => self.viewmodels[eid].active,
             ClassKind::WearableVm => self.wearable_vms[eid].active,
             ClassKind::FlameManager => self.flame_managers[eid].active,
+            ClassKind::Ragdoll => self.ragdolls.iter().any(|(id, _)| *id == eid as u16),
             ClassKind::ObjectiveResource => self.objective_resource.valid,
             ClassKind::PlayerResource
             | ClassKind::RoundTimer
@@ -2041,6 +2155,12 @@ impl EntityWorld {
             ClassKind::FlameManager => {
                 self.flame_managers[eid].active = false;
                 self.active_flame_managers.remove(eid);
+            }
+            ClassKind::Ragdoll => {
+                let eid16 = eid as u16;
+                if let Some(pos) = self.ragdolls.iter().position(|(id, _)| *id == eid16) {
+                    self.ragdolls.swap_remove(pos);
+                }
             }
             _ => {}
         }
@@ -2434,6 +2554,12 @@ impl EntityWorld {
                 self.flame_managers[eid].active = false;
                 self.active_flame_managers.remove(eid);
             }
+            ClassKind::Ragdoll => {
+                let eid16 = eid as u16;
+                if let Some(pos) = self.ragdolls.iter().position(|(id, _)| *id == eid16) {
+                    self.ragdolls.swap_remove(pos);
+                }
+            }
             _ => {}
         }
     }
@@ -2586,6 +2712,12 @@ impl EntityWorld {
                 TrackSlot::PlayerCondEx2 => {
                     p.player_cond_ex2 = hp.decoder.decode_i32(&mut br, cold)? as u32;
                 }
+                TrackSlot::PlayerCondEx3 => {
+                    p.player_cond_ex3 = hp.decoder.decode_i32(&mut br, cold)? as u32;
+                }
+                TrackSlot::GlowEnabled => {
+                    p.glow_enabled = hp.decoder.decode_i32(&mut br, cold)? != 0;
+                }
                 TrackSlot::ConditionBits => {
                     p.condition_bits = hp.decoder.decode_i32(&mut br, cold)? as u32;
                 }
@@ -2643,6 +2775,9 @@ impl EntityWorld {
                 TrackSlot::CloakMeter => {
                     p.cloak_meter = hp.decoder.decode_f32(&mut br, cold)?.clamp(0.0, 100.0);
                 }
+                TrackSlot::InvisChangeCompleteTime => {
+                    p.invis_change_complete_time = hp.decoder.decode_f32(&mut br, cold)?;
+                }
                 TrackSlot::ChargeMeter => {
                     p.charge_meter = hp.decoder.decode_f32(&mut br, cold)?.clamp(0.0, 100.0);
                 }
@@ -2651,6 +2786,21 @@ impl EntityWorld {
                 }
                 TrackSlot::RageMeter => {
                     p.rage_meter = hp.decoder.decode_f32(&mut br, cold)?.clamp(0.0, 100.0);
+                }
+                TrackSlot::Fov => {
+                    p.fov = hp.decoder.decode_i32(&mut br, cold)?.clamp(0, 180) as u8;
+                }
+                TrackSlot::FovStart => {
+                    p.fov_start = hp.decoder.decode_i32(&mut br, cold)?.clamp(0, 180) as u8;
+                }
+                TrackSlot::FovTime => {
+                    p.fov_time = hp.decoder.decode_f32(&mut br, cold)?;
+                }
+                TrackSlot::FovRate => {
+                    p.fov_rate = hp.decoder.decode_f32(&mut br, cold)?;
+                }
+                TrackSlot::KillStreak => {
+                    p.killstreak = hp.decoder.decode_i32(&mut br, cold)?.clamp(0, 9999) as u16;
                 }
                 _ => {
                     let _ = hp.decoder.skip(&mut br, cold)?;
@@ -2749,6 +2899,11 @@ impl EntityWorld {
                             w.last_muzzle_tick = tick;
                             muzzle_fired = true;
                         }
+                    }
+                }
+                TrackSlot::AttrDefIndex => {
+                    if hp.decoder.decode_i32(&mut br, cold)? == 2025 {
+                        w.has_killstreak_tier = true;
                     }
                 }
                 _ => {
@@ -3052,6 +3207,9 @@ impl EntityWorld {
                 TrackSlot::FlagStatus => {
                     dp.flag_status = hp.decoder.decode_i32(&mut br, cold)?.clamp(0, 255) as u8;
                     changed = true;
+                }
+                TrackSlot::ItemDefIndex => {
+                    dp.item_def_index = hp.decoder.decode_i32(&mut br, cold)?.clamp(0, 65535) as u16;
                 }
                 TrackSlot::OwnerEntity => {
                     let h = hp.decoder.decode_i32(&mut br, cold)? as u32;
@@ -3436,6 +3594,12 @@ impl EntityWorld {
                     (TrackSlot::PlayerCondEx2, DecodedValue::Int(c)) => {
                         p.player_cond_ex2 = c as u32;
                     }
+                    (TrackSlot::PlayerCondEx3, DecodedValue::Int(c)) => {
+                        p.player_cond_ex3 = c as u32;
+                    }
+                    (TrackSlot::GlowEnabled, DecodedValue::Int(v)) => {
+                        p.glow_enabled = v != 0;
+                    }
                     (TrackSlot::ConditionBits, DecodedValue::Int(c)) => {
                         p.condition_bits = c as u32;
                     }
@@ -3490,6 +3654,9 @@ impl EntityWorld {
                     (TrackSlot::CloakMeter, DecodedValue::Float(v)) => {
                         p.cloak_meter = v.clamp(0.0, 100.0);
                     }
+                    (TrackSlot::InvisChangeCompleteTime, DecodedValue::Float(v)) => {
+                        p.invis_change_complete_time = v;
+                    }
                     (TrackSlot::ChargeMeter, DecodedValue::Float(v)) => {
                         p.charge_meter = v.clamp(0.0, 100.0);
                     }
@@ -3498,6 +3665,21 @@ impl EntityWorld {
                     }
                     (TrackSlot::RageMeter, DecodedValue::Float(v)) => {
                         p.rage_meter = v.clamp(0.0, 100.0);
+                    }
+                    (TrackSlot::Fov, DecodedValue::Int(v)) => {
+                        p.fov = v.clamp(0, 180) as u8;
+                    }
+                    (TrackSlot::FovStart, DecodedValue::Int(v)) => {
+                        p.fov_start = v.clamp(0, 180) as u8;
+                    }
+                    (TrackSlot::FovTime, DecodedValue::Float(v)) => {
+                        p.fov_time = v;
+                    }
+                    (TrackSlot::FovRate, DecodedValue::Float(v)) => {
+                        p.fov_rate = v;
+                    }
+                    (TrackSlot::KillStreak, DecodedValue::Int(v)) => {
+                        p.killstreak = v.clamp(0, 9999) as u16;
                     }
                     _ => {}
                 }
@@ -3528,6 +3710,9 @@ impl EntityWorld {
                     }
                     (TrackSlot::WeaponClip1, DecodedValue::Int(c)) => {
                         self.weapons[eid].clip1 = (c - 1).clamp(-1, 999) as i16;
+                    }
+                    (TrackSlot::AttrDefIndex, DecodedValue::Int(2025)) => {
+                        self.weapons[eid].has_killstreak_tier = true;
                     }
                     _ => {}
                 }
@@ -3565,6 +3750,9 @@ impl EntityWorld {
                     (TrackSlot::WeaponCritFire, DecodedValue::Int(cf)) => {
                         w.crit_fire = cf != 0;
                     }
+                    (TrackSlot::AttrDefIndex, DecodedValue::Int(2025)) => {
+                        w.has_killstreak_tier = true;
+                    }
                     _ => {}
                 }
             }
@@ -3590,6 +3778,36 @@ impl EntityWorld {
                             (u & 0x7FF) as u16
                         };
                     }
+                    _ => {}
+                }
+            }
+            ClassKind::Ragdoll => {
+                let eid16 = eid as u16;
+                let idx = if let Some(p) = self.ragdolls.iter().position(|(id, _)| *id == eid16) {
+                    p
+                } else {
+                    self.ragdolls.push((eid16, RagdollState::default()));
+                    self.ragdolls.len() - 1
+                };
+                let rs = &mut self.ragdolls[idx].1;
+                match (slot, val) {
+                    (TrackSlot::RagdollOrigin, DecodedValue::Vec3(v)) => rs.origin = v,
+                    (TrackSlot::RagdollForce, DecodedValue::Vec3(v)) => rs.force = v,
+                    (TrackSlot::RagdollVel, DecodedValue::Vec3(v)) => rs.vel = v,
+                    (TrackSlot::RagdollPlayer, DecodedValue::Int(v)) => {
+                        rs.player_index = v.clamp(0, 127) as u8;
+                    }
+                    (TrackSlot::TeamNum, DecodedValue::Int(v)) => {
+                        rs.team = v.clamp(0, 15) as u8;
+                    }
+                    (TrackSlot::PlayerClass, DecodedValue::Int(v)) => {
+                        rs.class_id = v.clamp(0, 15) as u8;
+                    }
+                    (TrackSlot::RagdollGib, DecodedValue::Int(v)) => rs.gib = v != 0,
+                    (TrackSlot::RagdollBurning, DecodedValue::Int(v)) => rs.burning = v != 0,
+                    (TrackSlot::RagdollGold, DecodedValue::Int(v)) => rs.gold = v != 0,
+                    (TrackSlot::RagdollIce, DecodedValue::Int(v)) => rs.ice = v != 0,
+                    (TrackSlot::RagdollCloaked, DecodedValue::Int(v)) => rs.cloaked = v != 0,
                     _ => {}
                 }
             }
@@ -3872,6 +4090,9 @@ impl EntityWorld {
                     (TrackSlot::FlagStatus, DecodedValue::Int(v)) => {
                         dp.flag_status = v.clamp(0, 255) as u8;
                         changed = true;
+                    }
+                    (TrackSlot::ItemDefIndex, DecodedValue::Int(v)) => {
+                        dp.item_def_index = v.clamp(0, 65535) as u16;
                     }
                     (TrackSlot::OwnerEntity, DecodedValue::Int(h)) => {
                         let u = h as u32;
@@ -4357,6 +4578,13 @@ impl EntityWorld {
                             self.match_hud_dirty = true;
                         }
                     }
+                    (TrackSlot::PrStreaks(idx), DecodedValue::Int(s)) if (idx as usize) < 34 => {
+                        let v = s.clamp(0, 9999) as u16;
+                        if mh.pr_streaks[idx as usize] != v {
+                            mh.pr_streaks[idx as usize] = v;
+                            self.match_hud_dirty = true;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -4427,6 +4655,17 @@ impl EntityWorld {
                         (TrackSlot::TrainRecedeTime, DecodedValue::Float(t)) => {
                             esc.recede_time = t;
                         }
+                        (TrackSlot::TrainGlowEnt, DecodedValue::Int(h)) => {
+                            let u = h as u32;
+                            esc.glow_ent = if u == 0 || u == 0x1F_FFFF || (u & 0x7FF) == 0x7FF {
+                                0
+                            } else {
+                                (u & 0x7FF) as u16
+                            };
+                        }
+                        (TrackSlot::TeamNum, DecodedValue::Int(t)) => {
+                            esc.team = t.clamp(0, 255) as u8;
+                        }
                         _ => {}
                     }
                     self.match_hud_dirty = true;
@@ -4496,6 +4735,9 @@ impl EntityWorld {
                     (TrackSlot::GrMatchGroupType, DecodedValue::Int(v)) => {
                         self.match_hud.match_group_type = v.clamp(-128, 127) as i8;
                     }
+                    (TrackSlot::GrMapResetTime, DecodedValue::Float(t)) => {
+                        self.match_hud.map_reset_time = t;
+                    }
                     _ => {}
                 }
                 self.sync_round_timers_into_match_hud();
@@ -4554,7 +4796,7 @@ impl EntityWorld {
     }
 
     /// Snapshot live POV HUD telemetry (reserve ammo, metal, meters, stickies, max HP).
-    pub fn snapshot_pov_hud(&self, pov_eid: usize, tick: i32, tick_interval: f32) -> PovHudSnapshot {
+    pub fn snapshot_pov_hud(&mut self, pov_eid: usize, tick: i32, tick_interval: f32) -> PovHudSnapshot {
         let mut out = PovHudSnapshot {
             reserve_ammo: -1,
             active_ammo_type: -1,
@@ -4612,6 +4854,62 @@ impl EntityWorld {
             }
         }
 
+        // Exact Valve `C_BasePlayer::GetFOV()` (`c_baseplayer.cpp:2405-2432`):
+        // `m_flFOVTime` is stamped in server `gpGlobals->curtime` at the local player's predicted
+        // `m_nTickBase` (~2-6 ticks ahead of `net_tick` on online POV demos). Anchoring a fresh
+        // future-predicted `m_flFOVTime` to `server_time` matches `GetFinalPredictedTime() - m_flFOVTime`
+        // so Sniper scope zoom/unzoom begins smoothly on the exact tick `m_iFOV` changes with ZERO
+        // snap-to-target-and-bounce-back jitter, while preserving instant zoom on mid-match demos!
+        let cur_srv_tick = if self.server_tick > 0 {
+            self.server_tick
+        } else {
+            tick
+        };
+        let server_time = cur_srv_tick as f32 * tick_interval;
+        if p.fov_time > 0.0 && (p.fov_time - self.pov_last_fov_time).abs() > 1e-4 {
+            self.pov_last_fov_time = p.fov_time;
+            self.pov_eff_fov_time =
+                if p.fov_time > server_time && (p.fov_time - server_time) <= 0.5 {
+                    server_time
+                } else {
+                    p.fov_time
+                };
+        }
+        let fov_t0 = if self.pov_eff_fov_time > 0.0 {
+            self.pov_eff_fov_time
+        } else {
+            p.fov_time
+        };
+        if p.fov > 0 {
+            let mut f_fov = p.fov as f32;
+            if p.fov_start > 0 && p.fov_start != p.fov && p.fov_rate > 0.001 && fov_t0 > 0.0 {
+                let elapsed = server_time - fov_t0;
+                // Guard against >0.5s clock mismatch while allowing Valve's `SimpleSplineRemapValClamped`
+                // to hold smoothly at `fov_start` for any slight negative prediction lead (`[-0.5s, fov_rate)`).
+                if elapsed >= -0.5 && elapsed < p.fov_rate {
+                    let t = (elapsed / p.fov_rate).clamp(0.0, 1.0);
+                    let s = t * t * (3.0 - 2.0 * t); // SimpleSpline
+                    f_fov = p.fov_start as f32 + (f_fov - p.fov_start as f32) * s;
+                }
+            }
+            out.active_fov_43 = f_fov;
+        } else if p.fov_start > 0 && p.fov_rate > 0.001 && fov_t0 > 0.0 {
+            // Smooth unzoom transition when `m_iFOV` resets to `0` (`flDefaultFOV`)
+            let elapsed = server_time - fov_t0;
+            if elapsed >= -0.5 && elapsed < p.fov_rate {
+                let t = (elapsed / p.fov_rate).clamp(0.0, 1.0);
+                let s = t * t * (3.0 - 2.0 * t);
+                out.active_fov_43 = p.fov_start as f32 + (90.0 - p.fov_start as f32) * s;
+            }
+        }
+        out.killstreak_count = p.killstreak.max(
+            self.match_hud
+                .pr_streaks
+                .get(pov_eid)
+                .copied()
+                .unwrap_or(0),
+        );
+
         let wh = p.active_weapon_ehandle;
         let weid = if wh == 0 || wh == 0x1F_FFFF || (wh & 0x7FF) == 0x7FF {
             0
@@ -4634,20 +4932,24 @@ impl EntityWorld {
                     .round()
                     .clamp(0.0, 100.0) as u8;
             } else if w.charge_begin_time > 0.0 {
-                let cur_t = tick as f32 * tick_interval;
                 let max_charge = if (w.weapon_hud_flags & crate::datatable::WEAPON_HUD_BOW) != 0 {
                     1.0
                 } else {
                     4.0
                 };
-                let frac = ((cur_t - w.charge_begin_time) / max_charge).clamp(0.0, 1.0);
+                let frac = ((server_time - w.charge_begin_time) / max_charge).clamp(0.0, 1.0);
                 out.charge_pct = (frac * 100.0).round() as u8;
+                out.has_active_charge = true;
             }
         }
 
         for (eid, w) in self.weapons.iter().enumerate() {
             if w.active && w.owner_entity as usize == pov_eid {
+                if w.has_killstreak_tier {
+                    out.has_killstreak_weapon = true;
+                }
                 if (w.weapon_hud_flags & crate::datatable::WEAPON_HUD_PIPEBOMB) != 0 {
+                    out.has_pipebomb_launcher = true;
                     out.active_pipes = w.pipebomb_count;
                 }
                 if let Some(m) = self.mediguns[eid] {
@@ -4657,6 +4959,31 @@ impl EntityWorld {
                     if m.item_def_index == 998 {
                         out.weapon_hud_flags |= crate::datatable::WEAPON_HUD_VACCINATOR;
                     }
+                }
+            }
+        }
+        // Check if Demoman has a shield wearable equipped (Chargin' Targe=131, Splendid Screen=406,
+        // Tide Turner=1099, Festive Chargin' Targe=1144)
+        if p.class_id == 4 {
+            for weid in self.active_wearables.iter_ones() {
+                let wr = &self.wearables[weid];
+                if wr.active
+                    && wr.owner_entity as usize == pov_eid
+                    && matches!(wr.item_def_index, 131 | 406 | 1099 | 1144)
+                {
+                    out.has_demoman_shield = true;
+                    break;
+                }
+            }
+        }
+        // Check if any Medic is actively healing the POV player (`CSecondaryTargetID`)!
+        for meid in self.active_mediguns.iter_ones() {
+            if let Some(m) = self.mediguns[meid] {
+                if !m.holstered && m.healing_target as usize == pov_eid && m.owner_entity > 0 && m.owner_entity < 128 {
+                    out.healer_entity = m.owner_entity as u8;
+                    out.healer_uber_pct = (m.charge_level * 100.0).round().clamp(0.0, 100.0) as u8;
+                    out.healer_medigun_def = m.item_def_index;
+                    break;
                 }
             }
         }
@@ -4694,6 +5021,7 @@ fn classify_dynprop_obj_kind(class_name: &str) -> u8 {
         "CObjectTeleporter" => 3,
         "CObjectSapper" => 4,
         "CCaptureFlag" | "CTFCaptureFlag" => 5,
+        "CTFDroppedWeapon" => 6,
         _ => 0,
     }
 }
@@ -4771,6 +5099,13 @@ pub enum DecodedTempEvent {
         particle_idx: u16,
         ent_index: u16,
         attach_type: u8,
+        delay_cs: i8,
+    },
+    /// `CTETFBlood` (`DT_TETFBlood`): server-emitted blood spray origin & normal for world blood decals!
+    TfBlood {
+        origin: [f32; 3],
+        normal: [f32; 3],
+        ent_index: u16,
         delay_cs: i8,
     },
 }
@@ -5039,6 +5374,38 @@ pub fn decode_temp_entities(
                     particle_idx: te_particle_idx,
                     ent_index: te_ent_index,
                     attach_type: te_attach_type,
+                    delay_cs,
+                });
+            }
+            ClassKind::TempBlood => {
+                while let Some(diff) = r.read_prop_index_delta()? {
+                    prop_idx += 1 + diff as i32;
+                    let fp = *fast.get(prop_idx as usize).ok_or_else(|| {
+                        DemoError::Protocol(format!(
+                            "TempEntities prop {prop_idx} out of bounds for {}",
+                            class.class_name
+                        ))
+                    })?;
+                    if fp.skip_or_need_decode(r, cold)? {
+                        continue;
+                    }
+                    let hp = tracked[fp.payload()];
+                    let val = hp.decoder.decode(r, cold)?;
+                    match (hp.track, val) {
+                        (TrackSlot::TeOriginX, DecodedValue::Float(v)) => te_origin[0] = v,
+                        (TrackSlot::TeOriginY, DecodedValue::Float(v)) => te_origin[1] = v,
+                        (TrackSlot::TeOriginZ, DecodedValue::Float(v)) => te_origin[2] = v,
+                        (TrackSlot::TeNormal, DecodedValue::Vec3(v)) => te_normal = v,
+                        (TrackSlot::TeEntIndex, DecodedValue::Int(v)) => {
+                            te_ent_index = v.clamp(0, 65535) as u16;
+                        }
+                        _ => {}
+                    }
+                }
+                out.push(DecodedTempEvent::TfBlood {
+                    origin: te_origin,
+                    normal: te_normal,
+                    ent_index: te_ent_index,
                     delay_cs,
                 });
             }
@@ -5877,5 +6244,75 @@ mod tests {
             ..Default::default()
         };
         assert!(world.resolve_dynamic_prop_world_ex(200).is_none());
+    }
+
+    #[test]
+    fn sniper_scope_fov_zoom_uses_world_server_tick_on_midmatch_demos() {
+        let mut world = EntityWorld::new();
+        // Mid-match Casual server: demo tick 900, server_tick 20_000 (curtime = 300.0s!)
+        world.set_server_tick(20_000);
+        world.players[5].in_pvs = true;
+        world.players[5].fov = 20;
+        world.players[5].fov_start = 90;
+        world.players[5].fov_rate = 0.1;
+        // Zoom started 0.5s ago in server time (`299.5s` -> finished -> MUST be 20.0°, NEVER frozen at 90°!)
+        world.players[5].fov_time = 299.5;
+        let snap_done = world.snapshot_pov_hud(5, 900, 0.015);
+        assert!(
+            (snap_done.active_fov_43 - 20.0).abs() < 0.01,
+            "expected zoomed 20.0°, got {}",
+            snap_done.active_fov_43
+        );
+        // Halfway through 0.1s zoom (`299.95s` -> dt = 0.5 -> SimpleSpline(0.5) = 0.5 -> 55.0°!)
+        world.players[5].fov_time = 299.95;
+        let snap_mid = world.snapshot_pov_hud(5, 900, 0.015);
+        assert!(
+            (snap_mid.active_fov_43 - 55.0).abs() < 1.0,
+            "expected mid-zoom ~55.0°, got {}",
+            snap_mid.active_fov_43
+        );
+    }
+
+    #[test]
+    fn sniper_scope_future_predicted_fov_time_splines_monotonically_without_snapback() {
+        let mut world = EntityWorld::new();
+        // Online POV demo: `m_flFOVTime` is stamped 4 ticks (+0.060s) ahead of `net_tick`!
+        let base_srv = 31_574;
+        world.players[5].in_pvs = true;
+        world.players[5].fov = 20;
+        world.players[5].fov_start = 90;
+        world.players[5].fov_rate = 0.1;
+        world.players[5].fov_time = (base_srv + 4) as f32 * 0.015;
+
+        let mut prev = 90.0f32;
+        for step in 0..=8 {
+            world.set_server_tick(base_srv + step);
+            let f = world.snapshot_pov_hud(5, 405 + step, 0.015).active_fov_43;
+            assert!(
+                f <= prev + 1e-4 && f >= 20.0 - 1e-4,
+                "FOV must decrease monotonically during zoom-in without snapping to 20° then back to 90°: step={step} prev={prev} cur={f}"
+            );
+            prev = f;
+        }
+        assert!((prev - 20.0).abs() < 0.01, "must end at 20.0°, got {prev}");
+
+        // Now unzoom with +0.060s predicted lead (`m_iFOV = 0`, `m_iFOVStart = 20`)!
+        let unzoom_srv = 31_632;
+        world.players[5].fov = 0;
+        world.players[5].fov_start = 20;
+        world.players[5].fov_rate = 0.1;
+        world.players[5].fov_time = (unzoom_srv + 4) as f32 * 0.015;
+        let mut prev_u = 20.0f32;
+        for step in 0..=8 {
+            world.set_server_tick(unzoom_srv + step);
+            let f = world.snapshot_pov_hud(5, 463 + step, 0.015).active_fov_43;
+            let eff = if f < 10.0 { 90.0 } else { f };
+            assert!(
+                eff >= prev_u - 1e-4 && eff <= 90.0 + 1e-4,
+                "FOV must increase monotonically during unzoom without snapping to 90° then back to 20°: step={step} prev={prev_u} cur={eff}"
+            );
+            prev_u = eff;
+        }
+        assert!((prev_u - 90.0).abs() < 0.01, "must end at 90.0°, got {prev_u}");
     }
 }

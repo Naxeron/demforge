@@ -68,6 +68,8 @@ pub struct ItemStyleInfo {
 pub struct ItemCosmeticInfo {
     /// Bitmask of player StudioMDL bodygroups to hide (`SetBodygroup(bg, 1)`) when equipped.
     pub hide_bg_mask: u32,
+    /// Bitmask of TF2 classes (`1 << class_id`, `1..=9`) allowed to equip this item (`used_by_classes`).
+    pub used_by_classes: u16,
     /// Optional default RED/BLU skin override from `visuals` / `visuals_red` / `visuals_blu`.
     pub skin_red: Option<i8>,
     pub skin_blu: Option<i8>,
@@ -146,6 +148,7 @@ impl ItemSchema {
             }
             acc.apply_raw(&raw);
             if acc.hide_bg_mask != 0
+                || acc.used_by_classes != 0
                 || acc.skin_red.is_some()
                 || acc.skin_blu.is_some()
                 || !acc.styles.is_empty()
@@ -154,6 +157,7 @@ impl ItemSchema {
                     def_id,
                     ItemCosmeticInfo {
                         hide_bg_mask: acc.hide_bg_mask,
+                        used_by_classes: acc.used_by_classes,
                         skin_red: acc.skin_red,
                         skin_blu: acc.skin_blu,
                         styles: acc.styles,
@@ -209,6 +213,19 @@ impl ItemSchema {
         sk.filter(|&s| s >= 0).map(|s| s as usize)
     }
 
+    /// Whether `class_id` (`1..=9`) is allowed to equip `item_def_index` (`used_by_classes` in `items_game.txt`).
+    /// Used by `CTFDroppedWeapon::ClientThink` to highlight only pickup-eligible dropped weapons!
+    #[inline]
+    pub fn can_class_equip(&self, item_def_index: u16, class_id: u8) -> bool {
+        if class_id < 1 || class_id > 9 {
+            return false;
+        }
+        let Some(info) = self.items.get(&item_def_index) else {
+            return false;
+        };
+        (info.used_by_classes & (1u16 << class_id)) != 0
+    }
+
     /// Optional per-style wearable bodygroup override (`CEconEntity::UpdateBodygroups`,
     /// `econ_entity.cpp:2074`).
     #[inline]
@@ -229,6 +246,7 @@ struct RawItemEntry {
     prefabs: String,
     bg_set: u32,
     bg_clear: u32,
+    used_by_classes: u16,
     skin_red: Option<i8>,
     skin_blu: Option<i8>,
     styles: Vec<ItemStyleInfo>,
@@ -238,6 +256,7 @@ struct RawItemEntry {
 struct ResolvedRaw {
     hide_bg_mask: u32,
     bg_clear: u32,
+    used_by_classes: u16,
     skin_red: Option<i8>,
     skin_blu: Option<i8>,
     styles: Vec<ItemStyleInfo>,
@@ -247,6 +266,7 @@ impl ResolvedRaw {
     fn apply(&mut self, parent: &ResolvedRaw) {
         self.hide_bg_mask = (self.hide_bg_mask | parent.hide_bg_mask) & !parent.bg_clear;
         self.bg_clear = (self.bg_clear | parent.bg_clear) & !parent.hide_bg_mask;
+        self.used_by_classes |= parent.used_by_classes;
         if parent.skin_red.is_some() {
             self.skin_red = parent.skin_red;
         }
@@ -261,6 +281,7 @@ impl ResolvedRaw {
     fn apply_raw(&mut self, raw: &RawItemEntry) {
         self.hide_bg_mask = (self.hide_bg_mask | raw.bg_set) & !raw.bg_clear;
         self.bg_clear = (self.bg_clear | raw.bg_clear) & !raw.bg_set;
+        self.used_by_classes |= raw.used_by_classes;
         if raw.skin_red.is_some() {
             self.skin_red = raw.skin_red;
         }
@@ -319,6 +340,38 @@ fn parse_item_body(p: &mut KvCursor<'_>, out: &mut RawItemEntry) {
                 parse_visuals_block(p, out, VisualTeam::Red);
             } else if key.eq_ignore_ascii_case("visuals_blu") {
                 parse_visuals_block(p, out, VisualTeam::Blu);
+            } else if key.eq_ignore_ascii_case("used_by_classes") {
+                while let Some(ckey) = p.next_token_or_close() {
+                    if p.peek_is_open_brace() {
+                        p.expect_open_brace();
+                        p.skip_rest_of_block();
+                    } else if let Some(cval) = p.next_token() {
+                        if !cval.eq_ignore_ascii_case("0") {
+                            let bit = if ckey.eq_ignore_ascii_case("scout") {
+                                1u16 << 1
+                            } else if ckey.eq_ignore_ascii_case("sniper") {
+                                1u16 << 2
+                            } else if ckey.eq_ignore_ascii_case("soldier") {
+                                1u16 << 3
+                            } else if ckey.eq_ignore_ascii_case("demoman") {
+                                1u16 << 4
+                            } else if ckey.eq_ignore_ascii_case("medic") {
+                                1u16 << 5
+                            } else if ckey.eq_ignore_ascii_case("heavy") {
+                                1u16 << 6
+                            } else if ckey.eq_ignore_ascii_case("pyro") {
+                                1u16 << 7
+                            } else if ckey.eq_ignore_ascii_case("spy") {
+                                1u16 << 8
+                            } else if ckey.eq_ignore_ascii_case("engineer") {
+                                1u16 << 9
+                            } else {
+                                0
+                            };
+                            out.used_by_classes |= bit;
+                        }
+                    }
+                }
             } else {
                 p.skip_rest_of_block();
             }
@@ -676,5 +729,51 @@ mod tests {
         assert_eq!(schema.resolve_skin(100, 0, 3), Some(1));
         assert_eq!(schema.resolve_skin(100, 1, 2), Some(2));
         assert_eq!(schema.resolve_skin(100, 1, 3), Some(3));
+    }
+
+    #[test]
+    fn can_class_equip_resolves_direct_and_prefab_classes() {
+        let sample = r#"
+        "items_game"
+        {
+            "prefabs"
+            {
+                "weapon_rocketlauncher"
+                {
+                    "used_by_classes"
+                    {
+                        "soldier" "1"
+                    }
+                }
+            }
+            "items"
+            {
+                "18"
+                {
+                    "prefab" "weapon_rocketlauncher"
+                }
+                "154"
+                {
+                    "used_by_classes"
+                    {
+                        "soldier" "1"
+                        "demoman" "1"
+                    }
+                }
+            }
+        }
+        "#;
+        let schema = ItemSchema::parse_str(sample);
+        // Stock Rocket Launcher (18): Soldier (3) only via prefab
+        assert!(schema.can_class_equip(18, 3));
+        assert!(!schema.can_class_equip(18, 4));
+        assert!(!schema.can_class_equip(18, 1));
+        // Pain Train (154): Soldier (3) + Demoman (4)
+        assert!(schema.can_class_equip(154, 3));
+        assert!(schema.can_class_equip(154, 4));
+        assert!(!schema.can_class_equip(154, 5));
+        // Invalid class or unknown item
+        assert!(!schema.can_class_equip(154, 0));
+        assert!(!schema.can_class_equip(9999, 3));
     }
 }

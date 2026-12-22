@@ -428,7 +428,12 @@ impl VguiScheme {
                 };
             }
         }
-        // Fallback: Default proportional font
+        // Valve `Label::ApplySchemeSettings`: unknown font names (e.g. `TFFontLarge` in
+        // `targetid.res` minmode) fall back to scheme `"Default"` before a synthetic default.
+        if !font_name.eq_ignore_ascii_case("Default") && self.fonts.contains_key("default") {
+            return self.resolve_font("Default", screen_tall, proportional);
+        }
+        // Fallback: synthetic default proportional font
         ResolvedFontSpec {
             face_name: "TF2 Secondary".to_owned(),
             tall_px: Self::proportional_scale(screen_tall, 14).clamp(10, 64),

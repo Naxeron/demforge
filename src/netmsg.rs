@@ -224,18 +224,18 @@ pub fn read_net_message<'a>(
         }
         5 => {
             let count = r.read_u8()? as usize;
-            let mut vars = if parse_strings {
-                Vec::with_capacity(count)
-            } else {
-                Vec::new()
-            };
+            let mut vars = Vec::with_capacity(if parse_strings { count } else { 0 });
             for _ in 0..count {
-                if parse_strings {
-                    let k = r.read_cstring()?;
+                let k = r.read_cstring()?;
+                if parse_strings
+                    || k == "mp_timelimit"
+                    || k == "mp_tournament"
+                    || k == "mp_winlimit"
+                    || k == "tf_attack_defend_map"
+                {
                     let v = r.read_cstring()?;
                     vars.push((k, v));
                 } else {
-                    r.skip_cstring()?;
                     r.skip_cstring()?;
                 }
             }

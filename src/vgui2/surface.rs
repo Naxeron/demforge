@@ -10,9 +10,11 @@ use std::collections::HashMap;
 /// Dedicated texture IDs in VGUI2's Vulkan texture table:
 /// - `0`: 1x1 solid white RGBA8 (solid fills, borders, rounded rects)
 /// - `1`: dynamic `2048x2048` premultiplied RGBA8 font glyph atlas
-/// - `2..`: lazily loaded VGUI2/HUD VTF textures
+/// - `2`: live 4x MSAA HDR 3D HUD class portrait (`cl_hud_playerclass_use_playermodel 1`)
+/// - `3..`: lazily loaded VGUI2/HUD VTF textures
 pub const VGUI_TEX_WHITE: u32 = 0;
 pub const VGUI_TEX_FONT_ATLAS: u32 = 1;
+pub const VGUI_TEX_CLASS_PORTRAIT: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -148,7 +150,7 @@ impl VguiSurface {
         Self {
             fonts,
             tex_cache: HashMap::with_capacity(128),
-            next_tex_id: 2,
+            next_tex_id: 3,
             pending_uploads,
             scope_charge_src_loaded: false,
             scope_charge_num: None,
@@ -896,6 +898,10 @@ impl VguiSurface {
         let mut indices = Vec::with_capacity(text.len() * 6);
 
         for ch in text.chars() {
+            if ch == '\n' || ch == '\r' || ch < ' ' {
+                prev_ch = None;
+                continue;
+            }
             if let Some(prev) = prev_ch {
                 pen_x += self.fonts.kern(spec, prev, ch);
             }

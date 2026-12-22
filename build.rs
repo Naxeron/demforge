@@ -41,11 +41,14 @@ fn main() {
         "shaders/hud.frag",
         "shaders/post.vert",
         "shaders/bloom.frag",
+        "shaders/exposure.comp",
         "shaders/composite.frag",
         "shaders/egui.vert",
         "shaders/egui.frag",
         "shaders/vgui.vert",
         "shaders/vgui.frag",
+        "shaders/glow_mask.frag",
+        "shaders/glow_composite.frag",
     ];
 
     for src in shaders {

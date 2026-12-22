@@ -36,6 +36,8 @@ pub struct PlayerSnapshot {
     pub flags: u16,   // bit0=alive, bit1=airborne, bit2=is_pov, bit3=ducking, bit4=jumping, bit5=airwalk, bit6=air_dashing, bit7=flamethrowing, bit8=carrying_object, bit9=flamethrower_crit, bit10=phlogistinator
     pub health: i16,
     pub uber_pct: u8,
+    /// Valve `CTFPlayerShared::m_flInvisibility` quantized to `0..=255` (`0.0..=1.0`).
+    pub invis_pct: u8,
     pub weapon_model_index: u16,
     pub body: u16,
     pub clip1: i16,
@@ -103,6 +105,16 @@ impl PlayerSnapshot {
     }
 
     #[inline]
+    pub fn has_team_glows(self) -> bool {
+        (self.flags & 2048) != 0
+    }
+
+    #[inline]
+    pub fn has_glow_enabled(self) -> bool {
+        (self.flags & 4096) != 0
+    }
+
+    #[inline]
     pub fn is_aiming(self) -> bool {
         (self.cond & (1 << 0)) != 0
     }
@@ -115,6 +127,26 @@ impl PlayerSnapshot {
     #[inline]
     pub fn is_stealthed(self) -> bool {
         (self.cond & (1 << 4)) != 0
+    }
+
+    #[inline]
+    pub fn is_stealthed_blink(self) -> bool {
+        (self.cond & (1 << 9)) != 0
+    }
+
+    #[inline]
+    pub fn is_feign_death(self) -> bool {
+        (self.cond & (1 << 13)) != 0
+    }
+
+    #[inline]
+    pub fn is_jarated(self) -> bool {
+        (self.cond & (1 << 24)) != 0
+    }
+
+    #[inline]
+    pub fn invis_level(self) -> f32 {
+        self.invis_pct as f32 * (1.0 / 255.0)
     }
 
     #[inline]
@@ -177,6 +209,14 @@ pub struct DynamicPropSnapshot {
     pub skin: i8,
     pub body: u16,
     pub team: u8,
+    /// `0` = generic, `1` = Sentry, `2` = Dispenser, `3` = Teleporter, `4` = Sapper, `5` = CaptureFlag, `6` = DroppedWeapon.
+    pub obj_kind: u8,
+    pub health: i16,
+    pub max_health: i16,
+    pub upgrade_level: u8,
+    pub obj_mode: u8,
+    pub builder_entity: u8,
+    pub item_def_index: u16,
     pub sequence: u16,
     pub seq_start_tick: i32,
     pub playback_rate: f32,
@@ -316,6 +356,30 @@ pub struct ExplosionEvent {
     pub is_crit: bool,
     pub radius_scale: f32,
     pub kind: ExplosionKind,
+}
+
+/// Recorded `CTETFBlood` blood impact event for projected world blood splatters (`decals/blood1..4`).
+#[derive(Debug, Clone, Copy)]
+pub struct BloodEvent {
+    pub tick: i32,
+    pub pos: [f32; 3],
+    pub normal: [f32; 3],
+    pub entity_id: u16,
+}
+
+/// Recorded non-gib `CTFRagdoll` death corpse for grounded battlefield ragdoll rendering.
+#[derive(Debug, Clone, Copy)]
+pub struct RagdollEvent {
+    pub tick: i32,
+    pub origin: [f32; 3],
+    pub force: [f32; 3],
+    pub vel: [f32; 3],
+    pub yaw: f32,
+    pub player_id: u8,
+    pub class_id: u8,
+    pub team: u8,
+    /// Bit 0 = burning, bit 1 = gold (Australium/Saxxy), bit 2 = ice (Spy-cicle).
+    pub flags: u8,
 }
 
 /// Type of in-world TF2 floating combat text (`CDamageAccountPanel`, `tf_hud_account.cpp`).
@@ -639,6 +703,8 @@ pub struct DemoTimeline {
     pub wearables_flat: Vec<WearableSnapshot>,
     pub medibeams_flat: Vec<MediBeamSnapshot>,
     pub explosions: Vec<ExplosionEvent>,
+    pub blood_events: Vec<BloodEvent>,
+    pub ragdolls: Vec<RagdollEvent>,
     pub damage_numbers: Vec<DamageNumberEvent>,
     pub airblasts: Vec<AirblastEvent>,
     pub muzzle_flashes: Vec<MuzzleFlashEvent>,
@@ -847,6 +913,10 @@ impl DemoTimeline {
         };
         let est_ticks = (raw_ticks + (raw_ticks >> 5) + 512).clamp(1024, 220_000);
         let mut ticks: Vec<TimelineTick> = Vec::with_capacity(est_ticks);
+        // Temporary per-tick local spectator `m_vecViewOffset[2]` used after PCHIP track smoothing
+        // to bind `OBS_MODE_IN_EYE` / `OBS_MODE_CHASE` camera height cleanly to the observed player.
+        let mut obs_pov_vz: Vec<f32> = Vec::with_capacity(est_ticks);
+        let mut last_alive_feet: Option<[f32; 3]> = None;
         let mut p_builders: Vec<PlayerTrackBuilder> =
             (0..128).map(|_| PlayerTrackBuilder::new()).collect();
         let mut projectiles_flat: Vec<ProjectileSnapshot> = Vec::with_capacity(est_ticks * 2);
@@ -863,6 +933,8 @@ impl DemoTimeline {
         let mut wearables_flat: Vec<WearableSnapshot> = Vec::with_capacity((est_ticks / 4).max(4096).min(256_000));
         let mut medibeams_flat: Vec<MediBeamSnapshot> = Vec::with_capacity(est_ticks);
         let mut explosions: Vec<ExplosionEvent> = Vec::with_capacity(256);
+        let mut blood_events: Vec<BloodEvent> = Vec::with_capacity(512);
+        let mut ragdolls: Vec<RagdollEvent> = Vec::with_capacity(128);
         let mut damage_numbers: Vec<DamageNumberEvent> = Vec::with_capacity(1024);
         let mut airblasts: Vec<AirblastEvent> = Vec::with_capacity(64);
         let mut muzzle_flashes: Vec<MuzzleFlashEvent> = Vec::with_capacity(1024);
@@ -952,6 +1024,36 @@ impl DemoTimeline {
                         match msg {
                             NetMessage::Tick { tick: srv_tick, .. } => {
                                 world.set_server_tick(srv_tick);
+                            }
+                            NetMessage::SetConVar(vars) => {
+                                for (k, v) in vars {
+                                    if k == "mp_timelimit" {
+                                        if let Ok(mins) = v.trim().parse::<f32>() {
+                                            let m = mins.round().clamp(0.0, 32000.0) as i16;
+                                            if world.match_hud.mp_timelimit_mins != m {
+                                                world.match_hud.mp_timelimit_mins = m;
+                                                world.match_hud.valid = true;
+                                                world.match_hud_dirty = true;
+                                            }
+                                        }
+                                    } else if k == "mp_winlimit" {
+                                        if let Ok(wl) = v.trim().parse::<f32>() {
+                                            let w = wl.round().clamp(0.0, 16.0) as u8;
+                                            if world.match_hud.mp_winlimit != w {
+                                                world.match_hud.mp_winlimit = w;
+                                                world.match_hud.valid = true;
+                                                world.match_hud_dirty = true;
+                                            }
+                                        }
+                                    } else if k == "tf_attack_defend_map" {
+                                        let ad = v.trim().parse::<f32>().is_ok_and(|x| x != 0.0);
+                                        if world.match_hud.is_attack_defend_map != ad {
+                                            world.match_hud.is_attack_defend_map = ad;
+                                            world.match_hud.valid = true;
+                                            world.match_hud_dirty = true;
+                                        }
+                                    }
+                                }
                             }
                             NetMessage::ServerInfo(info) => {
                                 if info.tick_interval > 0.0 {
@@ -1299,6 +1401,25 @@ impl DemoTimeline {
                                                             });
                                                         }
                                                     }
+                                                }
+                                                DecodedTempEvent::TfBlood {
+                                                    origin,
+                                                    normal,
+                                                    ent_index,
+                                                    delay_cs,
+                                                } => {
+                                                    let delay_t = if delay_cs != 0 && tick_interval > 0.0 {
+                                                        ((delay_cs as f32 * 0.01) / tick_interval).round() as i32
+                                                    } else {
+                                                        0
+                                                    };
+                                                    let ev_tick = (tick + delay_t).max(0);
+                                                    blood_events.push(BloodEvent {
+                                                        tick: ev_tick,
+                                                        pos: origin,
+                                                        normal,
+                                                        entity_id: ent_index,
+                                                    });
                                                 }
                                             }
                                         }
@@ -1930,13 +2051,16 @@ impl DemoTimeline {
                         let pov_angles = cmd_info.active_view_angles();
                         let mut pov_obs_mode = 0u8;
                         let mut pov_obs_target = 0u8;
+                        let mut cur_obs_pov_vz = 0.0f32;
                         if let Some(pov_eid) = pov_entity_id {
                             if let Some(p) = world.players.get(pov_eid as usize) {
                                 if p.in_pvs && pov_origin != [0.0; 3] {
                                     if p.life_state == 0 {
+                                        last_alive_feet = Some(pov_origin);
                                         pov_origin[2] += p.view_offset_z;
                                     } else {
                                         pov_obs_mode = p.observer_mode;
+                                        cur_obs_pov_vz = p.view_offset_z;
                                         let target_eid = p.observer_target as usize;
                                         let target_player = if target_eid >= 1
                                             && target_eid < world.players.len()
@@ -1950,13 +2074,28 @@ impl DemoTimeline {
                                         match p.observer_mode {
                                             4 | 5 => {
                                                 // `OBS_MODE_IN_EYE` (4) / `OBS_MODE_CHASE` (5):
-                                                // anchor to the observed player's eye position
-                                                // (`CalcInEyeCamView` / `CalcChaseCamView`) rather
-                                                // than the spectator's lagging feet-level `cmd_info`.
+                                                // record target & initial eye position here; finalized
+                                                // after PCHIP player track smoothing in
+                                                // `finalize_spectator_pov_camera` for silky motion and
+                                                // exact standing/crouching class eye height.
                                                 if let Some((teid, tp)) = target_player {
                                                     pov_obs_target = teid;
                                                     let vz = if tp.life_state == 0 {
-                                                        tp.view_offset_z.clamp(32.0, 78.0)
+                                                        let stand = tf2_class_view_offset_z(
+                                                            tp.class_id as u8,
+                                                            false,
+                                                        );
+                                                        if p.observer_mode == 4
+                                                            && p.view_offset_z >= 38.0
+                                                            && p.view_offset_z <= stand + 4.0
+                                                        {
+                                                            p.view_offset_z.min(stand)
+                                                        } else {
+                                                            tf2_class_view_offset_z(
+                                                                tp.class_id as u8,
+                                                                tp.is_ducking(),
+                                                            )
+                                                        }
                                                     } else {
                                                         14.0
                                                     };
@@ -1971,18 +2110,37 @@ impl DemoTimeline {
                                             }
                                             1 | 2 => {
                                                 // `OBS_MODE_DEATHCAM` / `OBS_MODE_FREEZECAM`:
-                                                // raise off the floor by `VEC_DEAD_VIEWHEIGHT` (14 HU).
-                                                pov_origin[2] += 14.0;
+                                                // anchor stably to the death feet position + dead eye
+                                                // height (`VEC_DEAD_VIEWHEIGHT` + ragdoll margin),
+                                                // avoiding server observer-entity +75 HU pops and
+                                                // ±20 HU crouch-tap bounces while dead.
+                                                if let Some(df) = last_alive_feet {
+                                                    let dx = pov_origin[0] - df[0];
+                                                    let dy = pov_origin[1] - df[1];
+                                                    if dx * dx + dy * dy <= 192.0 * 192.0 {
+                                                        pov_origin = [df[0], df[1], df[2] + 38.0];
+                                                    } else {
+                                                        pov_origin[2] += 14.0;
+                                                    }
+                                                } else {
+                                                    pov_origin[2] += 14.0;
+                                                }
                                             }
                                             3 | 6 => {
                                                 // `OBS_MODE_FIXED` / `OBS_MODE_ROAMING`: `cmd_info`
                                                 // is already the exact camera position (`info_observer_point`).
                                             }
                                             _ => {
-                                                let dx = pov_origin[0] - p.origin[0];
-                                                let dy = pov_origin[1] - p.origin[1];
-                                                let dz = pov_origin[2] - p.origin[2];
-                                                if dx * dx + dy * dy + dz * dz <= 64.0 * 64.0 {
+                                                // Brief `LIFE_DYING` transition before `OBS_MODE_DEATHCAM`
+                                                if let Some(df) = last_alive_feet {
+                                                    let dx = pov_origin[0] - df[0];
+                                                    let dy = pov_origin[1] - df[1];
+                                                    if dx * dx + dy * dy <= 192.0 * 192.0 {
+                                                        pov_origin = [df[0], df[1], df[2] + 38.0];
+                                                    } else {
+                                                        pov_origin[2] += 14.0;
+                                                    }
+                                                } else {
                                                     pov_origin[2] += 14.0;
                                                 }
                                             }
@@ -2252,6 +2410,12 @@ impl DemoTimeline {
                             if w_is_phlog && p.life_state == 0 {
                                 flags |= 1024;
                             }
+                            if (p.player_cond_ex3 & (1 << 18)) != 0 {
+                                flags |= 2048; // TF_COND_TEAM_GLOWS (bit 114 = post-spawn 10s teammate X-ray!)
+                            }
+                            if p.glow_enabled {
+                                flags |= 4096;
+                            }
                             if is_flaming && p.life_state == 0 {
                                 flags |= 128;
                                 if w_crit_fire
@@ -2312,6 +2476,23 @@ impl DemoTimeline {
                                     pov_prev_clip = clip1;
                                 }
                             }
+                            // Exact Valve `CTFPlayerShared::UpdateInvisibility()` (`tf_player_shared.cpp:7645-7695`)
+                            let invis_pct: u8 = if p.class_id == 8 && p.life_state == 0 {
+                                let srv_t = (if world.server_tick > 0 {
+                                    world.server_tick
+                                } else {
+                                    tick
+                                }) as f32
+                                    * tick_interval;
+                                let invis = eval_tf2_spy_invis(
+                                    eff_cond,
+                                    p.invis_change_complete_time,
+                                    srv_t,
+                                );
+                                (invis * 255.0).round() as u8
+                            } else {
+                                0
+                            };
                             p_builders[eid].push(
                                 tick,
                                 if p.has_sim_tick { p.sim_tick } else { i32::MIN },
@@ -2322,6 +2503,7 @@ impl DemoTimeline {
                                     flags,
                                     health: p.health.clamp(-32768, 32767) as i16,
                                     uber_pct: uber,
+                                    invis_pct,
                                     weapon_model_index,
                                     body: p.body,
                                     clip1,
@@ -2471,6 +2653,13 @@ impl DemoTimeline {
                                             skin: dp.skin,
                                             body: dp.body,
                                             team: dp.team,
+                                            obj_kind: dp.obj_kind,
+                                            health: dp.health,
+                                            max_health: dp.max_health,
+                                            upgrade_level: dp.upgrade_level,
+                                            obj_mode: dp.obj_mode,
+                                            builder_entity: dp.builder_entity.min(255) as u8,
+                                            item_def_index: dp.item_def_index,
                                             sequence: dp.sequence,
                                             seq_start_tick: dp.seq_start_tick,
                                             playback_rate: dp.playback_rate,
@@ -2983,6 +3172,29 @@ impl DemoTimeline {
                             }
                             world.fired_weapons.clear();
                         }
+                        if !world.spawned_ragdolls.is_empty() {
+                            for rs in world.spawned_ragdolls.drain(..) {
+                                let yaw = world
+                                    .players
+                                    .get(rs.player_index as usize)
+                                    .map(|p| p.eye_yaw)
+                                    .unwrap_or(0.0);
+                                let flags = (rs.burning as u8)
+                                    | ((rs.gold as u8) << 1)
+                                    | ((rs.ice as u8) << 2);
+                                ragdolls.push(RagdollEvent {
+                                    tick,
+                                    origin: rs.origin,
+                                    force: rs.force,
+                                    vel: rs.vel,
+                                    yaw,
+                                    player_id: rs.player_index,
+                                    class_id: rs.class_id,
+                                    team: rs.team,
+                                    flags,
+                                });
+                            }
+                        }
 
                         // Stream newly discovered models to `ClassModelPack` incrementally while parsing!
                         if (pending_has_new || st.dynamic_models_rev != sent_dynamic_rev)
@@ -3049,6 +3261,9 @@ impl DemoTimeline {
                                     pov_hud,
                                     vm: vm_snap,
                                 };
+                                if let Some(last_vz) = obs_pov_vz.last_mut() {
+                                    *last_vz = cur_obs_pov_vz;
+                                }
                                 continue;
                             }
                         }
@@ -3068,8 +3283,14 @@ impl DemoTimeline {
                             pov_hud,
                             vm: vm_snap,
                         });
-                    } else if !world.fired_weapons.is_empty() {
-                        world.fired_weapons.clear();
+                        obs_pov_vz.push(cur_obs_pov_vz);
+                    } else {
+                        if !world.fired_weapons.is_empty() {
+                            world.fired_weapons.clear();
+                        }
+                        if !world.spawned_ragdolls.is_empty() {
+                            world.spawned_ragdolls.clear();
+                        }
                     }
                 }
                 _ => {}
@@ -3203,6 +3424,8 @@ impl DemoTimeline {
             tick_interval,
         );
         drop(track_sim_ticks);
+        finalize_spectator_pov_camera(&mut ticks, &player_tracks, &obs_pov_vz, tick_interval);
+        drop(obs_pov_vz);
         finalize_projectile_directions(&ticks, &mut projectiles_flat, &proj_meta);
         drop(proj_meta);
         crate::prof::mark("tl.smooth_and_jumps", t_smooth);
@@ -3215,6 +3438,8 @@ impl DemoTimeline {
         );
 
         explosions.sort_by_key(|e| e.tick);
+        blood_events.sort_by_key(|e| e.tick);
+        ragdolls.sort_by_key(|e| e.tick);
         damage_numbers.sort_by_key(|e| e.tick);
         airblasts.sort_by_key(|e| e.tick);
 
@@ -3305,6 +3530,8 @@ impl DemoTimeline {
             wearables_flat,
             medibeams_flat,
             explosions,
+            blood_events,
+            ragdolls,
             damage_numbers,
             airblasts,
             muzzle_flashes,
@@ -3453,6 +3680,10 @@ impl DemoTimeline {
                             snap.vel = lerp3(sa.vel, sb.vel, alpha);
                             snap.pitch = lerp_angle(sa.pitch, sb.pitch, alpha);
                             snap.yaw = lerp_angle(sa.yaw, sb.yaw, alpha);
+                            snap.invis_pct = (sa.invis_pct as f32
+                                + (sb.invis_pct as f32 - sa.invis_pct as f32) * alpha)
+                                .round()
+                                .clamp(0.0, 255.0) as u8;
                         }
                     } else if let Some(&tb) = track.ticks.get(ia + 1) {
                         // Entering a brief PVS blink right after `a.tick`: keep C0-continuous
@@ -3653,6 +3884,17 @@ impl DemoTimeline {
         }
 
         out.pov_hud = a.pov_hud;
+        if alpha > 0.0 && a.pov_obs_mode == b.pov_obs_mode && a.pov_obs_target == b.pov_obs_target {
+            let fa = a.pov_hud.active_fov_43;
+            let fb = b.pov_hud.active_fov_43;
+            if (fa >= 10.0 || fb >= 10.0) && (fa - fb).abs() > 1e-4 {
+                let ra = if fa >= 10.0 { fa } else { 90.0 };
+                let rb = if fb >= 10.0 { fb } else { 90.0 };
+                if (ra - rb).abs() < 65.0 {
+                    out.pov_hud.active_fov_43 = ra + (rb - ra) * alpha;
+                }
+            }
+        }
         out.pov_viewmodel = a.vm;
         let wa = &self.wearables_flat
             [a.wearable_start as usize..a.wearable_start as usize + a.wearable_len as usize];
@@ -3674,6 +3916,36 @@ impl DemoTimeline {
                 out.match_hud = Some(self.match_hud_states[pos - 1]);
             }
         }
+    }
+
+    /// Continuous elapsed seconds since the current `OBS_MODE_DEATHCAM` / `OBS_MODE_FREEZECAM`
+    /// (`1 | 2`) sequence began, clamped to `[0.0, 2.5]` for deterministic pullback matching
+    /// Valve `C_BasePlayer::CalcDeathCamView` (`c_baseplayer.cpp:1780`).
+    pub fn deathcam_age_secs(&self, tick_f: f64) -> f32 {
+        if self.ticks.is_empty() {
+            return 0.0;
+        }
+        let tick_dt = self.tick_interval.max(0.001) as f64;
+        let cur_tick = tick_f.floor() as i32;
+        let mut idx = self
+            .ticks
+            .partition_point(|t| t.tick <= cur_tick)
+            .saturating_sub(1);
+        if !matches!(self.ticks[idx].pov_obs_mode, 1 | 2) {
+            return 0.0;
+        }
+        let max_ticks = (2.5 / tick_dt).ceil() as i32;
+        let min_tick = cur_tick - max_ticks;
+        let mut start_tick = self.ticks[idx].tick;
+        while idx > 0 {
+            idx -= 1;
+            let ts = &self.ticks[idx];
+            if ts.tick < min_tick || !matches!(ts.pov_obs_mode, 1 | 2) {
+                break;
+            }
+            start_tick = ts.tick;
+        }
+        ((tick_f - start_tick as f64).max(0.0) * tick_dt).clamp(0.0, 2.5) as f32
     }
 
     /// Continuous elapsed seconds that `(healer_entity, target_entity, charge_release)` has been
@@ -4797,6 +5069,148 @@ fn compute_pchip_tangents_5ch(
     }
 }
 
+/// Exact Valve TF2 per-class standing & ducking eye heights (`tf_shareddefs.cpp`
+/// `g_aPlayerClassData` `m_vecViewOffset` / `VEC_DUCK_VIEW`).
+#[inline]
+pub(crate) fn tf2_class_view_offset_z(class_id: u8, ducking: bool) -> f32 {
+    if ducking {
+        return 45.0;
+    }
+    match class_id {
+        1 => 65.0,             // Scout
+        2 | 5 | 6 | 8 => 75.0, // Sniper, Medic, Heavy, Spy
+        _ => 68.0,             // Soldier, Demoman, Pyro, Engineer
+    }
+}
+
+/// Re-bind `OBS_MODE_IN_EYE` (4) and `OBS_MODE_CHASE` (5) spectator POV camera poses onto the
+/// C¹ monotonic Fritsch-Butland PCHIP-smoothed `player_tracks` of `pov_obs_target`, using exact
+/// server-synced spectator eye height (`obs_pov_vz`) / TF2 class standing & ducking eye height.
+/// Eliminates both raw remote-entity 2-5 tick position/angle freezes and stale low `tp.view_offset_z`!
+fn finalize_spectator_pov_camera(
+    ticks: &mut [TimelineTick],
+    player_tracks: &[PlayerTrack],
+    obs_pov_vz: &[f32],
+    tick_interval: f32,
+) {
+    if ticks.is_empty() || player_tracks.is_empty() {
+        return;
+    }
+    let mut track_by_eid = [u16::MAX; 128];
+    for (ti, tr) in player_tracks.iter().enumerate() {
+        if (tr.entity_id as usize) < 128 {
+            track_by_eid[tr.entity_id as usize] = ti as u16;
+        }
+    }
+    let mut cursors = vec![0usize; player_tracks.len()];
+    let mut prev_mode = 0u8;
+    let mut prev_tgt = 0u8;
+    let mut prev_tick = i32::MIN / 2;
+    let mut cur_vz = 68.0f32;
+    let max_vz_rate = 160.0f32; // Smooth ~0.15s duck/stand transition (HU/s)
+
+    for (i, ts) in ticks.iter_mut().enumerate() {
+        let mode = ts.pov_obs_mode;
+        let tgt = ts.pov_obs_target;
+        if !matches!(mode, 4 | 5) || tgt == 0 || (tgt as usize) >= 128 {
+            prev_mode = mode;
+            prev_tgt = tgt;
+            prev_tick = ts.tick;
+            continue;
+        }
+        let ti = track_by_eid[tgt as usize];
+        if ti == u16::MAX {
+            prev_mode = mode;
+            prev_tgt = tgt;
+            prev_tick = ts.tick;
+            continue;
+        }
+        let tr = &player_tracks[ti as usize];
+        if ts.tick < tr.min_tick || ts.tick > tr.max_tick || tr.ticks.is_empty() {
+            prev_mode = mode;
+            prev_tgt = tgt;
+            prev_tick = ts.tick;
+            continue;
+        }
+
+        // O(1) advancing cursor lookup in `tr.ticks`
+        let n = tr.ticks.len();
+        let mut c = cursors[ti as usize].min(n - 1);
+        while c + 1 < n && tr.ticks[c + 1] <= ts.tick {
+            c += 1;
+        }
+        if tr.ticks[c] > ts.tick {
+            c = tr.ticks.partition_point(|&t| t <= ts.tick).saturating_sub(1);
+        }
+        cursors[ti as usize] = c;
+
+        let sampled = if tr.ticks[c] == ts.tick {
+            Some(tr.samples[c])
+        } else if c + 1 < n && tr.ticks[c] < ts.tick && ts.tick < tr.ticks[c + 1] {
+            let gap = tr.ticks[c + 1] - tr.ticks[c];
+            if gap > 0 && gap <= 16 {
+                let sa = tr.samples[c];
+                let sb = tr.samples[c + 1];
+                if dist3_sq(sa.origin, sb.origin) < 256.0 * 256.0 {
+                    let u = (ts.tick - tr.ticks[c]) as f32 / gap as f32;
+                    let mut s = sa;
+                    s.origin = lerp3(sa.origin, sb.origin, u);
+                    s.pitch = lerp_angle(sa.pitch, sb.pitch, u);
+                    s.yaw = lerp_angle(sa.yaw, sb.yaw, u);
+                    Some(s)
+                } else {
+                    Some(sa)
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let Some(tp) = sampled else {
+            prev_mode = mode;
+            prev_tgt = tgt;
+            prev_tick = ts.tick;
+            continue;
+        };
+
+        let desired_vz = if tp.is_alive() {
+            let stand = tf2_class_view_offset_z(tp.class_id, false);
+            let raw_vz = obs_pov_vz.get(i).copied().unwrap_or(0.0);
+            if mode == 4 && raw_vz >= 38.0 && raw_vz <= stand + 4.0 {
+                raw_vz.min(stand)
+            } else {
+                tf2_class_view_offset_z(tp.class_id, tp.is_ducking())
+            }
+        } else {
+            14.0
+        };
+
+        let continuous = mode == prev_mode && tgt == prev_tgt && (ts.tick - prev_tick) <= 12;
+        if continuous {
+            let dt = ((ts.tick - prev_tick).max(1) as f32) * tick_interval.max(0.005);
+            let max_step = max_vz_rate * dt;
+            let diff = desired_vz - cur_vz;
+            cur_vz += diff.clamp(-max_step, max_step);
+        } else {
+            cur_vz = desired_vz;
+        }
+
+        ts.pov_origin = [tp.origin[0], tp.origin[1], tp.origin[2] + cur_vz];
+        // Valve `CalcInEyeCamView` (`c_baseplayer.cpp:1728`) uses `target->EyeAngles()`;
+        // `cmd_info.view_angles` can stall for 6-10 ticks during remote target turns!
+        // `OBS_MODE_CHASE` (5) keeps the spectator's own orbit angles from `cmd_info`.
+        if mode == 4 && tp.is_alive() {
+            ts.pov_angles = [tp.pitch, tp.yaw, 0.0];
+        }
+
+        prev_mode = mode;
+        prev_tgt = tgt;
+        prev_tick = ts.tick;
+    }
+}
+
 const PMETA_STRAIGHT: u8 = 1 << 0;
 const PMETA_HAS_EXACT_IV: u8 = 1 << 1;
 
@@ -5090,6 +5504,7 @@ mod tests {
             flags: 1, // alive, non-POV
             health: 200,
             uber_pct: 0,
+            invis_pct: 0,
             weapon_model_index: 0,
             body: 0,
             clip1: 4,
@@ -5410,6 +5825,13 @@ mod tests {
             skin: 0,
             body: 0,
             team: 2,
+            obj_kind: 0,
+            health: 0,
+            max_health: 0,
+            upgrade_level: 1,
+            obj_mode: 0,
+            builder_entity: 0,
+            item_def_index: 0,
             sequence: 0,
             seq_start_tick: 0,
             playback_rate: 1.0,
@@ -5485,6 +5907,8 @@ mod tests {
             wearables_flat: Vec::new(),
             medibeams_flat: Vec::new(),
             explosions: Vec::new(),
+            blood_events: Vec::new(),
+            ragdolls: Vec::new(),
             damage_numbers: Vec::new(),
             airblasts: Vec::new(),
             muzzle_flashes: Vec::new(),
@@ -5700,6 +6124,8 @@ mod tests {
             wearables_flat: Vec::new(),
             medibeams_flat: Vec::new(),
             explosions: Vec::new(),
+            blood_events: Vec::new(),
+            ragdolls: Vec::new(),
             damage_numbers: Vec::new(),
             airblasts: Vec::new(),
             muzzle_flashes: Vec::new(),
@@ -5929,6 +6355,8 @@ mod tests {
             wearables_flat: Vec::new(),
             medibeams_flat: Vec::new(),
             explosions: Vec::new(),
+            blood_events: Vec::new(),
+            ragdolls: Vec::new(),
             damage_numbers: Vec::new(),
             airblasts: Vec::new(),
             muzzle_flashes: Vec::new(),
@@ -6099,6 +6527,8 @@ mod tests {
             wearables_flat: Vec::new(),
             medibeams_flat: Vec::new(),
             explosions: Vec::new(),
+            blood_events: Vec::new(),
+            ragdolls: Vec::new(),
             damage_numbers: Vec::new(),
             airblasts: Vec::new(),
             muzzle_flashes: Vec::new(),
@@ -6215,6 +6645,8 @@ mod tests {
             wearables_flat: Vec::new(),
             medibeams_flat: Vec::new(),
             explosions: Vec::new(),
+            blood_events: Vec::new(),
+            ragdolls: Vec::new(),
             damage_numbers: Vec::new(),
             airblasts: Vec::new(),
             muzzle_flashes: Vec::new(),
@@ -6343,6 +6775,13 @@ mod tests {
                 skin: 0,
                 body: 0,
                 team: 2,
+                obj_kind: 0,
+                health: 0,
+                max_health: 0,
+                upgrade_level: 1,
+                obj_mode: 0,
+                builder_entity: 0,
+                item_def_index: 0,
                 sequence: 0,
                 seq_start_tick: 10,
                 playback_rate: 1.0,
@@ -6403,6 +6842,8 @@ mod tests {
             wearables_flat: Vec::new(),
             medibeams_flat: Vec::new(),
             explosions: Vec::new(),
+            blood_events: Vec::new(),
+            ragdolls: Vec::new(),
             damage_numbers: Vec::new(),
             airblasts: Vec::new(),
             muzzle_flashes: Vec::new(),
@@ -6448,6 +6889,112 @@ mod tests {
             "overlay weight must interpolate 1.0->0.5 to 0.75, got {}",
             s.overlays[0].weight
         );
+    }
+
+    #[test]
+    fn sample_into_subtick_interpolates_active_fov_smoothly() {
+        let mut t0 = mk_tick(405);
+        t0.pov_hud.active_fov_43 = 90.0;
+        let mut t1 = mk_tick(406);
+        t1.pov_hud.active_fov_43 = 80.0;
+        let mut t2 = mk_tick(407);
+        t2.pov_hud.active_fov_43 = 0.0; // default FOV sentinel (= 90.0)
+        let tl = DemoTimeline {
+            header: DemoHeader {
+                demo_protocol: 3,
+                network_protocol: 24,
+                server_name: String::new(),
+                client_name: String::new(),
+                map_name: String::new(),
+                game_directory: String::new(),
+                playback_time: 1.0,
+                playback_ticks: 10,
+                playback_frames: 10,
+                signon_length: 0,
+            },
+            tick_interval: 0.015,
+            is_stv: false,
+            pov_entity_id: Some(1),
+            player_names: vec![String::new(); 4],
+            model_precache: Vec::new(),
+            dynamic_models: Vec::new(),
+            materials: Vec::new(),
+            ticks: vec![t0, t1, t2],
+            pov_bob_keys: Vec::new(),
+            player_tracks: Vec::new(),
+            player_track_by_eid: [u16::MAX; 128],
+            projectiles_flat: Vec::new(),
+            prop_tracks: Vec::new(),
+            observed_prop_seeds: Vec::new(),
+            objective_ticks: Vec::new(),
+            objective_states: Vec::new(),
+            match_hud_ticks: Vec::new(),
+            match_hud_states: Vec::new(),
+            wearables_flat: Vec::new(),
+            medibeams_flat: Vec::new(),
+            explosions: Vec::new(),
+            blood_events: Vec::new(),
+            ragdolls: Vec::new(),
+            damage_numbers: Vec::new(),
+            airblasts: Vec::new(),
+            muzzle_flashes: Vec::new(),
+            tracers: Vec::new(),
+            sniper_rails: Vec::new(),
+            kills: Vec::new(),
+            feed_events: Vec::new(),
+            damage_indicators: Vec::new(),
+            pov_cp_touch: Vec::new(),
+            anim_events: Vec::new(),
+            highlights: Vec::new(),
+            clips: Vec::new(),
+            used_models: UsedDemoModels::default(),
+        };
+        let mut out = SampledFrame::default();
+        tl.sample_into(405.5, &mut out);
+        assert!(
+            (out.pov_hud.active_fov_43 - 85.0).abs() < 0.01,
+            "expected smooth 85.0° midpoint, got {}",
+            out.pov_hud.active_fov_43
+        );
+        tl.sample_into(406.5, &mut out);
+        assert!(
+            (out.pov_hud.active_fov_43 - 85.0).abs() < 0.01,
+            "expected smooth 80->90 sentinel midpoint 85.0°, got {}",
+            out.pov_hud.active_fov_43
+        );
+    }
+
+    #[test]
+    fn finalize_spectator_pov_camera_uses_smoothed_track_and_class_eye_height() {
+        let mut ticks = Vec::new();
+        let mut samples = Vec::new();
+        let mut track_ticks = Vec::new();
+        let mut obs_vz = Vec::new();
+        for i in 0..6 {
+            let t = 100 + i;
+            let mut ts = mk_tick(t);
+            ts.pov_obs_mode = if i < 2 { 5 } else { 4 }; // Chase -> In-Eye
+            ts.pov_obs_target = 13;
+            ts.pov_origin = [0.0, 0.0, 45.0]; // stale raw position
+            ts.pov_angles = [0.0, 10.0, 0.0]; // chase orbit angles
+            ticks.push(ts);
+            // Local spectator `m_vecViewOffset[2]` stays 75 in Chase, syncs to 68 (Soldier) in In-Eye
+            obs_vz.push(if i < 2 { 75.0 } else { 68.0 });
+            track_ticks.push(t);
+            let mut s = mk_snap(13, [i as f32 * 5.0, 20.0, 128.0], [0.0; 3], -2.5, 86.0 + i as f32);
+            s.class_id = 3; // standing Soldier (eye height = 68.0 HU)
+            samples.push(s);
+        }
+        let tracks = vec![mk_track(13, track_ticks, samples)];
+        finalize_spectator_pov_camera(&mut ticks, &tracks, &obs_vz, 0.015);
+        // Chase mode: exact Soldier standing height (128 + 68 = 196), keeps spectator orbit angles
+        assert!((ticks[0].pov_origin[2] - 196.0).abs() < 0.01);
+        assert!((ticks[0].pov_angles[1] - 10.0).abs() < 0.01);
+        // In-Eye mode: exact Soldier standing height (196), synced PCHIP target origin & eye angles
+        assert!((ticks[4].pov_origin[0] - 20.0).abs() < 0.01);
+        assert!((ticks[4].pov_origin[2] - 196.0).abs() < 0.01);
+        assert!((ticks[4].pov_angles[0] - (-2.5)).abs() < 0.01);
+        assert!((ticks[4].pov_angles[1] - 90.0).abs() < 0.01);
     }
 }
 
@@ -6700,4 +7247,53 @@ pub fn add_tf2_viewmodel_bob(
     origin[0] += right[0] * (bob.lateral * 0.2);
     origin[1] += right[1] * (bob.lateral * 0.2);
     origin[2] += right[2] * (bob.lateral * 0.2);
+}
+
+/// Exact Valve `CTFPlayerShared::UpdateInvisibility()` (`tf_player_shared.cpp:7645-7695`):
+/// 1.0 s cloak-in fade, 2.0 s uncloak fade, and `0.85` (`TF_SPY_STEALTH_BLINKSCALE`) when bumped
+/// (`TF_COND_STEALTHED_BLINK`, bit 9) or coated in Jarate (`TF_COND_URINE`, bit 24).
+#[inline]
+pub fn eval_tf2_spy_invis(cond: u32, invis_change_complete_time: f32, server_time: f32) -> f32 {
+    let stealthed = (cond & (1 << 4)) != 0;
+    let blink = (cond & ((1 << 9) | (1 << 24))) != 0;
+    let rem = invis_change_complete_time - server_time;
+    let mut invis = if rem > 0.0 && rem <= 3.0 {
+        if stealthed {
+            1.0 - rem
+        } else {
+            rem * 0.5
+        }
+    } else if stealthed {
+        1.0
+    } else {
+        0.0
+    };
+    if blink {
+        invis *= 0.85;
+    }
+    invis.clamp(0.0, 1.0)
+}
+
+#[cfg(test)]
+mod cloak_tests {
+    use super::eval_tf2_spy_invis;
+
+    #[test]
+    fn spy_invis_fade_in_out_and_blink_match_valve_tf2() {
+        let stealthed = 1u32 << 4;
+        let blink = 1u32 << 9;
+        let jarate = 1u32 << 24;
+
+        // 1.0 s cloak-in fade (0.4 s remaining -> 0.60 cloaked)
+        assert!((eval_tf2_spy_invis(stealthed, 100.4, 100.0) - 0.60).abs() < 1e-4);
+        // Fully cloaked after complete time
+        assert!((eval_tf2_spy_invis(stealthed, 100.0, 100.5) - 1.00).abs() < 1e-4);
+        // Bumped / Jarate cloaked Spy scales by TF_SPY_STEALTH_BLINKSCALE = 0.85
+        assert!((eval_tf2_spy_invis(stealthed | blink, 100.0, 100.5) - 0.85).abs() < 1e-4);
+        assert!((eval_tf2_spy_invis(stealthed | jarate, 100.0, 100.5) - 0.85).abs() < 1e-4);
+        // 2.0 s uncloak fade (1.2 s remaining -> 0.60 cloaked)
+        assert!((eval_tf2_spy_invis(0, 101.2, 100.0) - 0.60).abs() < 1e-4);
+        // Fully visible when unstealthed past complete time
+        assert_eq!(eval_tf2_spy_invis(0, 100.0, 100.5), 0.0);
+    }
 }

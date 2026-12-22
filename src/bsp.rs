@@ -1992,6 +1992,9 @@ pub struct BspEnvironment {
     /// Stock TF2 FX sprite bindless slots in `BspWorld::textures`:
     /// `[0]=softglow, [1]=largesmoke, [2]=fire_cloud, [3]=medicbeam_curl, [4]=beam_generic, [5]=starflash`
     pub fx_tex_ids: [u32; 6],
+    /// Stock TF2 world combat decal bindless slots in `BspWorld::textures`:
+    /// `[0..4]=decals/blood1..4, [4]=decals/scorch1`
+    pub decal_tex_ids: [u32; 5],
 }
 
 impl Default for BspEnvironment {
@@ -2016,11 +2019,13 @@ impl Default for BspEnvironment {
             lm_scale: 1.0,
             color_lut_weight: 0.0,
             shadow_color: [0.16, 0.18, 0.24],
+            // Exact Valve `CClientShadowMgr::Init()` defaults (`clientshadowmgr.cpp:1287-1289`)
             shadow_dir: norm3([0.1, 0.1, -1.0]),
-            shadow_max_dist: 75.0,
+            shadow_max_dist: 50.0,
             shadows_disabled: false,
             has_shadow_control: false,
             fx_tex_ids: [0; 6],
+            decal_tex_ids: [0; 5],
         }
     }
 }
@@ -3861,8 +3866,11 @@ where
         parsed_ents.env.sun_color = sun_int;
     }
     if !parsed_ents.env.has_shadow_control {
-        let sd = parsed_ents.env.sun_dir;
-        parsed_ents.env.shadow_dir = norm3([-sd[0], -sd[1], (-sd[2]).min(-0.45)]);
+        // Exact Valve `CClientShadowMgr::Init()` (`clientshadowmgr.cpp:1287-1289`): maps without
+        // a `shadow_control` entity (e.g. `cp_hadal`) keep `(0.1, 0.1, -1.0)` & `50.0 HU` rather
+        // than stretching shadows along `light_environment`'s `-sun_dir`!
+        parsed_ents.env.shadow_dir = norm3([0.1, 0.1, -1.0]);
+        parsed_ents.env.shadow_max_dist = 50.0;
     }
     if let Some(amb_int) = parsed_wl.skyambient {
         parsed_ents.env.ambient_color = amb_int;
@@ -4083,6 +4091,20 @@ where
                 fx_plan[slot_idx] = Some(queue_vtf(path, VtfJobKind::Srgb));
                 break;
             }
+        }
+    }
+    // Plan 5 stock TF2 world combat decal VTF jobs (`blood1..4` + `scorch1`)
+    const DECAL_CANDIDATES: [&str; 5] = [
+        "materials/decals/blood1.vtf",
+        "materials/decals/blood2.vtf",
+        "materials/decals/blood3.vtf",
+        "materials/decals/blood4.vtf",
+        "materials/decals/scorch1.vtf",
+    ];
+    let mut decal_plan: [Option<String>; 5] = std::array::from_fn(|_| None);
+    for (slot_idx, &path) in DECAL_CANDIDATES.iter().enumerate() {
+        if assets.has_file(path) {
+            decal_plan[slot_idx] = Some(queue_vtf(path, VtfJobKind::Srgb));
         }
     }
 
@@ -4388,6 +4410,11 @@ where
     for (slot_idx, key_opt) in fx_plan.iter().enumerate() {
         if let Some(id) = key_opt.as_deref().and_then(|k| vtf_cache.get(k).copied()) {
             parsed_ents.env.fx_tex_ids[slot_idx] = id;
+        }
+    }
+    for (slot_idx, key_opt) in decal_plan.iter().enumerate() {
+        if let Some(id) = key_opt.as_deref().and_then(|k| vtf_cache.get(k).copied()) {
+            parsed_ents.env.decal_tex_ids[slot_idx] = id;
         }
     }
 
@@ -8353,9 +8380,9 @@ fn parse_entities(raw: &[u8]) -> ParsedEntities {
     }
 
     if !got_shadow_ctrl {
-        let sd = env.sun_dir;
-        env.shadow_dir = norm3([-sd[0], -sd[1], (-sd[2]).min(-0.45)]);
-        env.shadow_max_dist = 75.0;
+        // Exact Valve `CClientShadowMgr::Init()` defaults (`clientshadowmgr.cpp:1287-1289`)
+        env.shadow_dir = norm3([0.1, 0.1, -1.0]);
+        env.shadow_max_dist = 50.0;
     }
 
     let mut seed_props = Vec::with_capacity(pending_seed_props.len());
@@ -9223,7 +9250,7 @@ mod tests {
         assert!((parsed.env.shadow_dir[2] + 35.0f32.to_radians().sin()).abs() < 1e-4);
         assert!(parsed.env.shadow_color[2] > parsed.env.shadow_color[0]);
 
-        // Without shadow_control, direction derives downward from -sun_dir
+        // Without shadow_control, Valve `CClientShadowMgr::Init()` keeps `(0.1, 0.1, -1.0)` & 50 HU
         let no_sc = br#"
 {
 "classname" "light_environment"
@@ -9233,8 +9260,9 @@ mod tests {
 "#;
         let parsed2 = parse_entities(no_sc);
         assert!(!parsed2.env.has_shadow_control);
-        assert!(parsed2.env.shadow_dir[2] <= -0.45);
-        assert!(dot3(parsed2.env.shadow_dir, parsed2.env.sun_dir) < -0.99);
+        assert!(parsed2.env.shadow_dir[2] < -0.95);
+        assert!((parsed2.env.shadow_max_dist - 50.0).abs() < 1e-4);
+        assert!(parsed2.env.shadow_dir[0] > 0.09 && parsed2.env.shadow_dir[1] > 0.09);
     }
 
     #[test]

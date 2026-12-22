@@ -37,9 +37,9 @@ use demforge::vgui2::{HudProfile, HudRenderInput, Tf2VguiHud, VguiFs};
 use demforge::vpk::ZipPak;
 use demforge::vtf::DecodedVtf;
 use demforge::vk_renderer::{
-    DynamicLight, EguiDrawData, EntityInstance, FxVertex, HudVertex, ModelDraw,
-    PlayerShadowCaster, Sky3dView, SkyCamBasis, SubmodelDraw, VkRenderer, MAX_BONE_MATRICES,
-    MAX_DYNAMIC_LIGHTS,
+    DynamicLight, EguiDrawData, EntityInstance, FxVertex, GlowDraw, HudVertex, ModelDraw,
+    PlayerShadowCaster, PortraitPass, Sky3dView, SkyCamBasis, SubmodelDraw, VkRenderer,
+    MAX_BONE_MATRICES, MAX_DYNAMIC_LIGHTS,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -66,6 +66,7 @@ struct CliOpts {
     start_tick: Option<i32>,
     hud_profile: Option<HudProfile>,
     hud_minmode: bool,
+    match_hud_mode: i8,
     win_width: Option<u32>,
     win_height: Option<u32>,
 }
@@ -84,6 +85,7 @@ fn parse_cli() -> CliOpts {
     let mut start_tick: Option<i32> = None;
     let mut hud_profile: Option<HudProfile> = Some(HudProfile::Vanilla);
     let mut hud_minmode = false;
+    let mut match_hud_mode: i8 = 0;
     let mut win_width: Option<u32> = None;
     let mut win_height: Option<u32> = None;
 
@@ -105,6 +107,7 @@ fn parse_cli() -> CliOpts {
                        --tick <N>             Start at specific tick\n  \
                        --hud <MODE>           VGUI2 HUD: vanilla (default), auto, off, or custom HUD name\n  \
                        --hud-minmode          Enable TF2 HUD minimal mode (cl_hud_minmode 1)\n  \
+                       --match-hud <MODE>     Match status bar: auto (default), on, or off (tf_use_match_hud)\n  \
                        --width <PX>           Initial window width in logical pixels (default 1600)\n  \
                        --height <PX>          Initial window height in logical pixels (default 920/900)\n  \
                        --screenshot <FILE>    Save a rendered PPM screenshot and exit\n  \
@@ -143,6 +146,15 @@ fn parse_cli() -> CliOpts {
                 }
             }
             "--hud-minmode" => hud_minmode = true,
+            "--match-hud" => {
+                if let Some(v) = args.next() {
+                    match v.to_ascii_lowercase().as_str() {
+                        "off" | "0" | "false" => match_hud_mode = -1,
+                        "on" | "1" | "true" => match_hud_mode = 1,
+                        _ => match_hud_mode = 0,
+                    }
+                }
+            }
             "--width" => win_width = args.next().and_then(|s| s.parse().ok()),
             "--height" => win_height = args.next().and_then(|s| s.parse().ok()),
             other if !other.starts_with('-') && demo_path.is_none() && browse_dir.is_none() => {
@@ -178,6 +190,7 @@ fn parse_cli() -> CliOpts {
         start_tick,
         hud_profile,
         hud_minmode,
+        match_hud_mode,
         win_width,
         win_height,
     }
@@ -653,6 +666,9 @@ struct ViewerApp {
     submodel_draws: Vec<SubmodelDraw>,
     model_draws: Vec<ModelDraw>,
     viewmodel_draws: Vec<ModelDraw>,
+    portrait_draws: Vec<ModelDraw>,
+    glow_draws: Vec<GlowDraw>,
+    portrait_anim_state: PlayerAnimState,
     player_shadow_casters: Vec<PlayerShadowCaster>,
     bone_mats: Vec<[[f32; 4]; 4]>,
     player_globals: Vec<[[f32; 4]; 3]>,
@@ -849,6 +865,8 @@ impl ViewerApp {
             vgui_hud_active: vgui_rx.is_some(),
             hud_profile: opts.hud_profile.clone().unwrap_or(HudProfile::Vanilla),
             hud_minmode: opts.hud_minmode,
+            match_hud_mode: opts.match_hud_mode,
+            show_3d_class_portrait: true,
             hud_show_crosshair: true,
             discovered_huds: opts
                 .tf_dir
@@ -931,6 +949,9 @@ impl ViewerApp {
             submodel_draws: Vec::with_capacity(64),
             model_draws: Vec::with_capacity(512),
             viewmodel_draws: Vec::with_capacity(8),
+            portrait_draws: Vec::with_capacity(16),
+            glow_draws: Vec::with_capacity(64),
+            portrait_anim_state: PlayerAnimState::default(),
             player_shadow_casters: Vec::with_capacity(32),
             bone_mats: Vec::with_capacity(4096),
             player_globals: Vec::with_capacity(128),
@@ -2094,28 +2115,41 @@ impl ViewerApp {
         // Compute exact camera basis for seamless far-plane skybox ray projection
         let cam_fwd = source_angles_forward(cam_pitch, cam_yaw);
 
-        // In `OBS_MODE_CHASE` (5), `pov_origin` sits at the observed player's eye pivot; pull
-        // back along `-cam_fwd` by `CHASE_CAM_DISTANCE_MAX` (96 HU, `c_baseplayer.cpp:1590`)
-        // clamped against solid BSP brushes so third-person spectating never clips walls/floors.
+        // In `OBS_MODE_CHASE` (5) and `OBS_MODE_DEATHCAM` / `OBS_MODE_FREEZECAM` (1 | 2),
+        // `pov_origin` sits at the observed player's eye pivot (or corpse dead-eye pivot); pull
+        // back along `-cam_fwd` matching Valve `CalcChaseCamView` / `CalcDeathCamView`
+        // (`c_baseplayer.cpp:1590, 1780`) clamped against solid BSP brushes so third-person
+        // spectating and deathcam never clip walls or floors.
         if self.cam_mode == CameraMode::Pov
-            && self.sampled.pov_obs_mode == 5
-            && self.sampled.pov_obs_target != 0
+            && ((self.sampled.pov_obs_mode == 5 && self.sampled.pov_obs_target != 0)
+                || matches!(self.sampled.pov_obs_mode, 1 | 2))
         {
-            const CHASE_DIST: f32 = 96.0;
+            let chase_dist = if self.sampled.pov_obs_mode == 5 {
+                96.0f32
+            } else {
+                // Smoothly pull back from `CHASE_CAM_DISTANCE_MIN * 2` (32 HU) to `CHASE_CAM_DISTANCE_MAX` (96 HU)
+                // at `48 HU/s` matching `C_BasePlayer::CalcDeathCamView` (`c_baseplayer.cpp:1780`).
+                let age = self
+                    .timeline
+                    .as_ref()
+                    .map(|tl| tl.deathcam_age_secs(self.cur_tick))
+                    .unwrap_or(1.5);
+                (32.0 + age * 48.0).clamp(32.0, 96.0)
+            };
             let desired = [
-                cam_pos[0] - cam_fwd[0] * CHASE_DIST,
-                cam_pos[1] - cam_fwd[1] * CHASE_DIST,
-                cam_pos[2] - cam_fwd[2] * CHASE_DIST,
+                cam_pos[0] - cam_fwd[0] * chase_dist,
+                cam_pos[1] - cam_fwd[1] * chase_dist,
+                cam_pos[2] - cam_fwd[2] * chase_dist,
             ];
             let frac = renderer
                 .bsp_tree()
                 .trace_brush_ray(cam_pos, desired)
-                .map(|(t, _)| (t - 10.0 / CHASE_DIST).clamp(0.0, 1.0))
+                .map(|(t, _)| (t - 10.0 / chase_dist).clamp(0.0, 1.0))
                 .unwrap_or(1.0);
             cam_pos = [
-                cam_pos[0] - cam_fwd[0] * (CHASE_DIST * frac),
-                cam_pos[1] - cam_fwd[1] * (CHASE_DIST * frac),
-                cam_pos[2] - cam_fwd[2] * (CHASE_DIST * frac),
+                cam_pos[0] - cam_fwd[0] * (chase_dist * frac),
+                cam_pos[1] - cam_fwd[1] * (chase_dist * frac),
+                cam_pos[2] - cam_fwd[2] * (chase_dist * frac),
             ];
         }
 
@@ -2166,6 +2200,7 @@ impl ViewerApp {
         self.submodel_draws.clear();
         self.model_draws.clear();
         self.viewmodel_draws.clear();
+        self.glow_draws.clear();
         self.player_shadow_casters.clear();
         self.bone_mats.clear();
         self.fx_verts.clear();
@@ -2292,6 +2327,23 @@ impl ViewerApp {
                 }
             }
 
+            // Compute Valve TF2 `CGlowObjectManager` / `CTFHudSpectatorExtras` X-Ray state
+            let pov_snap_for_glow = self.sampled.players.iter().find(|p| p.is_pov()).copied();
+            let pov_alive_for_glow = pov_snap_for_glow.is_some_and(|p| p.is_alive());
+            let pov_team_for_glow = pov_snap_for_glow.map(|p| p.team).unwrap_or(0);
+            let pov_class_for_glow = pov_snap_for_glow.map(|p| p.class_id).unwrap_or(0);
+            let xray_active = self.cam_mode == CameraMode::Pov
+                && pov_team_for_glow >= 2
+                && ((!pov_alive_for_glow && self.sampled.pov_obs_mode >= 3)
+                    || pov_snap_for_glow.is_some_and(|p| p.is_alive() && p.has_team_glows()));
+            let team_glow_rgb = |team: u8| -> [f32; 3] {
+                match team {
+                    2 => [0.74, 0.23, 0.23], // Valve `CTFGameRules::GetTeamGlowColor(TF_TEAM_RED)`
+                    3 => [0.49, 0.66, 0.77], // Valve `CTFGameRules::GetTeamGlowColor(TF_TEAM_BLUE)`
+                    _ => [0.76, 0.76, 0.76],
+                }
+            };
+
             for p in &self.sampled.players {
                 if !p.is_alive() || (p.team != 2 && p.team != 3) {
                     continue;
@@ -2312,10 +2364,28 @@ impl ViewerApp {
                         continue;
                     }
                 }
-                // Respect live Spy cloak (`TF_COND_STEALTHED`)
-                if p.is_stealthed() && !p.is_pov() {
+                // Respect live Spy cloak (`CTFPlayerShared::UpdateInvisibility` + `GetEffectiveInvisibilityLevel`):
+                // - Enemy Spy at full cloak (`>= 1.0`): completely hidden in POV (`c_tf_player.cpp:7341`)
+                // - Enemy Spy during 1s cloak / 2s decloak fade or bumped/Jarate (`0.85`): renders via
+                //   exact Valve `cloak_blended_pass_ps2x.fxc` screen-space refraction + team tint!
+                // - Friendly / Spectator / Free-Cam Spy: capped at `tf_teammate_max_invis = 0.95`!
+                let raw_invis = p.invis_level();
+                let is_enemy_pov = self.cam_mode == CameraMode::Pov
+                    && pov_team_for_glow >= 2
+                    && p.team != pov_team_for_glow;
+                let eff_invis = if is_enemy_pov {
+                    raw_invis
+                } else {
+                    raw_invis.min(0.95)
+                };
+                if eff_invis >= 0.995 {
                     continue;
                 }
+                let is_cloaked = eff_invis > 0.005;
+                let encode_cloak = |cf: f32, mode: u8| -> u8 {
+                    let q = ((cf.clamp(0.0, 1.0) * 64.0).floor() as i32 - 1).clamp(0, 63) as u8;
+                    16u8 + mode * 64u8 + q
+                };
                 let cid = (p.class_id as usize).clamp(1, 9);
                 let team_slot = if p.team == 3 { 1usize } else { 0usize };
                 let yaw_rad = p.yaw.to_radians();
@@ -2324,6 +2394,17 @@ impl ViewerApp {
                 let is_invuln = p.is_invulnerable();
                 let invuln_state: u8 = if is_invuln {
                     if p.is_invuln_wearing_off() { 2 } else { 1 }
+                } else if is_cloaked {
+                    encode_cloak(eff_invis, team_slot as u8)
+                } else {
+                    0
+                };
+                // Exact Valve `CSpyInvisProxy::OnBind` (`c_tf_player.cpp:1975`): weapons & wearables
+                // inherit owner's `eff_invis` with neutral `(1, 1, 1)` tint (mode 2)!
+                let attach_invuln_state: u8 = if is_invuln {
+                    invuln_state
+                } else if is_cloaked {
+                    encode_cloak(eff_invis, 2)
                 } else {
                     0
                 };
@@ -2364,8 +2445,10 @@ impl ViewerApp {
                 }
                 let t_pa = if prof_frame { Some(Instant::now()) } else { None };
 
-                // Note: live TF2 does NOT allocate dynamic lights for Ubered or burning players!
-                let burn_level = if p.is_burning() && !is_invuln && self.gui.show_combat_fx {
+                // Note: live TF2 does NOT allocate dynamic lights for Ubered or burning players,
+                // and Dead Ringer (`TF_COND_FEIGN_DEATH`) extinguishes/suppresses fire while cloaked!
+                let hide_cloak_fire = p.is_feign_death() && is_cloaked;
+                let burn_level = if p.is_burning() && !is_invuln && !hide_cloak_fire && self.gui.show_combat_fx {
                     self.timeline
                         .as_ref()
                         .map(|tl| tl.burn_level_at(p.entity_id, self.cur_tick))
@@ -2620,7 +2703,7 @@ impl ViewerApp {
 
                             // Capture animated world-space StudioMDL hitboxes for burning players
                             // (`Position on Model Random` + `Movement Lock to Bone` + floor glow!)
-                            if p.is_burning() && self.gui.show_combat_fx {
+                            if p.is_burning() && !hide_cloak_fire && self.gui.show_combat_fx {
                                 let hbs = &self.model_pack.class_hitboxes[cid];
                                 let slot = &mut self.player_burn_hitboxes[eid];
                                 slot.boxes.clear();
@@ -2693,7 +2776,7 @@ impl ViewerApp {
                                                 bone_offset: boff,
                                                 cubemap_id: p_cubemap_id,
                                                 override_mat_id: invuln_override_mat,
-                                                invuln_state,
+                                                invuln_state: attach_invuln_state,
                                                 has_item_paint: false,
                                             });
                                         });
@@ -2737,7 +2820,7 @@ impl ViewerApp {
                                                     bone_offset: u32::MAX,
                                                     cubemap_id: p_cubemap_id,
                                                     override_mat_id: invuln_override_mat,
-                                                    invuln_state,
+                                                    invuln_state: attach_invuln_state,
                                                     has_item_paint: false,
                                                 });
                                             });
@@ -2881,7 +2964,7 @@ impl ViewerApp {
                                                     bone_offset: boff,
                                                     cubemap_id: p_cubemap_id,
                                                     override_mat_id: invuln_override_mat,
-                                                    invuln_state,
+                                                    invuln_state: attach_invuln_state,
                                                     has_item_paint,
                                                 });
                                             });
@@ -2943,7 +3026,7 @@ impl ViewerApp {
                             mat3x4_to_col_major_mat4(m),
                         );
                     }
-                    if self.gui.show_player_shadows {
+                    if self.gui.show_player_shadows && eff_invis < 0.5 {
                         let draw_count =
                             (self.model_draws.len() as u32).saturating_sub(player_first_draw);
                         if draw_count > 0 {
@@ -2998,6 +3081,48 @@ impl ViewerApp {
                     });
                 }
 
+                // Emit Valve TF2 `CGlowObjectManager` outline silhouettes for post-spawn team glows,
+                // spectator X-ray teammates, explicit `m_bGlowEnabled`, & CTF flag carriers!
+                let player_end_draw = self.model_draws.len();
+                if player_end_draw > player_first_draw as usize {
+                    let is_flag_carrier = self.sampled.match_hud.is_some_and(|mh| {
+                        mh.flags
+                            .iter()
+                            .any(|f| f.active && f.status == 1 && f.owner_entity == p.entity_id)
+                    });
+                    let glow_col = if is_flag_carrier {
+                        let max_hp = self
+                            .sampled
+                            .match_hud
+                            .and_then(|mh| mh.pr_max_health.get(p.entity_id as usize).copied())
+                            .filter(|&m| m > 0)
+                            .unwrap_or(150) as f32;
+                        let frac = (p.health as f32 / max_hp).clamp(0.0, 1.0);
+                        Some(if frac > 0.6 {
+                            [0.33, 0.75, 0.23]
+                        } else if frac > 0.3 {
+                            [0.75, 0.72, 0.23]
+                        } else {
+                            [0.75, 0.23, 0.23]
+                        })
+                    } else if (xray_active && p.team == pov_team_for_glow) || p.has_glow_enabled() {
+                        Some(team_glow_rgb(p.team))
+                    } else {
+                        None
+                    };
+                    if let Some(gcol) = glow_col {
+                        let gmode = if is_flag_carrier || is_cloaked { 2u8 } else { 0u8 };
+                        for md in &self.model_draws[player_first_draw as usize..player_end_draw] {
+                            self.glow_draws.push(GlowDraw {
+                                slice: md.slice,
+                                model_mat: md.model_mat,
+                                bone_offset: md.bone_offset,
+                                color: gcol,
+                                mode: gmode,
+                            });
+                        }
+                    }
+                }
                 if self.gui.show_sightlines {
                     let fwd = source_angles_forward(p.pitch, p.yaw);
                     self.instances.push(EntityInstance {
@@ -3013,6 +3138,242 @@ impl ViewerApp {
                 }
                 if let Some(t) = t_pa {
                     players_anim_ns += t.elapsed().as_nanos() as u64;
+                }
+            }
+
+            // Grounded fallen mercenary corpses (`CTFRagdoll`, Valve `cl_ragdoll_fade_time = 15s`)
+            if self.gui.show_class_models {
+                if let Some(tl) = &self.timeline {
+                    if !tl.ragdolls.is_empty() {
+                        let max_age_ticks = (15.0 / tick_interval.max(0.001)).round() as i32;
+                        let end_idx = tl.ragdolls.partition_point(|r| r.tick <= cur_tick_i);
+                        let min_tick = cur_tick_i - max_age_ticks;
+                        let start_idx = tl.ragdolls[..end_idx].partition_point(|r| r.tick < min_tick);
+                        let mut seen_player_mask: u128 = 0;
+                        let mut drawn_ragdolls = 0usize;
+                        for rg in tl.ragdolls[start_idx..end_idx].iter().rev() {
+                            if drawn_ragdolls >= 20 {
+                                break;
+                            }
+                            if rg.player_id > 0 && rg.player_id < 128 {
+                                let bit = 1u128 << rg.player_id;
+                                if (seen_player_mask & bit) != 0 {
+                                    continue;
+                                }
+                                seen_player_mask |= bit;
+                            }
+                            let cid = (rg.class_id as usize).clamp(1, 9);
+                            let class_slice = renderer.class_mesh(rg.class_id, rg.team, false);
+                            if class_slice.index_count == 0 {
+                                continue;
+                            }
+                            let age_s = ((self.cur_tick - rg.tick as f64)
+                                * tick_interval as f64)
+                                .clamp(0.0, 15.0) as f32;
+                            // Deterministic horizontal impulse slide + BSP wall & floor settle
+                            let imp_x = rg.vel[0] * 0.10 + rg.force[0] * 0.005;
+                            let imp_y = rg.vel[1] * 0.10 + rg.force[1] * 0.005;
+                            let imp_len = (imp_x * imp_x + imp_y * imp_y).sqrt();
+                            let slide_dist = imp_len.clamp(4.0, 22.0);
+                            let (dir_x, dir_y) = if imp_len > 1.0 {
+                                (imp_x / imp_len, imp_y / imp_len)
+                            } else {
+                                let yrad = rg.yaw.to_radians();
+                                (-yrad.cos(), -yrad.sin())
+                            };
+                            let fall_t = (age_s / 0.42).clamp(0.0, 1.0);
+                            let ease_t = 1.0 - (1.0 - fall_t) * (1.0 - fall_t);
+                            let target_xy = [
+                                rg.origin[0] + dir_x * slide_dist * ease_t,
+                                rg.origin[1] + dir_y * slide_dist * ease_t,
+                            ];
+                            let probe_a = [rg.origin[0], rg.origin[1], rg.origin[2] + 24.0];
+                            let probe_b = [target_xy[0], target_xy[1], rg.origin[2] + 24.0];
+                            let (mut rx, mut ry) = (target_xy[0], target_xy[1]);
+                            if let Some((frac, hn)) = bsp_tree.trace_brush_ray(probe_a, probe_b) {
+                                if frac > 0.01 && frac < 1.0 {
+                                    rx = probe_a[0] + (probe_b[0] - probe_a[0]) * frac + hn[0] * 14.0;
+                                    ry = probe_a[1] + (probe_b[1] - probe_a[1]) * frac + hn[1] * 14.0;
+                                }
+                            }
+                            // Drop cleanly onto BSP floor beneath settled XY. Note that BSP brush
+                            // raycasts pass through terrain displacements (e.g. Barnblitz snow &
+                            // Swiftwater grass), so only snap to a lower brush when the victim was
+                            // airborne or the brush is within 18 HU of the death origin!
+                            let max_drop = if rg.vel[2].abs() > 110.0 { 160.0 } else { 18.0 };
+                            let down_a = [rx, ry, rg.origin[2] + 24.0];
+                            let down_b = [rx, ry, rg.origin[2] - max_drop];
+                            let (floor_z, floor_n) =
+                                if let Some((frac, hn)) = bsp_tree.trace_brush_ray(down_a, down_b) {
+                                    if frac > 0.01 && frac < 0.99 {
+                                        let fz = down_a[2] + (down_b[2] - down_a[2]) * frac;
+                                        let nlen = (hn[0] * hn[0] + hn[1] * hn[1] + hn[2] * hn[2]).sqrt();
+                                        let fnrm = if nlen > 0.5 && hn[2] > 0.35 {
+                                            [hn[0] / nlen, hn[1] / nlen, hn[2] / nlen]
+                                        } else {
+                                            [0.0, 0.0, 1.0]
+                                        };
+                                        (fz, fnrm)
+                                    } else {
+                                        (rg.origin[2], [0.0, 0.0, 1.0])
+                                    }
+                                } else {
+                                    (rg.origin[2], [0.0, 0.0, 1.0])
+                                };
+                            let settled_z = rg.origin[2] + (floor_z + 7.5 - rg.origin[2]) * ease_t;
+                            // Skip far offscreen ragdolls beyond 2200 HU
+                            let cdx = rx - cam_pos[0];
+                            let cdy = ry - cam_pos[1];
+                            let cdz = settled_z - cam_pos[2];
+                            if cdx * cdx + cdy * cdy + cdz * cdz > 2200.0 * 2200.0 {
+                                continue;
+                            }
+
+                            // Alternate supine (face-up, -86°) vs prone (+86°) deterministically and
+                            // align body plane to the local floor slope normal `floor_n`!
+                            let supine = ((rg.tick ^ rg.player_id as i32) & 1) == 0;
+                            let lie_yaw = dir_y.atan2(dir_x);
+                            let mut fwd = [lie_yaw.cos(), lie_yaw.sin(), 0.0f32];
+                            // Project forward vector onto floor plane
+                            let fdot = fwd[0] * floor_n[0] + fwd[1] * floor_n[1] + fwd[2] * floor_n[2];
+                            fwd = [
+                                fwd[0] - floor_n[0] * fdot,
+                                fwd[1] - floor_n[1] * fdot,
+                                fwd[2] - floor_n[2] * fdot,
+                            ];
+                            let flen = (fwd[0] * fwd[0] + fwd[1] * fwd[1] + fwd[2] * fwd[2])
+                                .sqrt()
+                                .max(1e-4);
+                            fwd = [fwd[0] / flen, fwd[1] / flen, fwd[2] / flen];
+                            let left = cross3(floor_n, fwd);
+                            // Tilt pitch from 0 -> ±86° around local `left` axis
+                            let tilt_rad = (if supine { -86.0f32 } else { 86.0f32 } * ease_t).to_radians();
+                            let (st, ct) = tilt_rad.sin_cos();
+                            let bx = [
+                                fwd[0] * ct - floor_n[0] * st,
+                                fwd[1] * ct - floor_n[1] * st,
+                                fwd[2] * ct - floor_n[2] * st,
+                            ];
+                            let bz = [
+                                fwd[0] * st + floor_n[0] * ct,
+                                fwd[1] * st + floor_n[1] * ct,
+                                fwd[2] * st + floor_n[2] * ct,
+                            ];
+                            let by = left;
+                            // Pivot around torso center (~32 HU up local +Z) so legs & head stay centered on death spot
+                            let px = rx - bz[0] * (32.0 * ease_t);
+                            let py = ry - bz[1] * (32.0 * ease_t);
+                            let pz = settled_z - bz[2] * (32.0 * ease_t);
+                            let m4 = [
+                                [bx[0], bx[1], bx[2], 0.0],
+                                [by[0], by[1], by[2], 0.0],
+                                [bz[0], bz[1], bz[2], 0.0],
+                                [px, py, pz, 1.0],
+                            ];
+
+                            let (amb_top, amb_bot, sun_vis, key_dir, key_luma) =
+                                bsp_tree.sample_entity_lighting_with_key(
+                                    [rx, ry, settled_z + 18.0],
+                                    &bsp_env,
+                                );
+                            let rg_cubemap = pack_cubemap_and_key_light(
+                                bsp_tree.nearest_cubemap([rx, ry, settled_z + 18.0]),
+                                key_dir,
+                                key_luma,
+                            );
+                            let bone_offset = if let Some(anim) = &self.model_pack.class_anims[cid] {
+                                if self.bone_mats.len() + anim.mesh_bones.len() <= MAX_BONE_MATRICES {
+                                    let mut rst = PlayerAnimState::default();
+                                    rst.update(
+                                        rg.tick as f64,
+                                        tick_interval,
+                                        rg.origin,
+                                        [0.0; 3],
+                                        rg.yaw,
+                                        cid as u8,
+                                        WeaponStance::Primary,
+                                        AirMode::Airwalk,
+                                        false,
+                                        false,
+                                        anim.stance_cps(WeaponStance::Primary),
+                                        PlayerGestureInput::default(),
+                                    );
+                                    let (boff, _, _) = anim.evaluate_pose(
+                                        &rst,
+                                        0.0,
+                                        if supine { -25.0 } else { 25.0 },
+                                        &mut self.bone_mats,
+                                        &mut self.player_globals,
+                                    );
+                                    boff
+                                } else {
+                                    u32::MAX
+                                }
+                            } else {
+                                u32::MAX
+                            };
+
+                            let skin_slot = if rg.team == 3 { 1usize } else { 0usize };
+                            let is_gold = (rg.flags & 2) != 0;
+                            let is_ice = (rg.flags & 4) != 0;
+                            let tint = if is_gold {
+                                [1.45, 1.15, 0.35]
+                            } else if is_ice {
+                                [0.75, 0.95, 1.35]
+                            } else {
+                                [1.0, 1.0, 1.0]
+                            };
+                            let burn_lvl = if (rg.flags & 1) != 0 && age_s < 5.0 {
+                                (1.0 - age_s / 5.0).clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            let bodyparts = &self.model_pack.class_bodyparts[cid];
+                            if !bodyparts.is_empty() {
+                                for bp in bodyparts {
+                                    if let Some(vars) = bp.variants.first() {
+                                        let sl = vars[skin_slot];
+                                        if sl.index_count > 0 {
+                                            self.model_draws.push(ModelDraw {
+                                                slice: sl,
+                                                blend: ModelBlendPass::Opaque,
+                                                model_mat: m4,
+                                                tint,
+                                                uber_glow: 0.0,
+                                                burn_level: burn_lvl,
+                                                amb_top,
+                                                sun_vis,
+                                                amb_bot,
+                                                bone_offset,
+                                                cubemap_id: rg_cubemap,
+                                                override_mat_id: 0,
+                                                invuln_state: 0,
+                                                has_item_paint: false,
+                                            });
+                                        }
+                                    }
+                                }
+                            } else {
+                                self.model_draws.push(ModelDraw {
+                                    slice: class_slice,
+                                    blend: ModelBlendPass::Opaque,
+                                    model_mat: m4,
+                                    tint,
+                                    uber_glow: 0.0,
+                                    burn_level: burn_lvl,
+                                    amb_top,
+                                    sun_vis,
+                                    amb_bot,
+                                    bone_offset,
+                                    cubemap_id: rg_cubemap,
+                                    override_mat_id: 0,
+                                    invuln_state: 0,
+                                    has_item_paint: false,
+                                });
+                            }
+                            drawn_ragdolls += 1;
+                        }
+                    }
                 }
             }
 
@@ -3051,7 +3412,22 @@ impl ViewerApp {
                         if p.is_invulnerable() {
                             if p.is_invuln_wearing_off() { 2 } else { 1 }
                         } else {
-                            0
+                            // Exact Valve `CViewModelInvisProxy::OnBind` (`tf_viewmodel.cpp:444-456`):
+                            // remap `0..1` invis to `[TF_VM_MIN_INVIS=0.22 .. TF_VM_MAX_INVIS=0.50]`
+                            // (or `0.30` during bumped blink!) for authentic frosted-glass Spy hands/weapon!
+                            let raw = p.invis_level();
+                            if raw >= 0.01 {
+                                let vm_cf = if p.is_stealthed_blink() {
+                                    0.30
+                                } else {
+                                    0.22 + raw * (0.50 - 0.22)
+                                };
+                                let q = ((vm_cf.clamp(0.0, 1.0) * 64.0).round() as i32 - 1)
+                                    .clamp(0, 63) as u8;
+                                144u8 + q
+                            } else {
+                                0
+                            }
                         }
                     })
                     .unwrap_or(0);
@@ -3662,6 +4038,7 @@ impl ViewerApp {
                                 } else {
                                     u32::MAX
                                 };
+                                let dp_first_draw = self.model_draws.len();
                                 let mut emit_slices = |slices: ModelSlices| {
                                     slices.for_each_non_empty(|slice, blend| {
                                         self.model_draws.push(ModelDraw {
@@ -3694,6 +4071,78 @@ impl ViewerApp {
                                     }
                                 } else {
                                     emit_slices(de.slices);
+                                }
+                                let dp_end_draw = self.model_draws.len();
+                                if dp_end_draw > dp_first_draw {
+                                    let esc = self.sampled.match_hud.map(|mh| mh.escort);
+                                    let is_payload_cart = esc.is_some_and(|e| {
+                                        e.active
+                                            && ((e.glow_ent != 0 && dp.entity_id == e.glow_ent)
+                                                || mpath.contains("bomb_cart")
+                                                || mpath.contains("lil_chewchew")
+                                                || mpath.contains("cart_bomb"))
+                                    });
+                                    let dp_glow_col = if is_payload_cart {
+                                        let ct = esc
+                                            .map(|e| if e.team == 2 || e.team == 3 { e.team } else { 3 })
+                                            .unwrap_or(3);
+                                        Some((team_glow_rgb(ct), 2u8))
+                                    } else if dp.obj_kind == 5 {
+                                        // CTF Intelligence briefcase (`CCaptureFlag`)
+                                        Some((
+                                            team_glow_rgb(if dp.team == 2 || dp.team == 3 {
+                                                dp.team
+                                            } else {
+                                                3
+                                            }),
+                                            2u8,
+                                        ))
+                                    } else if dp.obj_kind == 6
+                                        && pov_alive_for_glow
+                                        && dp.item_def_index > 0
+                                        && dp.item_def_index != self.sampled.pov_hud.item_def_index
+                                        && self
+                                            .model_pack
+                                            .item_schema
+                                            .can_class_equip(dp.item_def_index, pov_class_for_glow)
+                                    {
+                                        // Dropped weapon (`CTFDroppedWeapon`, `tf_dropped_weapon.cpp:401-445`):
+                                        // bright TF2 yellow ONLY when unoccluded, usable by POV class,
+                                        // different from active weapon, and within pickup sight (~280 HU).
+                                        let dx = dp.origin[0] - cam_pos[0];
+                                        let dy = dp.origin[1] - cam_pos[1];
+                                        let dz = dp.origin[2] - cam_pos[2];
+                                        let d2 = dx * dx + dy * dy + dz * dz;
+                                        if d2 < 280.0 * 280.0
+                                            && bsp_tree.has_los(
+                                                cam_pos,
+                                                [dp.origin[0], dp.origin[1], dp.origin[2] + 8.0],
+                                            )
+                                        {
+                                            Some(([0.745, 0.773, 0.157], 1u8))
+                                        } else {
+                                            None
+                                        }
+                                    } else if xray_active
+                                        && (dp.obj_kind == 1 || dp.obj_kind == 2 || dp.obj_kind == 3)
+                                        && dp.team == pov_team_for_glow
+                                    {
+                                        // Friendly Engineer buildings during post-spawn / spectator X-ray
+                                        Some((team_glow_rgb(dp.team), 0u8))
+                                    } else {
+                                        None
+                                    };
+                                    if let Some((gcol, gmode)) = dp_glow_col {
+                                        for md in &self.model_draws[dp_first_draw..dp_end_draw] {
+                                            self.glow_draws.push(GlowDraw {
+                                                slice: md.slice,
+                                                model_mat: md.model_mat,
+                                                bone_offset: md.bone_offset,
+                                                color: gcol,
+                                                mode: gmode,
+                                            });
+                                        }
+                                    }
                                 }
                                 if mpath.contains("sentry")
                                     || mpath.contains("dispenser")
@@ -3907,11 +4356,20 @@ impl ViewerApp {
                     dyn_props_other_ns = (t.elapsed().as_nanos() as u64).saturating_sub(dyn_props_light_ns);
                 }
 
-                // Real-time TF2 Combat FX: Medigun healing beams, authentic `.pcf` SpriteCard fire,
-                // flamethrowers, burning players, wall/midair explosions, rocket trails, airblasts,
-                // overhead crit/minicrit text, tracers, & dynamic lights!
+                // Real-time TF2 Combat FX: projected world blood & scorch decals, Medigun healing
+                // beams, authentic `.pcf` SpriteCard fire, flamethrowers, burning players, wall/midair
+                // explosions, rocket trails, airblasts, overhead crit/minicrit text, tracers, & dynamic lights!
                 let t_fx = if prof_frame { Some(Instant::now()) } else { None };
                 if self.gui.show_combat_fx {
+                    emit_world_decals(
+                        tl,
+                        self.cur_tick,
+                        cam_pos,
+                        cam_fwd,
+                        bsp_tree,
+                        &bsp_env,
+                        &mut self.fx_verts,
+                    );
                     emit_combat_fx(
                         tl,
                         &self.sampled,
@@ -3991,6 +4449,360 @@ impl ViewerApp {
             0
         };
 
+        // Build optional live 3D HUD Class Portrait (`cl_hud_playerclass_use_playermodel 1`)
+        self.portrait_draws.clear();
+        let mut portrait_vp_opt: Option<Mat4> = None;
+        if render_scene
+            && self.gui.show_tf2_hud
+            && self.gui.show_3d_class_portrait
+            && self.gui.show_class_models
+            && self.cam_mode == CameraMode::Pov
+        {
+            if let (Some(tl), Some(vgui)) = (self.timeline.as_ref(), self.vgui_hud.as_ref()) {
+                if let Some(pov) = self
+                    .sampled
+                    .players
+                    .iter()
+                    .find(|p| p.is_pov() && p.is_alive())
+                    .copied()
+                {
+                    let is_disguised = pov.class_id == 8
+                        && self.sampled.pov_hud.disguise_class >= 1
+                        && self.sampled.pov_hud.disguise_class <= 9;
+                    let disp_class = if is_disguised {
+                        self.sampled.pov_hud.disguise_class
+                    } else {
+                        pov.class_id
+                    };
+                    let disp_team = if is_disguised && (self.sampled.pov_hud.disguise_team == 2 || self.sampled.pov_hud.disguise_team == 3) {
+                        self.sampled.pov_hud.disguise_team
+                    } else {
+                        pov.team
+                    };
+                    let cid = (disp_class as usize).min(9);
+                    if let Some(cam) = vgui.portrait_camera_for_class(disp_class) {
+                        let is_invuln = pov.is_invulnerable();
+                        let class_slice = renderer.class_mesh(disp_class, disp_team, is_invuln);
+                        if class_slice.index_count > 0 {
+                            let team_slot = if disp_team == 3 { 1usize } else { 0usize };
+                            let skin_slot = if is_invuln { team_slot + 2 } else { team_slot };
+                            let invuln_state: u8 = if is_invuln { 1 } else { 0 };
+                            let invuln_override_mat: u16 = if is_invuln {
+                                self.model_pack.invuln_mat_ids[team_slot]
+                            } else {
+                                0
+                            };
+                            let weap_opt = if !is_disguised {
+                                self.model_pack
+                                    .precache_weapons
+                                    .get(&pov.weapon_model_index)
+                                    .or_else(|| self.model_pack.class_default_weapons[cid].as_ref())
+                            } else {
+                                self.model_pack.class_default_weapons[cid].as_ref()
+                            };
+                            let stance = if pov.is_carrying_object() && !is_disguised {
+                                WeaponStance::BuildingDeployed
+                            } else {
+                                weap_opt
+                                    .map(|wm| wm.stance_by_class[cid])
+                                    .unwrap_or(WeaponStance::Primary)
+                            };
+                            let mut hidden_bg_mask = 0u32;
+                            if self.gui.show_wearables && !is_disguised {
+                                for wr in &self.sampled.wearables {
+                                    if wr.owner_entity == pov.entity_id {
+                                        hidden_bg_mask |= self
+                                            .model_pack
+                                            .item_schema
+                                            .hidden_player_bodygroups(wr.item_def_index, wr.item_style);
+                                    }
+                                }
+                            }
+                            let p_amb_top = [0.54, 0.54, 0.56];
+                            let p_amb_bot = [0.34, 0.34, 0.38];
+                            let p_sun_vis = 0.92;
+                            let world_p_3x4 = transform_3x4(cam.origin, cam.angles, 1.0);
+                            let world_p_mat4 = mat3x4_to_col_major_mat4(world_p_3x4);
+                            let mut bone_off = u32::MAX;
+                            let mut evaluated_anim = false;
+                            if let Some(anim) = &self.model_pack.class_anims[cid] {
+                                if self.bone_mats.len() + anim.mesh_bones.len() <= MAX_BONE_MATRICES {
+                                    self.portrait_anim_state.update(
+                                        self.cur_tick,
+                                        tl.tick_interval,
+                                        [0.0; 3],
+                                        [0.0; 3],
+                                        0.0,
+                                        disp_class,
+                                        stance,
+                                        AirMode::Ground,
+                                        false,
+                                        false,
+                                        anim.stance_cps(stance),
+                                        PlayerGestureInput::default(),
+                                    );
+                                    let (bo, _wr, _wl) = anim.evaluate_pose(
+                                        &self.portrait_anim_state,
+                                        0.0,
+                                        0.0,
+                                        &mut self.bone_mats,
+                                        &mut self.player_globals,
+                                    );
+                                    bone_off = bo;
+                                    evaluated_anim = true;
+                                }
+                            }
+                            let bodyparts = &self.model_pack.class_bodyparts[cid];
+                            if !bodyparts.is_empty() {
+                                for bp in bodyparts {
+                                    if bp.variants.is_empty() {
+                                        continue;
+                                    }
+                                    let mut var_idx = if is_disguised {
+                                        0
+                                    } else {
+                                        ((pov.body as usize) / (bp.base as usize).max(1))
+                                            % bp.variants.len()
+                                    };
+                                    if bp.hide_bit != 0
+                                        && (hidden_bg_mask & bp.hide_bit) != 0
+                                        && bp.variants.len() > 1
+                                    {
+                                        var_idx = 1;
+                                    }
+                                    let sl = bp.variants[var_idx][skin_slot];
+                                    if sl.index_count > 0 {
+                                        self.portrait_draws.push(ModelDraw {
+                                            slice: sl,
+                                            blend: ModelBlendPass::Opaque,
+                                            model_mat: world_p_mat4,
+                                            tint: [1.0, 1.0, 1.0],
+                                            uber_glow: 0.0,
+                                            burn_level: 0.0,
+                                            amb_top: p_amb_top,
+                                            sun_vis: p_sun_vis,
+                                            amb_bot: p_amb_bot,
+                                            bone_offset: bone_off,
+                                            cubemap_id: 0,
+                                            override_mat_id: 0,
+                                            invuln_state,
+                                            has_item_paint: false,
+                                        });
+                                    }
+                                }
+                            } else {
+                                self.portrait_draws.push(ModelDraw {
+                                    slice: class_slice,
+                                    blend: ModelBlendPass::Opaque,
+                                    model_mat: world_p_mat4,
+                                    tint: [1.0, 1.0, 1.0],
+                                    uber_glow: 0.0,
+                                    burn_level: 0.0,
+                                    amb_top: p_amb_top,
+                                    sun_vis: p_sun_vis,
+                                    amb_bot: p_amb_bot,
+                                    bone_offset: bone_off,
+                                    cubemap_id: 0,
+                                    override_mat_id: 0,
+                                    invuln_state,
+                                    has_item_paint: false,
+                                });
+                            }
+
+                            if evaluated_anim {
+                                if let Some(anim) = &self.model_pack.class_anims[cid] {
+                                    // Bone-merge active world weapon into portrait hand
+                                    if let Some(wm) = weap_opt {
+                                        let weap_slice = wm.skins[team_slot];
+                                        if !weap_slice.is_empty() {
+                                            let fb_hand = if wm.use_left_hand {
+                                                anim.weapon_bone_l_idx.or(anim.weapon_bone_idx)
+                                            } else {
+                                                anim.weapon_bone_idx.or(anim.weapon_bone_l_idx)
+                                            };
+                                            if let Some(bm) = bonemerge_onto_skeleton(
+                                                &self.player_globals,
+                                                &anim.bone_name_to_idx,
+                                                fb_hand,
+                                                &wm.bones,
+                                                MAX_BONE_MATRICES,
+                                                &mut self.bone_mats,
+                                            ) {
+                                                let (wm_m4, wm_boff) = match bm {
+                                                    BoneMergeResult::Rigid(local_m) => (
+                                                        mat3x4_to_col_major_mat4(mul_mat3x4(
+                                                            world_p_3x4,
+                                                            local_m,
+                                                        )),
+                                                        u32::MAX,
+                                                    ),
+                                                    BoneMergeResult::Skinned(bo) => (world_p_mat4, bo),
+                                                };
+                                                weap_slice.for_each_non_empty(|slice, blend| {
+                                                    self.portrait_draws.push(ModelDraw {
+                                                        slice,
+                                                        blend: if invuln_override_mat != 0 {
+                                                            ModelBlendPass::Opaque
+                                                        } else {
+                                                            blend
+                                                        },
+                                                        model_mat: wm_m4,
+                                                        tint: [1.0, 1.0, 1.0],
+                                                        uber_glow: 0.0,
+                                                        burn_level: 0.0,
+                                                        amb_top: p_amb_top,
+                                                        sun_vis: p_sun_vis,
+                                                        amb_bot: p_amb_bot,
+                                                        bone_offset: wm_boff,
+                                                        cubemap_id: 0,
+                                                        override_mat_id: invuln_override_mat,
+                                                        invuln_state,
+                                                        has_item_paint: false,
+                                                    });
+                                                });
+                                            }
+                                        }
+                                    }
+
+                                    // Bone-merge equipped cosmetics & hats onto portrait merc!
+                                    if self.gui.show_wearables && !is_disguised {
+                                        for wr in &self.sampled.wearables {
+                                            if wr.owner_entity != pov.entity_id || wr.model_index == 0 {
+                                                continue;
+                                            }
+                                            let Some(wmesh) =
+                                                self.model_pack.precache_wearables.get(&wr.model_index)
+                                            else {
+                                                continue;
+                                            };
+                                            if wmesh.skins.is_empty() {
+                                                continue;
+                                            }
+                                            let raw_skin = self
+                                                .model_pack
+                                                .item_schema
+                                                .resolve_skin(wr.item_def_index, wr.item_style, disp_team)
+                                                .unwrap_or_else(|| {
+                                                    if wr.skin >= 0 && (wr.skin as usize) < wmesh.skins.len() {
+                                                        wr.skin as usize
+                                                    } else if team_slot < wmesh.skins.len() {
+                                                        team_slot
+                                                    } else {
+                                                        0
+                                                    }
+                                                });
+                                            let wr_skin = raw_skin.min(wmesh.skins.len() - 1);
+                                            let style_bg_ov = self
+                                                .model_pack
+                                                .item_schema
+                                                .style_bodygroup_override(wr.item_def_index, wr.item_style);
+                                            let (has_item_paint, wr_tint) =
+                                                if invuln_override_mat != 0 || wr.paint_rgb == 0 {
+                                                    (false, [1.0, 1.0, 1.0])
+                                                } else {
+                                                    let r = ((wr.paint_rgb >> 16) & 0xFF) as f32 * (1.0 / 255.0);
+                                                    let g = ((wr.paint_rgb >> 8) & 0xFF) as f32 * (1.0 / 255.0);
+                                                    let b = (wr.paint_rgb & 0xFF) as f32 * (1.0 / 255.0);
+                                                    (
+                                                        true,
+                                                        [
+                                                            srgb_to_linear_ch(r),
+                                                            srgb_to_linear_ch(g),
+                                                            srgb_to_linear_ch(b),
+                                                        ],
+                                                    )
+                                                };
+                                            if let Some(bm) = bonemerge_onto_skeleton(
+                                                &self.player_globals,
+                                                &anim.bone_name_to_idx,
+                                                anim.head_bone_idx,
+                                                &wmesh.bones,
+                                                MAX_BONE_MATRICES,
+                                                &mut self.bone_mats,
+                                            ) {
+                                                let (m4, boff) = match bm {
+                                                    BoneMergeResult::Rigid(local_m) => (
+                                                        mat3x4_to_col_major_mat4(mul_mat3x4(
+                                                            world_p_3x4,
+                                                            local_m,
+                                                        )),
+                                                        u32::MAX,
+                                                    ),
+                                                    BoneMergeResult::Skinned(bo) => (world_p_mat4, bo),
+                                                };
+                                                let mut push_wr = |wr_slice: ModelSlices| {
+                                                    wr_slice.for_each_non_empty(|slice, blend| {
+                                                        self.portrait_draws.push(ModelDraw {
+                                                            slice,
+                                                            blend: if invuln_override_mat != 0 {
+                                                                ModelBlendPass::Opaque
+                                                            } else {
+                                                                blend
+                                                            },
+                                                            model_mat: m4,
+                                                            tint: wr_tint,
+                                                            uber_glow: 0.0,
+                                                            burn_level: 0.0,
+                                                            amb_top: p_amb_top,
+                                                            sun_vis: p_sun_vis,
+                                                            amb_bot: p_amb_bot,
+                                                            bone_offset: boff,
+                                                            cubemap_id: 0,
+                                                            override_mat_id: invuln_override_mat,
+                                                            invuln_state,
+                                                            has_item_paint,
+                                                        });
+                                                    });
+                                                };
+                                                if !wmesh.bodyparts.is_empty() {
+                                                    for bp in &wmesh.bodyparts {
+                                                        if bp.variants.is_empty() {
+                                                            continue;
+                                                        }
+                                                        let vi = if let Some((ov_name, ov_sub)) = style_bg_ov {
+                                                            if bp.name.eq_ignore_ascii_case(ov_name) {
+                                                                (ov_sub as usize) % bp.variants.len()
+                                                            } else {
+                                                                ((wr.body as usize)
+                                                                    / (bp.base as usize).max(1))
+                                                                    % bp.variants.len()
+                                                            }
+                                                        } else {
+                                                            ((wr.body as usize)
+                                                                / (bp.base as usize).max(1))
+                                                                % bp.variants.len()
+                                                        };
+                                                        if let Some(&sl) = bp.variants[vi].get(wr_skin) {
+                                                            push_wr(sl);
+                                                        }
+                                                    }
+                                                } else {
+                                                    push_wr(wmesh.skins[wr_skin]);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if !self.portrait_draws.is_empty() {
+                                let aspect = cam.panel_aspect.clamp(0.2, 4.0);
+                                let half_w = (cam.fov.to_radians() * 0.5).tan();
+                                let fov_y_deg = (2.0 * (half_w / aspect).atan()).to_degrees();
+                                let proj = Mat4::perspective_reverse_z_vk(fov_y_deg, aspect, 4.0);
+                                let view = Mat4::look_from_source_angles([0.0, 0.0, 0.0], 0.0, 0.0);
+                                portrait_vp_opt = Some(proj.mul(view));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let portrait_pass = portrait_vp_opt.map(|vp| PortraitPass {
+            view_proj: vp,
+            draws: self.portrait_draws.as_slice(),
+        });
+
         // Paint native VGUI2 TF2 HUD directly into Vulkan batch (clipped to 3D viewport!)
         let vgui_has_batch = if render_scene {
             if let (Some(tl), Some(vgui)) = (self.timeline.as_ref(), self.vgui_hud.as_mut()) {
@@ -4025,6 +4837,8 @@ impl ViewerApp {
                     damage_batch_window: self.gui.damage_batch_window,
                     damage_text_rgb_override: rgb_ov,
                     show_crosshair: self.gui.hud_show_crosshair,
+                    match_hud_mode: self.gui.match_hud_mode,
+                    use_3d_class_portrait: portrait_pass.is_some(),
                     bsp_tree: self.gui.map_stats.has_bsp.then_some(renderer.bsp_tree()),
                 };
                 let (_batch, uploads) =
@@ -4072,6 +4886,8 @@ impl ViewerApp {
                     sky_basis,
                     sky3d_view,
                     vm_view_proj,
+                    portrait_pass,
+                    &self.glow_draws,
                     &self.submodel_draws,
                     &self.model_draws,
                     &self.viewmodel_draws,
@@ -4110,6 +4926,8 @@ impl ViewerApp {
             sky_basis,
             sky3d_view,
             vm_view_proj,
+            portrait_pass,
+            &self.glow_draws,
             &self.submodel_draws,
             &self.model_draws,
             &self.viewmodel_draws,
@@ -4219,6 +5037,8 @@ impl ViewerApp {
                             sky_basis,
                             sky3d_view,
                             vm_view_proj,
+                            portrait_pass,
+                            &self.glow_draws,
                             &self.submodel_draws,
                             &self.model_draws,
                             &self.viewmodel_draws,
@@ -4502,7 +5322,7 @@ impl ApplicationHandler for ViewerApp {
                 total_ms
             );
             println!(
-                "Loaded BSP ({} brushes + {} disps + {} static props + {} overlays, {} PVS stage(s), sky3d={} -> {} tris, {} tex, {} cubemaps, lut={}, {} dyn models, {} hats/wearables, {} vm_arms, {} explosions, {} tracers, skybox={})",
+                "Loaded BSP ({} brushes + {} disps + {} static props + {} overlays, {} PVS stage(s), sky3d={} -> {} tris, {} tex, {} cubemaps, lut={}, {} dyn models, {} hats/wearables, {} vm_arms, {} explosions, {} tracers, {} blood, {} ragdolls, skybox={})",
                 world_stats.brush_faces,
                 world_stats.disp_faces,
                 world_stats.static_props,
@@ -4518,6 +5338,8 @@ impl ApplicationHandler for ViewerApp {
                 self.model_pack.precache_vm_arms.len(),
                 tl.explosions.len(),
                 tl.tracers.len(),
+                tl.blood_events.len(),
+                tl.ragdolls.len(),
                 world_stats.has_skybox
             );
 
@@ -5061,7 +5883,28 @@ fn emit_combat_fx(
                     .iter()
                     .find(|p| p.entity_id == beam.target_entity && p.is_alive())
                 {
-                    let cp1_pos = [target.origin[0], target.origin[1], target.origin[2] + 50.0];
+                    let is_pov_target = cam_mode == CameraMode::Pov && target.is_pov();
+                    // When the local POV player is the heal target, avoid spawning CP1 curls &
+                    // healing crosses right underneath the first-person eye plane: if the Medic
+                    // is behind/beside the camera, skip the beam entirely (matching live TF2's
+                    // unobstructed first-person view); if the Medic is in front of us, retract
+                    // CP1 cleanly behind the chest plane so particles never clip into the lens!
+                    let cp1_pos = if is_pov_target {
+                        let hx = cp0.pos[0] - cam_pos[0];
+                        let hy = cp0.pos[1] - cam_pos[1];
+                        let hz = cp0.pos[2] - cam_pos[2];
+                        let h_fwd = hx * cam_fwd[0] + hy * cam_fwd[1] + hz * cam_fwd[2];
+                        if h_fwd < 24.0 {
+                            continue;
+                        }
+                        [
+                            cam_pos[0] - cam_fwd[0] * 18.0,
+                            cam_pos[1] - cam_fwd[1] * 18.0,
+                            (target.origin[2] + 38.0).min(cam_pos[2] - 24.0),
+                        ]
+                    } else {
+                        [target.origin[0], target.origin[1], target.origin[2] + 50.0]
+                    };
                     let dx = cp1_pos[0] - cp0.pos[0];
                     let dy = cp1_pos[1] - cp0.pos[1];
                     let dz = cp1_pos[2] - cp0.pos[2];
@@ -5229,6 +6072,80 @@ fn emit_combat_fx(
         }
     }
 
+    // 1c. Active Teleporter Charged & Entrance/Exit Rising Rings (`particles/teleport_status.pcf`,
+    //     exact `C_ObjectTeleporter::StartActiveEffects` & `StartChargedEffects`)!
+    if has_pcf {
+        for dp in &sampled.dynamic_props {
+            if dp.obj_kind != 3 || (dp.team != 2 && dp.team != 3) || dp.health <= 0 {
+                continue;
+            }
+            let Some(mpath) =
+                resolve_model_path(&tl.model_precache, &tl.dynamic_models, dp.model_index)
+            else {
+                continue;
+            };
+            // Only emit active rings on constructed spinning teleporters (`teleporter_light.mdl`
+            // with active spin/running animation, matching `C_ObjectTeleporter::StartActiveEffects`).
+            if !mpath.contains("teleporter_light") || (dp.playback_rate <= 0.01 && dp.sequence == 0)
+            {
+                continue;
+            }
+            let is_blu = dp.team == 3;
+            let lvl = dp.upgrade_level.clamp(1, 3);
+            let is_exit = dp.obj_mode == 1;
+            let cp0 = ControlPoint0::from_angles(dp.origin, 0.0, dp.angles[1]);
+            let dir_sys = match (is_blu, is_exit, lvl) {
+                (false, false, 1) => "teleporter_red_entrance_level1",
+                (false, false, 2) => "teleporter_red_entrance_level2",
+                (false, false, _) => "teleporter_red_entrance_level3",
+                (false, true, 1) => "teleporter_red_exit_level1",
+                (false, true, 2) => "teleporter_red_exit_level2",
+                (false, true, _) => "teleporter_red_exit_level3",
+                (true, false, 1) => "teleporter_blue_entrance_level1",
+                (true, false, 2) => "teleporter_blue_entrance_level2",
+                (true, false, _) => "teleporter_blue_entrance_level3",
+                (true, true, 1) => "teleporter_blue_exit_level1",
+                (true, true, 2) => "teleporter_blue_exit_level2",
+                (true, true, _) => "teleporter_blue_exit_level3",
+            };
+            let chg_sys = match (is_blu, lvl) {
+                (false, 1) => "teleporter_red_charged_level1",
+                (false, 2) => "teleporter_red_charged_level2",
+                (false, _) => "teleporter_red_charged_level3",
+                (true, 1) => "teleporter_blue_charged_level1",
+                (true, 2) => "teleporter_blue_charged_level2",
+                (true, _) => "teleporter_blue_charged_level3",
+            };
+            let dkey = EffectKey::TeleporterDir(dp.entity_id, dp.team, dp.obj_mode, lvl);
+            let ckey = EffectKey::TeleporterCharged(dp.entity_id, dp.team, lvl);
+            let base_seed = 0x7E1E_0000_u64.wrapping_add((dp.entity_id as u64) * 313);
+            pmgr.update_continuous(
+                pbank,
+                dkey,
+                dir_sys,
+                cp0,
+                sim_dt,
+                base_seed,
+                1.0,
+                0.85,
+                None,
+                None,
+            );
+            pmgr.update_continuous(
+                pbank,
+                ckey,
+                chg_sys,
+                cp0,
+                sim_dt,
+                base_seed ^ 0xC4A6,
+                1.0,
+                1.15,
+                None,
+                None,
+            );
+        }
+    }
+
     // 2. Authentic TF2 Fire: Burning Players (`burningplayer_red/blue`) & Active Flamethrowers
     //    (`flamethrower` / `flamethrower_blue` / `flamethrower_crit_*` + `pyro_blast` airblasts!)
     if has_pcf {
@@ -5239,8 +6156,10 @@ fn emit_combat_fx(
             let is_local_pov_eye = cam_mode == CameraMode::Pov && p.is_pov();
 
             // 2a. Burning player flames (`burningplayer_red` / `burningplayer_blue`)
-            // Live TF2 `OnAddInvulnerable()` immediately clears burning; skip if invuln!
-            if p.is_burning() && !p.is_invulnerable() && !is_local_pov_eye {
+            // Live TF2 `OnAddInvulnerable()` immediately clears burning; also suppress flames
+            // on Dead Ringer feign-cloaked Spies (`TF_COND_FEIGN_DEATH` + `TF_COND_STEALTHED`)!
+            let hide_cloak_fire = p.is_feign_death() && p.is_stealthed();
+            if p.is_burning() && !p.is_invulnerable() && !hide_cloak_fire && !is_local_pov_eye {
                 let sys = if p.team == 3 {
                     "burningplayer_blue"
                 } else {
@@ -6340,6 +7259,330 @@ fn push_ground_shadow(origin: [f32; 3], radius: f32, alpha: f32, out: &mut Vec<F
     let v2 = FxVertex::legacy([origin[0] + radius, origin[1] + radius, z], [ 1.0,  1.0], col, 4);
     let v3 = FxVertex::legacy([origin[0] - radius, origin[1] + radius, z], [-1.0,  1.0], col, 4);
     out.extend_from_slice(&[v0, v1, v2, v0, v2, v3]);
+}
+
+/// Emit projected world blood splatters (`decals/blood1..4`) from `CTETFBlood` and blast scorch
+/// marks (`decals/scorch1`) from `CTETFExplosion`, ray-cast onto BSP surfaces and lit by VRAD.
+fn emit_world_decals(
+    tl: &DemoTimeline,
+    cur_tick: f64,
+    cam_pos: [f32; 3],
+    cam_fwd: [f32; 3],
+    bsp_tree: &BspTree,
+    bsp_env: &BspEnvironment,
+    out: &mut Vec<FxVertex>,
+) {
+    let scorch_tex = bsp_env.decal_tex_ids[4];
+    let has_blood = bsp_env.decal_tex_ids[0..4].iter().any(|&t| t != 0);
+    if scorch_tex == 0 && !has_blood {
+        return;
+    }
+
+    let cur_tick_i = cur_tick.floor() as i32;
+    let tick_dt = tl.tick_interval.max(0.001) as f64;
+    let window_ticks = (45.0 / tick_dt).round() as i32;
+    let min_tick = cur_tick_i - window_ticks;
+
+    let push_decal_quad = |hit_pos: [f32; 3],
+                           hit_n: [f32; 3],
+                           mut radius: f32,
+                           rot_rad: f32,
+                           alpha: f32,
+                           is_blood: bool,
+                           check_edges: bool,
+                           tex_id: u32,
+                           out: &mut Vec<FxVertex>| {
+        if tex_id == 0 || alpha <= 0.01 {
+            return;
+        }
+        // Frustum & distance cull (back-facing or >1800 HU away)
+        let to_cam = [
+            cam_pos[0] - hit_pos[0],
+            cam_pos[1] - hit_pos[1],
+            cam_pos[2] - hit_pos[2],
+        ];
+        let d2 = to_cam[0] * to_cam[0] + to_cam[1] * to_cam[1] + to_cam[2] * to_cam[2];
+        if d2 > 1800.0 * 1800.0 || d2 < 4.0 {
+            return;
+        }
+        if to_cam[0] * hit_n[0] + to_cam[1] * hit_n[1] + to_cam[2] * hit_n[2] < -4.0 {
+            return;
+        }
+        let fwd_dot = (-to_cam[0]) * cam_fwd[0] + (-to_cam[1]) * cam_fwd[1] + (-to_cam[2]) * cam_fwd[2];
+        if fwd_dot < -radius * 1.5 {
+            return;
+        }
+
+        // Orthonormal tangent basis on the hit plane, rotated deterministically
+        let ref_v = if hit_n[2].abs() > 0.9 {
+            [1.0f32, 0.0, 0.0]
+        } else {
+            [0.0f32, 0.0, 1.0]
+        };
+        let u0 = cross3(ref_v, hit_n);
+        let ul = (u0[0] * u0[0] + u0[1] * u0[1] + u0[2] * u0[2]).sqrt().max(1e-5);
+        let u0 = [u0[0] / ul, u0[1] / ul, u0[2] / ul];
+        let v0 = cross3(hit_n, u0);
+        let (sr, cr) = rot_rad.sin_cos();
+        let u = [
+            u0[0] * cr - v0[0] * sr,
+            u0[1] * cr - v0[1] * sr,
+            u0[2] * cr - v0[2] * sr,
+        ];
+        let v = [
+            u0[0] * sr + v0[0] * cr,
+            u0[1] * sr + v0[1] * cr,
+            u0[2] * sr + v0[2] * cr,
+        ];
+
+        // Edge-clipping guard: verify at least 3 of 4 mid-radius probes still sit on a coplanar
+        // BSP surface so brush decals never float past thin ledges, doorways, or pillar corners!
+        if check_edges {
+            let check_r = radius * 0.72;
+            let dirs = [
+                [u[0] * check_r, u[1] * check_r, u[2] * check_r],
+                [-u[0] * check_r, -u[1] * check_r, -u[2] * check_r],
+                [v[0] * check_r, v[1] * check_r, v[2] * check_r],
+                [-v[0] * check_r, -v[1] * check_r, -v[2] * check_r],
+            ];
+            let mut supported = 0u32;
+            for d in dirs {
+                let pa = [
+                    hit_pos[0] + d[0] + hit_n[0] * 3.0,
+                    hit_pos[1] + d[1] + hit_n[1] * 3.0,
+                    hit_pos[2] + d[2] + hit_n[2] * 3.0,
+                ];
+                let pb = [
+                    hit_pos[0] + d[0] - hit_n[0] * 4.5,
+                    hit_pos[1] + d[1] - hit_n[1] * 4.5,
+                    hit_pos[2] + d[2] - hit_n[2] * 4.5,
+                ];
+                if let Some((frac, pn)) = bsp_tree.trace_brush_ray(pa, pb) {
+                    if frac > 0.05 && frac < 0.98 {
+                        let nd = pn[0] * hit_n[0] + pn[1] * hit_n[1] + pn[2] * hit_n[2];
+                        if nd > 0.85 {
+                            supported += 1;
+                        }
+                    }
+                }
+            }
+            if supported < 3 {
+                radius *= 0.55;
+                if supported < 2 {
+                    return;
+                }
+            }
+        }
+
+        // Sample VRAD leaf ambient + sun lighting at the decal so blood/scorch match map lighting
+        let sample_p = [
+            hit_pos[0] + hit_n[0] * 6.0,
+            hit_pos[1] + hit_n[1] * 6.0,
+            hit_pos[2] + hit_n[2] * 6.0,
+        ];
+        let (amb_top, amb_bot, sun_vis, _, _) =
+            bsp_tree.sample_entity_lighting_with_key(sample_p, bsp_env);
+        let ndotl = (hit_n[0] * bsp_env.sun_dir[0]
+            + hit_n[1] * bsp_env.sun_dir[1]
+            + hit_n[2] * bsp_env.sun_dir[2])
+            .max(0.0);
+        let hemi = hit_n[2] * 0.5 + 0.5;
+        let lit = [
+            (amb_bot[0] * (1.0 - hemi) + amb_top[0] * hemi + bsp_env.sun_color[0] * ndotl * sun_vis)
+                .clamp(0.08, 2.2),
+            (amb_bot[1] * (1.0 - hemi) + amb_top[1] * hemi + bsp_env.sun_color[1] * ndotl * sun_vis)
+                .clamp(0.08, 2.2),
+            (amb_bot[2] * (1.0 - hemi) + amb_top[2] * hemi + bsp_env.sun_color[2] * ndotl * sun_vis)
+                .clamp(0.08, 2.2),
+        ];
+
+        let cx = hit_pos[0] + hit_n[0] * 0.65;
+        let cy = hit_pos[1] + hit_n[1] * 0.65;
+        let cz = hit_pos[2] + hit_n[2] * 0.65;
+        let rx = [u[0] * radius, u[1] * radius, u[2] * radius];
+        let ry = [v[0] * radius, v[1] * radius, v[2] * radius];
+        let c0 = [cx - rx[0] - ry[0], cy - rx[1] - ry[1], cz - rx[2] - ry[2]];
+        let c1 = [cx + rx[0] - ry[0], cy + rx[1] - ry[1], cz + rx[2] - ry[2]];
+        let c2 = [cx + rx[0] + ry[0], cy + rx[1] + ry[1], cz + rx[2] + ry[2]];
+        let c3 = [cx - rx[0] + ry[0], cy - rx[1] + ry[1], cz - rx[2] + ry[2]];
+        let col = [lit[0], lit[1], lit[2], alpha];
+        let kind = (8u32 << 24) | (tex_id & 0x00FF_FFFF);
+        let mk = |pos: [f32; 3], uv: [f32; 2]| FxVertex {
+            pos,
+            uv,
+            uv1: uv,
+            color: col,
+            params: [if is_blood { 1.0 } else { 0.0 }, 1.0, 0.0, 0.0],
+            kind,
+        };
+        let v0 = mk(c0, [0.0, 1.0]);
+        let v1 = mk(c1, [1.0, 1.0]);
+        let v2 = mk(c2, [1.0, 0.0]);
+        let v3 = mk(c3, [0.0, 0.0]);
+        out.extend_from_slice(&[v0, v1, v2, v0, v2, v3]);
+    };
+
+    // 1. Blast scorch decals (`decals/scorch1`) from recent explosions
+    if scorch_tex != 0 && !tl.explosions.is_empty() {
+        let end_i = tl.explosions.partition_point(|e| e.tick <= cur_tick_i);
+        let start_i = tl.explosions[..end_i].partition_point(|e| e.tick < min_tick);
+        let slice = &tl.explosions[start_i..end_i];
+        let skip = slice.len().saturating_sub(64);
+        for (idx, ex) in slice[skip..].iter().enumerate() {
+            if matches!(ex.kind, ExplosionKind::Jumper | ExplosionKind::Sapper) {
+                continue;
+            }
+            let nlen = (ex.normal[0] * ex.normal[0]
+                + ex.normal[1] * ex.normal[1]
+                + ex.normal[2] * ex.normal[2])
+                .sqrt();
+            let dir = if ex.kind == ExplosionKind::Wall && nlen > 0.5 {
+                [-ex.normal[0] / nlen, -ex.normal[1] / nlen, -ex.normal[2] / nlen]
+            } else {
+                [0.0, 0.0, -1.0]
+            };
+            let p_a = [
+                ex.pos[0] - dir[0] * 6.0,
+                ex.pos[1] - dir[1] * 6.0,
+                ex.pos[2] - dir[2] * 6.0,
+            ];
+            let p_b = [
+                ex.pos[0] + dir[0] * 42.0,
+                ex.pos[1] + dir[1] * 42.0,
+                ex.pos[2] + dir[2] * 42.0,
+            ];
+            let hit_opt = if let Some((frac, hn)) = bsp_tree.trace_brush_ray(p_a, p_b) {
+                if frac > 0.01 && frac < 0.99 {
+                    let hlen = (hn[0] * hn[0] + hn[1] * hn[1] + hn[2] * hn[2]).sqrt();
+                    if hlen > 0.5 {
+                        Some((
+                            [
+                                p_a[0] + (p_b[0] - p_a[0]) * frac,
+                                p_a[1] + (p_b[1] - p_a[1]) * frac,
+                                p_a[2] + (p_b[2] - p_a[2]) * frac,
+                            ],
+                            [hn[0] / hlen, hn[1] / hlen, hn[2] / hlen],
+                            true,
+                        ))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else if ex.kind == ExplosionKind::Wall && nlen > 0.5 {
+                // Displacement terrain impact (`CTETFExplosion` already carries exact surface pos & normal);
+                // lift +2.2 HU along normal with a slightly tighter radius so curved snow/grass hills don't clip!
+                let hn = [ex.normal[0] / nlen, ex.normal[1] / nlen, ex.normal[2] / nlen];
+                Some((
+                    [
+                        ex.pos[0] + hn[0] * 2.2,
+                        ex.pos[1] + hn[1] * 2.2,
+                        ex.pos[2] + hn[2] * 2.2,
+                    ],
+                    hn,
+                    false,
+                ))
+            } else {
+                None
+            };
+            if let Some((hit_p, hit_n, is_brush)) = hit_opt {
+                let h = ((ex.tick as u32).wrapping_mul(2654435761) ^ (idx as u32)) as f32;
+                let rot = (h * 0.001).rem_euclid(std::f32::consts::TAU);
+                let base_r = if is_brush { 28.0 } else { 22.0 };
+                push_decal_quad(
+                    hit_p,
+                    hit_n,
+                    base_r * ex.radius_scale.clamp(0.5, 1.3),
+                    rot,
+                    0.78,
+                    false,
+                    is_brush,
+                    scorch_tex,
+                    out,
+                );
+            }
+        }
+    }
+
+    // 2. Projected world blood splatters (`decals/blood1..4`) from `CTETFBlood`
+    if has_blood && !tl.blood_events.is_empty() {
+        let end_i = tl.blood_events.partition_point(|e| e.tick <= cur_tick_i);
+        let start_i = tl.blood_events[..end_i].partition_point(|e| e.tick < min_tick);
+        let slice = &tl.blood_events[start_i..end_i];
+        let skip = slice.len().saturating_sub(96);
+        for (idx, be) in slice[skip..].iter().enumerate() {
+            let nlen = (be.normal[0] * be.normal[0]
+                + be.normal[1] * be.normal[1]
+                + be.normal[2] * be.normal[2])
+                .sqrt();
+            let mut best: Option<([f32; 3], [f32; 3], f32)> = None;
+            if nlen > 0.25 {
+                let d = [be.normal[0] / nlen, be.normal[1] / nlen, be.normal[2] / nlen];
+                for sign in [-1.0f32, 1.0f32] {
+                    let pa = be.pos;
+                    let pb = [
+                        be.pos[0] + d[0] * sign * 96.0,
+                        be.pos[1] + d[1] * sign * 96.0,
+                        be.pos[2] + d[2] * sign * 96.0,
+                    ];
+                    if let Some((frac, hn)) = bsp_tree.trace_brush_ray(pa, pb) {
+                        if frac > 0.02 && frac < 0.99 {
+                            let hlen = (hn[0] * hn[0] + hn[1] * hn[1] + hn[2] * hn[2]).sqrt();
+                            if hlen > 0.5 && best.map_or(true, |b| frac < b.2) {
+                                best = Some((
+                                    [
+                                        pa[0] + (pb[0] - pa[0]) * frac,
+                                        pa[1] + (pb[1] - pa[1]) * frac,
+                                        pa[2] + (pb[2] - pa[2]) * frac,
+                                    ],
+                                    [hn[0] / hlen, hn[1] / hlen, hn[2] / hlen],
+                                    frac,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            // Fall back to downward floor blood pool when no wall is within 96 HU
+            if best.is_none() {
+                let pa = be.pos;
+                let pb = [be.pos[0], be.pos[1], be.pos[2] - 88.0];
+                if let Some((frac, hn)) = bsp_tree.trace_brush_ray(pa, pb) {
+                    if frac > 0.02 && frac < 0.99 {
+                        let hlen = (hn[0] * hn[0] + hn[1] * hn[1] + hn[2] * hn[2]).sqrt();
+                        if hlen > 0.5 {
+                            best = Some((
+                                [
+                                    pa[0] + (pb[0] - pa[0]) * frac,
+                                    pa[1] + (pb[1] - pa[1]) * frac,
+                                    pa[2] + (pb[2] - pa[2]) * frac,
+                                ],
+                                [hn[0] / hlen, hn[1] / hlen, hn[2] / hlen],
+                                frac,
+                            ));
+                        }
+                    }
+                }
+            }
+            if let Some((hit_p, hit_n, _)) = best {
+                let h = (be.tick as u32)
+                    .wrapping_mul(2654435761)
+                    .wrapping_add((be.entity_id as u32) * 97 + idx as u32);
+                let mut tex_id = bsp_env.decal_tex_ids[(h & 3) as usize];
+                if tex_id == 0 {
+                    tex_id = bsp_env.decal_tex_ids[0..4]
+                        .iter()
+                        .copied()
+                        .find(|&t| t != 0)
+                        .unwrap_or(0);
+                }
+                let rot = ((h >> 4) as f32 * 0.017).rem_euclid(std::f32::consts::TAU);
+                let rad = 16.0 + ((h >> 8) & 15) as f32 * 0.55;
+                push_decal_quad(hit_p, hit_n, rad, rot, 0.88, true, true, tex_id, out);
+            }
+        }
+    }
 }
 
 #[inline]

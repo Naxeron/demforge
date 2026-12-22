@@ -9,7 +9,7 @@ From-scratch **Team Fortress 2** (`.dem`, protocol 3 / network protocol 24) bits
 ![cp_hadal custom objectives & character pose comparison — TF2 mastercomfig ultra vs demforge-view](docs/comparisons/cp_hadal_pyramid.jpg)
 
 Side-by-side captures of stock TF2 (**mastercomfig `ultra`**) vs **`demforge-view`** on the same `.dem` ticks.
-**[View all 12 comparisons & parity notes →](docs/visual-parity.md)**
+**[View all 15 comparisons & parity notes →](docs/visual-parity.md)**
 
 ---
 
@@ -53,4 +53,4 @@ cargo build --release --features viewer --bin demforge-view
 | **[Studio Guide](docs/studio-guide.md)** | `demforge-view` CLI flags, UI workspace tour, camera modes, full keyboard/mouse controls, and GPU benchmarking |
 | **[Architecture](docs/architecture.md)** | Core parser, timeline & PCHIP smoothing, VPK/VTF/BSP/MDL/Anim/`items_game`/PCF stack, and CPU/mmap design |
 | **[Vulkan 1.3 Renderer](docs/renderer.md)** | 4-pass Dynamic Rendering frame graph, shading models, depth shadow atlas, bindless/ReBAR memory, and shader inventory |
-| **[Visual Parity Gallery](docs/visual-parity.md)** | All 12 `TF2 mastercomfig ultra` vs `demforge-view` side-by-side screenshots and known parity differences |
+| **[Visual Parity Gallery](docs/visual-parity.md)** | All 15 `TF2 mastercomfig ultra` vs `demforge-view` side-by-side screenshots and known parity differences |

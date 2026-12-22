@@ -122,8 +122,20 @@ pub fn resolve_active_camera(
                 .unwrap_or(false)
         };
     // Exact Valve Source Engine 4:3 horizontal FOV -> vertical FOV conversion:
-    // Sniper zoom is 20° 4:3 (`TF_WEAPON_SNIPERRIFLE_ZOOM_FOV`), normal uses `fov_desired` (default 90°).
-    let active_fov_43 = if pov_zoomed { 20.0 } else { fov_deg };
+    // Prefer live interpolated `DT_BasePlayer::m_iFOV` (handles smooth 0.1s Sniper zoom spline,
+    // Huntsman zoom, Demoman charge FOV), while ensuring first-person spectated (`OBS_MODE_IN_EYE`)
+    // Snipers (whose local-only `DT_Local::m_flFOVRate`/`m_iFOV` may not be networked) still zoom to 20°!
+    let is_spec_in_eye = sampled.pov_obs_mode == 4 && sampled.pov_obs_target != 0;
+    let active_fov_43 = if cam_mode == CameraMode::Pov
+        && sampled.pov_hud.active_fov_43 >= 10.0
+        && !(pov_zoomed && is_spec_in_eye && sampled.pov_hud.active_fov_43 >= 60.0)
+    {
+        sampled.pov_hud.active_fov_43
+    } else if pov_zoomed {
+        20.0
+    } else {
+        fov_deg
+    };
     let active_fov = source_fov_43_to_fov_y(active_fov_43);
     (cam_pos, cam_pitch, cam_yaw, active_fov, pov_zoomed)
 }
@@ -194,6 +206,10 @@ pub struct GuiState {
     pub vgui_hud_active: bool,
     pub hud_profile: HudProfile,
     pub hud_minmode: bool,
+    /// `0` = Auto (show Casual 12v12 bar on matchmaking demos), `1` = Always On, `-1` = Always Off (`tf_use_match_hud 0`).
+    pub match_hud_mode: i8,
+    /// Render live 3D class model in the HUD portrait (`cl_hud_playerclass_use_playermodel 1`).
+    pub show_3d_class_portrait: bool,
     pub hud_show_crosshair: bool,
     pub discovered_huds: Vec<DiscoveredHud>,
     pub show_damage_numbers: bool,
@@ -1365,6 +1381,21 @@ fn draw_inspector_tab(
                     {
                         actions.set_hud_minmode = Some(mm);
                     }
+                    ui.checkbox(
+                        &mut gui.show_3d_class_portrait,
+                        "3D Class Portrait (playermodel)",
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Match HUD:").small().color(TEXT_MUTED));
+                        for (lbl, mode) in [("Auto", 0i8), ("On", 1i8), ("Off", -1i8)] {
+                            if ui
+                                .selectable_label(gui.match_hud_mode == mode, lbl)
+                                .clicked()
+                            {
+                                gui.match_hud_mode = mode;
+                            }
+                        }
+                    });
                 }
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut gui.show_damage_numbers, "Damage Numbers");

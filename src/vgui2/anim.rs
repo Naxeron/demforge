@@ -428,6 +428,48 @@ impl VguiAnimController {
         let mut cur_bg: HashMap<String, VguiColor> = HashMap::new();
         let mut cur_alpha: HashMap<String, f32> = HashMap::new();
 
+        // For looping pulses (`HudHealthDyingPulse`, `HudHealthBonusPulse`, `HudLowAmmoPulse`),
+        // seed each animated channel from the final keyframe of the previous loop iteration so
+        // `t_local = 0.0` seamlessly starts where the previous cycle ended (e.g. Alpha `0 -> 255`
+        // instead of snapping at `255`!).
+        if let Some(period) = loop_period {
+            if period > 0.01 && elapsed_secs >= period {
+                for cmd in &seq.cmds {
+                    if let AnimCmd::Animate {
+                        panel,
+                        variable,
+                        target,
+                        ..
+                    } = cmd
+                    {
+                        let pk = panel.to_ascii_lowercase();
+                        match variable.to_ascii_lowercase().as_str() {
+                            "fgcolor" | "fgcolor_override" | "textcolor" => {
+                                let base = base_colors
+                                    .get(&pk)
+                                    .map(|&(fg, _)| fg)
+                                    .unwrap_or(VguiColor::WHITE);
+                                cur_fg.insert(pk, scheme.get_color(target, base));
+                            }
+                            "bgcolor" | "bgcolor_override" => {
+                                let base = base_colors
+                                    .get(&pk)
+                                    .map(|&(_, bg)| bg)
+                                    .unwrap_or(VguiColor::TRANSPARENT);
+                                cur_bg.insert(pk, scheme.get_color(target, base));
+                            }
+                            "alpha" => {
+                                if let Ok(v) = target.parse::<f32>() {
+                                    cur_alpha.insert(pk, v.clamp(0.0, 255.0));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+
         for cmd in &seq.cmds {
             match cmd {
                 AnimCmd::Animate {

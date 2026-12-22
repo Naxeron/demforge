@@ -452,6 +452,8 @@ pub struct VPanelNode {
     pub text_inset_x: i32,
     pub text_inset_y: i32,
     pub all_caps: bool,
+    pub wrap: bool,
+    pub center_wrap: bool,
     pub auto_wide_to_contents: bool,
     // Image properties
     pub image: String,
@@ -613,6 +615,8 @@ impl VPanelNode {
             text_inset_x: kv.get_i32("textinsetx", 0),
             text_inset_y: kv.get_i32("textinsety", 0),
             all_caps: kv.get_bool("allcaps", false),
+            wrap: kv.get_bool("wrap", false),
+            center_wrap: kv.get_bool("centerwrap", false),
             auto_wide_to_contents: kv.get_bool("auto_wide_tocontents", false),
             image: kv.get_str("image").unwrap_or("").to_owned(),
             icon_name: kv.get_str("icon").unwrap_or("").to_owned(),
@@ -1281,36 +1285,95 @@ impl VPanelNode {
                         .and_then(|o| o.font.as_deref())
                         .unwrap_or(&self.font_name);
                     let fspec = scheme.resolve_font(font_key, screen_h, true);
-                    let (tw, th) = surface.fonts.measure_text(&fspec, &text);
                     let ix = VguiScheme::proportional_scale(screen_h, self.text_inset_x) as f32;
                     let iy = VguiScheme::proportional_scale(screen_h, self.text_inset_y) as f32;
+                    let max_w = (self.wide as f32 - ix * 2.0).max(8.0);
 
-                    let tx = match self.text_align {
-                        TextAlign::NorthWest | TextAlign::West | TextAlign::SouthWest => {
-                            self.abs_x as f32 + ix
+                    // Split explicit `\n` lines (e.g. `#Team_Capture_OwnPoint` = `"Defend\nthis point."`)
+                    // and word-wrap when `wrap` / `centerwrap` is enabled!
+                    let mut lines: Vec<String> = Vec::new();
+                    for raw_line in text.split('\n') {
+                        let clean = raw_line.trim_end_matches('\r');
+                        if self.wrap || self.center_wrap {
+                            let mut cur = String::new();
+                            for word in clean.split_whitespace() {
+                                let cand = if cur.is_empty() {
+                                    word.to_owned()
+                                } else {
+                                    format!("{cur} {word}")
+                                };
+                                let (cw, _) = surface.fonts.measure_text(&fspec, &cand);
+                                if !cur.is_empty() && cw > max_w {
+                                    lines.push(cur);
+                                    cur = word.to_owned();
+                                } else {
+                                    cur = cand;
+                                }
+                            }
+                            lines.push(cur);
+                        } else {
+                            lines.push(clean.to_owned());
                         }
-                        TextAlign::North | TextAlign::Center | TextAlign::South => {
-                            self.abs_x as f32 + (self.wide as f32 - tw) * 0.5 + ix
-                        }
-                        TextAlign::NorthEast | TextAlign::East | TextAlign::SouthEast => {
-                            self.abs_x as f32 + self.wide as f32 - tw - ix
-                        }
-                    };
-                    let ty = match self.text_align {
+                    }
+
+                    let line_h = surface.fonts.measure_text(&fspec, "Ay").1.max(1.0);
+                    let total_h = line_h * lines.len().max(1) as f32;
+                    let start_y = match self.text_align {
                         TextAlign::NorthWest | TextAlign::North | TextAlign::NorthEast => {
                             self.abs_y as f32 + iy
                         }
                         TextAlign::West | TextAlign::Center | TextAlign::East => {
-                            self.abs_y as f32 + (self.tall as f32 - th) * 0.5 + iy
+                            self.abs_y as f32 + (self.tall as f32 - total_h) * 0.5 + iy
                         }
                         TextAlign::SouthWest | TextAlign::South | TextAlign::SouthEast => {
-                            self.abs_y as f32 + self.tall as f32 - th - iy
+                            self.abs_y as f32 + self.tall as f32 - total_h - iy
                         }
                     };
-                    surface.draw_text(&fspec, tx, ty, &text, fg);
+                    let horiz_center = self.center_wrap
+                        || matches!(
+                            self.text_align,
+                            TextAlign::North | TextAlign::Center | TextAlign::South
+                        );
+                    let horiz_right = !self.center_wrap
+                        && matches!(
+                            self.text_align,
+                            TextAlign::NorthEast | TextAlign::East | TextAlign::SouthEast
+                        );
+                    for (li, line) in lines.iter().enumerate() {
+                        if line.is_empty() {
+                            continue;
+                        }
+                        let (lw, _) = surface.fonts.measure_text(&fspec, line);
+                        let tx = if horiz_center {
+                            self.abs_x as f32 + (self.wide as f32 - lw) * 0.5 + ix
+                        } else if horiz_right {
+                            self.abs_x as f32 + self.wide as f32 - lw - ix
+                        } else {
+                            self.abs_x as f32 + ix
+                        };
+                        let ty = start_y + li as f32 * line_h;
+                        surface.draw_text(&fspec, tx, ty, line, fg);
+                    }
                 }
             }
-            ControlKind::Panel | ControlKind::EditablePanel | ControlKind::ModelPanel => {}
+            ControlKind::ModelPanel => {
+                if self.field_name.eq_ignore_ascii_case("classmodelpanel")
+                    && self.wide > 0
+                    && self.tall > 0
+                {
+                    surface.draw_textured_rect(
+                        self.abs_x as f32,
+                        self.abs_y as f32,
+                        self.wide as f32,
+                        self.tall as f32,
+                        [0.0, 0.0, 1.0, 1.0],
+                        crate::vgui2::surface::VGUI_TEX_CLASS_PORTRAIT,
+                        VguiColor::rgba(255, 255, 255, eff_alpha),
+                        VguiBlendMode::Alpha,
+                    );
+                }
+            }
+            ControlKind::Panel | ControlKind::EditablePanel => {}
         }
 
         // 4. Paint children in Valve's exact `VPanel::SetZPos()` order (`VPanel.cpp:540-585`)

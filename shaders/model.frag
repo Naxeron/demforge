@@ -43,6 +43,9 @@ layout(set = 1, binding = 2, std430) readonly buffer ModelMaterials {
 };
 
 layout(set = 1, binding = 3) uniform textureCube u_char_cubemaps[];
+#ifndef OPAQUE_ONLY
+layout(set = 1, binding = 4) uniform sampler2D u_refract_bg;
+#endif
 
 // Per-player hardware depth shadow atlas + 32x32 XY bitmask grid (allows payload carts,
 // buildings, dynamic props, & other players to receive shadows with zero self-shadowing).
@@ -484,7 +487,7 @@ void main() {
     float bump_alpha = 1.0;
     if (bump_id != 0u) {
         vec4 bsample;
-        float bump_strength = 0.78;
+        float bump_strength = (invuln_state >= 16u && invuln_state < 208u) ? 1.0 : 0.78;
         if (has_anim_bump) {
             uint ab_meta = mat.fx_slots.x;
             uint n_frames = max(ab_meta & 0xFFu, 1u);
@@ -775,7 +778,57 @@ void main() {
 #ifdef OPAQUE_ONLY
     out_color = vec4(mix(lit, fog_hdr, fog), 1.0);
 #else
-    if (is_additive) {
+    if (invuln_state >= 16u && invuln_state < 208u) {
+        // Exact Valve TF2 `cloak_blended_pass_ps2x.fxc` (`materialsystem/stdshaders/cloak_blended_pass_ps2x.fxc:54-101`):
+        // - `16..=79`  -> RED body (`tint = 1.0, 0.5, 0.4`)
+        // - `80..=143` -> BLU body (`tint = 0.4, 0.5, 1.0`)
+        // - `144..=207`-> Neutral weapons / wearables / POV Spy viewmodel (`tint = 1.0, 1.0, 1.0`)
+        uint cloak_mode = (invuln_state - 16u) / 64u;
+        uint cloak_q = (invuln_state - 16u) % 64u;
+        float cloak_factor = clamp(float(cloak_q + 1u) * (1.0 / 64.0), 0.0, 1.0);
+        vec3 cloak_tint = (cloak_mode == 0u)
+            ? vec3(1.0, 0.5, 0.4)
+            : ((cloak_mode == 1u) ? vec3(0.4, 0.5, 1.0) : vec3(1.0, 1.0, 1.0));
+
+        // Project bumped world normal into D3D9-orientation clip XY (`g_mViewProj0/1.xyz`),
+        // warp screen UV by Valve `kDefaultRefractAmount = 0.1` scaled by `(1 - cloak_factor)`.
+        // Vulkan `view_proj` flips Y relative to D3D9 (`+up -> -NDC.y`), so negate Y to match
+        // Valve's `cloak_blended_pass_ps2x.fxc` vertical refraction direction!
+        vec2 vp_nrm = vec2(
+             dot(n, vec3(u_scene.view_proj[0][0], u_scene.view_proj[1][0], u_scene.view_proj[2][0])),
+            -dot(n, vec3(u_scene.view_proj[0][1], u_scene.view_proj[1][1], u_scene.view_proj[2][1]))
+        );
+        vec2 bg_sz = max(vec2(textureSize(u_refract_bg, 0)), vec2(1.0));
+        vec2 base_uv = gl_FragCoord.xy / bg_sz;
+        float refr_scale = mix(0.10, 0.0, cloak_factor);
+        vec2 refr_uv = clamp(base_uv + vp_nrm * refr_scale, vec2(0.002), vec2(0.998));
+
+        // Exact Valve 9-tap Poisson blur (`flBlurAmount = lerp(0.05, 0.0, cloak_factor)`,
+        // applied directly in UV space with no aspect squash — verified in `cloak_blended_pass_ps30.vcs`)
+        float blur_amt = mix(0.05, 0.0, cloak_factor);
+        vec2 blur_xy = vec2(blur_amt);
+        vec3 c_refr = textureLod(u_refract_bg, refr_uv, 0.0).rgb;
+        c_refr += textureLod(u_refract_bg, clamp(refr_uv + vec2(-0.0876,  0.9703) * blur_xy, vec2(0.002), vec2(0.998)), 0.0).rgb;
+        c_refr += textureLod(u_refract_bg, clamp(refr_uv + vec2( 0.5651,  0.4802) * blur_xy, vec2(0.002), vec2(0.998)), 0.0).rgb;
+        c_refr += textureLod(u_refract_bg, clamp(refr_uv + vec2( 0.1851,  0.1580) * blur_xy, vec2(0.002), vec2(0.998)), 0.0).rgb;
+        c_refr += textureLod(u_refract_bg, clamp(refr_uv + vec2(-0.0617, -0.2616) * blur_xy, vec2(0.002), vec2(0.998)), 0.0).rgb;
+        c_refr += textureLod(u_refract_bg, clamp(refr_uv + vec2(-0.5477, -0.6603) * blur_xy, vec2(0.002), vec2(0.998)), 0.0).rgb;
+        c_refr += textureLod(u_refract_bg, clamp(refr_uv + vec2( 0.0711, -0.5325) * blur_xy, vec2(0.002), vec2(0.998)), 0.0).rgb;
+        c_refr += textureLod(u_refract_bg, clamp(refr_uv + vec2(-0.0751, -0.8954) * blur_xy, vec2(0.002), vec2(0.998)), 0.0).rgb;
+        c_refr += textureLod(u_refract_bg, clamp(refr_uv + vec2( 0.4054,  0.6384) * blur_xy, vec2(0.002), vec2(0.998)), 0.0).rgb;
+        c_refr *= (1.0 / 9.0);
+
+        // Exact Valve Fresnel sweep (`cloak_blended_pass_ps2x.fxc:76-88`):
+        float fl_fresnel = 1.0 - clamp(dot(geo_n, view_dir), 0.0, 1.0);
+        float fl_lerp = clamp(mix(1.0, fl_fresnel - 1.35, cloak_factor), 0.0, 1.0);
+        fl_lerp = 1.0 - smoothstep(0.4, 0.425, fl_lerp);
+        c_refr *= mix(fl_fresnel * 0.4 + 0.8, 1.0, cloak_factor * cloak_factor);
+        float tint_str = clamp((cloak_factor - 0.75) * 4.0, 0.0, 1.0);
+        c_refr *= mix(cloak_tint, vec3(1.0), tint_str);
+
+        vec3 lit_fog = mix(lit, fog_hdr, fog);
+        out_color = vec4(mix(lit_fog, c_refr, fl_lerp), 1.0);
+    } else if (is_additive) {
         vec3 add_rgb = lit * clamp(albedo.a * mat_alpha, 0.0, 1.0) * (1.0 - fog);
         if (max(add_rgb.r, max(add_rgb.g, add_rgb.b)) < 0.001) {
             discard;

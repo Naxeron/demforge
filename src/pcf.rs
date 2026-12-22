@@ -1190,6 +1190,7 @@ impl ParticleBank {
             "particles/bullet_tracers.pcf",
             "particles/medicgun_beam.pcf",
             "particles/medicgun_attrib.pcf",
+            "particles/teleport_status.pcf",
         ];
 
         const WANTED_ROOTS: &[&str] = &[
@@ -1258,6 +1259,26 @@ impl ParticleBank {
             "medicgun_invulnstatus_fullcharge_blue",
             "medicgun_beam_attrib_overheal_red",
             "medicgun_beam_attrib_overheal_blue",
+            "teleporter_red_charged_level1",
+            "teleporter_red_charged_level2",
+            "teleporter_red_charged_level3",
+            "teleporter_blue_charged_level1",
+            "teleporter_blue_charged_level2",
+            "teleporter_blue_charged_level3",
+            "teleporter_red_entrance_level1",
+            "teleporter_red_entrance_level2",
+            "teleporter_red_entrance_level3",
+            "teleporter_blue_entrance_level1",
+            "teleporter_blue_entrance_level2",
+            "teleporter_blue_entrance_level3",
+            "teleporter_red_exit_level1",
+            "teleporter_red_exit_level2",
+            "teleporter_red_exit_level3",
+            "teleporter_blue_exit_level1",
+            "teleporter_blue_exit_level2",
+            "teleporter_blue_exit_level3",
+            "teleporter_arms_circle_red",
+            "teleporter_arms_circle_blue",
         ];
 
         const EXPLOSION_ROOTS: &[&str] = &[
@@ -9454,6 +9475,10 @@ pub enum EffectKey {
     MediBeamCustom(u8, u8, u8),
     /// `(healer_eid, pov_viewmodel)` — `medicgun_invulnstatus_fullcharge_red/blue` muzzle electricity
     MediFullCharge(u8, u8),
+    /// `(teleporter_eid, team, level)` — `teleporter_{red,blue}_charged_level{1..3}`
+    TeleporterCharged(u16, u8, u8),
+    /// `(teleporter_eid, team, mode, level)` — `teleporter_{red,blue}_{entrance,exit}_level{1..3}`
+    TeleporterDir(u16, u8, u8, u8),
 }
 
 /// Emitted particle quad ready to sort back-to-front and convert into 6 `FxVertex` vertices.

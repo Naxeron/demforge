@@ -40,6 +40,36 @@ layout(location = 0) out vec4 out_color;
 // - Modes 0..5: Legacy TF2 combat FX (softglow, puff, medigun beam, tracer ribbon, contact shadow, muzzle star).
 void main() {
     uint high_mode = v_kind >> 24u;
+    if (high_mode == 8u) {
+        // World-lit projected BSP surface decals (`decals/blood1..4.vtf`, `decals/scorch1.vtf`).
+        // Stock TF2 `DecalModulate` VTFs combine DXT5 alpha (`s.a`) with neutral sRGB `(0.5, 0.5, 0.5)`
+        // modulation; combine `s.a`, RGB absorption below 0.5, and a soft radial edge mask so corners
+        // are guaranteed 100% transparent!
+        uint tex_id = v_kind & 0x00FFFFFFu;
+        vec2 duv = clamp(v_uv, 0.0, 1.0);
+        float edge_fade = 1.0 - smoothstep(0.72, 0.98, length(duv * 2.0 - 1.0));
+        if (edge_fade < 0.005) discard;
+        vec4 s = texture(sampler2D(u_textures[nonuniformEXT(tex_id)], u_clamp_sampler), duv);
+        vec3 sr = pow(max(s.rgb, vec3(0.0)), vec3(1.0 / 2.2));
+        bool is_blood = v_params.x > 0.5;
+        if (is_blood) {
+            // Blood absorbs G & B strongly relative to neutral 0.5 grey while keeping crimson R!
+            float rgb_mask = clamp((0.46 - min(sr.g, sr.b)) * 2.55, 0.0, 1.0);
+            float a = smoothstep(0.06, 0.52, rgb_mask) * s.a * edge_fade * v_color.a;
+            if (a < 0.01) discard;
+            vec3 blood_lin = vec3(0.24, 0.012, 0.006) * v_color.rgb;
+            out_color = vec4(blood_lin * a, a);
+        } else {
+            // Blast scorch (`scorch1.vtf`): soft radial dark soot weighted by DXT5 alpha & darkness
+            float luma = dot(sr, vec3(0.299, 0.587, 0.114));
+            float dark_mask = clamp((0.50 - luma) * 2.4, 0.0, 1.0);
+            float a = smoothstep(0.04, 0.68, dark_mask) * s.a * edge_fade * v_color.a;
+            if (a < 0.01) discard;
+            vec3 soot_lin = vec3(0.018, 0.016, 0.015) * v_color.rgb;
+            out_color = vec4(soot_lin * a, a);
+        }
+        return;
+    }
     if (high_mode == 7u) {
         // Exact Source `effects/imcookin.vmt` (`UnlitTwoTexture`, `$additive 1`, 40 FPS
         // `fireLayeredSlowTiled512.vtf` scrolling upward at 0.5/s × `effects/imcookin_2.vtf` border mask!)

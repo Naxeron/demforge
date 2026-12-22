@@ -37,9 +37,14 @@ void main() {
         vec3 s3 = texture(u_tex0, clamp(center + vec2( d.x,  d.y), uv_min, uv_max)).rgb;
         vec3 avg = (soft_bright(s0, pc.params.y) + soft_bright(s1, pc.params.y)
                   + soft_bright(s2, pc.params.y) + soft_bright(s3, pc.params.y)) * 0.25;
-        // Pack unthresholded linear HDR luminance in `.a` so the existing H/V blur produces a
-        // zero-cost smooth full-frame luminance field for Valve Source HDR auto-exposure!
-        float lum = clamp(dot((s0 + s1 + s2 + s3) * 0.25, vec3(0.2126, 0.7152, 0.0722)), 0.0, 16.0);
+        // Pack clamped linear HDR luminance in `.a` (capped at `1.25` matching Valve Source's
+        // `[0.0, 1.0]` HDR histogram domain) so extreme additive flames/muzzle-flashes/explosions
+        // (`lum = 4..12`) cannot blow out the blurred luminance field and strobe auto-exposure!
+        float l0 = clamp(dot(s0, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.25);
+        float l1 = clamp(dot(s1, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.25);
+        float l2 = clamp(dot(s2, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.25);
+        float l3 = clamp(dot(s3, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.25);
+        float lum = (l0 + l1 + l2 + l3) * 0.25;
         out_color = vec4(avg, lum);
     } else {
         // Wide smooth 9-tap separable Gaussian blur (linearly sampled; blurs both bloom RGB & HDR lum A)

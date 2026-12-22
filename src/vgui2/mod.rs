@@ -20,8 +20,11 @@ pub mod surface;
 pub mod tf2_hud;
 
 pub use fs::{DiscoveredHud, HudProfile, VguiFs};
-pub use surface::{VguiBlendMode, VguiDrawCall, VguiFrameBatch, VguiGpuVertex, VguiTextureUpload};
-pub use tf2_hud::{HudRenderInput, Tf2VguiHud};
+pub use surface::{
+    VguiBlendMode, VguiDrawCall, VguiFrameBatch, VguiGpuVertex, VguiTextureUpload,
+    VGUI_TEX_CLASS_PORTRAIT,
+};
+pub use tf2_hud::{HudRenderInput, PortraitClassCamera, Tf2VguiHud};
 
 #[cfg(test)]
 mod tests {
@@ -286,6 +289,172 @@ mod tests {
         );
         assert_eq!(tf2_hud::resolve_kill_icon_key("knife", 2, 0, false), "backstab");
         assert_eq!(tf2_hud::resolve_kill_icon_key("world", 0, 0, true), "skull_tf");
+        // ETFDmgCustom ID 25 is `TF_DMG_CUSTOM_AIR_STICKY_BURST`, NOT huntsman headshot!
+        assert_eq!(
+            tf2_hud::resolve_kill_icon_key("tf_projectile_pipe_remote", 25, 0, false),
+            "tf_projectile_pipe_remote"
+        );
+        assert_eq!(
+            tf2_hud::resolve_kill_icon_key("tf_projectile_arrow", 17, 0, false),
+            "huntsman_burning"
+        );
+        assert_eq!(
+            tf2_hud::resolve_kill_icon_key("tf_pumpkin_bomb", 19, 0, false),
+            "pumpkindeath"
+        );
+        assert_eq!(
+            tf2_hud::resolve_kill_icon_key("tf_projectile_arrow", 51, 0, false),
+            "huntsman_headshot"
+        );
+    }
+
+    #[test]
+    fn animation_loop_wraparound_seeds_previous_cycle_end_state() {
+        let script = r#"
+            event HudHealthDyingPulse
+            {
+                Animate PlayerStatusHealthBonusImage Alpha "255" Linear 0.0 0.075
+                Animate PlayerStatusHealthBonusImage Alpha "0"   Linear 0.125 0.075
+                RunEvent HudHealthDyingPulseLoop 0.25
+            }
+            event HudHealthDyingPulseLoop
+            {
+                RunEvent HudHealthDyingPulse 0.0
+            }
+        "#;
+        let mut anim = anim::VguiAnimController::default();
+        anim.parse_script(script);
+        let scheme = VguiScheme::default();
+        let base_cols = HashMap::new();
+        let mut ov = HashMap::new();
+        // Right at loop boundary (t = 1.00 = 4 * 0.25), previous cycle ended at Alpha = 0,
+        // so t_local = 0.0 must start at Alpha = 0 (not snap to 255!).
+        anim.evaluate_event_at("HudHealthDyingPulse", 1.0, &scheme, &base_cols, &mut ov);
+        let st = ov.get("playerstatushealthbonusimage").unwrap();
+        assert_eq!(st.alpha, Some(0));
+    }
+
+    #[test]
+    fn tf2_secondary_digit_three_has_no_inverted_winding_box() {
+        let tf_dir = PathBuf::from(std::env::var("HOME").unwrap_or_default())
+            .join(".local/share/Steam/steamapps/common/Team Fortress 2/tf");
+        if !tf_dir.join("tf2_misc_dir.vpk").is_file() {
+            return;
+        }
+        let fs = VguiFs::open(&tf_dir, HudProfile::Vanilla);
+        let scheme = VguiScheme::load(&fs);
+        let mut fonts = font::VguiFontManager::load(&fs, &scheme);
+        let spec = scheme::ResolvedFontSpec {
+            face_name: "TF2 Secondary".to_owned(),
+            tall_px: 16,
+            weight: 500,
+            blur_px: 0,
+            flags: scheme::FontFlags {
+                antialias: true,
+                ..Default::default()
+            },
+        };
+        let g = fonts.get_or_rasterize(&spec, '3').expect("rasterize '3'");
+        let (full_opt, _) = fonts.take_atlas_updates();
+        let atlas = full_opt.expect("full atlas bytes");
+        let x0 = (g.uv[0] * font::ATLAS_W as f32).round() as usize;
+        let y0 = (g.uv[1] * font::ATLAS_H as f32).round() as usize;
+        let w = g.size[0].round() as usize;
+        let h = g.size[1].round() as usize;
+        assert!(w > 4 && h > 6);
+        // Bottom-left corner inside the glyph bbox of '3' (just below the top hook on the left)
+        // must be empty transparent pixels, not inverted filled background!
+        let mut transparent_px = 0usize;
+        for y in 0..h {
+            for x in 0..w {
+                let a = atlas[((y0 + y) * font::ATLAS_W as usize + (x0 + x)) * 4 + 3];
+                if a == 0 {
+                    transparent_px += 1;
+                }
+            }
+        }
+        assert!(
+            transparent_px > (w * h) / 4,
+            "digit '3' looks inverted/filled: only {transparent_px}/{} transparent pixels",
+            w * h
+        );
+    }
+
+    #[test]
+    fn tf2_build_digits_and_killfeed_default_have_clean_winding_and_flat_baseline() {
+        let tf_dir = PathBuf::from(std::env::var("HOME").unwrap_or_default())
+            .join(".local/share/Steam/steamapps/common/Team Fortress 2/tf");
+        if !tf_dir.join("tf2_misc_dir.vpk").is_file() {
+            return;
+        }
+        let fs = VguiFs::open(&tf_dir, HudProfile::Vanilla);
+        let scheme = VguiScheme::load(&fs);
+        let mut fonts = font::VguiFontManager::load(&fs, &scheme);
+
+        // 1. Check `HudFontGiantBold` ('0'..='9' at 720p/1080p/1440p) for zero top-bar winding bleed!
+        for screen_h in [720, 1080, 1440] {
+            let spec = scheme.resolve_font("HudFontGiantBold", screen_h, true);
+            for ch in '0'..='9' {
+                let g = fonts.get_or_rasterize(&spec, ch).expect("rasterize digit");
+                let (full_opt, rects) = fonts.take_atlas_updates();
+                let w = g.size[0].round() as usize;
+                let h = g.size[1].round() as usize;
+                assert!(w > 8 && h > 16);
+                let px_alpha = |x: usize, y: usize| -> u8 {
+                    if let Some(atlas) = full_opt {
+                        let x0 = (g.uv[0] * font::ATLAS_W as f32).round() as usize;
+                        let y0 = (g.uv[1] * font::ATLAS_H as f32).round() as usize;
+                        atlas[((y0 + y) * font::ATLAS_W as usize + (x0 + x)) * 4 + 3]
+                    } else if let Some(r) = rects.last() {
+                        r.rgba[(y * r.w as usize + x) * 4 + 3]
+                    } else {
+                        0
+                    }
+                };
+                // Check EVERY row of '7' for `ab_glyph` horizontal winding bleed (which leaks
+                // alpha = 255 all the way to the right border `x = w - 1` on a single scanline
+                // where the previous/next rows are transparent at `x = w - 1`, e.g. 1440p inner bar!).
+                if ch == '7' {
+                    let mut top_row_solid = 0usize;
+                    for x in 0..w {
+                        if px_alpha(x, 0) > 200 {
+                            top_row_solid += 1;
+                        }
+                    }
+                    assert!(
+                        top_row_solid < w - 1,
+                        "TF2 Build '7' at {screen_h}p leaked solid top row ({top_row_solid}/{w})"
+                    );
+                    for y in 1..h.saturating_sub(1) {
+                        let cur_r = px_alpha(w - 1, y);
+                        let prev_r = px_alpha(w - 1, y - 1);
+                        let next_r = px_alpha(w - 1, y + 1);
+                        let isolated_right_spike = cur_r > 200 && prev_r < 40 && next_r < 40;
+                        assert!(
+                            !isolated_right_spike,
+                            "TF2 Build '7' at {screen_h}p leaked winding bar on row {y} (right edge={cur_r}, neighbors={prev_r}/{next_r})"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. Check killfeed `Default` font at 720p & 1440p: flat-bottom chars share the exact baseline!
+        for screen_h in [720, 1440] {
+            let spec = scheme.resolve_font("Default", screen_h, true);
+            let mut bottoms = Vec::new();
+            for ch in ['a', 'e', 'n', 'M', 'T', '.', '0'] {
+                let g = fonts.get_or_rasterize(&spec, ch).expect("rasterize killfeed char");
+                let bottom = (g.offset[1] + g.size[1]).round();
+                bottoms.push((ch, bottom));
+            }
+            let min_b = bottoms.iter().map(|&(_, b)| b).fold(f32::INFINITY, f32::min);
+            let max_b = bottoms.iter().map(|&(_, b)| b).fold(f32::NEG_INFINITY, f32::max);
+            assert!(
+                (max_b - min_b) <= 1.0,
+                "Killfeed Default font at {screen_h}p has uneven baselines: {bottoms:?}"
+            );
+        }
     }
 
     #[test]

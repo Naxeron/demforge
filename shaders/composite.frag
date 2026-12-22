@@ -5,6 +5,12 @@ layout(set = 0, binding = 1) uniform sampler2D u_bloom;
 layout(set = 0, binding = 2) uniform sampler3D u_color_lut;
 layout(set = 0, binding = 3) uniform sampler2D u_invuln_normal;
 layout(set = 0, binding = 4) uniform sampler2D u_invuln_tint;
+layout(std430, set = 0, binding = 5) readonly buffer ExposureState {
+    float cur_exposure;
+    float initialized;
+    float pad0;
+    float pad1;
+} u_exposure;
 
 layout(push_constant) uniform CompositePush {
     vec4 uv_bounds;     // xy = vp_uv_min, zw = vp_uv_max
@@ -73,37 +79,11 @@ void main() {
         hdr += bloom * pc.params.x;
     }
 
-    // Authentic Valve Source HDR auto-exposure (`viewpostprocess.cpp` `mat_tonemap_algorithm 1`):
-    // sample a fixed 6x4 grid of the Gaussian-blurred HDR luminance field in `u_bloom.a`
-    // (24 L0-cached texels shared across every fragment!) and clamp strictly inside
-    // `[AutoExposureMin, AutoExposureMax]` (`pc.overlay.zw`).
-    float exposure = pc.params.y;
-    if (pc.params.x > 0.001 && pc.overlay.w > pc.overlay.z + 1e-4) {
-        float top1 = 0.0;
-        float top2 = 0.0;
-        float lum_sum = 0.0;
-        for (int iy = 0; iy < 4; ++iy) {
-            float sy = (float(iy) + 0.5) * 0.25;
-            for (int ix = 0; ix < 6; ++ix) {
-                float sx = (float(ix) + 0.5) * (1.0 / 6.0);
-                float l = texture(u_bloom, vec2(sx, sy)).a;
-                lum_sum += l;
-                if (l > top1) {
-                    top2 = top1;
-                    top1 = l;
-                } else if (l > top2) {
-                    top2 = l;
-                }
-            }
-        }
-        float p95_lum = max(0.5 * (top1 + top2), 0.01);
-        float avg_lum = max(lum_sum * (1.0 / 24.0), 0.004);
-        // Valve `mat_tonemap_percent_target = 60%` sRGB (`0.325` linear on raw pixels ≈ `0.42` after
-        // 64px Gaussian blur) + `mat_tonemap_min_avglum` floor so dark rooms never under-expose!
-        float exp_bright = 0.42 / p95_lum;
-        float exp_floor = 0.085 / avg_lum;
-        exposure = clamp(max(exp_bright, exp_floor), pc.overlay.z, pc.overlay.w);
-    }
+    // Authentic Valve Source HDR auto-exposure (computed once/frame in `exposure.comp` with
+    // temporal slew matching `CMatRenderContextBase::TurnOnToneMapping()`, zero flicker!):
+    float exposure = (pc.params.x > 0.001 && pc.overlay.w > pc.overlay.z + 1e-4)
+        ? clamp(u_exposure.cur_exposure, pc.overlay.z, pc.overlay.w)
+        : pc.params.y;
 
     vec3 mapped = tonemap_source_hdr(hdr * exposure);
 

@@ -1,13 +1,23 @@
 # Visual Parity (`TF2 mastercomfig ultra` vs `demforge-view`)
 
-Side-by-side captures comparing stock Team Fortress 2 running **mastercomfig `ultra`** (`mat_hdr_level 2`, `mat_bumpmap 1`, `mat_specular 1`, `mat_forceaniso 16`, `fov_desired 90`, `viewmodel_fov 70`, `cl_hud_minmode 1`) against **`demforge-view`** (`--hud vanilla --hud-minmode`) on the exact same `.dem` ticks.
+Side-by-side captures comparing stock Team Fortress 2 running **mastercomfig `ultra`** (`mat_hdr_level 2`, `mat_bumpmap 1`, `mat_specular 1`, `mat_forceaniso 16`, `fov_desired 90`, `viewmodel_fov 70`, `cl_hud_playerclass_use_playermodel 1`) against **`demforge-view`** (`--hud vanilla`, matching `--hud-minmode` & `--match-hud` settings) on the exact same `.dem` ticks.
 
 ---
 
 ## Comparisons
 
-### `pl_citadel` — Killstreaks, Killfeed, Payload Recede & Sniper Crosshair
-Top-center `HudKillStreakNotice` banner, localized objective defense notice (`defended A`), killstreak chevrons (`5 >`), Payload `15` recede countdown, and weapon-specific `+` crosshair.
+### `pl_pier` — Match HUD, Team-Colored `CMainTargetID` & Friendly Cloak Refraction
+Top Casual Match HUD (`CTFMatchSummary` class portraits, health bars, respawn timers & team round timer), team-colored translucent `CMainTargetID` (`Random Cap`, `SpectatorGUIHealth`-shifted `TanLight` label), Fresnel/refract friendly Spy cloak, live 3D Demoman portrait, killstreak meter, payload bar, and killfeed.
+
+![pl_pier match hud and targetid comparison](comparisons/pl_pier_targetid.jpg)
+
+### `cp_outpost` — Match HUD, PCHIP `OBS_MODE_IN_EYE` Spectator POV & X-Ray Outlines
+Post-death first-person spectating anchored to PCHIP-smoothed player tracks at exact per-class standing eye height, `CSpectatorTargetID` with killstreak chevron (`Kyoko Kirigiri`), `ReinforcementsLabel` respawn timer, occluded team X-Ray glow outlines & floating health labels, and Match HUD portrait bar.
+
+![cp_outpost spectate and match hud comparison](comparisons/cp_outpost_spectate.jpg)
+
+### `pl_citadel` — Killstreaks, Killfeed, Teleporter Rings & Payload Recede
+Top-center `HudKillStreakNotice` banner, localized objective defense notice (`defended A`), killstreak chevrons (`5 >`), live 3D class portrait (`CTFPlayerModelPanel`), `particles/teleport_status.pcf` rising teleporter rings, Payload `15` recede countdown, and weapon-specific `+` crosshair.
 
 ![pl_citadel killstreak comparison](comparisons/pl_citadel_killstreak.jpg)
 
@@ -36,10 +46,15 @@ Simultaneous `HudDamageIndicator` arcs, static `move_rope` catenary cables, 3D s
 
 ![cp_snakewater mid comparison](comparisons/cp_snakewater_mid.jpg)
 
-### `pl_barnblitz` — Indoor Barn Lighting, Volumetrics & Killstreaks
-4-layer VRAD `$ssbump` concrete, volumetric `point_spotlight` beams, `env_sprite` halos, POV viewmodel, payload `x2` cart bar, and killstreak killfeed.
+### `pl_barnblitz` — Indoor Barn Lighting, Volumetrics, Healer TargetID & 3D Class Portrait
+4-layer VRAD `$ssbump` concrete, volumetric `point_spotlight` beams, `env_sprite` halos, live 3D HUD class portrait (`CTFPlayerModelPanel`), Healer `CSecondaryTargetID` box, payload `x2` cart bar, and killstreak killfeed.
 
 ![pl_barnblitz indoor comparison](comparisons/pl_barnblitz_barn.jpg)
+
+### `pl_barnblitz` — Entity Glow Outlines, Spectator X-Ray Labels & World Blood/Scorch Decals
+Valve `CGlowObjectManager` 2-pass occluded entity outlines (including friendly cloaked Spies), `CTFHudSpectatorExtras` floating team-colored names & health bars, `CTETFBlood` projected blood splatters on concrete, `CTETFExplosion` snow blast scorches, and class-filtered dropped-weapon highlights.
+
+![pl_barnblitz xray comparison](comparisons/pl_barnblitz_xray.jpg)
 
 ### `pl_swiftwater_final1` — Bumped Metal, Building Destruction & Damage Indicator
 Indoor 3D bumped diamond-plate metal (`$bumpmap`), `$selfillum` console details, directional red damage arc, and `object_destroyed` killfeed (`Sentry Gun`).
@@ -74,7 +89,7 @@ These differences are expected given `.dem` format limits and current viewer sco
 
 - **War Paints & Unusual Effects**: Steam Item Schema War Paint textures and Unusual particle effects are not embedded in `.dem` files; weapons render with their stock models/materials and cosmetic Unusual particles are omitted.
 - **`cl_interp` Timing Offset**: Live combat animations, particles, and projectiles may differ by `1–6` ticks relative to live TF2 client playback due to client-side `cl_interp` buffering.
-- **Spy Cloak**: Fully cloaked (`TF_COND_STEALTHED`) non-POV players are hidden at draw submission rather than rendered through a refractive cloak shader pass.
-- **Whitelisted Combat Particles**: `demforge-view` simulates 12 whitelisted combat PCF packs (explosions, flamethrowers, Phlogistinator, burning players, rocket trails, Dragon's Fury, crits, muzzle flashes, bullet tracers, Medigun beams). Ambient map particles, blood/impact decals, and hat particles are not simulated.
+- **Spy Cloak**: Cloaked (`TF_COND_STEALTHED`) Spies render through a dedicated Valve `VertexLitGeneric` cloak pass (`m_flInvisibility` refraction/Fresnel shimmer, team tint, bump-blended damage/bump flicker, and Dead Ringer flame/smoke hiding) for friendly, spectated, and fading enemy Spies, while fully cloaked enemy Spies are hidden in POV mode.
+- **Combat Particles, Decals & Ragdolls**: `demforge-view` simulates 13 whitelisted TF2 PCF packs (explosions, flamethrowers, Phlogistinator, burning players, rocket trails, Dragon's Fury, crits, muzzle flashes, bullet tracers, Medigun beams, and teleporter rings), projects `CTETFBlood` splatters & `CTETFExplosion` scorch marks onto BSP surfaces, and settles non-gib `CTFRagdoll` corpses onto floors/slopes. Ambient map particles and hat Unusual particles are not simulated.
 - **Facial Flexes & Lower LODs**: StudioMDL loads LOD 0 without facial flex morphs (`flexdesc`).
 - **3D World Assets vs Custom HUDs**: Custom VGUI2 HUDs under `tf/custom/` are fully supported via `--hud auto` or `--hud <name>`, while 3D world/model rendering intentionally reads only BSP `LUMP_PAKFILE`, stock TF2/HL2 VPKs, and loose `tf/` / `tf/download/` assets.

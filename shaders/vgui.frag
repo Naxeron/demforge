@@ -4,7 +4,7 @@ layout(set = 0, binding = 0) uniform sampler2D u_tex;
 
 layout(push_constant) uniform Push {
     vec2 screen_size;
-    uint mode_flags; // bit0: premul glyph atlas, bit1: multiply blend (sniper scope)
+    uint mode_flags; // bit0: premul glyph atlas, bit1: multiply blend (sniper scope), bit2: linear HDR 3D portrait
     uint _pad;
 } pc;
 
@@ -20,8 +20,31 @@ vec3 srgb_to_linear(vec3 c) {
     return mix(higher, lower, cutoff);
 }
 
+vec3 tonemap_source_hdr(vec3 x) {
+    vec3 c = max(x, vec3(0.0));
+    const float shoulder = 0.86;
+    const float knee = 1.0 - shoulder;
+    vec3 over = max(c - vec3(shoulder), vec3(0.0));
+    vec3 rolled = vec3(shoulder) + (over * knee) / (over + vec3(knee));
+    return mix(c, rolled, step(vec3(shoulder), c));
+}
+
 void main() {
     vec4 tex = texture(u_tex, v_uv);
+
+    if ((pc.mode_flags & 4u) != 0u) {
+        // Live 4x MSAA linear HDR 3D class portrait (`R16G16B16A16_SFLOAT`, cleared to 0,0,0,0):
+        // un-premultiply resolved edge coverage before tonemapping to avoid dark silhouette fringes.
+        float cov = clamp(tex.a, 0.0, 1.0);
+        if (cov < 1e-4) {
+            discard;
+        }
+        vec3 hdr = max(tex.rgb / cov, vec3(0.0));
+        vec3 mapped = tonemap_source_hdr(hdr);
+        float a = cov * v_color.a;
+        out_color = vec4(mapped * srgb_to_linear(v_color.rgb) * a, a);
+        return;
+    }
 
     if ((pc.mode_flags & 2u) != 0u) {
         // Hardware multiplicative tint (Valve `$refracttinttexture` Sniper scope!)

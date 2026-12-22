@@ -284,23 +284,50 @@ impl VguiFontManager {
         (asc * ratio, tall)
     }
 
+    /// Resolve the actual font face for a single character `ch` (falling back to bold/regular
+    /// system Unicode fonts for Cyrillic/CJK/symbols when the primary HUD face lacks the glyph).
+    #[inline]
+    fn resolve_glyph_face(&self, primary_idx: usize, want_bold: bool, ch: char) -> usize {
+        if self.faces[primary_idx].font.glyph_id(ch).0 != 0
+            || ch == '\0'
+            || ch.is_ascii_whitespace()
+        {
+            return primary_idx;
+        }
+        if want_bold && self.faces[self.fallback_bold].font.glyph_id(ch).0 != 0 {
+            return self.fallback_bold;
+        }
+        if self.faces[self.fallback_regular].font.glyph_id(ch).0 != 0 {
+            return self.fallback_regular;
+        }
+        primary_idx
+    }
+
     /// Measure `(width_px, height_px)` of `text` in `spec`.
     pub fn measure_text(&mut self, spec: &ResolvedFontSpec, text: &str) -> (f32, f32) {
         let tall = spec.tall_px.max(6) as f32;
         let Some(face_idx) = self.resolve_face_index(spec) else {
             return (text.chars().count() as f32 * tall * 0.55, tall);
         };
-        let px_scale = self.compute_px_scale(face_idx, tall);
-        let sf = self.faces[face_idx].font.as_scaled(px_scale);
+        let want_bold = spec.weight >= 650;
         let mut w = 0.0f32;
-        let mut prev_gid = None;
+        let mut prev: Option<(usize, ab_glyph::GlyphId)> = None;
         for ch in text.chars() {
-            let gid = self.faces[face_idx].font.glyph_id(ch);
-            if let Some(pg) = prev_gid {
-                w += sf.kern(pg, gid);
+            if ch == '\n' || ch == '\r' || ch < ' ' {
+                prev = None;
+                continue;
+            }
+            let f_idx = self.resolve_glyph_face(face_idx, want_bold, ch);
+            let px_scale = self.compute_px_scale(f_idx, tall);
+            let sf = self.faces[f_idx].font.as_scaled(px_scale);
+            let gid = self.faces[f_idx].font.glyph_id(ch);
+            if let Some((pf, pg)) = prev {
+                if pf == f_idx {
+                    w += sf.kern(pg, gid);
+                }
             }
             w += sf.h_advance(gid);
-            prev_gid = Some(gid);
+            prev = Some((f_idx, gid));
         }
         (w.ceil(), tall)
     }
@@ -310,9 +337,11 @@ impl VguiFontManager {
         let face_idx = self.resolve_face_index(spec)?;
         let tall_px = spec.tall_px.clamp(6, 256) as u16;
         let flags_bits = pack_flags(spec.flags);
-        let weight_bold = spec.weight >= 700 && !self.faces[face_idx].is_bold;
+        let want_bold = spec.weight >= 650;
+        let actual_face_idx = self.resolve_glyph_face(face_idx, want_bold, ch);
+        let weight_bold = spec.weight >= 700 && !self.faces[actual_face_idx].is_bold;
         let key = GlyphKey {
-            face_idx: face_idx as u16,
+            face_idx: actual_face_idx as u16,
             tall_px,
             flags_bits,
             blur_px: spec.blur_px.clamp(0, 4) as u8,
@@ -323,26 +352,56 @@ impl VguiFontManager {
             return Some(g);
         }
 
-        // Also check fallback face if the primary font doesn't contain this Unicode glyph
-        // (e.g. Steam player names with Cyrillic/CJK/accented symbols in killfeed!).
-        let primary_gid = self.faces[face_idx].font.glyph_id(ch);
-        let actual_face_idx = if primary_gid.0 == 0 && ch != '\0' && !ch.is_ascii_whitespace() {
-            if self.faces[self.fallback_regular].font.glyph_id(ch).0 != 0 {
-                self.fallback_regular
-            } else {
-                face_idx
-            }
-        } else {
-            face_idx
-        };
-
         let tall_f = tall_px as f32;
         let px_scale = self.compute_px_scale(actual_face_idx, tall_f);
         let sf = self.faces[actual_face_idx].font.as_scaled(px_scale);
         let gid = self.faces[actual_face_idx].font.glyph_id(ch);
         let advance = sf.h_advance(gid);
 
-        let glyph = gid.with_scale_and_position(px_scale, ab_glyph::point(0.0, 0.0));
+        // `ab_glyph`'s rasterizer can suffer a horizontal scanline winding bleed when ANY contour
+        // vertex lands on an integer pixel coordinate (e.g. `tf2secondary.ttf` `'3'` at 1080p/1440p,
+        // `tf2build.ttf` `'7'` top stroke at 1080p and inner bar at 1440p!). Pick the smallest tiny
+        // subpixel offset (`|off| <= 0.043 px`, visually zero baseline shift!) that keeps EVERY
+        // curve vertex at least `0.006 px` away from every integer scanline.
+        let (pos_x, pos_y) = if let Some(raw_outline) = self.faces[actual_face_idx].font.outline(gid) {
+            let factor = sf.scale_factor();
+            let pick_safe_off = |is_y: bool| -> f32 {
+                const CANDS: [f32; 7] = [0.0, 0.017, -0.017, 0.031, -0.031, 0.043, -0.043];
+                let pt_ok = |p: ab_glyph::Point, off: f32| -> bool {
+                    let v = if is_y {
+                        -p.y * factor.vertical + off
+                    } else {
+                        p.x * factor.horizontal + off
+                    };
+                    let frac = v.rem_euclid(1.0);
+                    frac > 0.006 && frac < 0.994
+                };
+                for &off in &CANDS {
+                    let all_ok = raw_outline.curves.iter().all(|c| match *c {
+                        ab_glyph::OutlineCurve::Line(p0, p1) => {
+                            pt_ok(p0, off) && pt_ok(p1, off)
+                        }
+                        ab_glyph::OutlineCurve::Quad(p0, p1, p2) => {
+                            pt_ok(p0, off) && pt_ok(p1, off) && pt_ok(p2, off)
+                        }
+                        ab_glyph::OutlineCurve::Cubic(p0, p1, p2, p3) => {
+                            pt_ok(p0, off)
+                                && pt_ok(p1, off)
+                                && pt_ok(p2, off)
+                                && pt_ok(p3, off)
+                        }
+                    });
+                    if all_ok {
+                        return off;
+                    }
+                }
+                0.0173
+            };
+            (pick_safe_off(false), pick_safe_off(true))
+        } else {
+            (0.0, 0.0)
+        };
+        let glyph = gid.with_scale_and_position(px_scale, ab_glyph::point(pos_x, pos_y));
         let Some(outlined) = self.faces[actual_face_idx].font.outline_glyph(glyph) else {
             let empty = CachedGlyph {
                 uv: [0.0; 4],
@@ -373,7 +432,9 @@ impl VguiFontManager {
             let dx = x as usize + pad_l;
             let dy = y as usize + pad_t;
             if dx < bw && dy < bh {
-                let c = if spec.flags.antialias {
+                // Always smoothly antialias TrueType outline fonts (matching Linux/Windows ClearType
+                // & FreeType in live TF2; unhinted binary thresholding at 12-13px distorts strokes).
+                let c = if !spec.flags.bitmap {
                     v.clamp(0.0, 1.0)
                 } else if v >= 0.45 {
                     1.0
@@ -545,10 +606,16 @@ impl VguiFontManager {
         let Some(face_idx) = self.resolve_face_index(spec) else {
             return 0.0;
         };
-        let px_scale = self.compute_px_scale(face_idx, spec.tall_px.max(6) as f32);
-        let sf = self.faces[face_idx].font.as_scaled(px_scale);
-        let ga = self.faces[face_idx].font.glyph_id(a);
-        let gb = self.faces[face_idx].font.glyph_id(b);
+        let want_bold = spec.weight >= 650;
+        let fa = self.resolve_glyph_face(face_idx, want_bold, a);
+        let fb = self.resolve_glyph_face(face_idx, want_bold, b);
+        if fa != fb {
+            return 0.0;
+        }
+        let px_scale = self.compute_px_scale(fa, spec.tall_px.max(6) as f32);
+        let sf = self.faces[fa].font.as_scaled(px_scale);
+        let ga = self.faces[fa].font.glyph_id(a);
+        let gb = self.faces[fa].font.glyph_id(b);
         sf.kern(ga, gb)
     }
 

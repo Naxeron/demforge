@@ -99,6 +99,8 @@ pub enum ClassKind {
     TempFireBullets,
     TempExplosion,
     TempParticleEffect,
+    TempBlood,
+    Ragdoll,
 }
 
 /// Authentic Valve TF2 per-weapon muzzle flash particle style (`scripts/tf_weapon_*.ctx` +
@@ -348,6 +350,8 @@ pub enum TrackSlot {
     PlayerCond,      // m_nPlayerCond (TF_COND_* bitmask 0..31, scene-tracked only)
     PlayerCondEx,    // m_nPlayerCondEx (TF_COND_* bitmask 32..63, scene-tracked only)
     PlayerCondEx2,   // m_nPlayerCondEx2 (TF_COND_* bitmask 64..95, scene-tracked only)
+    PlayerCondEx3,   // m_nPlayerCondEx3 (TF_COND_* bitmask 96..127, bit 18 = TF_COND_TEAM_GLOWS)
+    GlowEnabled,     // CTFPlayer::m_bGlowEnabled
     ConditionBits,   // m_ConditionList._condition_bits (TF_COND_* 0..31, OR'd per CTFPlayerShared::InCond)
     DisguiseTeam,    // DT_TFPlayerShared::m_nDisguiseTeam
     DisguiseClass,   // DT_TFPlayerShared::m_nDisguiseClass
@@ -359,8 +363,14 @@ pub enum TrackSlot {
     CarryingObject,  // DT_TFPlayerShared::m_bCarryingObject (Engineer hauling building, scene-tracked only)
     ObserverMode,    // DT_BasePlayer::m_iObserverMode (0..6 OBS_MODE_*, scene-tracked only)
     ObserverTarget,  // DT_BasePlayer::m_hObserverTarget (EHandle, scene-tracked only)
+    Fov,             // DT_BasePlayer::m_iFOV
+    FovStart,        // DT_BasePlayer::m_iFOVStart
+    FovTime,         // DT_BasePlayer::m_flFOVTime
+    FovRate,         // DT_Local::m_flFOVRate
+    KillStreak,      // DT_TFPlayerShared::m_nStreaks[0] (kTFStreak_Kills)
     PlayerAmmo(u8),  // DT_LocalPlayerExclusive::m_iAmmo[0..6] (primary/secondary/metal/grenades)
-    CloakMeter,      // DT_TFPlayerShared::m_flCloakMeter (Spy cloak 0..100)
+    CloakMeter,              // DT_TFPlayerShared::m_flCloakMeter (Spy cloak 0..100)
+    InvisChangeCompleteTime, // DT_TFPlayerShared::m_flInvisChangeCompleteTime (Spy cloak/uncloak fade time)
     ChargeMeter,     // DT_TFPlayerShared::m_flChargeMeter (Demoman shield 0..100)
     EnergyDrinkMeter,// DT_TFPlayerShared::m_flEnergyDrinkMeter / m_flHypeMeter (0..100)
     RageMeter,       // DT_TFPlayerShared::m_flRageMeter (Banner / Phlog / Focus 0..100)
@@ -438,6 +448,7 @@ pub enum TrackSlot {
     PrMaxHealth(u8),     // m_iMaxHealth["000".."033"]
     PrRespawnTime(u8),   // m_flNextRespawnTime["000".."033"]
     PrScore(u8),         // m_iTotalScore["000".."033"]
+    PrStreaks(u8),       // m_iStreaks[player*4 + 0] (kTFStreak_Kills)
     // CTeamRoundTimer
     TimerEndTime,        // m_flTimerEndTime
     TimerRemaining,      // m_flTimeRemaining
@@ -452,6 +463,7 @@ pub enum TrackSlot {
     TrainSpeedLevel,     // m_iTrainSpeedLevel
     TrainNumCappers,     // m_nNumCappers
     TrainRecedeTime,     // m_flRecedeTime
+    TrainGlowEnt,        // m_hGlowEnt (EHandle of glowing payload cart prop)
     // CTFGameRulesProxy (KOTH timers & round state)
     GrPlayingKoth,       // m_bPlayingKoth
     GrRedKothTimer,      // m_hRedKothTimer
@@ -460,6 +472,7 @@ pub enum TrackSlot {
     GrInOvertime,        // m_bInOvertime
     GrRoundState,        // m_iRoundState
     GrMatchGroupType,    // m_nMatchGroupType
+    GrMapResetTime,      // m_flMapResetTime (used with mp_timelimit for ServerTimeLimitLabel)
     // Viewmodel & wearable fields
     Sequence,         // m_nSequence
     PlaybackRate,     // m_flPlaybackRate
@@ -508,6 +521,16 @@ pub enum TrackSlot {
     TeCp1X,           // CTETFParticleEffect::m_ControlPoint1.m_vecOffset[0]
     TeCp1Y,           // CTETFParticleEffect::m_ControlPoint1.m_vecOffset[1]
     TeCp1Z,           // CTETFParticleEffect::m_ControlPoint1.m_vecOffset[2]
+    // Ragdoll fields (`CTFRagdoll` / `DT_TFRagdoll`)
+    RagdollOrigin,    // m_vecRagdollOrigin (Vector)
+    RagdollForce,     // m_vecForce (Vector)
+    RagdollVel,       // m_vecRagdollVelocity (Vector)
+    RagdollPlayer,    // m_iPlayerIndex
+    RagdollGib,       // m_bGib
+    RagdollBurning,   // m_bBurning
+    RagdollGold,      // m_bGoldRagdoll
+    RagdollIce,       // m_bIceRagdoll
+    RagdollCloaked,   // m_bCloaked
 }
 
 /// Pre-decoded float encoding strategy.
@@ -1678,6 +1701,10 @@ fn classify_server_class(
                 ClassKind::TempExplosion
             } else if name == "CTETFParticleEffect" {
                 ClassKind::TempParticleEffect
+            } else if name == "CTETFBlood" {
+                ClassKind::TempBlood
+            } else if name == "CTFRagdoll" {
+                ClassKind::Ragdoll
             } else if name == "CTFFlameManager" {
                 ClassKind::FlameManager
             } else if name == "CTFViewModel" || name == "CBaseViewModel" {
@@ -1757,6 +1784,8 @@ fn classify_track_slot(
             (_, "m_nPlayerCond", _) if track_scene => TrackSlot::PlayerCond,
             (_, "m_nPlayerCondEx", _) if track_scene => TrackSlot::PlayerCondEx,
             (_, "m_nPlayerCondEx2", _) if track_scene => TrackSlot::PlayerCondEx2,
+            (_, "m_nPlayerCondEx3", _) if track_scene => TrackSlot::PlayerCondEx3,
+            (_, "m_bGlowEnabled", _) if track_scene => TrackSlot::GlowEnabled,
             (_, "_condition_bits", _) if track_scene => TrackSlot::ConditionBits,
             (_, "m_nDisguiseTeam", _) if track_scene => TrackSlot::DisguiseTeam,
             (_, "m_nDisguiseClass", _) if track_scene => TrackSlot::DisguiseClass,
@@ -1768,12 +1797,20 @@ fn classify_track_slot(
             (_, "m_bCarryingObject", _) if track_scene => TrackSlot::CarryingObject,
             (_, "m_iObserverMode", _) if track_scene => TrackSlot::ObserverMode,
             (_, "m_hObserverTarget", _) if track_scene => TrackSlot::ObserverTarget,
+            (_, "m_iFOV", _) if track_scene => TrackSlot::Fov,
+            (_, "m_iFOVStart", _) if track_scene => TrackSlot::FovStart,
+            (_, "m_flFOVTime", _) if track_scene => TrackSlot::FovTime,
+            (_, "m_flFOVRate", _) if track_scene => TrackSlot::FovRate,
+            ("m_nStreaks", "000", _) if track_scene => TrackSlot::KillStreak,
             (_, "m_flModelScale", _) if track_scene => TrackSlot::ModelScale,
             ("m_iAmmo", p, _) if track_scene => match p.parse::<u8>() {
                 Ok(i) if i < 6 => TrackSlot::PlayerAmmo(i),
                 _ => TrackSlot::None,
             },
             (_, "m_flCloakMeter", _) if track_scene => TrackSlot::CloakMeter,
+            (_, "m_flInvisChangeCompleteTime", _) if track_scene => {
+                TrackSlot::InvisChangeCompleteTime
+            }
             (_, "m_flChargeMeter", _) if track_scene => TrackSlot::ChargeMeter,
             (_, "m_flEnergyDrinkMeter" | "m_flHypeMeter", _) if track_scene => {
                 TrackSlot::EnergyDrinkMeter
@@ -1791,6 +1828,7 @@ fn classify_track_slot(
             "m_iWorldModelIndex" => TrackSlot::WorldModelIndex,
             "m_nModelIndex" => TrackSlot::ModelIndex,
             "m_iClip1" if track_scene => TrackSlot::WeaponClip1,
+            "m_iAttributeDefinitionIndex" if track_scene => TrackSlot::AttrDefIndex,
             _ => TrackSlot::None,
         },
         ClassKind::Weapon => match prop {
@@ -1806,6 +1844,7 @@ fn classify_track_slot(
             "m_iWeaponState" if track_scene => TrackSlot::WeaponState,
             "m_bCritFire" if track_scene => TrackSlot::WeaponCritFire,
             "m_nMuzzleFlashParity" if track_scene => TrackSlot::MuzzleFlashParity,
+            "m_iAttributeDefinitionIndex" if track_scene => TrackSlot::AttrDefIndex,
             _ => TrackSlot::None,
         },
         ClassKind::FlameManager => match prop {
@@ -1860,6 +1899,7 @@ fn classify_track_slot(
             (_, "m_iTimesUsed", _) => TrackSlot::ObjTeleTimesUsed,
             (_, "m_iAmmoMetal", _) => TrackSlot::ObjDispMetal,
             (_, "m_nFlagStatus", _) => TrackSlot::FlagStatus,
+            (_, "m_iItemDefinitionIndex", _) => TrackSlot::ItemDefIndex,
             (_, "m_hOwnerEntity" | "m_hOwner", _) => TrackSlot::OwnerEntity,
             ("DT_BaseAnimating", "m_nSequence", _) => TrackSlot::Sequence,
             ("DT_BaseAnimating", "m_flPlaybackRate", _) => TrackSlot::PlaybackRate,
@@ -1983,6 +2023,10 @@ fn classify_track_slot(
                 Ok(i) if i < 34 => TrackSlot::PrScore(i),
                 _ => TrackSlot::None,
             },
+            ("m_iStreaks", p) => match p.parse::<u16>() {
+                Ok(i) if i % 4 == 0 && (i / 4) < 34 => TrackSlot::PrStreaks((i / 4) as u8),
+                _ => TrackSlot::None,
+            },
             _ => TrackSlot::None,
         },
         ClassKind::Team => match prop {
@@ -2006,6 +2050,8 @@ fn classify_track_slot(
             "m_iTrainSpeedLevel" => TrackSlot::TrainSpeedLevel,
             "m_nNumCappers" => TrackSlot::TrainNumCappers,
             "m_flRecedeTime" => TrackSlot::TrainRecedeTime,
+            "m_hGlowEnt" => TrackSlot::TrainGlowEnt,
+            "m_iTeamNum" => TrackSlot::TeamNum,
             _ => TrackSlot::None,
         },
         ClassKind::GameRules => match prop {
@@ -2016,6 +2062,7 @@ fn classify_track_slot(
             "m_bInOvertime" => TrackSlot::GrInOvertime,
             "m_iRoundState" => TrackSlot::GrRoundState,
             "m_nMatchGroupType" => TrackSlot::GrMatchGroupType,
+            "m_flMapResetTime" => TrackSlot::GrMapResetTime,
             _ => TrackSlot::None,
         },
         ClassKind::Wearable => match prop {
@@ -2081,6 +2128,28 @@ fn classify_track_slot(
             "m_iWeaponID" => TrackSlot::TeWeaponId,
             "entindex" => TrackSlot::TeEntIndex,
             "m_iCustomParticleIndex" => TrackSlot::TeCustomParticle,
+            _ => TrackSlot::None,
+        },
+        ClassKind::TempBlood => match prop {
+            "m_vecOrigin[0]" => TrackSlot::TeOriginX,
+            "m_vecOrigin[1]" => TrackSlot::TeOriginY,
+            "m_vecOrigin[2]" => TrackSlot::TeOriginZ,
+            "m_vecNormal" => TrackSlot::TeNormal,
+            "entindex" => TrackSlot::TeEntIndex,
+            _ => TrackSlot::None,
+        },
+        ClassKind::Ragdoll => match prop {
+            "m_vecRagdollOrigin" => TrackSlot::RagdollOrigin,
+            "m_vecForce" => TrackSlot::RagdollForce,
+            "m_vecRagdollVelocity" => TrackSlot::RagdollVel,
+            "m_iPlayerIndex" => TrackSlot::RagdollPlayer,
+            "m_iTeam" => TrackSlot::TeamNum,
+            "m_iClass" => TrackSlot::PlayerClass,
+            "m_bGib" => TrackSlot::RagdollGib,
+            "m_bBurning" => TrackSlot::RagdollBurning,
+            "m_bGoldRagdoll" => TrackSlot::RagdollGold,
+            "m_bIceRagdoll" => TrackSlot::RagdollIce,
+            "m_bCloaked" => TrackSlot::RagdollCloaked,
             _ => TrackSlot::None,
         },
         ClassKind::TempParticleEffect => match prop {
