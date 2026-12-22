@@ -74,14 +74,22 @@ const SKIP_SURF_MASK: i32 = SURF_NODRAW | SURF_HINT | SURF_SKIP | SURF_TRIGGER;
 
 // `CONTENTS_*` / `MASK_OPAQUE` / `LEAF_FLAGS_*` / `DWL_FLAGS_*` from `bspflags.h` & `bspfile.h`
 const CONTENTS_SOLID: i32 = 0x0001;
+const CONTENTS_WINDOW: i32 = 0x0002;
+const CONTENTS_GRATE: i32 = 0x0008;
 const CONTENTS_OPAQUE: i32 = 0x0080;
 const CONTENTS_MOVEABLE: i32 = 0x4000;
 const MASK_OPAQUE: i32 = CONTENTS_SOLID | CONTENTS_MOVEABLE | CONTENTS_OPAQUE;
+/// Solid map brushes collided by `COLLISION_GROUP_DEBRIS` ragdolls (worldspawn, `func_detail`, windows, grates).
+const MASK_RAGDOLL_SOLID: i32 = MASK_OPAQUE | CONTENTS_WINDOW | CONTENTS_GRATE;
 const LEAF_FLAGS_SKY: u8 = 0x01;
 const LEAF_FLAGS_SKY2D: u8 = 0x04;
 const DWL_FLAGS_INAMBIENTCUBE: i32 = 0x01;
 const BRUSHSIDE_SKY_BIT: u32 = 1 << 31;
 const BRUSHSIDE_PLANE_MASK: u32 = !BRUSHSIDE_SKY_BIT;
+/// Set on `BspTree::brushes[i].1` for brushes that are ragdoll-solid (window/grate) but NOT `MASK_OPAQUE`,
+/// so `trace_hits_sky` skips them while `query_capsule_contacts` collides with them.
+const BRUSH_NON_OPAQUE_BIT: u16 = 1 << 15;
+const BRUSH_NSIDES_MASK: u16 = !BRUSH_NON_OPAQUE_BIT;
 
 pub const MAX_WORLD_TEXTURES: usize = 4090;
 pub const MAX_CUBEMAPS: usize = 256;
@@ -544,6 +552,133 @@ pub struct BspSeedProp {
     pub cp_models: Option<[String; 3]>,
 }
 
+/// Contact point returned by `BspTree::query_capsule_contacts` for rigid-body XPBD ragdoll physics.
+#[derive(Debug, Clone, Copy)]
+pub struct WorldContact {
+    /// Contact point on the static world surface (Source world inches).
+    pub point_world: [f32; 3],
+    /// Closest point on the capsule's inner segment `[a, b]` (Source world inches).
+    pub seg_point: [f32; 3],
+    /// Outward unit surface normal pointing from static world toward the dynamic body.
+    pub normal: [f32; 3],
+    /// Positive penetration depth (`> 0.0`) along `normal`.
+    pub depth: f32,
+}
+
+/// Static world collision triangle (playable terrain displacement or solid static prop `.phy` hull).
+#[derive(Debug, Clone, Copy)]
+struct CollTri {
+    v0: [f32; 3],
+    v1: [f32; 3],
+    v2: [f32; 3],
+    /// Outward unit face normal.
+    normal: [f32; 3],
+    /// `true` for single-sided displacement terrain (enables backside push-out protection).
+    one_sided: bool,
+}
+
+/// Compact 2D XY spatial hash grid accelerating capsule vs displacement & static-prop `.phy` collision.
+#[derive(Debug, Clone, Default)]
+struct CollTriGrid {
+    min_x: f32,
+    min_y: f32,
+    inv_cell: f32,
+    nx: usize,
+    ny: usize,
+    /// Flat `nx * ny` cell `(start, len)` ranges into `tri_indices`.
+    cells: Vec<(u32, u32)>,
+    tri_indices: Vec<u32>,
+    tris: Vec<CollTri>,
+}
+
+impl CollTriGrid {
+    const CELL_SIZE: f32 = 128.0;
+    const MAX_DIM: usize = 256;
+
+    fn build(tris: Vec<CollTri>) -> Self {
+        if tris.is_empty() {
+            return Self::default();
+        }
+        let mut min_x = f32::MAX;
+        let mut min_y = f32::MAX;
+        let mut max_x = f32::MIN;
+        let mut max_y = f32::MIN;
+        for t in &tris {
+            for v in [t.v0, t.v1, t.v2] {
+                min_x = min_x.min(v[0]);
+                min_y = min_y.min(v[1]);
+                max_x = max_x.max(v[0]);
+                max_y = max_y.max(v[1]);
+            }
+        }
+        let span_x = (max_x - min_x).max(Self::CELL_SIZE);
+        let span_y = (max_y - min_y).max(Self::CELL_SIZE);
+        let cell_size = Self::CELL_SIZE
+            .max(span_x / Self::MAX_DIM as f32)
+            .max(span_y / Self::MAX_DIM as f32);
+        let inv_cell = 1.0 / cell_size;
+        let nx = ((span_x * inv_cell).ceil() as usize).clamp(1, Self::MAX_DIM);
+        let ny = ((span_y * inv_cell).ceil() as usize).clamp(1, Self::MAX_DIM);
+        let num_cells = nx * ny;
+        let mut counts = vec![0u32; num_cells];
+        for t in &tris {
+            let tmin_x = t.v0[0].min(t.v1[0]).min(t.v2[0]);
+            let tmax_x = t.v0[0].max(t.v1[0]).max(t.v2[0]);
+            let tmin_y = t.v0[1].min(t.v1[1]).min(t.v2[1]);
+            let tmax_y = t.v0[1].max(t.v1[1]).max(t.v2[1]);
+            let x0 = (((tmin_x - min_x) * inv_cell).floor() as isize).clamp(0, nx as isize - 1) as usize;
+            let x1 = (((tmax_x - min_x) * inv_cell).floor() as isize).clamp(0, nx as isize - 1) as usize;
+            let y0 = (((tmin_y - min_y) * inv_cell).floor() as isize).clamp(0, ny as isize - 1) as usize;
+            let y1 = (((tmax_y - min_y) * inv_cell).floor() as isize).clamp(0, ny as isize - 1) as usize;
+            for cy in y0..=y1 {
+                let row = cy * nx;
+                for cx in x0..=x1 {
+                    counts[row + cx] += 1;
+                }
+            }
+        }
+        let mut cells = vec![(0u32, 0u32); num_cells];
+        let mut total = 0u32;
+        for (i, &c) in counts.iter().enumerate() {
+            cells[i] = (total, c);
+            total = total.saturating_add(c);
+        }
+        let mut tri_indices = vec![0u32; total as usize];
+        let mut cursors: Vec<u32> = cells.iter().map(|&(s, _)| s).collect();
+        for (ti, t) in tris.iter().enumerate() {
+            let tmin_x = t.v0[0].min(t.v1[0]).min(t.v2[0]);
+            let tmax_x = t.v0[0].max(t.v1[0]).max(t.v2[0]);
+            let tmin_y = t.v0[1].min(t.v1[1]).min(t.v2[1]);
+            let tmax_y = t.v0[1].max(t.v1[1]).max(t.v2[1]);
+            let x0 = (((tmin_x - min_x) * inv_cell).floor() as isize).clamp(0, nx as isize - 1) as usize;
+            let x1 = (((tmax_x - min_x) * inv_cell).floor() as isize).clamp(0, nx as isize - 1) as usize;
+            let y0 = (((tmin_y - min_y) * inv_cell).floor() as isize).clamp(0, ny as isize - 1) as usize;
+            let y1 = (((tmax_y - min_y) * inv_cell).floor() as isize).clamp(0, ny as isize - 1) as usize;
+            for cy in y0..=y1 {
+                let row = cy * nx;
+                for cx in x0..=x1 {
+                    let ci = row + cx;
+                    let dst = cursors[ci] as usize;
+                    if dst < tri_indices.len() {
+                        tri_indices[dst] = ti as u32;
+                        cursors[ci] += 1;
+                    }
+                }
+            }
+        }
+        Self {
+            min_x,
+            min_y,
+            inv_cell,
+            nx,
+            ny,
+            cells,
+            tri_indices,
+            tris,
+        }
+    }
+}
+
 /// Compact BSP tree for O(depth ~15) point-to-leaf, PVS-stage, VRAD ambient cube, worldlights,
 /// sky-visibility brush raytracing, & cubemap lookups.
 /// Static BSP `point_spotlight` volumetric light cone (clipped once against BSP geometry at load).
@@ -628,6 +763,8 @@ pub struct BspTree {
     /// Static active `env_sprite` / `env_lightglow` lamp halos parsed from `LUMP_ENTITIES`.
     pub map_light_glows: Vec<MapLightGlow>,
     wl_grid: WorldLightGrid,
+    /// Spatial hash grid of playable displacement & solid static-prop `.phy` collision triangles.
+    coll_tris: CollTriGrid,
 }
 
 impl BspTree {
@@ -1708,9 +1845,13 @@ impl BspTree {
                                 continue;
                             }
                             seen_brushes[slot] = bi;
-                            let Some(&(first_side, num_sides)) = brushes.get(bi as usize) else {
+                            let Some(&(first_side, packed_sides)) = brushes.get(bi as usize) else {
                                 continue;
                             };
+                            if (packed_sides & BRUSH_NON_OPAQUE_BIT) != 0 {
+                                continue;
+                            }
+                            let num_sides = packed_sides & BRUSH_NSIDES_MASK;
                             if num_sides == 0 {
                                 continue;
                             }
@@ -1788,6 +1929,169 @@ impl BspTree {
             t1 = item.2;
         }
         best_sky
+    }
+
+    /// Query static world contacts for a rigid-body capsule `(a, b, radius)` against:
+    /// 1. Solid BSP brushes (`CONTENTS_SOLID | CONTENTS_MOVEABLE | CONTENTS_WINDOW | CONTENTS_GRATE`,
+    ///    including `func_detail` stairs/ramps/ledges) via exact segment clipping + closest-point projection.
+    /// 2. Playable terrain displacements and solid static-prop `.phy` collision meshes via `coll_tris`.
+    pub fn query_capsule_contacts(
+        &self,
+        a: [f32; 3],
+        b: [f32; 3],
+        radius: f32,
+        out: &mut Vec<WorldContact>,
+    ) {
+        let bmin = [
+            a[0].min(b[0]) - radius,
+            a[1].min(b[1]) - radius,
+            a[2].min(b[2]) - radius,
+        ];
+        let bmax = [
+            a[0].max(b[0]) + radius,
+            a[1].max(b[1]) + radius,
+            a[2].max(b[2]) + radius,
+        ];
+
+        // 1. Solid BSP brushes overlapping capsule AABB
+        if !self.nodes.is_empty() && !self.brushes.is_empty() && !self.brush_planes.is_empty() {
+            let nodes = self.nodes.as_slice();
+            let planes = self.brush_planes.as_slice();
+            let sides = self.brush_sides.as_slice();
+            let brushes = self.brushes.as_slice();
+            let leaf_brushes = self.leaf_brushes.as_slice();
+            let leaf_brush_ranges = self.leaf_brush_ranges.as_slice();
+
+            let mut seen_brushes = [u16::MAX; 128];
+            let mut stack = [0i32; 128];
+            let mut sp = 1usize;
+            stack[0] = 0;
+
+            while sp > 0 {
+                sp -= 1;
+                let idx = stack[sp];
+                if idx < 0 {
+                    let leaf = (-1 - idx) as usize;
+                    if let Some(&(first_lb, num_lb)) = leaf_brush_ranges.get(leaf) {
+                        let lb_start = first_lb as usize;
+                        let lb_end = (lb_start + num_lb as usize).min(leaf_brushes.len());
+                        for &bi in &leaf_brushes[lb_start..lb_end] {
+                            let slot = (bi as usize) & 127;
+                            if seen_brushes[slot] == bi {
+                                continue;
+                            }
+                            seen_brushes[slot] = bi;
+                            let Some(&(first_side, packed_sides)) = brushes.get(bi as usize) else {
+                                continue;
+                            };
+                            let num_sides = (packed_sides & BRUSH_NSIDES_MASK) as usize;
+                            if num_sides == 0 {
+                                continue;
+                            }
+                            let s_start = first_side as usize;
+                            let s_end = (s_start + num_sides).min(sides.len());
+                            collide_capsule_brush(a, b, radius, &sides[s_start..s_end], planes, out);
+                        }
+                    }
+                    continue;
+                }
+                let Some(n) = nodes.get(idx as usize) else {
+                    continue;
+                };
+                let nx = n.plane_normal[0];
+                let ny = n.plane_normal[1];
+                let nz = n.plane_normal[2];
+                let max_d = (if nx >= 0.0 { bmax[0] } else { bmin[0] }) * nx
+                    + (if ny >= 0.0 { bmax[1] } else { bmin[1] }) * ny
+                    + (if nz >= 0.0 { bmax[2] } else { bmin[2] }) * nz
+                    - n.plane_dist;
+                let min_d = (if nx >= 0.0 { bmin[0] } else { bmax[0] }) * nx
+                    + (if ny >= 0.0 { bmin[1] } else { bmax[1] }) * ny
+                    + (if nz >= 0.0 { bmin[2] } else { bmax[2] }) * nz
+                    - n.plane_dist;
+                if max_d >= 0.0 && sp < stack.len() {
+                    stack[sp] = n.children[0];
+                    sp += 1;
+                }
+                if min_d <= 0.0 && sp < stack.len() {
+                    stack[sp] = n.children[1];
+                    sp += 1;
+                }
+            }
+        }
+
+        // 2. Playable terrain displacements + solid static prop `.phy` collision triangles
+        let grid = &self.coll_tris;
+        if !grid.tris.is_empty() && grid.nx > 0 && grid.ny > 0 {
+            let x0 = (((bmin[0] - grid.min_x) * grid.inv_cell).floor() as isize)
+                .clamp(0, grid.nx as isize - 1) as usize;
+            let x1 = (((bmax[0] - grid.min_x) * grid.inv_cell).floor() as isize)
+                .clamp(0, grid.nx as isize - 1) as usize;
+            let y0 = (((bmin[1] - grid.min_y) * grid.inv_cell).floor() as isize)
+                .clamp(0, grid.ny as isize - 1) as usize;
+            let y1 = (((bmax[1] - grid.min_y) * grid.inv_cell).floor() as isize)
+                .clamp(0, grid.ny as isize - 1) as usize;
+            let mut seen_tris = [u32::MAX; 128];
+            for cy in y0..=y1 {
+                let row = cy * grid.nx;
+                for cx in x0..=x1 {
+                    let (start, len) = grid.cells[row + cx];
+                    let s = start as usize;
+                    let e = (s + len as usize).min(grid.tri_indices.len());
+                    for &ti in &grid.tri_indices[s..e] {
+                        let slot = (ti as usize) & 127;
+                        if seen_tris[slot] == ti {
+                            continue;
+                        }
+                        seen_tris[slot] = ti;
+                        let tri = grid.tris[ti as usize];
+                        let tmin_z = tri.v0[2].min(tri.v1[2]).min(tri.v2[2]);
+                        let tmax_z = tri.v0[2].max(tri.v1[2]).max(tri.v2[2]);
+                        if tmax_z < bmin[2] || tmin_z > bmax[2] {
+                            continue;
+                        }
+                        let tmin_x = tri.v0[0].min(tri.v1[0]).min(tri.v2[0]);
+                        let tmax_x = tri.v0[0].max(tri.v1[0]).max(tri.v2[0]);
+                        if tmax_x < bmin[0] || tmin_x > bmax[0] {
+                            continue;
+                        }
+                        let tmin_y = tri.v0[1].min(tri.v1[1]).min(tri.v2[1]);
+                        let tmax_y = tri.v0[1].max(tri.v1[1]).max(tri.v2[1]);
+                        if tmax_y < bmin[1] || tmin_y > bmax[1] {
+                            continue;
+                        }
+                        collide_capsule_tri(a, b, radius, &tri, out);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Build a synthetic floor-plane `BspTree` (solid brush `z <= floor_z`) for unit tests.
+    #[cfg(test)]
+    pub(crate) fn test_floor_plane(floor_z: f32) -> Self {
+        let planes = vec![
+            [0.0, 0.0, 1.0, floor_z],     // top face z <= floor_z
+            [0.0, 0.0, -1.0, 4096.0],     // bottom face z >= -4096
+            [1.0, 0.0, 0.0, 8192.0],      // +X
+            [-1.0, 0.0, 0.0, 8192.0],     // -X
+            [0.0, 1.0, 0.0, 8192.0],      // +Y
+            [0.0, -1.0, 0.0, 8192.0],     // -Y
+        ];
+        Self {
+            nodes: vec![BspNode {
+                plane_normal: [0.0, 0.0, 1.0],
+                plane_dist: floor_z,
+                children: [-1, -2],
+            }],
+            leaf_stage: vec![0, STAGE_INVALID],
+            brush_planes: planes,
+            brush_sides: vec![0, 1, 2, 3, 4, 5],
+            brushes: vec![(0, 6)],
+            leaf_brushes: vec![0, 0],
+            leaf_brush_ranges: vec![(0, 1), (1, 1)],
+            ..Self::default()
+        }
     }
 
     /// Compute direct sunlight visibility `[0.0..1.0]` at `pos` matching Source Engine
@@ -2132,6 +2436,355 @@ impl Default for BspEnvironment {
             fx_tex_ids: [0; 6],
             decal_tex_ids: [0; 5],
         }
+    }
+}
+
+/// Exact capsule `(a, b, radius)` vs convex BSP brush contact generation.
+/// Clips segment `[a, b]` against Minkowski-expanded brush planes (`d_i + radius`) and projects
+/// up to two surviving endpoints onto the unexpanded brush via alternating projection (eliminating
+/// false corner bevel hits while giving flat-resting capsules two stable support contacts).
+#[inline]
+fn collide_capsule_brush(
+    a: [f32; 3],
+    b: [f32; 3],
+    radius: f32,
+    sides: &[u32],
+    planes: &[[f32; 4]],
+    out: &mut Vec<WorldContact>,
+) {
+    let mut t0 = 0.0f32;
+    let mut t1 = 1.0f32;
+    for &packed_side in sides {
+        let p_idx = (packed_side & BRUSHSIDE_PLANE_MASK) as usize;
+        let Some(&pl) = planes.get(p_idx) else {
+            continue;
+        };
+        let d_exp = pl[3] + radius;
+        let da = a[0] * pl[0] + a[1] * pl[1] + a[2] * pl[2] - d_exp;
+        let db = b[0] * pl[0] + b[1] * pl[1] + b[2] * pl[2] - d_exp;
+        if da >= 0.0 && db >= 0.0 {
+            return;
+        }
+        if da <= 0.0 && db <= 0.0 {
+            continue;
+        }
+        let denom = da - db;
+        if denom.abs() > 1e-7 {
+            let t_cross = (da / denom).clamp(0.0, 1.0);
+            if da > 0.0 {
+                t0 = t0.max(t_cross);
+            } else {
+                t1 = t1.min(t_cross);
+            }
+            if t0 > t1 {
+                return;
+            }
+        }
+    }
+
+    let mut samples = [[0.0f32; 3]; 2];
+    let n_samples = if (t1 - t0) > 0.02 && dist3_sq(a, b) > 1e-4 {
+        samples[0] = lerp3(a, b, t0);
+        samples[1] = lerp3(a, b, t1);
+        2
+    } else {
+        samples[0] = lerp3(a, b, 0.5 * (t0 + t1));
+        1
+    };
+
+    let r2 = radius * radius;
+    for &p in &samples[..n_samples] {
+        let mut max_sd = f32::NEG_INFINITY;
+        let mut best_n = [0.0f32, 0.0, 1.0];
+        for &packed_side in sides {
+            let p_idx = (packed_side & BRUSHSIDE_PLANE_MASK) as usize;
+            let Some(&pl) = planes.get(p_idx) else {
+                continue;
+            };
+            let sd = p[0] * pl[0] + p[1] * pl[1] + p[2] * pl[2] - pl[3];
+            if sd > max_sd {
+                max_sd = sd;
+                best_n = [pl[0], pl[1], pl[2]];
+            }
+        }
+        if max_sd >= radius {
+            continue;
+        }
+        if max_sd <= 0.0 {
+            // Segment point is inside the unexpanded brush: push out along shallowest face.
+            let depth = radius - max_sd;
+            out.push(WorldContact {
+                point_world: [
+                    p[0] - best_n[0] * max_sd,
+                    p[1] - best_n[1] * max_sd,
+                    p[2] - best_n[2] * max_sd,
+                ],
+                seg_point: p,
+                normal: best_n,
+                depth,
+            });
+        } else {
+            // Project onto the convex brush (3 alternating-projection passes) to reject bevel corners
+            // and compute exact edge/vertex contact normals.
+            let mut q = p;
+            for _ in 0..3 {
+                let mut moved = false;
+                for &packed_side in sides {
+                    let p_idx = (packed_side & BRUSHSIDE_PLANE_MASK) as usize;
+                    let Some(&pl) = planes.get(p_idx) else {
+                        continue;
+                    };
+                    let sd = q[0] * pl[0] + q[1] * pl[1] + q[2] * pl[2] - pl[3];
+                    if sd > 0.0 {
+                        q[0] -= pl[0] * sd;
+                        q[1] -= pl[1] * sd;
+                        q[2] -= pl[2] * sd;
+                        moved = true;
+                    }
+                }
+                if !moved {
+                    break;
+                }
+            }
+            let diff = sub3(p, q);
+            let d2 = dot3(diff, diff);
+            if d2 >= r2 {
+                continue;
+            }
+            if d2 > 1e-8 {
+                let d = d2.sqrt();
+                let inv_d = 1.0 / d;
+                out.push(WorldContact {
+                    point_world: q,
+                    seg_point: p,
+                    normal: [diff[0] * inv_d, diff[1] * inv_d, diff[2] * inv_d],
+                    depth: radius - d,
+                });
+            } else {
+                out.push(WorldContact {
+                    point_world: q,
+                    seg_point: p,
+                    normal: best_n,
+                    depth: radius - max_sd,
+                });
+            }
+        }
+    }
+}
+
+/// Exact closest point on triangle `(a, b, c)` to query point `p` (Ericson, *Real-Time Collision Detection*).
+#[inline]
+fn closest_point_on_tri(p: [f32; 3], a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> [f32; 3] {
+    let ab = sub3(b, a);
+    let ac = sub3(c, a);
+    let ap = sub3(p, a);
+    let d1 = dot3(ab, ap);
+    let d2 = dot3(ac, ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return a;
+    }
+    let bp = sub3(p, b);
+    let d3 = dot3(ab, bp);
+    let d4 = dot3(ac, bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return b;
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3);
+        return [a[0] + ab[0] * v, a[1] + ab[1] * v, a[2] + ab[2] * v];
+    }
+    let cp = sub3(p, c);
+    let d5 = dot3(ab, cp);
+    let d6 = dot3(ac, cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return c;
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6);
+        return [a[0] + ac[0] * w, a[1] + ac[1] * w, a[2] + ac[2] * w];
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        let bc = sub3(c, b);
+        return [b[0] + bc[0] * w, b[1] + bc[1] * w, b[2] + bc[2] * w];
+    }
+    let denom = 1.0 / (va + vb + vc);
+    let v = vb * denom;
+    let w = vc * denom;
+    [
+        a[0] + ab[0] * v + ac[0] * w,
+        a[1] + ab[1] * v + ac[1] * w,
+        a[2] + ab[2] * v + ac[2] * w,
+    ]
+}
+
+/// Exact closest point pair `(c1 on [p1,q1], c2 on [p2,q2])` between two 3D segments.
+#[inline]
+fn closest_points_segments(
+    p1: [f32; 3],
+    q1: [f32; 3],
+    p2: [f32; 3],
+    q2: [f32; 3],
+) -> ([f32; 3], [f32; 3]) {
+    let d1 = sub3(q1, p1);
+    let d2 = sub3(q2, p2);
+    let r = sub3(p1, p2);
+    let a = dot3(d1, d1);
+    let e = dot3(d2, d2);
+    let f = dot3(d2, r);
+    let (s, t) = if a <= 1e-8 && e <= 1e-8 {
+        (0.0, 0.0)
+    } else if a <= 1e-8 {
+        (0.0, (f / e).clamp(0.0, 1.0))
+    } else {
+        let c = dot3(d1, r);
+        if e <= 1e-8 {
+            ((-c / a).clamp(0.0, 1.0), 0.0)
+        } else {
+            let b = dot3(d1, d2);
+            let denom = a * e - b * b;
+            let mut s = if denom.abs() > 1e-8 {
+                ((b * f - c * e) / denom).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let mut t = (b * s + f) / e;
+            if t < 0.0 {
+                t = 0.0;
+                s = (-c / a).clamp(0.0, 1.0);
+            } else if t > 1.0 {
+                t = 1.0;
+                s = ((b - c) / a).clamp(0.0, 1.0);
+            }
+            (s, t)
+        }
+    };
+    (
+        [p1[0] + d1[0] * s, p1[1] + d1[1] * s, p1[2] + d1[2] * s],
+        [p2[0] + d2[0] * t, p2[1] + d2[1] * t, p2[2] + d2[2] * t],
+    )
+}
+
+/// Exact capsule `(a, b, radius)` vs triangle contact generation (with one-sided push-out
+/// protection for terrain displacements so fast limbs never sink under ground sheets).
+#[inline]
+fn collide_capsule_tri(
+    a: [f32; 3],
+    b: [f32; 3],
+    radius: f32,
+    tri: &CollTri,
+    out: &mut Vec<WorldContact>,
+) {
+    let n = tri.normal;
+    let da = dot3(sub3(a, tri.v0), n);
+    let db = dot3(sub3(b, tri.v0), n);
+    if da >= radius && db >= radius {
+        return;
+    }
+    if tri.one_sided {
+        if da < -2.5 * radius && db < -2.5 * radius {
+            return;
+        }
+    } else if da <= -radius && db <= -radius {
+        return;
+    }
+
+    let r2 = radius * radius;
+    let qa = closest_point_on_tri(a, tri.v0, tri.v1, tri.v2);
+    let d2_a = dist3_sq(a, qa);
+    let qb = closest_point_on_tri(b, tri.v0, tri.v1, tri.v2);
+    let d2_b = dist3_sq(b, qb);
+
+    let emit_pair = |p_seg: [f32; 3], q_tri: [f32; 3], out: &mut Vec<WorldContact>| {
+        let diff = sub3(p_seg, q_tri);
+        let d2 = dot3(diff, diff);
+        if d2 >= r2 {
+            return;
+        }
+        let sd_plane = dot3(sub3(p_seg, tri.v0), n);
+        if tri.one_sided {
+            if sd_plane < -2.5 * radius {
+                return;
+            }
+            if sd_plane <= 0.0 {
+                let depth = (radius - sd_plane).min(radius * 2.5);
+                out.push(WorldContact {
+                    point_world: q_tri,
+                    seg_point: p_seg,
+                    normal: n,
+                    depth,
+                });
+                return;
+            }
+        }
+        if d2 > 1e-8 {
+            let d = d2.sqrt();
+            let inv_d = 1.0 / d;
+            let mut cn = [diff[0] * inv_d, diff[1] * inv_d, diff[2] * inv_d];
+            if tri.one_sided && dot3(cn, n) < 0.0 {
+                cn = n;
+            }
+            out.push(WorldContact {
+                point_world: q_tri,
+                seg_point: p_seg,
+                normal: cn,
+                depth: radius - d,
+            });
+        } else {
+            out.push(WorldContact {
+                point_world: q_tri,
+                seg_point: p_seg,
+                normal: n,
+                depth: radius,
+            });
+        }
+    };
+
+    // If both endpoints touch this triangle (capsule lying flat on slope/floor), emit both!
+    if d2_a < r2 && d2_b < r2 && dist3_sq(a, b) > 1e-4 {
+        emit_pair(a, qa, out);
+        emit_pair(b, qb, out);
+        return;
+    }
+
+    let mut best_d2 = d2_a;
+    let mut best_p = a;
+    let mut best_q = qa;
+    if d2_b < best_d2 {
+        best_d2 = d2_b;
+        best_p = b;
+        best_q = qb;
+    }
+
+    // Check segment-plane crossing (handles capsule mid-section piercing a triangle face)
+    if (da > 0.0 && db < 0.0) || (da < 0.0 && db > 0.0) {
+        let t = (da / (da - db)).clamp(0.0, 1.0);
+        let pm = lerp3(a, b, t);
+        let qm = closest_point_on_tri(pm, tri.v0, tri.v1, tri.v2);
+        let d2_m = dist3_sq(pm, qm);
+        if d2_m < best_d2 {
+            best_d2 = d2_m;
+            best_p = pm;
+            best_q = qm;
+        }
+    }
+
+    // Check segment vs 3 triangle edges (handles capsule straddling a ridge/ledge)
+    for (e0, e1) in [(tri.v0, tri.v1), (tri.v1, tri.v2), (tri.v2, tri.v0)] {
+        let (pe, qe) = closest_points_segments(a, b, e0, e1);
+        let d2_e = dist3_sq(pe, qe);
+        if d2_e < best_d2 {
+            best_d2 = d2_e;
+            best_p = pe;
+            best_q = qe;
+        }
+    }
+
+    if best_d2 < r2 {
+        emit_pair(best_p, best_q, out);
     }
 }
 
@@ -2806,6 +3459,7 @@ struct SprpInstance {
     prop_type: usize,
     first_leaf: usize,
     p_leaf_cnt: usize,
+    solid: u8,
     skin: i32,
     lighting_origin: Option<[f32; 3]>,
     uniform_scale: f32,
@@ -2885,6 +3539,7 @@ fn parse_sprp_header(raw: &[u8], sprp_version: u16) -> Option<ParsedSprp> {
         }
         let first_leaf = u16_le(raw, o + 26) as usize;
         let p_leaf_cnt = u16_le(raw, o + 28) as usize;
+        let solid = raw.get(o + 30).copied().unwrap_or(0);
         let skin = i32_le(raw, o + 32);
         // Valve `public/gamebspfile.h:168-245`:
         // - v4..v8 (`stride <= 68`): `unsigned char m_Flags` is at offset 31.
@@ -2933,6 +3588,7 @@ fn parse_sprp_header(raw: &[u8], sprp_version: u16) -> Option<ParsedSprp> {
             prop_type,
             first_leaf,
             p_leaf_cnt,
+            solid,
             skin,
             lighting_origin,
             uniform_scale,
@@ -3703,6 +4359,18 @@ where
         (0..unique_world_mats.len()).map(|_| Mutex::new(None)).collect();
     let prop_mdls_out: Vec<Mutex<Option<ParsedMdl>>> =
         (0..prop_dict_len).map(|_| Mutex::new(None)).collect();
+    let prop_phys_out: Vec<Mutex<Option<Vec<([f32; 3], [f32; 3], [f32; 3])>>>> =
+        (0..prop_dict_len).map(|_| Mutex::new(None)).collect();
+    let mut prop_needs_phy = vec![false; prop_dict_len];
+    if let Some(ref sprp) = parsed_sprp {
+        for inst in &sprp.instances {
+            if inst.solid == 6 || inst.solid == 2 {
+                if let Some(slot) = prop_needs_phy.get_mut(inst.prop_type) {
+                    *slot = true;
+                }
+            }
+        }
+    }
     let cube_decoded_out: Vec<Mutex<Option<DecodedCubemap>>> =
         (0..cube_targets.len()).map(|_| Mutex::new(None)).collect();
     let pvs_out: Mutex<Option<(BspTree, usize, Vec<i16>, Option<SkyCameraInfo>)>> = Mutex::new(None);
@@ -3764,6 +4432,8 @@ where
         let wl_o = &wl_out;
         let lut_o = &lut_out;
         let mdls_o = &prop_mdls_out;
+        let phys_o = &prop_phys_out;
+        let prop_needs_phy_ref = prop_needs_phy.as_slice();
         let cubes_o = &cube_decoded_out;
         let vmts_o = &world_vmts_out;
         let faces_len = faces.len();
@@ -3812,7 +4482,20 @@ where
                     }
                     Stage2Job::PropMdl(pt) => {
                         if let Some(sprp) = sprp_ref.as_ref() {
-                            if let Some(parsed) = load_mdl(assets_ref, &sprp.dict_names[pt]) {
+                            let mpath = &sprp.dict_names[pt];
+                            let parsed_opt = load_mdl(assets_ref, mpath);
+                            if prop_needs_phy_ref.get(pt).copied().unwrap_or(false) {
+                                let norm = mpath
+                                    .replace('\\', "/")
+                                    .trim_start_matches('/')
+                                    .to_ascii_lowercase();
+                                let stem = norm.strip_suffix(".mdl").unwrap_or(&norm);
+                                let phy_tris = assets_ref
+                                    .read_file(&format!("{stem}.phy"))
+                                    .and_then(|b| crate::ragdoll::parse_phy_collision_tris(&b));
+                                *phys_o[pt].lock().unwrap() = phy_tris;
+                            }
+                            if let Some(parsed) = parsed_opt {
                                 *mdls_o[pt].lock().unwrap() = Some(parsed);
                             }
                         }
@@ -3986,6 +4669,10 @@ where
         rgba
     });
     let mdl_cache: Vec<Option<ParsedMdl>> = prop_mdls_out
+        .into_iter()
+        .map(|m| m.into_inner().unwrap())
+        .collect();
+    let prop_phy_cache: Vec<Option<Vec<([f32; 3], [f32; 3], [f32; 3])>>> = prop_phys_out
         .into_iter()
         .map(|m| m.into_inner().unwrap())
         .collect();
@@ -5285,6 +5972,7 @@ where
     // onto the actual displaced triangles with exact displaced positions, normals, & HDR lightmaps!
     let mut disp_face_mesh: FxHashMap<usize, (u32, usize)> = FxHashMap::default();
     disp_face_mesh.reserve(dispinfos.len());
+    let mut coll_tris_acc: Vec<CollTri> = Vec::with_capacity(dispinfos.len() * 64);
 
     for disp in &dispinfos {
         if !(2..=4).contains(&disp.power) {
@@ -5486,10 +6174,156 @@ where
                 } else {
                     dst.extend_from_slice(&[i00, i01, i11, i00, i11, i10]);
                 }
+                if st != STAGE_SKY3D {
+                    let p00 = grid_pos[row * side + col];
+                    let p10 = grid_pos[row * side + col + 1];
+                    let p01 = grid_pos[(row + 1) * side + col];
+                    let p11 = grid_pos[(row + 1) * side + col + 1];
+                    let n_ref = grid_n[row * side + col];
+                    let mut push_disp_tri = |a: [f32; 3], b: [f32; 3], c: [f32; 3]| {
+                        let raw_n = cross3(sub3(b, a), sub3(c, a));
+                        let len = (raw_n[0] * raw_n[0] + raw_n[1] * raw_n[1] + raw_n[2] * raw_n[2]).sqrt();
+                        if len > 1e-4 {
+                            let inv_l = 1.0 / len;
+                            let mut n = [raw_n[0] * inv_l, raw_n[1] * inv_l, raw_n[2] * inv_l];
+                            if dot3(n, n_ref) < 0.0 {
+                                n = [-n[0], -n[1], -n[2]];
+                            }
+                            coll_tris_acc.push(CollTri {
+                                v0: a,
+                                v1: b,
+                                v2: c,
+                                normal: n,
+                                one_sided: true,
+                            });
+                        }
+                    };
+                    if ((row + col) & 1) == 0 {
+                        push_disp_tri(p00, p10, p01);
+                        push_disp_tri(p10, p11, p01);
+                    } else {
+                        push_disp_tri(p00, p11, p01);
+                        push_disp_tri(p00, p10, p11);
+                    }
+                }
             }
         }
         disp_faces += 1;
     }
+
+    // Build static collision grid from playable displacement triangles + solid static prop `.phy` hulls!
+    if let Some(ref sprp) = parsed_sprp {
+        let mut bbox_cache: Vec<Option<([f32; 3], [f32; 3])>> = vec![None; sprp.dict_names.len()];
+        for inst in &sprp.instances {
+            if inst.solid != 6 && inst.solid != 2 {
+                continue;
+            }
+            let mut prop_stage = STAGE_INVALID;
+            for li in 0..inst.p_leaf_cnt.min(64) {
+                if let Some(&leaf_id) = sprp.prop_leaves.get(inst.first_leaf + li) {
+                    if let Some(&st) = bsp_tree.leaf_stage.get(leaf_id as usize) {
+                        if st != STAGE_INVALID {
+                            prop_stage = st;
+                            break;
+                        }
+                    }
+                }
+            }
+            if prop_stage == STAGE_INVALID {
+                prop_stage = bsp_tree.raw_stage_for_pos(inst.origin);
+            }
+            if prop_stage == STAGE_SKY3D || prop_stage == STAGE_OFFMAP {
+                continue;
+            }
+            let rot = angle_matrix(inst.angles);
+            let sc = inst.uniform_scale;
+            let xform = |p: [f32; 3]| -> [f32; 3] {
+                let r = mul_mat3(rot, p);
+                [
+                    r[0] * sc + inst.origin[0],
+                    r[1] * sc + inst.origin[1],
+                    r[2] * sc + inst.origin[2],
+                ]
+            };
+            if let Some(Some(local_tris)) = prop_phy_cache.get(inst.prop_type) {
+                for &(a, b, c) in local_tris {
+                    let wa = xform(a);
+                    let wb = xform(b);
+                    let wc = xform(c);
+                    let raw_n = cross3(sub3(wb, wa), sub3(wc, wa));
+                    let len = (raw_n[0] * raw_n[0] + raw_n[1] * raw_n[1] + raw_n[2] * raw_n[2]).sqrt();
+                    if len > 1e-4 {
+                        let inv_l = 1.0 / len;
+                        coll_tris_acc.push(CollTri {
+                            v0: wa,
+                            v1: wb,
+                            v2: wc,
+                            normal: [raw_n[0] * inv_l, raw_n[1] * inv_l, raw_n[2] * inv_l],
+                            one_sided: false,
+                        });
+                    }
+                }
+            } else if inst.solid == 2 {
+                let bb = bbox_cache[inst.prop_type].get_or_insert_with(|| {
+                    if let Some(Some(m)) = mdl_cache.get(inst.prop_type) {
+                        let mut mn = [f32::MAX; 3];
+                        let mut mx = [f32::MIN; 3];
+                        for v in &m.vertices {
+                            for k in 0..3 {
+                                mn[k] = mn[k].min(v.pos[k]);
+                                mx[k] = mx[k].max(v.pos[k]);
+                            }
+                        }
+                        if mn[0] < mx[0] {
+                            return (mn, mx);
+                        }
+                    }
+                    ([0.0; 3], [0.0; 3])
+                });
+                let (mn, mx) = *bb;
+                if mx[0] - mn[0] > 2.0 && mx[1] - mn[1] > 2.0 && mx[2] - mn[2] > 2.0 {
+                    let c = [
+                        xform([mn[0], mn[1], mn[2]]),
+                        xform([mx[0], mn[1], mn[2]]),
+                        xform([mx[0], mx[1], mn[2]]),
+                        xform([mn[0], mx[1], mn[2]]),
+                        xform([mn[0], mn[1], mx[2]]),
+                        xform([mx[0], mn[1], mx[2]]),
+                        xform([mx[0], mx[1], mx[2]]),
+                        xform([mn[0], mx[1], mx[2]]),
+                    ];
+                    const BOX_QUADS: [[usize; 4]; 6] = [
+                        [0, 3, 2, 1], // -Z
+                        [4, 5, 6, 7], // +Z
+                        [0, 1, 5, 4], // -Y
+                        [2, 3, 7, 6], // +Y
+                        [0, 4, 7, 3], // -X
+                        [1, 2, 6, 5], // +X
+                    ];
+                    for q in BOX_QUADS {
+                        for (i0, i1, i2) in [(q[0], q[1], q[2]), (q[0], q[2], q[3])] {
+                            let wa = c[i0];
+                            let wb = c[i1];
+                            let wc = c[i2];
+                            let raw_n = cross3(sub3(wb, wa), sub3(wc, wa));
+                            let len = (raw_n[0] * raw_n[0] + raw_n[1] * raw_n[1] + raw_n[2] * raw_n[2]).sqrt();
+                            if len > 1e-4 {
+                                let inv_l = 1.0 / len;
+                                coll_tris_acc.push(CollTri {
+                                    v0: wa,
+                                    v1: wb,
+                                    v2: wc,
+                                    normal: [raw_n[0] * inv_l, raw_n[1] * inv_l, raw_n[2] * inv_l],
+                                    one_sided: false,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    bsp_tree.coll_tris = CollTriGrid::build(coll_tris_acc);
 
     // 4. Map Overlays (`LUMP_OVERLAYS`: arrows, point signs, RED/BLU logos, road markings, grime!)
     let overlay_count = bake_overlays(
@@ -5924,6 +6758,7 @@ where
     // Drop heavy BSP intermediates DURING `join_lighting_wait` (free CPU idle time while LZMA
     // finishes) instead of stalling for 3-12 ms AFTER `lightmap_decode_parallel`!
     drop(mdl_cache);
+    drop(prop_phy_cache);
     drop(vmt_cache);
     drop(prop_mat_map);
     drop(vtf_cache);
@@ -6048,10 +6883,15 @@ fn build_pvs_stages(
         let first_side = i32_le(bc, 0);
         let num_sides = i32_le(bc, 4);
         let contents = i32_le(bc, 8);
-        if (contents & MASK_OPAQUE) == 0 || first_side < 0 || num_sides <= 0 {
+        if (contents & MASK_RAGDOLL_SOLID) == 0 || first_side < 0 || num_sides <= 0 {
             brushes.push((0, 0));
             continue;
         }
+        let non_opaque_flag = if (contents & MASK_OPAQUE) == 0 {
+            BRUSH_NON_OPAQUE_BIT
+        } else {
+            0
+        };
         let fs = first_side as usize;
         let ns = num_sides as usize;
         if fs + ns > total_raw_sides {
@@ -6077,9 +6917,9 @@ fn build_pvs_stages(
             };
             let packed = (pnum & BRUSHSIDE_PLANE_MASK) | if is_sky { BRUSHSIDE_SKY_BIT } else { 0 };
             brush_sides.push(packed);
-            out_cnt = out_cnt.saturating_add(1);
+            out_cnt = out_cnt.saturating_add(1).min(BRUSH_NSIDES_MASK);
         }
-        brushes.push((out_first, out_cnt));
+        brushes.push((out_first, out_cnt | non_opaque_flag));
     }
 
     let leaffaces: Vec<u16> = leaffaces_raw
@@ -6134,6 +6974,7 @@ fn build_pvs_stages(
             map_spotlights: Vec::new(),
             map_light_glows: Vec::new(),
             wl_grid: WorldLightGrid::default(),
+            coll_tris: CollTriGrid::default(),
         };
         let primary_sky = sky_cameras.first().map(|(_, s)| *s);
         return (tree, 1, vec![0; num_faces], primary_sky);
@@ -6359,6 +7200,7 @@ fn build_pvs_stages(
         map_spotlights: Vec::new(),
         map_light_glows: Vec::new(),
         wl_grid: WorldLightGrid::default(),
+        coll_tris: CollTriGrid::default(),
     };
 
     (bsp_tree, num_stages, face_stage, primary_sky)
@@ -9824,5 +10666,63 @@ mod tests {
         assert_eq!(parsed.map_ropes.len(), 1);
         assert!((parsed.map_ropes[0].p1[0] - 400.0).abs() < 1e-3);
         assert!((parsed.map_ropes[0].slack - 125.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn query_capsule_contacts_handles_brush_corners_and_one_sided_displacements() {
+        // 1. Box brush `[0..100, 0..100, 0..100]`
+        let planes = vec![
+            [1.0, 0.0, 0.0, 100.0],
+            [-1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 100.0],
+            [0.0, -1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 100.0],
+            [0.0, 0.0, -1.0, 0.0],
+        ];
+        // Plus one-sided displacement triangle at z = 0 spanning x in [200..300], y in [0..100]
+        let disp_tri = CollTri {
+            v0: [200.0, 0.0, 0.0],
+            v1: [300.0, 0.0, 0.0],
+            v2: [200.0, 100.0, 0.0],
+            normal: [0.0, 0.0, 1.0],
+            one_sided: true,
+        };
+        let tree = BspTree {
+            nodes: vec![BspNode {
+                plane_normal: [1.0, 0.0, 0.0],
+                plane_dist: 150.0,
+                children: [-1, -2],
+            }],
+            leaf_stage: vec![0, 0],
+            brush_planes: planes,
+            brush_sides: vec![0, 1, 2, 3, 4, 5],
+            brushes: vec![(0, 6)],
+            leaf_brushes: vec![0],
+            leaf_brush_ranges: vec![(0, 0), (0, 1)],
+            coll_tris: CollTriGrid::build(vec![disp_tri]),
+            ..BspTree::default()
+        };
+
+        let mut contacts = Vec::new();
+        // Horizontal capsule resting on top of the box at z = 103 with radius = 5 -> 2 support points, depth = 2!
+        tree.query_capsule_contacts([20.0, 50.0, 103.0], [80.0, 50.0, 103.0], 5.0, &mut contacts);
+        assert_eq!(contacts.len(), 2, "flat capsule should produce 2 floor contacts");
+        for c in &contacts {
+            assert!((c.normal[2] - 1.0).abs() < 1e-4);
+            assert!((c.depth - 2.0).abs() < 1e-4);
+        }
+
+        // Bevel corner outside true Euclidean radius: corner at (100, 100, 100), sphere at (104, 104, 104)
+        // dist = sqrt(48) ≈ 6.93 > radius 5.0 -> MUST reject false bevel contact!
+        contacts.clear();
+        tree.query_capsule_contacts([104.0, 104.0, 104.0], [104.0, 104.0, 104.0], 5.0, &mut contacts);
+        assert!(contacts.is_empty(), "must reject bevel corner outside sphere radius");
+
+        // One-sided displacement backside push-out: capsule dipped to z = -1.5 below terrain z = 0 (r = 4)
+        contacts.clear();
+        tree.query_capsule_contacts([220.0, 20.0, -1.5], [220.0, 20.0, -1.5], 4.0, &mut contacts);
+        assert_eq!(contacts.len(), 1);
+        assert!((contacts[0].normal[2] - 1.0).abs() < 1e-4, "must push upward out of one-sided disp");
+        assert!((contacts[0].depth - 5.5).abs() < 1e-4);
     }
 }

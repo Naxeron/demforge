@@ -10,6 +10,9 @@ use crate::anim::{
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::items_game::{player_bodygroup_bit, ItemSchema};
 use crate::mdl::{load_mdl, MdlAttachment, MdlBone, MdlHitbox, MdlSubmesh, ParsedMdl};
+use crate::ragdoll::{
+    fit_gib_piece_proxy, parse_phy_gib_props, GibPieceProxy, RagdollRig,
+};
 use crate::stringtable::resolve_model_path;
 use crate::timeline::{DemoTimeline, ModelStreamBatch, UsedDemoModels};
 use crate::vpk::{AssetStore, VmtInfo, ZipPak};
@@ -287,6 +290,23 @@ pub struct WearableMesh {
     pub local_binds: Vec<[[f32; 4]; 3]>,
     /// Lazily cached child-to-parent bone index tables per player class `1..=9`.
     pub class_bone_maps: Arc<[OnceLock<Vec<i16>>; 10]>,
+    /// Vertex centroid in raw MDL space (for rigid-body dropped hat gib tumbling).
+    pub local_com: [f32; 3],
+    /// Approximate bounding radius around `local_com` (for dropped hat collision).
+    pub local_radius: f32,
+}
+
+/// One packed rigid-body player gib mesh centered at its COM `(0, 0, 0)` with anatomical spawn offset.
+#[derive(Debug, Clone, Copy)]
+pub struct GibPieceMesh {
+    /// `[0]` = RED skin (`skin 0`), `[1]` = BLU skin (`skin 1`, falls back to skin 0 for organs).
+    pub skins: [MeshSlice; 2],
+    /// Collision capsule, anatomical `com_local` spawn offset, & inertia properties.
+    pub proxy: GibPieceProxy,
+    /// Valve `.phy` `break` fadeout lifetime in seconds (`10.0`).
+    pub fade_time: f32,
+    /// `true` iff this piece is the class's head gib (`g_pszHeadGibs`, used for decapitations).
+    pub is_head: bool,
 }
 
 impl WearableMesh {
@@ -356,12 +376,19 @@ pub struct ClassModelPack {
     pub class_hitboxes: [Vec<MdlHitbox>; 10],
     /// Skeletal animation sets per class (`1..=9`). When `Some`, class mesh uses GPU skinning!
     pub class_anims: [Option<Arc<ClassAnimSet>>; 10],
+    /// Articulated `.phy` ragdoll physics rigs per class (`1..=9`).
+    pub class_ragdolls: [Option<Arc<RagdollRig>>; 10],
+    /// Rigid-body gib pieces per class (`1..=9`), parsed from each class's `.phy` `break` blocks.
+    pub class_gibs: [Vec<GibPieceMesh>; 10],
     /// Animated 121-frame `effects/tiledfire/fireLayeredSlowTiled512.vtf` atlas slot in `textures` (0 = none).
     pub burn_detail_tex_id: u32,
     /// Packed burn fire atlas metadata: `(cols << 16) | frame_count`.
     pub burn_detail_meta: u32,
     /// Material indices into `materials` for Valve `ForcedMaterialOverride` (`[0] = invulnfx_red, [1] = invulnfx_blue`).
     pub invuln_mat_ids: [u16; 2],
+    /// Material override IDs for Australium gold (`gold_player.vmt`) and Spy-cicle ice (`ice_player.vmt`) statues.
+    pub gold_mat_id: u16,
+    pub ice_mat_id: u16,
     /// Shared animated water normal & uber cubemap slot bindings for material resolution.
     special_mat_assets: SpecialMatAssets,
     /// First-person POV invulnerability screen overlay normal map (`effects/invuln_overlay_normal.vtf`, linear).
@@ -581,9 +608,13 @@ struct BaseModelCache {
     class_bodyparts: [Vec<BodyPartSlices>; 10],
     class_hitboxes: [Vec<MdlHitbox>; 10],
     class_anims: [Option<Arc<ClassAnimSet>>; 10],
+    class_ragdolls: [Option<Arc<RagdollRig>>; 10],
+    class_gibs: [Vec<GibPieceMesh>; 10],
     burn_detail_tex_id: u32,
     burn_detail_meta: u32,
     invuln_mat_ids: [u16; 2],
+    gold_mat_id: u16,
+    ice_mat_id: u16,
     special_mat_assets: SpecialMatAssets,
     invuln_overlay_normal: Option<Arc<DecodedVtf>>,
     invuln_overlay_tint: Option<Arc<DecodedVtf>>,
@@ -628,6 +659,7 @@ impl BaseModelCache {
         struct ClassLoaded {
             parsed: ParsedMdl,
             anim: Option<ClassAnimSet>,
+            ragdoll: Option<RagdollRig>,
             /// Resolved material paths for `parsed.submeshes` for skins [0=RED, 1=BLU, 2=RED invuln, 3=BLU invuln].
             main_mats: [Vec<Option<String>>; 4],
             /// Resolved material paths for `bp.variants[v]` for skins [0=RED, 1=BLU, 2=RED invuln, 3=BLU invuln].
@@ -685,6 +717,10 @@ impl BaseModelCache {
                             };
                             let anim =
                                 ClassAnimSet::load(assets_ref, slug, parsed.bones.clone());
+                            let ragdoll = anim.as_ref().and_then(|a| {
+                                let phy = assets_ref.read_file(&format!("models/player/{slug}.phy"))?;
+                                RagdollRig::parse(&phy, a)
+                            });
                             if anim.is_none() {
                                 parsed.convert_maya_yup_to_source_zup();
                             }
@@ -719,6 +755,7 @@ impl BaseModelCache {
                             *class_out_ref[cls_id].lock().unwrap() = Some(ClassLoaded {
                                 parsed,
                                 anim,
+                                ragdoll,
                                 main_mats,
                                 bp_mats,
                             });
@@ -774,6 +811,89 @@ impl BaseModelCache {
         let rocket_loaded = rocket_out.into_inner().unwrap();
         let item_schema = Arc::new(schema_out.into_inner().unwrap().unwrap_or_default());
 
+        // Stage A2: Deduplicate & load all player gib models referenced by class `.phy` `break` blocks IN PARALLEL!
+        struct GibLoaded {
+            parsed: ParsedMdl,
+            proxy: GibPieceProxy,
+            skin_mats: [Vec<Option<String>>; 2],
+            has_skin1: bool,
+        }
+        let mut unique_gib_paths: Vec<String> = Vec::with_capacity(72);
+        let mut gib_path_idx: FxHashMap<String, usize> = FxHashMap::default();
+        for &(cls_id, _, _) in &CLASS_INFO {
+            if let Some(ref c) = classes[cls_id] {
+                if let Some(ref rig) = c.ragdoll {
+                    for g in &rig.gib_specs {
+                        if !gib_path_idx.contains_key(&g.model_path) {
+                            let idx = unique_gib_paths.len();
+                            gib_path_idx.insert(g.model_path.clone(), idx);
+                            unique_gib_paths.push(g.model_path.clone());
+                        }
+                    }
+                }
+            }
+        }
+        let gibs_out: Vec<Mutex<Option<GibLoaded>>> =
+            (0..unique_gib_paths.len()).map(|_| Mutex::new(None)).collect();
+        if !unique_gib_paths.is_empty() {
+            let next_gib = AtomicUsize::new(0);
+            std::thread::scope(|s| {
+                let assets_ref = &assets;
+                let paths_ref = &unique_gib_paths;
+                let out_ref = &gibs_out;
+                let next_ref = &next_gib;
+                let workers = n_threads.min(paths_ref.len()).max(1);
+                for _ in 0..workers {
+                    s.spawn(move || loop {
+                        let gi = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if gi >= paths_ref.len() {
+                            break;
+                        }
+                        let gpath = &paths_ref[gi];
+                        let Some(mut parsed) = load_mdl(assets_ref, gpath) else {
+                            continue;
+                        };
+                        if let PropPose::StaticBake(skins) =
+                            PropAnimSet::load_pose(assets_ref, gpath, parsed.bones.clone())
+                        {
+                            parsed.bake_bone_skin(&skins);
+                        }
+                        let stem = gpath.strip_suffix(".mdl").unwrap_or(gpath);
+                        let (mass_kg, damping, rotdamping) = assets_ref
+                            .read_file(&format!("{stem}.phy"))
+                            .and_then(|b| parse_phy_gib_props(&b))
+                            .unwrap_or((2.5, 0.0, 0.5));
+                        let v_pts: Vec<[f32; 3]> =
+                            parsed.vertices.iter().map(|v| v.pos).collect();
+                        let proxy = fit_gib_piece_proxy(&v_pts, mass_kg, damping, rotdamping);
+                        // Recenter baked gib vertices around `proxy.com_local` so rigid-body XPBD
+                        // renders each gib with `model_mat = quat_pos_to_mat4(q, x)` and 0 bone slots!
+                        let com = proxy.com_local;
+                        for v in &mut parsed.vertices {
+                            v.pos[0] -= com[0];
+                            v.pos[1] -= com[1];
+                            v.pos[2] -= com[2];
+                        }
+                        let has_skin1 = parsed.num_skinfamilies > 1;
+                        let s0 = resolve_submesh_mats(assets_ref, &parsed, &parsed.submeshes, 0);
+                        let s1 = if has_skin1 {
+                            resolve_submesh_mats(assets_ref, &parsed, &parsed.submeshes, 1)
+                        } else {
+                            Vec::new()
+                        };
+                        *out_ref[gi].lock().unwrap() = Some(GibLoaded {
+                            parsed,
+                            proxy,
+                            skin_mats: [s0, s1],
+                            has_skin1,
+                        });
+                    });
+                }
+            });
+        }
+        let mut gibs_loaded: Vec<Option<GibLoaded>> =
+            gibs_out.into_iter().map(|m| m.into_inner().unwrap()).collect();
+
         crate::prof::mark("models.base_stageA_mdls_anims", t_base);
         let t_base_b = std::time::Instant::now();
         // Stage B: Collect all unique material paths in deterministic order & resolve VMTs + VTFs IN PARALLEL!
@@ -809,10 +929,21 @@ impl BaseModelCache {
         if let Some(ref r) = rocket_loaded {
             add_mats(&r.skin0_mats);
         }
-        // Always include Valve's `ForcedMaterialOverride` Ubercharge materials for weapons, cosmetics, & viewmodels!
-        for inv_mat in ["models/effects/invulnfx_red", "models/effects/invulnfx_blue"] {
-            if seen_mats.insert(inv_mat.to_string()) {
-                unique_mats.push(inv_mat.to_string());
+        for g in gibs_loaded.iter().flatten() {
+            add_mats(&g.skin_mats[0]);
+            if g.has_skin1 {
+                add_mats(&g.skin_mats[1]);
+            }
+        }
+        // Always include Valve's `ForcedMaterialOverride` Ubercharge & Gold/Ice statue materials!
+        for special_mat in [
+            "models/effects/invulnfx_red",
+            "models/effects/invulnfx_blue",
+            "models/player/shared/gold_player",
+            "models/player/shared/ice_player",
+        ] {
+            if seen_mats.insert(special_mat.to_string()) {
+                unique_mats.push(special_mat.to_string());
             }
         }
 
@@ -931,6 +1062,14 @@ impl BaseModelCache {
                 .map(|&(_, flags, _)| (flags >> 16) as u16)
                 .unwrap_or(0),
         ];
+        let gold_mat_id = mat_cache
+            .get("models/player/shared/gold_player")
+            .map(|&(_, flags, _)| (flags >> 16) as u16)
+            .unwrap_or(0);
+        let ice_mat_id = mat_cache
+            .get("models/player/shared/ice_player")
+            .map(|&(_, flags, _)| (flags >> 16) as u16)
+            .unwrap_or(0);
 
         crate::prof::mark("models.base_stageB_mats_vtfs", t_base_b);
         let t_base_c = std::time::Instant::now();
@@ -945,12 +1084,15 @@ impl BaseModelCache {
         let mut class_bodyparts: [Vec<BodyPartSlices>; 10] = std::array::from_fn(|_| Vec::new());
         let mut class_hitboxes: [Vec<MdlHitbox>; 10] = std::array::from_fn(|_| Vec::new());
         let mut class_anims: [Option<Arc<ClassAnimSet>>; 10] = std::array::from_fn(|_| None);
+        let mut class_ragdolls: [Option<Arc<RagdollRig>>; 10] = std::array::from_fn(|_| None);
+        let mut class_gibs: [Vec<GibPieceMesh>; 10] = std::array::from_fn(|_| Vec::new());
         let mut class_default_weapons: [Option<WeaponMesh>; 10] = std::array::from_fn(|_| None);
         let mut rocket_mesh = MeshSlice::default();
 
         for &(cls_id, _, _) in &CLASS_INFO {
             if let Some(c) = classes[cls_id].take() {
                 class_anims[cls_id] = c.anim.map(Arc::new);
+                class_ragdolls[cls_id] = c.ragdoll.map(Arc::new);
                 class_hitboxes[cls_id] = c.parsed.hitboxes.clone();
                 let mut bp_slices: Vec<BodyPartSlices> = c
                     .parsed
@@ -1049,6 +1191,58 @@ impl BaseModelCache {
                 &mut remap,
             );
         }
+        // Pack each unique player gib once (deduplicating skin 1 when identical to skin 0)
+        let mut packed_unique_gibs: Vec<Option<([MeshSlice; 2], GibPieceProxy)>> =
+            Vec::with_capacity(gibs_loaded.len());
+        for g_opt in gibs_loaded.iter_mut() {
+            if let Some(g) = g_opt.take() {
+                let sl0 = append_submeshes_preresolved(
+                    &g.parsed,
+                    &g.parsed.submeshes,
+                    &g.skin_mats[0],
+                    &mat_cache,
+                    &mut vertices,
+                    &mut indices,
+                    &mut remap,
+                );
+                let sl1 = if g.has_skin1 && g.skin_mats[1] != g.skin_mats[0] {
+                    append_submeshes_preresolved(
+                        &g.parsed,
+                        &g.parsed.submeshes,
+                        &g.skin_mats[1],
+                        &mat_cache,
+                        &mut vertices,
+                        &mut indices,
+                        &mut remap,
+                    )
+                } else {
+                    sl0
+                };
+                packed_unique_gibs.push(Some(([sl0, sl1], g.proxy)));
+            } else {
+                packed_unique_gibs.push(None);
+            }
+        }
+        for &(cls_id, _, _) in &CLASS_INFO {
+            if let Some(ref rig) = class_ragdolls[cls_id] {
+                let mut list = Vec::with_capacity(rig.gib_specs.len());
+                for spec in &rig.gib_specs {
+                    if let Some(&ui) = gib_path_idx.get(&spec.model_path) {
+                        if let Some((skins, proxy)) = packed_unique_gibs[ui] {
+                            if skins[0].index_count > 0 {
+                                list.push(GibPieceMesh {
+                                    skins,
+                                    proxy,
+                                    fade_time: spec.fade_time,
+                                    is_head: spec.is_head,
+                                });
+                            }
+                        }
+                    }
+                }
+                class_gibs[cls_id] = list;
+            }
+        }
 
         crate::prof::mark("models.base_stageC_pack", t_base_c);
         Self {
@@ -1063,9 +1257,13 @@ impl BaseModelCache {
             class_bodyparts,
             class_hitboxes,
             class_anims,
+            class_ragdolls,
+            class_gibs,
             burn_detail_tex_id,
             burn_detail_meta,
             invuln_mat_ids,
+            gold_mat_id,
+            ice_mat_id,
             special_mat_assets,
             invuln_overlay_normal,
             invuln_overlay_tint,
@@ -1088,9 +1286,13 @@ impl BaseModelCache {
             class_bodyparts: std::array::from_fn(|_| Vec::new()),
             class_hitboxes: std::array::from_fn(|_| Vec::new()),
             class_anims: std::array::from_fn(|_| None),
+            class_ragdolls: std::array::from_fn(|_| None),
+            class_gibs: std::array::from_fn(|_| Vec::new()),
             burn_detail_tex_id: 0,
             burn_detail_meta: 0,
             invuln_mat_ids: [0, 0],
+            gold_mat_id: 0,
+            ice_mat_id: 0,
             special_mat_assets: SpecialMatAssets::default(),
             invuln_overlay_normal: None,
             invuln_overlay_tint: None,
@@ -1117,9 +1319,13 @@ impl BaseModelCache {
             class_bodyparts: self.class_bodyparts.clone(),
             class_hitboxes: self.class_hitboxes.clone(),
             class_anims: self.class_anims.clone(),
+            class_ragdolls: self.class_ragdolls.clone(),
+            class_gibs: self.class_gibs.clone(),
             burn_detail_tex_id: self.burn_detail_tex_id,
             burn_detail_meta: self.burn_detail_meta,
             invuln_mat_ids: self.invuln_mat_ids,
+            gold_mat_id: self.gold_mat_id,
+            ice_mat_id: self.ice_mat_id,
             special_mat_assets: self.special_mat_assets,
             invuln_overlay_normal: self.invuln_overlay_normal.clone(),
             invuln_overlay_tint: self.invuln_overlay_tint.clone(),
@@ -1156,9 +1362,13 @@ impl ClassModelPack {
             class_bodyparts: std::array::from_fn(|_| Vec::new()),
             class_hitboxes: std::array::from_fn(|_| Vec::new()),
             class_anims: std::array::from_fn(|_| None),
+            class_ragdolls: std::array::from_fn(|_| None),
+            class_gibs: std::array::from_fn(|_| Vec::new()),
             burn_detail_tex_id: 0,
             burn_detail_meta: 0,
             invuln_mat_ids: [0, 0],
+            gold_mat_id: 0,
+            ice_mat_id: 0,
             special_mat_assets: SpecialMatAssets::default(),
             invuln_overlay_normal: None,
             invuln_overlay_tint: None,
@@ -2561,6 +2771,26 @@ fn finish_demo_models_stage_bc(
                                 None
                             } else {
                                 let local_binds = build_child_local_binds(&parsed.bones);
+                                let (local_com, local_radius) = if parsed.vertices.is_empty() {
+                                    ([0.0; 3], 4.0)
+                                } else {
+                                    let mut mean = [0.0f32; 3];
+                                    for v in &parsed.vertices {
+                                        mean[0] += v.pos[0];
+                                        mean[1] += v.pos[1];
+                                        mean[2] += v.pos[2];
+                                    }
+                                    let inv = 1.0 / parsed.vertices.len() as f32;
+                                    let c = [mean[0] * inv, mean[1] * inv, mean[2] * inv];
+                                    let mut max_r2 = 4.0f32;
+                                    for v in &parsed.vertices {
+                                        let dx = v.pos[0] - c[0];
+                                        let dy = v.pos[1] - c[1];
+                                        let dz = v.pos[2] - c[2];
+                                        max_r2 = max_r2.max(dx * dx + dy * dy + dz * dz);
+                                    }
+                                    (c, (max_r2.sqrt() * 0.55).clamp(2.2, 7.0))
+                                };
                                 Some(PackedModelMeta::Wearable {
                                     mi,
                                     wm: WearableMesh {
@@ -2571,6 +2801,8 @@ fn finish_demo_models_stage_bc(
                                         class_bone_maps: Arc::new(std::array::from_fn(|_| {
                                             OnceLock::new()
                                         })),
+                                        local_com,
+                                        local_radius,
                                     },
                                 })
                             }

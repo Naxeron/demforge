@@ -29,10 +29,14 @@ use demforge::pcf::{
     ControlPoint0, EffectKey, EmittedSpriteQuad, FlameHistorySample, HitboxWorldPose,
     ModelHitboxSet, ParticleBank, ParticleWorldManager,
 };
+use demforge::ragdoll::{
+    bake_gib_cluster, bake_ragdoll, mat3x4_to_quat, quat_pos_to_3x4, xform_point_3x4,
+    BakedGibCluster, BakedRagdoll, GibPieceVisual, GibSpawnPiece, LocalCapsule, RagdollSpawnParams,
+};
 use demforge::stringtable::{is_phlogistinator_model_path, resolve_model_path};
 use demforge::timeline::{
     add_tf2_viewmodel_bob, CombatTextKind, DemoTimeline, ExplosionKind, ModelStreamBatch,
-    PlayerAnimEventKind, SampledFrame,
+    PlayerAnimEventKind, RagdollEvent, SampledFrame, WearableSnapshot,
 };
 use demforge::vgui2::{HudProfile, HudRenderInput, Tf2VguiHud, VguiFs};
 use demforge::vpk::ZipPak;
@@ -726,11 +730,10 @@ struct ViewerApp {
     // Cached POV player's live BSP PVS bitset for suppressing phantom disabled seeds inside PVS
     pov_pvs_cluster: i32,
     pov_pvs_bits: Vec<u64>,
-    // Cached static world decal raycasts/lighting/quads & settled ragdoll poses/lighting
+    // Cached static world decal raycasts/lighting/quads & baked XPBD ragdoll trajectories
     decal_cache: WorldDecalCache,
-    ragdoll_pose_cache: FxHashMap<usize, Vec<[[f32; 4]; 3]>>,
-    ragdoll_settled_cache: FxHashMap<usize, CachedSettledRagdoll>,
-    ragdoll_fall_light_cache: FxHashMap<usize, EntityLightCache>,
+    ragdoll_cache: FxHashMap<usize, CachedBakedRagdoll>,
+    ragdoll_cache_gen: u64,
     seed_prop_anim_frame_cache: Vec<(usize, u32)>,
     path_lower_scratch: String,
 
@@ -799,16 +802,403 @@ fn sample_cached_lighting(
     (amb_top, amb_bot, sun_vis, cubemap_id)
 }
 
-#[derive(Clone, Copy)]
-struct CachedSettledRagdoll {
-    rx: f32,
-    ry: f32,
-    settled_z: f32,
-    m4: [[f32; 4]; 4],
-    amb_top: [f32; 3],
-    amb_bot: [f32; 3],
-    sun_vis: f32,
-    cubemap_id: u32,
+struct CachedBakedRagdoll {
+    baked: Option<BakedRagdoll>,
+    gibs: Option<BakedGibCluster>,
+    wearables: Vec<WearableSnapshot>,
+    body: u32,
+    hidden_bg_mask: u32,
+    light_cache: EntityLightCache,
+    gib_light_caches: Vec<EntityLightCache>,
+    last_used_gen: u64,
+}
+
+/// Reconstruct the victim's death-frame skeleton, velocity, bodygroups, & cosmetics from `DemoTimeline`,
+/// then deterministically bake their articulated XPBD ragdoll trajectory against the map `BspTree`.
+#[allow(clippy::too_many_arguments)]
+fn bake_ragdoll_from_timeline(
+    tl: &DemoTimeline,
+    rg: &RagdollEvent,
+    cid: usize,
+    tick_interval: f32,
+    anim: &demforge::anim::ClassAnimSet,
+    rig: &demforge::ragdoll::RagdollRig,
+    model_pack: &ClassModelPack,
+    bsp_tree: &BspTree,
+    cache_gen: u64,
+) -> CachedBakedRagdoll {
+    let dt_tick = tick_interval.max(0.005);
+
+    // 1. Locate the dying player's last alive snapshots at/just before `rg.tick`
+    let mut curr_snap: Option<(i32, demforge::timeline::PlayerSnapshot)> = None;
+    let mut prev_snap: Option<(i32, demforge::timeline::PlayerSnapshot)> = None;
+    let eid = rg.player_id as usize;
+    if eid > 0 && eid < 128 {
+        let ti = tl.player_track_by_eid[eid];
+        if ti != u16::MAX {
+            let track = &tl.player_tracks[ti as usize];
+            let hi = track.ticks.partition_point(|&t| t <= rg.tick);
+            // Scan back up to 16 ticks for the latest alive snapshot (handles 1-2 tick death delay)
+            let mut idx = hi;
+            while idx > 0 {
+                idx -= 1;
+                let tk = track.ticks[idx];
+                if rg.tick - tk > 16 {
+                    break;
+                }
+                let s = track.samples[idx];
+                if s.is_alive() {
+                    curr_snap = Some((tk, s));
+                    // Grab an earlier alive snapshot ~3 ticks (~45ms, matching Valve `boneDt = 0.05s`) back
+                    let mut pidx = idx;
+                    while pidx > 0 {
+                        pidx -= 1;
+                        let ptk = track.ticks[pidx];
+                        let gap = tk - ptk;
+                        if gap > 8 {
+                            break;
+                        }
+                        if gap >= 2 && track.samples[pidx].is_alive() {
+                            prev_snap = Some((ptk, track.samples[pidx]));
+                            break;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    // 2. Capture the dying player's equipped wearables & bodygroup hide mask at the death tick
+    let mut wearables = Vec::new();
+    let mut hidden_bg_mask = 0u32;
+    if eid > 0 && eid < 128 && !tl.ticks.is_empty() {
+        let sample_tk = curr_snap.map(|(tk, _)| tk).unwrap_or(rg.tick);
+        let t_idx = tl
+            .ticks
+            .partition_point(|t| t.tick <= sample_tk)
+            .saturating_sub(1);
+        let tt = &tl.ticks[t_idx];
+        let ws = tt.wearable_start as usize;
+        let we = (ws + tt.wearable_len as usize).min(tl.wearables_flat.len());
+        for &wr in &tl.wearables_flat[ws..we] {
+            if wr.owner_entity as usize == eid {
+                hidden_bg_mask |= model_pack
+                    .item_schema
+                    .hidden_player_bodygroups(wr.item_def_index, wr.item_style);
+                wearables.push(wr);
+            }
+        }
+    }
+
+    let eval_snap_world = |tk: i32,
+                           snap: demforge::timeline::PlayerSnapshot,
+                           anchor_origin: [f32; 3],
+                           st: &mut PlayerAnimState,
+                           out_world: &mut Vec<[[f32; 4]; 3]>| {
+        let stance = if snap.is_carrying_object() {
+            WeaponStance::BuildingDeployed
+        } else {
+            model_pack
+                .precache_weapons
+                .get(&snap.weapon_model_index)
+                .map(|wm| wm.stance_by_class[cid])
+                .unwrap_or(WeaponStance::Primary)
+        };
+        let air_mode = if !snap.is_airborne() {
+            AirMode::Ground
+        } else if snap.is_airwalk() {
+            AirMode::Airwalk
+        } else if snap.is_jumping() {
+            if snap.is_air_dashing() && snap.is_ducking() {
+                AirMode::DoubleJumpCrouch
+            } else {
+                AirMode::Jump
+            }
+        } else {
+            AirMode::Ground
+        };
+        let is_deployed = (cid == 6 || cid == 2) && snap.is_aiming();
+        st.update(
+            tk as f64,
+            dt_tick,
+            anchor_origin,
+            snap.vel,
+            snap.yaw,
+            cid as u8,
+            stance,
+            air_mode,
+            snap.is_ducking(),
+            is_deployed,
+            anim.stance_cps(stance),
+            PlayerGestureInput::default(),
+        );
+        let world_p_3x4 = transform_3x4(anchor_origin, [0.0, st.feet_yaw, 0.0], 1.0);
+        let mut dummy_gpu = Vec::new();
+        let mut local_globals = Vec::with_capacity(anim.mesh_bones.len());
+        anim.evaluate_pose(
+            st,
+            st.aim_yaw(snap.yaw),
+            snap.pitch,
+            &mut dummy_gpu,
+            &mut local_globals,
+        );
+        out_world.clear();
+        out_world.reserve(local_globals.len());
+        for &g in &local_globals {
+            out_world.push(mul_mat3x4(world_p_3x4, g));
+        }
+    };
+
+    let mut curr_bones_world = Vec::with_capacity(anim.mesh_bones.len());
+    let mut prev_bones_world = Vec::new();
+    let mut bone_dt = 0.05f32;
+    let mut body = 0u32;
+    let mut spawn_anchor = rg.origin;
+    let mut spawn_yaw = rg.yaw;
+
+    if let Some((ctk, cs)) = curr_snap {
+        body = cs.body as u32;
+        let dx = cs.origin[0] - rg.origin[0];
+        let dy = cs.origin[1] - rg.origin[1];
+        let dz = cs.origin[2] - rg.origin[2];
+        // Use the live rendered origin when close to `m_vecRagdollOrigin` for zero-pop continuity
+        let anchor = if dx * dx + dy * dy + dz * dz < 48.0 * 48.0 {
+            cs.origin
+        } else {
+            rg.origin
+        };
+        spawn_anchor = anchor;
+        let mut st = PlayerAnimState::default();
+        if let Some((ptk, ps)) = prev_snap {
+            let p_dx = ps.origin[0] - cs.origin[0];
+            let p_dy = ps.origin[1] - cs.origin[1];
+            let p_dz = ps.origin[2] - cs.origin[2];
+            if p_dx * p_dx + p_dy * p_dy + p_dz * p_dz < 120.0 * 120.0 {
+                let p_anchor = [
+                    anchor[0] + p_dx,
+                    anchor[1] + p_dy,
+                    anchor[2] + p_dz,
+                ];
+                eval_snap_world(ptk, ps, p_anchor, &mut st, &mut prev_bones_world);
+                bone_dt = ((ctk - ptk).max(1) as f32) * dt_tick;
+            }
+        }
+        eval_snap_world(ctk, cs, anchor, &mut st, &mut curr_bones_world);
+        spawn_yaw = st.feet_yaw;
+    } else {
+        // Fallback for out-of-PVS / dormant deaths: evaluate neutral standing/airwalk pose at `rg.origin`
+        let on_ground = (rg.flags & 8) != 0;
+        let mut st = PlayerAnimState::default();
+        st.update(
+            rg.tick as f64,
+            dt_tick,
+            rg.origin,
+            rg.vel,
+            rg.yaw,
+            cid as u8,
+            WeaponStance::Primary,
+            if on_ground {
+                AirMode::Ground
+            } else {
+                AirMode::Airwalk
+            },
+            false,
+            false,
+            anim.stance_cps(WeaponStance::Primary),
+            PlayerGestureInput::default(),
+        );
+        let world_p_3x4 = transform_3x4(rg.origin, [0.0, rg.yaw, 0.0], 1.0);
+        let mut dummy_gpu = Vec::new();
+        let mut local_globals = Vec::with_capacity(anim.mesh_bones.len());
+        anim.evaluate_pose(&st, 0.0, 0.0, &mut dummy_gpu, &mut local_globals);
+        for &g in &local_globals {
+            curr_bones_world.push(mul_mat3x4(world_p_3x4, g));
+        }
+    }
+
+    let is_gold = (rg.flags & 2) != 0 || rg.damage_custom == 35;
+    let is_ice = (rg.flags & 4) != 0;
+    let on_ground = (rg.flags & 8) != 0;
+    let fixed_constraints = is_gold || (is_ice && !on_ground);
+    let freeze_after_s = if is_ice && on_ground && !fixed_constraints {
+        0.25
+    } else {
+        0.0
+    };
+
+    // Match Valve `C_TFRagdoll::CreateTFRagdoll` (`c_tf_player.cpp:891`): kart kills amplify force
+    let force = if rg.damage_custom == 75 {
+        [
+            rg.force[0] * 10.0,
+            rg.force[1] * 10.0,
+            rg.force[2] * 10.0,
+        ]
+    } else {
+        rg.force
+    };
+
+    let init_vel = if rg.vel != [0.0; 3] {
+        rg.vel
+    } else {
+        curr_snap.map(|(_, s)| s.vel).unwrap_or([0.0; 3])
+    };
+
+    let seed = ((rg.tick as u64) << 16) ^ ((rg.player_id as u64) << 8) ^ (cid as u64);
+    let burst_center = [spawn_anchor[0], spawn_anchor[1], spawn_anchor[2] + 36.0];
+    let class_gibs = &model_pack.class_gibs[cid];
+
+    // Helper: append single-bone equipped hats/cosmetics as tumbling rigid gibs (Valve `DropWearable`)
+    let push_dropped_wearables = |pieces: &mut Vec<GibSpawnPiece>| {
+        for (wi, wr) in wearables.iter().enumerate() {
+            if wr.model_index == 0 {
+                continue;
+            }
+            let Some(wmesh) = model_pack.precache_wearables.get(&wr.model_index) else {
+                continue;
+            };
+            // Drop rigid single-bone hats/helmets/glasses (matches TF2 `ITEM_DROP_TYPE_DROP`)
+            if wmesh.bones.len() != 1 {
+                continue;
+            }
+            let pmap = wmesh.bonemerge_map_for_class(cid, &anim.bone_name_to_idx);
+            let p_bone_idx = pmap
+                .first()
+                .copied()
+                .and_then(|i| if i >= 0 { Some(i as usize) } else { None })
+                .or(anim.head_bone_idx);
+            let Some(pb) = p_bone_idx.and_then(|i| curr_bones_world.get(i).copied()) else {
+                continue;
+            };
+            let t_spawn = mul_mat3x4(pb, wmesh.bones[0].pose_to_bone);
+            let com_w = xform_point_3x4(t_spawn, wmesh.local_com);
+            let q_w = mat3x4_to_quat(t_spawn);
+            let r = wmesh.local_radius;
+            let mass = 1.2f32;
+            let inert = (mass * r * r * 0.4).max(8.0);
+            pieces.push(GibSpawnPiece {
+                visual: GibPieceVisual::DroppedWearable {
+                    wearable_idx: wi as u16,
+                    local_com: wmesh.local_com,
+                },
+                spawn_pos_world: com_w,
+                spawn_quat: q_w,
+                capsule: LocalCapsule {
+                    a_com: [0.0; 3],
+                    b_com: [0.0; 3],
+                    radius: r,
+                },
+                inv_mass: 1.0 / mass,
+                inv_inertia_local: [1.0 / inert; 3],
+                damping: 0.25,
+                rotdamping: 0.9,
+                fade_time: 15.0,
+                is_head_decap: false,
+            });
+        }
+    };
+
+    if rg.is_gib() && !class_gibs.is_empty() {
+        let base_xform = transform_3x4(spawn_anchor, [0.0, spawn_yaw, 0.0], 1.0);
+        let base_q = mat3x4_to_quat(base_xform);
+        let mut pieces = Vec::with_capacity(class_gibs.len() + 3);
+        for (gi, gm) in class_gibs.iter().enumerate() {
+            let spawn_pos_world = xform_point_3x4(base_xform, gm.proxy.com_local);
+            pieces.push(GibSpawnPiece {
+                visual: GibPieceVisual::ClassGib(gi as u16),
+                spawn_pos_world,
+                spawn_quat: base_q,
+                capsule: gm.proxy.capsule,
+                inv_mass: gm.proxy.inv_mass,
+                inv_inertia_local: gm.proxy.inv_inertia_local,
+                damping: gm.proxy.damping,
+                rotdamping: gm.proxy.rotdamping,
+                fade_time: gm.fade_time,
+                is_head_decap: false,
+            });
+        }
+        push_dropped_wearables(&mut pieces);
+        let cluster = bake_gib_cluster(&pieces, bsp_tree, seed, burst_center, init_vel, force);
+        let n_gibs = cluster.num_pieces;
+        return CachedBakedRagdoll {
+            baked: None,
+            gibs: Some(cluster),
+            wearables,
+            body,
+            hidden_bg_mask,
+            light_cache: EntityLightCache::default(),
+            gib_light_caches: vec![EntityLightCache::default(); n_gibs],
+            last_used_gen: cache_gen,
+        };
+    }
+
+    let baked = bake_ragdoll(
+        rig,
+        bsp_tree,
+        &RagdollSpawnParams {
+            curr_bones_world: &curr_bones_world,
+            prev_bones_world: if prev_bones_world.is_empty() {
+                None
+            } else {
+                Some(&prev_bones_world)
+            },
+            bone_dt,
+            init_vel,
+            force,
+            force_bone: rg.force_bone,
+            fixed_constraints,
+            freeze_after_s,
+        },
+    );
+
+    // Decapitation (`Eyelander`, `Headtaker`, `Bazaar Bargain` headshot decap): headless corpse + flying head gib!
+    let gibs = if rg.is_decapitation() {
+        if let Some((hi, hgm)) = class_gibs.iter().enumerate().find(|(_, g)| g.is_head) {
+            let base_xform = transform_3x4(spawn_anchor, [0.0, spawn_yaw, 0.0], 1.0);
+            let base_q = mat3x4_to_quat(base_xform);
+            let head_pos = anim
+                .head_bone_idx
+                .and_then(|bi| curr_bones_world.get(bi))
+                .map(|m| [m[0][3], m[1][3], m[2][3]])
+                .unwrap_or_else(|| xform_point_3x4(base_xform, hgm.proxy.com_local));
+            let piece = GibSpawnPiece {
+                visual: GibPieceVisual::ClassGib(hi as u16),
+                spawn_pos_world: head_pos,
+                spawn_quat: base_q,
+                capsule: hgm.proxy.capsule,
+                inv_mass: hgm.proxy.inv_mass,
+                inv_inertia_local: hgm.proxy.inv_inertia_local,
+                damping: hgm.proxy.damping,
+                rotdamping: hgm.proxy.rotdamping,
+                fade_time: hgm.fade_time,
+                is_head_decap: true,
+            };
+            Some(bake_gib_cluster(
+                &[piece],
+                bsp_tree,
+                seed ^ 0xDEAD_BEEF,
+                burst_center,
+                init_vel,
+                force,
+            ))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let n_gibs = gibs.as_ref().map(|c| c.num_pieces).unwrap_or(0);
+
+    CachedBakedRagdoll {
+        baked: Some(baked),
+        gibs,
+        wearables,
+        body,
+        hidden_bg_mask,
+        light_cache: EntityLightCache::default(),
+        gib_light_caches: vec![EntityLightCache::default(); n_gibs],
+        last_used_gen: cache_gen,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1073,9 +1463,8 @@ impl ViewerApp {
             pov_pvs_cluster: -2,
             pov_pvs_bits: Vec::new(),
             decal_cache: WorldDecalCache::default(),
-            ragdoll_pose_cache: FxHashMap::default(),
-            ragdoll_settled_cache: FxHashMap::default(),
-            ragdoll_fall_light_cache: FxHashMap::default(),
+            ragdoll_cache: FxHashMap::default(),
+            ragdoll_cache_gen: 0,
             seed_prop_anim_frame_cache: Vec::with_capacity(32),
             path_lower_scratch: String::with_capacity(128),
             cached_egui_prims: Vec::new(),
@@ -1358,13 +1747,12 @@ impl ViewerApp {
                                         self.gui.map_stats = stats;
                                         self.light_cache_gen = self.light_cache_gen.wrapping_add(1).max(1);
                                         self.decal_cache.clear();
-                                        self.ragdoll_settled_cache.clear();
-                                        self.ragdoll_fall_light_cache.clear();
+                                        self.ragdoll_cache.clear();
                                     }
                                 }
                                 if let Some(pack) = pack_taken {
                                     self.model_pack = pack;
-                                    self.ragdoll_pose_cache.clear();
+                                    self.ragdoll_cache.clear();
                                 }
                             }
                             Err(_) => {
@@ -1379,8 +1767,7 @@ impl ViewerApp {
                                 }
                                 self.light_cache_gen = self.light_cache_gen.wrapping_add(1).max(1);
                                 self.decal_cache.clear();
-                                self.ragdoll_settled_cache.clear();
-                                self.ragdoll_fall_light_cache.clear();
+                                self.ragdoll_cache.clear();
                                 self.gui.map_stats = LoadedMapStats {
                                     map_name: new_map,
                                     has_bsp: false,
@@ -1401,7 +1788,7 @@ impl ViewerApp {
                                 }
                             }
                             self.model_pack = pack;
-                            self.ragdoll_pose_cache.clear();
+                            self.ragdoll_cache.clear();
                         }
                     }
 
@@ -1421,9 +1808,7 @@ impl ViewerApp {
                     let is_stv = tl.is_stv;
                     self.timeline = Some(tl);
                     self.decal_cache.clear();
-                    self.ragdoll_pose_cache.clear();
-                    self.ragdoll_settled_cache.clear();
-                    self.ragdoll_fall_light_cache.clear();
+                    self.ragdoll_cache.clear();
                     self.rebuild_bsp_seed_tables();
                     self.particle_mgr.clear();
                     self.vm_particle_mgr.clear();
@@ -1491,7 +1876,7 @@ impl ViewerApp {
                     }
                 }
                 self.model_pack = pack;
-                self.ragdoll_pose_cache.clear();
+                self.ragdoll_cache.clear();
             }
         }
 
@@ -3319,14 +3704,17 @@ impl ViewerApp {
                 }
             }
 
-            // Grounded fallen mercenary corpses (`CTFRagdoll`, Valve `cl_ragdoll_fade_time = 15s`)
+            // Articulated XPBD ragdoll corpses (`CTFRagdoll`, Valve `cl_ragdoll_fade_time = 15s`)
             let t_rg = if prof_frame { Some(Instant::now()) } else { None };
             if self.gui.show_class_models {
                 if let Some(tl) = &self.timeline {
                     if !tl.ragdolls.is_empty() {
+                        self.ragdoll_cache_gen = self.ragdoll_cache_gen.wrapping_add(1);
+                        let rg_clock = self.sampled.entity_tick_f;
+                        let rg_tick_i = rg_clock.floor() as i32;
                         let max_age_ticks = (15.0 / tick_interval.max(0.001)).round() as i32;
-                        let end_idx = tl.ragdolls.partition_point(|r| r.tick <= cur_tick_i);
-                        let min_tick = cur_tick_i - max_age_ticks;
+                        let end_idx = tl.ragdolls.partition_point(|r| r.tick <= rg_tick_i);
+                        let min_tick = rg_tick_i - max_age_ticks;
                         let start_idx = tl.ragdolls[..end_idx].partition_point(|r| r.tick < min_tick);
                         let mut seen_player_mask: u128 = 0;
                         let mut drawn_ragdolls = 0usize;
@@ -3346,351 +3734,162 @@ impl ViewerApp {
                             if class_slice.index_count == 0 {
                                 continue;
                             }
+                            let (Some(anim), Some(rig)) = (
+                                self.model_pack.class_anims[cid].as_ref(),
+                                self.model_pack.class_ragdolls[cid].as_ref(),
+                            ) else {
+                                continue;
+                            };
                             let global_rg_idx = end_idx - 1 - rel_rev_i;
-                            let age_s = ((self.cur_tick - rg.tick as f64)
-                                * tick_interval as f64)
+                            let age_s = ((rg_clock - rg.tick as f64) * tick_interval as f64)
                                 .clamp(0.0, 15.0) as f32;
-                            let supine = ((rg.tick ^ rg.player_id as i32) & 1) == 0;
-                            let fall_t = (age_s / 0.42).clamp(0.0, 1.0);
-                            let ease_t = 1.0 - (1.0 - fall_t) * (1.0 - fall_t);
 
-                            // Settled ragdolls (age >= 0.42s, 97% of lifetime) are completely static:
-                            // cache their floor raycasts, slope-aligned matrix, and VRAD lighting!
-                            let (rx, ry, settled_z, m4, amb_top, amb_bot, sun_vis, rg_cubemap) =
-                                if ease_t >= 1.0 {
-                                    let cached = if let Some(&c) =
-                                        self.ragdoll_settled_cache.get(&global_rg_idx)
+                            // Lazily bake deterministic XPBD trajectory on first sight (cached for O(1) scrubbing!)
+                            if !self.ragdoll_cache.contains_key(&global_rg_idx) {
+                                // Keep LRU cache bounded (~96 ragdolls ≈ 5 MiB) on long STV demos
+                                if self.ragdoll_cache.len() >= 96 {
+                                    if let Some((&evict_k, _)) = self
+                                        .ragdoll_cache
+                                        .iter()
+                                        .min_by_key(|(_, v)| v.last_used_gen)
                                     {
-                                        c
-                                    } else {
-                                        let imp_x = rg.vel[0] * 0.10 + rg.force[0] * 0.005;
-                                        let imp_y = rg.vel[1] * 0.10 + rg.force[1] * 0.005;
-                                        let imp_len = (imp_x * imp_x + imp_y * imp_y).sqrt();
-                                        let slide_dist = imp_len.clamp(4.0, 22.0);
-                                        let (dir_x, dir_y) = if imp_len > 1.0 {
-                                            (imp_x / imp_len, imp_y / imp_len)
-                                        } else {
-                                            let yrad = rg.yaw.to_radians();
-                                            (-yrad.cos(), -yrad.sin())
-                                        };
-                                        let target_xy = [
-                                            rg.origin[0] + dir_x * slide_dist,
-                                            rg.origin[1] + dir_y * slide_dist,
-                                        ];
-                                        let probe_a =
-                                            [rg.origin[0], rg.origin[1], rg.origin[2] + 24.0];
-                                        let probe_b =
-                                            [target_xy[0], target_xy[1], rg.origin[2] + 24.0];
-                                        let (mut rx, mut ry) = (target_xy[0], target_xy[1]);
-                                        if let Some((frac, hn)) =
-                                            bsp_tree.trace_brush_ray(probe_a, probe_b)
-                                        {
-                                            if frac > 0.01 && frac < 1.0 {
-                                                rx = probe_a[0]
-                                                    + (probe_b[0] - probe_a[0]) * frac
-                                                    + hn[0] * 14.0;
-                                                ry = probe_a[1]
-                                                    + (probe_b[1] - probe_a[1]) * frac
-                                                    + hn[1] * 14.0;
-                                            }
-                                        }
-                                        let max_drop =
-                                            if rg.vel[2].abs() > 110.0 { 160.0 } else { 18.0 };
-                                        let down_a = [rx, ry, rg.origin[2] + 24.0];
-                                        let down_b = [rx, ry, rg.origin[2] - max_drop];
-                                        let (floor_z, floor_n) = if let Some((frac, hn)) =
-                                            bsp_tree.trace_brush_ray(down_a, down_b)
-                                        {
-                                            if frac > 0.01 && frac < 0.99 {
-                                                let fz =
-                                                    down_a[2] + (down_b[2] - down_a[2]) * frac;
-                                                let nlen = (hn[0] * hn[0]
-                                                    + hn[1] * hn[1]
-                                                    + hn[2] * hn[2])
-                                                    .sqrt();
-                                                let fnrm = if nlen > 0.5 && hn[2] > 0.35 {
-                                                    [hn[0] / nlen, hn[1] / nlen, hn[2] / nlen]
-                                                } else {
-                                                    [0.0, 0.0, 1.0]
-                                                };
-                                                (fz, fnrm)
-                                            } else {
-                                                (rg.origin[2], [0.0, 0.0, 1.0])
-                                            }
-                                        } else {
-                                            (rg.origin[2], [0.0, 0.0, 1.0])
-                                        };
-                                        let settled_z = floor_z + 7.5;
-                                        let lie_yaw = dir_y.atan2(dir_x);
-                                        let mut fwd = [lie_yaw.cos(), lie_yaw.sin(), 0.0f32];
-                                        let fdot = fwd[0] * floor_n[0]
-                                            + fwd[1] * floor_n[1]
-                                            + fwd[2] * floor_n[2];
-                                        fwd = [
-                                            fwd[0] - floor_n[0] * fdot,
-                                            fwd[1] - floor_n[1] * fdot,
-                                            fwd[2] - floor_n[2] * fdot,
-                                        ];
-                                        let flen = (fwd[0] * fwd[0]
-                                            + fwd[1] * fwd[1]
-                                            + fwd[2] * fwd[2])
-                                            .sqrt()
-                                            .max(1e-4);
-                                        fwd = [fwd[0] / flen, fwd[1] / flen, fwd[2] / flen];
-                                        let left = cross3(floor_n, fwd);
-                                        let tilt_rad =
-                                            (if supine { -86.0f32 } else { 86.0f32 }).to_radians();
-                                        let (st, ct) = tilt_rad.sin_cos();
-                                        let bx = [
-                                            fwd[0] * ct - floor_n[0] * st,
-                                            fwd[1] * ct - floor_n[1] * st,
-                                            fwd[2] * ct - floor_n[2] * st,
-                                        ];
-                                        let bz = [
-                                            fwd[0] * st + floor_n[0] * ct,
-                                            fwd[1] * st + floor_n[1] * ct,
-                                            fwd[2] * st + floor_n[2] * ct,
-                                        ];
-                                        let by = left;
-                                        let px = rx - bz[0] * 32.0;
-                                        let py = ry - bz[1] * 32.0;
-                                        let pz = settled_z - bz[2] * 32.0;
-                                        let m4 = [
-                                            [bx[0], bx[1], bx[2], 0.0],
-                                            [by[0], by[1], by[2], 0.0],
-                                            [bz[0], bz[1], bz[2], 0.0],
-                                            [px, py, pz, 1.0],
-                                        ];
-                                        let (amb_top, amb_bot, sun_vis, key_dir, key_luma) =
-                                            bsp_tree.sample_entity_lighting_with_key(
-                                                [rx, ry, settled_z + 18.0],
-                                                &bsp_env,
-                                            );
-                                        let cubemap_id = pack_cubemap_and_key_light(
-                                            bsp_tree.nearest_cubemap([rx, ry, settled_z + 18.0]),
-                                            key_dir,
-                                            key_luma,
-                                        );
-                                        let entry = CachedSettledRagdoll {
-                                            rx,
-                                            ry,
-                                            settled_z,
-                                            m4,
-                                            amb_top,
-                                            amb_bot,
-                                            sun_vis,
-                                            cubemap_id,
-                                        };
-                                        self.ragdoll_settled_cache.insert(global_rg_idx, entry);
-                                        entry
-                                    };
-                                    let cdx = cached.rx - cam_pos[0];
-                                    let cdy = cached.ry - cam_pos[1];
-                                    let cdz = cached.settled_z - cam_pos[2];
-                                    if cdx * cdx + cdy * cdy + cdz * cdz > 2200.0 * 2200.0 {
-                                        continue;
+                                        self.ragdoll_cache.remove(&evict_k);
                                     }
-                                    (
-                                        cached.rx,
-                                        cached.ry,
-                                        cached.settled_z,
-                                        cached.m4,
-                                        cached.amb_top,
-                                        cached.amb_bot,
-                                        cached.sun_vis,
-                                        cached.cubemap_id,
-                                    )
-                                } else {
-                                    // Deterministic horizontal impulse slide + BSP wall & floor settle
-                                    let imp_x = rg.vel[0] * 0.10 + rg.force[0] * 0.005;
-                                    let imp_y = rg.vel[1] * 0.10 + rg.force[1] * 0.005;
-                                    let imp_len = (imp_x * imp_x + imp_y * imp_y).sqrt();
-                                    let slide_dist = imp_len.clamp(4.0, 22.0);
-                                    let (dir_x, dir_y) = if imp_len > 1.0 {
-                                        (imp_x / imp_len, imp_y / imp_len)
-                                    } else {
-                                        let yrad = rg.yaw.to_radians();
-                                        (-yrad.cos(), -yrad.sin())
-                                    };
-                                    let target_xy = [
-                                        rg.origin[0] + dir_x * slide_dist * ease_t,
-                                        rg.origin[1] + dir_y * slide_dist * ease_t,
-                                    ];
-                                    let probe_a = [rg.origin[0], rg.origin[1], rg.origin[2] + 24.0];
-                                    let probe_b = [target_xy[0], target_xy[1], rg.origin[2] + 24.0];
-                                    let (mut rx, mut ry) = (target_xy[0], target_xy[1]);
-                                    if let Some((frac, hn)) =
-                                        bsp_tree.trace_brush_ray(probe_a, probe_b)
-                                    {
-                                        if frac > 0.01 && frac < 1.0 {
-                                            rx = probe_a[0]
-                                                + (probe_b[0] - probe_a[0]) * frac
-                                                + hn[0] * 14.0;
-                                            ry = probe_a[1]
-                                                + (probe_b[1] - probe_a[1]) * frac
-                                                + hn[1] * 14.0;
-                                        }
-                                    }
-                                    let max_drop =
-                                        if rg.vel[2].abs() > 110.0 { 160.0 } else { 18.0 };
-                                    let down_a = [rx, ry, rg.origin[2] + 24.0];
-                                    let down_b = [rx, ry, rg.origin[2] - max_drop];
-                                    let (floor_z, floor_n) = if let Some((frac, hn)) =
-                                        bsp_tree.trace_brush_ray(down_a, down_b)
-                                    {
-                                        if frac > 0.01 && frac < 0.99 {
-                                            let fz = down_a[2] + (down_b[2] - down_a[2]) * frac;
-                                            let nlen = (hn[0] * hn[0]
-                                                + hn[1] * hn[1]
-                                                + hn[2] * hn[2])
-                                                .sqrt();
-                                            let fnrm = if nlen > 0.5 && hn[2] > 0.35 {
-                                                [hn[0] / nlen, hn[1] / nlen, hn[2] / nlen]
-                                            } else {
-                                                [0.0, 0.0, 1.0]
-                                            };
-                                            (fz, fnrm)
-                                        } else {
-                                            (rg.origin[2], [0.0, 0.0, 1.0])
-                                        }
-                                    } else {
-                                        (rg.origin[2], [0.0, 0.0, 1.0])
-                                    };
-                                    let settled_z =
-                                        rg.origin[2] + (floor_z + 7.5 - rg.origin[2]) * ease_t;
-                                    let cdx = rx - cam_pos[0];
-                                    let cdy = ry - cam_pos[1];
-                                    let cdz = settled_z - cam_pos[2];
-                                    if cdx * cdx + cdy * cdy + cdz * cdz > 2200.0 * 2200.0 {
-                                        continue;
-                                    }
-                                    let lie_yaw = dir_y.atan2(dir_x);
-                                    let mut fwd = [lie_yaw.cos(), lie_yaw.sin(), 0.0f32];
-                                    let fdot = fwd[0] * floor_n[0]
-                                        + fwd[1] * floor_n[1]
-                                        + fwd[2] * floor_n[2];
-                                    fwd = [
-                                        fwd[0] - floor_n[0] * fdot,
-                                        fwd[1] - floor_n[1] * fdot,
-                                        fwd[2] - floor_n[2] * fdot,
-                                    ];
-                                    let flen = (fwd[0] * fwd[0]
-                                        + fwd[1] * fwd[1]
-                                        + fwd[2] * fwd[2])
-                                        .sqrt()
-                                        .max(1e-4);
-                                    fwd = [fwd[0] / flen, fwd[1] / flen, fwd[2] / flen];
-                                    let left = cross3(floor_n, fwd);
-                                    let tilt_rad = (if supine { -86.0f32 } else { 86.0f32 }
-                                        * ease_t)
-                                        .to_radians();
-                                    let (st, ct) = tilt_rad.sin_cos();
-                                    let bx = [
-                                        fwd[0] * ct - floor_n[0] * st,
-                                        fwd[1] * ct - floor_n[1] * st,
-                                        fwd[2] * ct - floor_n[2] * st,
-                                    ];
-                                    let bz = [
-                                        fwd[0] * st + floor_n[0] * ct,
-                                        fwd[1] * st + floor_n[1] * ct,
-                                        fwd[2] * st + floor_n[2] * ct,
-                                    ];
-                                    let by = left;
-                                    let px = rx - bz[0] * (32.0 * ease_t);
-                                    let py = ry - bz[1] * (32.0 * ease_t);
-                                    let pz = settled_z - bz[2] * (32.0 * ease_t);
-                                    let m4 = [
-                                        [bx[0], bx[1], bx[2], 0.0],
-                                        [by[0], by[1], by[2], 0.0],
-                                        [bz[0], bz[1], bz[2], 0.0],
-                                        [px, py, pz, 1.0],
-                                    ];
-                                    let slot = self
-                                        .ragdoll_fall_light_cache
-                                        .entry(global_rg_idx)
-                                        .or_default();
-                                    let (amb_top, amb_bot, sun_vis, rg_cubemap) =
-                                        sample_cached_lighting(
-                                            slot,
-                                            self.light_cache_gen,
-                                            [rx, ry, settled_z + 18.0],
-                                            4.0,
-                                            bsp_tree,
-                                            &bsp_env,
-                                        );
-                                    (rx, ry, settled_z, m4, amb_top, amb_bot, sun_vis, rg_cubemap)
-                                };
-                            let _ = (rx, ry, settled_z);
+                                }
+                                let baked_entry = bake_ragdoll_from_timeline(
+                                    tl,
+                                    rg,
+                                    cid,
+                                    tick_interval,
+                                    anim,
+                                    rig,
+                                    &self.model_pack,
+                                    bsp_tree,
+                                    self.ragdoll_cache_gen,
+                                );
+                                self.ragdoll_cache.insert(global_rg_idx, baked_entry);
+                            }
 
-                            // Each ragdoll's airwalk pose depends solely on its static death
-                            // `(rg.tick, cid, supine)` — evaluate once per ragdoll and copy!
-                            let bone_offset = if let Some(anim) = &self.model_pack.class_anims[cid] {
-                                let cached_pose =
-                                    self.ragdoll_pose_cache.entry(global_rg_idx).or_insert_with(|| {
-                                        let mut tmp_bones =
-                                            Vec::with_capacity(anim.mesh_bones.len());
-                                        let mut rst = PlayerAnimState::default();
-                                        rst.update(
-                                            rg.tick as f64,
-                                            tick_interval,
-                                            rg.origin,
-                                            [0.0; 3],
-                                            rg.yaw,
-                                            cid as u8,
-                                            WeaponStance::Primary,
-                                            AirMode::Airwalk,
-                                            false,
-                                            false,
-                                            anim.stance_cps(WeaponStance::Primary),
-                                            PlayerGestureInput::default(),
-                                        );
-                                        anim.evaluate_pose(
-                                            &rst,
-                                            0.0,
-                                            if supine { -25.0 } else { 25.0 },
-                                            &mut tmp_bones,
-                                            &mut self.player_globals,
-                                        );
-                                        tmp_bones
-                                    });
-                                if self.bone_mats.len() + cached_pose.len() <= MAX_BONE_MATRICES {
-                                    let boff = self.bone_mats.len() as u32;
-                                    self.bone_mats.extend_from_slice(cached_pose);
-                                    boff
+                            let cached = self.ragdoll_cache.get_mut(&global_rg_idx).unwrap();
+                            cached.last_used_gen = self.ragdoll_cache_gen;
+
+                            let team_slot = if rg.team == 3 { 1usize } else { 0usize };
+                            let skin_slot = team_slot;
+                            // `TF_DMG_CUSTOM_GOLD_WRENCH == 35` also produces a gold statue in legacy demos
+                            let is_gold = (rg.flags & 2) != 0 || rg.damage_custom == 35;
+                            let is_ice = (rg.flags & 4) != 0;
+                            let (override_mat_id, tint) = if is_gold {
+                                if self.model_pack.gold_mat_id != 0 {
+                                    (self.model_pack.gold_mat_id, [1.0, 1.0, 1.0])
                                 } else {
-                                    u32::MAX
+                                    (0, [1.45, 1.15, 0.35])
+                                }
+                            } else if is_ice {
+                                if self.model_pack.ice_mat_id != 0 {
+                                    (self.model_pack.ice_mat_id, [1.0, 1.0, 1.0])
+                                } else {
+                                    (0, [0.75, 0.95, 1.35])
                                 }
                             } else {
-                                u32::MAX
-                            };
-
-                            let skin_slot = if rg.team == 3 { 1usize } else { 0usize };
-                            let is_gold = (rg.flags & 2) != 0;
-                            let is_ice = (rg.flags & 4) != 0;
-                            let tint = if is_gold {
-                                [1.45, 1.15, 0.35]
-                            } else if is_ice {
-                                [0.75, 0.95, 1.35]
-                            } else {
-                                [1.0, 1.0, 1.0]
+                                (0, [1.0, 1.0, 1.0])
                             };
                             let burn_lvl = if (rg.flags & 1) != 0 && age_s < 5.0 {
                                 (1.0 - age_s / 5.0).clamp(0.0, 1.0)
                             } else {
                                 0.0
                             };
-                            let bodyparts = &self.model_pack.class_bodyparts[cid];
-                            if !bodyparts.is_empty() {
-                                for bp in bodyparts {
-                                    if let Some(vars) = bp.variants.first() {
-                                        let sl = vars[skin_slot];
-                                        if sl.index_count > 0 {
+
+                            let mut rendered_any = false;
+
+                            // A. Articulated XPBD ragdoll corpse (non-gib & decapitation deaths)
+                            if let Some(ref baked) = cached.baked {
+                                let est_root = baked.sample_root_pos(age_s);
+                                let cdx = est_root[0] - cam_pos[0];
+                                let cdy = est_root[1] - cam_pos[1];
+                                let cdz = est_root[2] - cam_pos[2];
+                                if cdx * cdx + cdy * cdy + cdz * cdz <= 2400.0 * 2400.0 {
+                                    let head_scale = if rg.is_decapitation() {
+                                        0.001
+                                    } else {
+                                        rg.head_scale
+                                    };
+                                    let (root_world, bone_offset) = baked.sample_skeleton(
+                                        rig,
+                                        anim,
+                                        age_s,
+                                        head_scale,
+                                        rg.hand_scale,
+                                        MAX_BONE_MATRICES,
+                                        &mut self.player_globals,
+                                        &mut self.bone_mats,
+                                    );
+                                    if bone_offset != u32::MAX {
+                                        rendered_any = true;
+                                        let world_rg_3x4 = [
+                                            [1.0, 0.0, 0.0, root_world[0]],
+                                            [0.0, 1.0, 0.0, root_world[1]],
+                                            [0.0, 0.0, 1.0, root_world[2]],
+                                        ];
+                                        let m4 = mat3x4_to_col_major_mat4(world_rg_3x4);
+                                        let light_probe =
+                                            [root_world[0], root_world[1], root_world[2] + 14.0];
+                                        let (amb_top, amb_bot, sun_vis, rg_cubemap) =
+                                            sample_cached_lighting(
+                                                &mut cached.light_cache,
+                                                self.light_cache_gen,
+                                                light_probe,
+                                                16.0,
+                                                bsp_tree,
+                                                &bsp_env,
+                                            );
+                                        let bound_center = root_world;
+                                        let bound_radius = baked.bound_radius;
+
+                                        let bodyparts = &self.model_pack.class_bodyparts[cid];
+                                        if !bodyparts.is_empty() {
+                                            for bp in bodyparts {
+                                                if bp.variants.is_empty() {
+                                                    continue;
+                                                }
+                                                let mut var_idx = ((cached.body as usize)
+                                                    / (bp.base as usize).max(1))
+                                                    % bp.variants.len();
+                                                if self.gui.show_wearables
+                                                    && bp.hide_bit != 0
+                                                    && (cached.hidden_bg_mask & bp.hide_bit) != 0
+                                                    && bp.variants.len() > 1
+                                                {
+                                                    var_idx = 1;
+                                                }
+                                                let sl = bp.variants[var_idx][skin_slot];
+                                                if sl.index_count > 0 {
+                                                    self.model_draws.push(ModelDraw {
+                                                        slice: sl,
+                                                        blend: ModelBlendPass::Opaque,
+                                                        model_mat: m4,
+                                                        bound_center,
+                                                        bound_radius,
+                                                        tint,
+                                                        uber_glow: 0.0,
+                                                        burn_level: burn_lvl,
+                                                        amb_top,
+                                                        sun_vis,
+                                                        amb_bot,
+                                                        bone_offset,
+                                                        cubemap_id: rg_cubemap,
+                                                        override_mat_id,
+                                                        invuln_state: 0,
+                                                        has_item_paint: false,
+                                                    });
+                                                }
+                                            }
+                                        } else {
                                             self.model_draws.push(ModelDraw {
-                                                slice: sl,
+                                                slice: class_slice,
                                                 blend: ModelBlendPass::Opaque,
                                                 model_mat: m4,
-                                                bound_center: [rx, ry, settled_z + 18.0],
-                                                bound_radius: 96.0,
+                                                bound_center,
+                                                bound_radius,
                                                 tint,
                                                 uber_glow: 0.0,
                                                 burn_level: burn_lvl,
@@ -3699,34 +3898,397 @@ impl ViewerApp {
                                                 amb_bot,
                                                 bone_offset,
                                                 cubemap_id: rg_cubemap,
-                                                override_mat_id: 0,
+                                                override_mat_id,
                                                 invuln_state: 0,
                                                 has_item_paint: false,
                                             });
                                         }
+
+                                        // Bone-merge the dead player's equipped cosmetics/hats onto the ragdoll skeleton!
+                                        if self.gui.show_wearables && !cached.wearables.is_empty() {
+                                            for wr in &cached.wearables {
+                                                if wr.model_index == 0 {
+                                                    continue;
+                                                }
+                                                let Some(wmesh) = self
+                                                    .model_pack
+                                                    .precache_wearables
+                                                    .get(&wr.model_index)
+                                                else {
+                                                    continue;
+                                                };
+                                                if wmesh.skins.is_empty() {
+                                                    continue;
+                                                }
+                                                let raw_skin = self
+                                                    .model_pack
+                                                    .item_schema
+                                                    .resolve_skin(
+                                                        wr.item_def_index,
+                                                        wr.item_style,
+                                                        wr.team,
+                                                    )
+                                                    .unwrap_or_else(|| {
+                                                        if wr.skin >= 0
+                                                            && (wr.skin as usize)
+                                                                < wmesh.skins.len()
+                                                        {
+                                                            wr.skin as usize
+                                                        } else if team_slot < wmesh.skins.len() {
+                                                            team_slot
+                                                        } else {
+                                                            0
+                                                        }
+                                                    });
+                                                let wr_skin = raw_skin.min(wmesh.skins.len() - 1);
+                                                let style_bg_ov = self
+                                                    .model_pack
+                                                    .item_schema
+                                                    .style_bodygroup_override(
+                                                        wr.item_def_index,
+                                                        wr.item_style,
+                                                    );
+                                                let (has_item_paint, wr_tint) =
+                                                    if override_mat_id != 0 || is_gold || is_ice {
+                                                        (false, tint)
+                                                    } else if wr.paint_rgb == 0 {
+                                                        (false, [1.0, 1.0, 1.0])
+                                                    } else {
+                                                        let r = ((wr.paint_rgb >> 16) & 0xFF) as f32
+                                                            * (1.0 / 255.0);
+                                                        let g = ((wr.paint_rgb >> 8) & 0xFF) as f32
+                                                            * (1.0 / 255.0);
+                                                        let b = (wr.paint_rgb & 0xFF) as f32
+                                                            * (1.0 / 255.0);
+                                                        (
+                                                            true,
+                                                            [
+                                                                srgb_to_linear_ch(r),
+                                                                srgb_to_linear_ch(g),
+                                                                srgb_to_linear_ch(b),
+                                                            ],
+                                                        )
+                                                    };
+                                                let wr_pmap = wmesh
+                                                    .bonemerge_map_for_class(cid, &anim.bone_name_to_idx);
+                                                if let Some((bm, _)) = bonemerge_onto_skeleton_mapped(
+                                                    &self.player_globals,
+                                                    wr_pmap,
+                                                    anim.head_bone_idx,
+                                                    &wmesh.bones,
+                                                    &wmesh.local_binds,
+                                                    None,
+                                                    MAX_BONE_MATRICES,
+                                                    0.0,
+                                                    None,
+                                                    &mut self.bone_mats,
+                                                ) {
+                                                    let (wm4, wboff) = match bm {
+                                                        BoneMergeResult::Rigid(local_m) => (
+                                                            mat3x4_to_col_major_mat4(mul_mat3x4(
+                                                                world_rg_3x4,
+                                                                local_m,
+                                                            )),
+                                                            u32::MAX,
+                                                        ),
+                                                        BoneMergeResult::Skinned(bo) => (m4, bo),
+                                                    };
+                                                    let mut push_wr_slices =
+                                                        |wr_slice: ModelSlices| {
+                                                            wr_slice.for_each_non_empty(
+                                                                |slice, blend| {
+                                                                    self.model_draws.push(
+                                                                        ModelDraw {
+                                                                            slice,
+                                                                            blend: if override_mat_id
+                                                                                != 0
+                                                                            {
+                                                                                ModelBlendPass::Opaque
+                                                                            } else {
+                                                                                blend
+                                                                            },
+                                                                            model_mat: wm4,
+                                                                            bound_center,
+                                                                            bound_radius,
+                                                                            tint: wr_tint,
+                                                                            uber_glow: 0.0,
+                                                                            burn_level: 0.0,
+                                                                            amb_top,
+                                                                            sun_vis,
+                                                                            amb_bot,
+                                                                            bone_offset: wboff,
+                                                                            cubemap_id: rg_cubemap,
+                                                                            override_mat_id,
+                                                                            invuln_state: 0,
+                                                                            has_item_paint,
+                                                                        },
+                                                                    );
+                                                                },
+                                                            );
+                                                        };
+                                                    if !wmesh.bodyparts.is_empty() {
+                                                        for bp in &wmesh.bodyparts {
+                                                            if bp.variants.is_empty() {
+                                                                continue;
+                                                            }
+                                                            let vi = if let Some((
+                                                                ov_name,
+                                                                ov_sub,
+                                                            )) = style_bg_ov
+                                                            {
+                                                                if bp
+                                                                    .name
+                                                                    .eq_ignore_ascii_case(ov_name)
+                                                                {
+                                                                    (ov_sub as usize)
+                                                                        % bp.variants.len()
+                                                                } else {
+                                                                    ((wr.body as usize)
+                                                                        / (bp.base as usize).max(1))
+                                                                        % bp.variants.len()
+                                                                }
+                                                            } else {
+                                                                ((wr.body as usize)
+                                                                    / (bp.base as usize).max(1))
+                                                                    % bp.variants.len()
+                                                            };
+                                                            if let Some(&sl) =
+                                                                bp.variants[vi].get(wr_skin)
+                                                            {
+                                                                push_wr_slices(sl);
+                                                            }
+                                                        }
+                                                    } else {
+                                                        push_wr_slices(wmesh.skins[wr_skin]);
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                 }
-                            } else {
-                                self.model_draws.push(ModelDraw {
-                                    slice: class_slice,
-                                    blend: ModelBlendPass::Opaque,
-                                    model_mat: m4,
-                                    bound_center: [rx, ry, settled_z + 18.0],
-                                    bound_radius: 96.0,
-                                    tint,
-                                    uber_glow: 0.0,
-                                    burn_level: burn_lvl,
-                                    amb_top,
-                                    sun_vis,
-                                    amb_bot,
-                                    bone_offset,
-                                    cubemap_id: rg_cubemap,
-                                    override_mat_id: 0,
-                                    invuln_state: 0,
-                                    has_item_paint: false,
-                                });
                             }
-                            drawn_ragdolls += 1;
+
+                            // B. Explosive flesh/limb/organ gibs, dropped hats, & decapitation head gibs
+                            if let Some(ref cluster) = cached.gibs {
+                                if age_s <= cluster.max_fade_time {
+                                    let cdx = cluster.center_pos[0] - cam_pos[0];
+                                    let cdy = cluster.center_pos[1] - cam_pos[1];
+                                    let cdz = cluster.center_pos[2] - cam_pos[2];
+                                    if cdx * cdx + cdy * cdy + cdz * cdz <= 2600.0 * 2600.0 {
+                                        let class_gibs = &self.model_pack.class_gibs[cid];
+                                        for pi in 0..cluster.num_pieces {
+                                            if age_s > cluster.fade_times[pi] {
+                                                continue;
+                                            }
+                                            let (pos, quat) = cluster.sample_piece(pi, age_s);
+                                            let light_slot = &mut cached.gib_light_caches[pi];
+                                            let (amb_top, amb_bot, sun_vis, g_cubemap) =
+                                                sample_cached_lighting(
+                                                    light_slot,
+                                                    self.light_cache_gen,
+                                                    [pos[0], pos[1], pos[2] + 6.0],
+                                                    16.0,
+                                                    bsp_tree,
+                                                    &bsp_env,
+                                                );
+                                            match cluster.visuals[pi] {
+                                                GibPieceVisual::ClassGib(gi) => {
+                                                    let Some(gm) = class_gibs.get(gi as usize) else {
+                                                        continue;
+                                                    };
+                                                    let sl = gm.skins[skin_slot];
+                                                    if sl.index_count == 0 {
+                                                        continue;
+                                                    }
+                                                    let m4 = mat3x4_to_col_major_mat4(
+                                                        quat_pos_to_3x4(quat, pos),
+                                                    );
+                                                    self.model_draws.push(ModelDraw {
+                                                        slice: sl,
+                                                        blend: ModelBlendPass::Opaque,
+                                                        model_mat: m4,
+                                                        bound_center: pos,
+                                                        bound_radius: 28.0,
+                                                        tint,
+                                                        uber_glow: 0.0,
+                                                        burn_level: burn_lvl,
+                                                        amb_top,
+                                                        sun_vis,
+                                                        amb_bot,
+                                                        bone_offset: u32::MAX,
+                                                        cubemap_id: g_cubemap,
+                                                        override_mat_id,
+                                                        invuln_state: 0,
+                                                        has_item_paint: false,
+                                                    });
+                                                    rendered_any = true;
+                                                }
+                                                GibPieceVisual::DroppedWearable {
+                                                    wearable_idx,
+                                                    local_com,
+                                                } => {
+                                                    if !self.gui.show_wearables {
+                                                        continue;
+                                                    }
+                                                    let Some(wr) =
+                                                        cached.wearables.get(wearable_idx as usize)
+                                                    else {
+                                                        continue;
+                                                    };
+                                                    let Some(wmesh) = self
+                                                        .model_pack
+                                                        .precache_wearables
+                                                        .get(&wr.model_index)
+                                                    else {
+                                                        continue;
+                                                    };
+                                                    if wmesh.skins.is_empty() {
+                                                        continue;
+                                                    }
+                                                    let rot_m = quat_pos_to_3x4(quat, [0.0; 3]);
+                                                    let com_rot =
+                                                        xform_point_3x4(rot_m, local_com);
+                                                    let mesh_origin = [
+                                                        pos[0] - com_rot[0],
+                                                        pos[1] - com_rot[1],
+                                                        pos[2] - com_rot[2],
+                                                    ];
+                                                    let wm4 = mat3x4_to_col_major_mat4(
+                                                        quat_pos_to_3x4(quat, mesh_origin),
+                                                    );
+                                                    let raw_skin = self
+                                                        .model_pack
+                                                        .item_schema
+                                                        .resolve_skin(
+                                                            wr.item_def_index,
+                                                            wr.item_style,
+                                                            wr.team,
+                                                        )
+                                                        .unwrap_or_else(|| {
+                                                            if wr.skin >= 0
+                                                                && (wr.skin as usize)
+                                                                    < wmesh.skins.len()
+                                                            {
+                                                                wr.skin as usize
+                                                            } else if team_slot < wmesh.skins.len()
+                                                            {
+                                                                team_slot
+                                                            } else {
+                                                                0
+                                                            }
+                                                        });
+                                                    let wr_skin =
+                                                        raw_skin.min(wmesh.skins.len() - 1);
+                                                    let style_bg_ov = self
+                                                        .model_pack
+                                                        .item_schema
+                                                        .style_bodygroup_override(
+                                                            wr.item_def_index,
+                                                            wr.item_style,
+                                                        );
+                                                    let (has_item_paint, wr_tint) =
+                                                        if override_mat_id != 0 || is_gold || is_ice
+                                                        {
+                                                            (false, tint)
+                                                        } else if wr.paint_rgb == 0 {
+                                                            (false, [1.0, 1.0, 1.0])
+                                                        } else {
+                                                            let r = ((wr.paint_rgb >> 16) & 0xFF)
+                                                                as f32
+                                                                * (1.0 / 255.0);
+                                                            let g = ((wr.paint_rgb >> 8) & 0xFF)
+                                                                as f32
+                                                                * (1.0 / 255.0);
+                                                            let b = (wr.paint_rgb & 0xFF) as f32
+                                                                * (1.0 / 255.0);
+                                                            (
+                                                                true,
+                                                                [
+                                                                    srgb_to_linear_ch(r),
+                                                                    srgb_to_linear_ch(g),
+                                                                    srgb_to_linear_ch(b),
+                                                                ],
+                                                            )
+                                                        };
+                                                    let mut push_wr_slices =
+                                                        |wr_slice: ModelSlices| {
+                                                            wr_slice.for_each_non_empty(
+                                                                |slice, blend| {
+                                                                    self.model_draws.push(
+                                                                        ModelDraw {
+                                                                            slice,
+                                                                            blend: if override_mat_id
+                                                                                != 0
+                                                                            {
+                                                                                ModelBlendPass::Opaque
+                                                                            } else {
+                                                                                blend
+                                                                            },
+                                                                            model_mat: wm4,
+                                                                            bound_center: pos,
+                                                                            bound_radius: 28.0,
+                                                                            tint: wr_tint,
+                                                                            uber_glow: 0.0,
+                                                                            burn_level: 0.0,
+                                                                            amb_top,
+                                                                            sun_vis,
+                                                                            amb_bot,
+                                                                            bone_offset: u32::MAX,
+                                                                            cubemap_id: g_cubemap,
+                                                                            override_mat_id,
+                                                                            invuln_state: 0,
+                                                                            has_item_paint,
+                                                                        },
+                                                                    );
+                                                                },
+                                                            );
+                                                        };
+                                                    if !wmesh.bodyparts.is_empty() {
+                                                        for bp in &wmesh.bodyparts {
+                                                            if bp.variants.is_empty() {
+                                                                continue;
+                                                            }
+                                                            let vi = if let Some((
+                                                                ov_name,
+                                                                ov_sub,
+                                                            )) = style_bg_ov
+                                                            {
+                                                                if bp
+                                                                    .name
+                                                                    .eq_ignore_ascii_case(ov_name)
+                                                                {
+                                                                    (ov_sub as usize)
+                                                                        % bp.variants.len()
+                                                                } else {
+                                                                    ((wr.body as usize)
+                                                                        / (bp.base as usize).max(1))
+                                                                        % bp.variants.len()
+                                                                }
+                                                            } else {
+                                                                ((wr.body as usize)
+                                                                    / (bp.base as usize).max(1))
+                                                                    % bp.variants.len()
+                                                            };
+                                                            if let Some(&sl) =
+                                                                bp.variants[vi].get(wr_skin)
+                                                            {
+                                                                push_wr_slices(sl);
+                                                            }
+                                                        }
+                                                    } else {
+                                                        push_wr_slices(wmesh.skins[wr_skin]);
+                                                    }
+                                                    rendered_any = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if rendered_any {
+                                drawn_ragdolls += 1;
+                            }
                         }
                     }
                 }

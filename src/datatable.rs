@@ -522,15 +522,21 @@ pub enum TrackSlot {
     TeCp1Y,           // CTETFParticleEffect::m_ControlPoint1.m_vecOffset[1]
     TeCp1Z,           // CTETFParticleEffect::m_ControlPoint1.m_vecOffset[2]
     // Ragdoll fields (`CTFRagdoll` / `DT_TFRagdoll`)
-    RagdollOrigin,    // m_vecRagdollOrigin (Vector)
-    RagdollForce,     // m_vecForce (Vector)
-    RagdollVel,       // m_vecRagdollVelocity (Vector)
-    RagdollPlayer,    // m_iPlayerIndex
-    RagdollGib,       // m_bGib
-    RagdollBurning,   // m_bBurning
-    RagdollGold,      // m_bGoldRagdoll
-    RagdollIce,       // m_bIceRagdoll
-    RagdollCloaked,   // m_bCloaked
+    RagdollOrigin,       // m_vecRagdollOrigin (Vector)
+    RagdollForce,        // m_vecForce (Vector)
+    RagdollVel,          // m_vecRagdollVelocity (Vector)
+    RagdollPlayer,       // m_iPlayerIndex (legacy)
+    RagdollPlayerHandle, // m_hPlayer (EHandle -> low 11 bits)
+    RagdollForceBone,    // m_nForceBone
+    RagdollOnGround,     // m_bOnGround
+    RagdollDamageCustom, // m_iDamageCustom
+    RagdollHeadScale,    // m_flHeadScale
+    RagdollHandScale,    // m_flHandScale
+    RagdollGib,          // m_bGib
+    RagdollBurning,      // m_bBurning
+    RagdollGold,         // m_bGoldRagdoll
+    RagdollIce,          // m_bIceRagdoll
+    RagdollCloaked,      // m_bCloaked
 }
 
 /// Pre-decoded float encoding strategy (3 separate `CoordMp*` variants avoid runtime bool branches).
@@ -2149,6 +2155,12 @@ fn classify_track_slot(
             "m_vecForce" => TrackSlot::RagdollForce,
             "m_vecRagdollVelocity" => TrackSlot::RagdollVel,
             "m_iPlayerIndex" => TrackSlot::RagdollPlayer,
+            "m_hPlayer" => TrackSlot::RagdollPlayerHandle,
+            "m_nForceBone" => TrackSlot::RagdollForceBone,
+            "m_bOnGround" => TrackSlot::RagdollOnGround,
+            "m_iDamageCustom" => TrackSlot::RagdollDamageCustom,
+            "m_flHeadScale" => TrackSlot::RagdollHeadScale,
+            "m_flHandScale" => TrackSlot::RagdollHandScale,
             "m_iTeam" => TrackSlot::TeamNum,
             "m_iClass" => TrackSlot::PlayerClass,
             "m_bGib" => TrackSlot::RagdollGib,

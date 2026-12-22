@@ -367,7 +367,7 @@ pub struct BloodEvent {
     pub entity_id: u16,
 }
 
-/// Recorded non-gib `CTFRagdoll` death corpse for grounded battlefield ragdoll rendering.
+/// Recorded `CTFRagdoll` death event (articulated ragdoll corpse or explosive gib burst).
 #[derive(Debug, Clone, Copy)]
 pub struct RagdollEvent {
     pub tick: i32,
@@ -378,8 +378,26 @@ pub struct RagdollEvent {
     pub player_id: u8,
     pub class_id: u8,
     pub team: u8,
-    /// Bit 0 = burning, bit 1 = gold (Australium/Saxxy), bit 2 = ice (Spy-cicle).
+    pub force_bone: i16,
+    pub damage_custom: u8,
+    pub head_scale: f32,
+    pub hand_scale: f32,
+    /// Bit 0 = burning, bit 1 = gold (Australium/Saxxy), bit 2 = ice (Spy-cicle),
+    /// bit 3 = on_ground, bit 4 = gib (`m_bGib`).
     pub flags: u8,
+}
+
+impl RagdollEvent {
+    #[inline]
+    pub fn is_gib(self) -> bool {
+        (self.flags & 16) != 0
+    }
+
+    /// Exact Valve `C_TFRagdoll::IsDecapitation` (`c_tf_player.cpp:1300-1308`).
+    #[inline]
+    pub fn is_decapitation(self) -> bool {
+        matches!(self.damage_custom, 20 | 24 | 41 | 51 | 60)
+    }
 }
 
 /// Type of in-world TF2 floating combat text (`CDamageAccountPanel`, `tf_hud_account.cpp`).
@@ -3167,6 +3185,24 @@ impl DemoTimeline {
                         }
                         if !world.spawned_ragdolls.is_empty() {
                             for rs in world.spawned_ragdolls.drain(..) {
+                                // Deduplicate RTT re-transmissions of the same `CTFRagdoll` across
+                                // consecutive delta frames so deaths spawn once at their true tick.
+                                let is_dup = ragdolls
+                                    .iter()
+                                    .rev()
+                                    .take_while(|p| tick - p.tick <= 66)
+                                    .any(|p| {
+                                        let dx = p.origin[0] - rs.origin[0];
+                                        let dy = p.origin[1] - rs.origin[1];
+                                        let dz = p.origin[2] - rs.origin[2];
+                                        p.player_id == rs.player_index
+                                            && p.class_id == rs.class_id
+                                            && p.team == rs.team
+                                            && dx * dx + dy * dy + dz * dz <= 16.0
+                                    });
+                                if is_dup {
+                                    continue;
+                                }
                                 let yaw = world
                                     .players
                                     .get(rs.player_index as usize)
@@ -3174,7 +3210,9 @@ impl DemoTimeline {
                                     .unwrap_or(0.0);
                                 let flags = (rs.burning as u8)
                                     | ((rs.gold as u8) << 1)
-                                    | ((rs.ice as u8) << 2);
+                                    | ((rs.ice as u8) << 2)
+                                    | ((rs.on_ground as u8) << 3)
+                                    | ((rs.gib as u8) << 4);
                                 ragdolls.push(RagdollEvent {
                                     tick,
                                     origin: rs.origin,
@@ -3184,6 +3222,10 @@ impl DemoTimeline {
                                     player_id: rs.player_index,
                                     class_id: rs.class_id,
                                     team: rs.team,
+                                    force_bone: rs.force_bone,
+                                    damage_custom: rs.damage_custom,
+                                    head_scale: rs.head_scale,
+                                    hand_scale: rs.hand_scale,
                                     flags,
                                 });
                             }

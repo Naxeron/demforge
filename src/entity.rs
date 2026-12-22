@@ -396,7 +396,7 @@ impl Default for WeaponState {
 }
 
 /// Decoded `CTFRagdoll` (`DT_TFRagdoll`) spawn state captured on `EnterPVS`.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct RagdollState {
     pub origin: [f32; 3],
     pub force: [f32; 3],
@@ -404,11 +404,39 @@ pub struct RagdollState {
     pub player_index: u8,
     pub team: u8,
     pub class_id: u8,
+    pub force_bone: i16,
+    pub damage_custom: u8,
+    pub head_scale: f32,
+    pub hand_scale: f32,
+    pub on_ground: bool,
     pub gib: bool,
     pub burning: bool,
     pub gold: bool,
     pub ice: bool,
     pub cloaked: bool,
+}
+
+impl Default for RagdollState {
+    fn default() -> Self {
+        Self {
+            origin: [0.0; 3],
+            force: [0.0; 3],
+            vel: [0.0; 3],
+            player_index: 0,
+            team: 0,
+            class_id: 0,
+            force_bone: -1,
+            damage_custom: 0,
+            head_scale: 1.0,
+            hand_scale: 1.0,
+            on_ground: false,
+            gib: false,
+            burning: false,
+            gold: false,
+            ice: false,
+            cloaked: false,
+        }
+    }
 }
 
 /// Tracked Jungle Inferno+ `CTFFlameManager` entity (links back to firing Pyro via `m_hAttacker`).
@@ -1050,6 +1078,7 @@ enum OtherBaselinePayload {
     WearableVm(WearableVmState),
     FlameManager(FlameManagerState),
     ObjectiveResource(ObjectiveResourceState),
+    Ragdoll(RagdollState),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1783,7 +1812,6 @@ impl EntityWorld {
                                     + (rs.origin[1] - prev_orig[1]).powi(2)
                                     + (rs.origin[2] - prev_orig[2]).powi(2);
                                 if d2 > 4.0
-                                    && !rs.gib
                                     && !rs.cloaked
                                     && (1..=9).contains(&rs.class_id)
                                     && (rs.team == 2 || rs.team == 3)
@@ -1962,6 +1990,19 @@ impl EntityWorld {
         } else {
             None
         };
+        let prev_ragdoll = if class.kind == ClassKind::Ragdoll
+            && prev_slot.active
+            && prev_slot.class_id == class_id
+            && prev_slot.serial == serial
+        {
+            let eid16 = eid as u16;
+            self.ragdolls
+                .iter()
+                .find(|(id, _)| *id == eid16)
+                .map(|(_, rs)| *rs)
+        } else {
+            None
+        };
 
         if prev_slot.active && prev_slot.kind != class.kind {
             self.clear_kind_state(eid, prev_slot.kind);
@@ -2067,7 +2108,16 @@ impl EntityWorld {
         } else if class.kind == ClassKind::Ragdoll {
             let eid16 = eid as u16;
             if let Some((_, rs)) = self.ragdolls.iter().find(|(id, _)| *id == eid16) {
-                if !rs.gib
+                let is_dup = prev_ragdoll.is_some_and(|pr| {
+                    let dx = rs.origin[0] - pr.origin[0];
+                    let dy = rs.origin[1] - pr.origin[1];
+                    let dz = rs.origin[2] - pr.origin[2];
+                    pr.player_index == rs.player_index
+                        && pr.class_id == rs.class_id
+                        && pr.team == rs.team
+                        && dx * dx + dy * dy + dz * dz <= 4.0
+                });
+                if !is_dup
                     && !rs.cloaked
                     && (1..=9).contains(&rs.class_id)
                     && (rs.team == 2 || rs.team == 3)
@@ -2426,6 +2476,15 @@ impl EntityWorld {
                 self.active_flame_managers.insert(eid);
                 true
             }
+            (ClassKind::Ragdoll, OtherBaselinePayload::Ragdoll(rs)) => {
+                let eid16 = eid as u16;
+                if let Some((_, slot)) = self.ragdolls.iter_mut().find(|(id, _)| *id == eid16) {
+                    *slot = rs;
+                } else {
+                    self.ragdolls.push((eid16, rs));
+                }
+                true
+            }
             _ => false,
         }
     }
@@ -2456,6 +2515,16 @@ impl EntityWorld {
             ClassKind::FlameManager => OtherBaselinePayload::FlameManager(self.flame_managers[eid]),
             ClassKind::ObjectiveResource => {
                 OtherBaselinePayload::ObjectiveResource(self.objective_resource)
+            }
+            ClassKind::Ragdoll => {
+                let eid16 = eid as u16;
+                let rs = self
+                    .ragdolls
+                    .iter()
+                    .find(|(id, _)| *id == eid16)
+                    .map(|(_, r)| *r)
+                    .unwrap_or_default();
+                OtherBaselinePayload::Ragdoll(rs)
             }
             _ => return,
         };
@@ -2563,6 +2632,14 @@ impl EntityWorld {
                     ..FlameManagerState::default()
                 };
                 self.active_flame_managers.insert(eid);
+            }
+            ClassKind::Ragdoll => {
+                let eid16 = eid as u16;
+                if let Some((_, slot)) = self.ragdolls.iter_mut().find(|(id, _)| *id == eid16) {
+                    *slot = RagdollState::default();
+                } else {
+                    self.ragdolls.push((eid16, RagdollState::default()));
+                }
             }
             _ => {}
         }
@@ -3504,6 +3581,29 @@ impl EntityWorld {
                     (TrackSlot::RagdollVel, DecodedValue::Vec3(v)) => rs.vel = v,
                     (TrackSlot::RagdollPlayer, DecodedValue::Int(v)) => {
                         rs.player_index = v.clamp(0, 127) as u8;
+                    }
+                    (TrackSlot::RagdollPlayerHandle, DecodedValue::Int(v)) => {
+                        let ent = (v as u32) & 0x7FF;
+                        if ent < 128 {
+                            rs.player_index = ent as u8;
+                        }
+                    }
+                    (TrackSlot::RagdollForceBone, DecodedValue::Int(v)) => {
+                        rs.force_bone = v.clamp(-1, 255) as i16;
+                    }
+                    (TrackSlot::RagdollOnGround, DecodedValue::Int(v)) => rs.on_ground = v != 0,
+                    (TrackSlot::RagdollDamageCustom, DecodedValue::Int(v)) => {
+                        rs.damage_custom = v.clamp(0, 255) as u8;
+                    }
+                    (TrackSlot::RagdollHeadScale, DecodedValue::Float(v)) => {
+                        if v.is_finite() && v > 0.05 && v < 8.0 {
+                            rs.head_scale = v;
+                        }
+                    }
+                    (TrackSlot::RagdollHandScale, DecodedValue::Float(v)) => {
+                        if v.is_finite() && v > 0.05 && v < 8.0 {
+                            rs.hand_scale = v;
+                        }
                     }
                     (TrackSlot::TeamNum, DecodedValue::Int(v)) => {
                         rs.team = v.clamp(0, 15) as u8;
