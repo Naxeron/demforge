@@ -63,7 +63,8 @@ struct CliOpts {
     no_gui: bool,
     bench_frames: Option<u64>,
     screenshot: Option<PathBuf>,
-    start_tick: Option<i32>,
+    start_tick: Option<f64>,
+    cl_interp_secs: f32,
     hud_profile: Option<HudProfile>,
     hud_minmode: bool,
     match_hud_mode: i8,
@@ -82,7 +83,8 @@ fn parse_cli() -> CliOpts {
     let mut no_gui = false;
     let mut bench_frames: Option<u64> = None;
     let mut screenshot: Option<PathBuf> = None;
-    let mut start_tick: Option<i32> = None;
+    let mut start_tick: Option<f64> = None;
+    let mut cl_interp_secs: f32 = 0.0;
     let mut hud_profile: Option<HudProfile> = Some(HudProfile::Vanilla);
     let mut hud_minmode = false;
     let mut match_hud_mode: i8 = 0;
@@ -104,7 +106,8 @@ fn parse_cli() -> CliOpts {
                        --vsync                Force FIFO VSync ON (default in interactive GUI)\n  \
                        --uncapped             Run uncapped (IMMEDIATE present mode)\n  \
                        --no-gui               Start in fullscreen 3D monitor mode (press H to toggle)\n  \
-                       --tick <N>             Start at specific tick\n  \
+                       --tick <N>             Start at specific tick (supports fractional sub-ticks, e.g. 44000.5)\n  \
+                       --cl-interp <SEC>      Emulate Source entity interpolation delay in seconds (e.g. 0.01515 or 0.0303)\n  \
                        --hud <MODE>           VGUI2 HUD: vanilla (default), auto, off, or custom HUD name\n  \
                        --hud-minmode          Enable TF2 HUD minimal mode (cl_hud_minmode 1)\n  \
                        --match-hud <MODE>     Match status bar: auto (default), on, or off (tf_use_match_hud)\n  \
@@ -136,6 +139,13 @@ fn parse_cli() -> CliOpts {
             "--bench-frames" => bench_frames = args.next().and_then(|s| s.parse().ok()),
             "--screenshot" => screenshot = args.next().map(PathBuf::from),
             "--tick" => start_tick = args.next().and_then(|s| s.parse().ok()),
+            "--cl-interp" => {
+                if let Some(v) = args.next().and_then(|s| s.parse::<f32>().ok()) {
+                    if v.is_finite() {
+                        cl_interp_secs = v.clamp(0.0, 0.5);
+                    }
+                }
+            }
             "--hud" => {
                 if let Some(s) = args.next() {
                     if s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("none") {
@@ -188,6 +198,7 @@ fn parse_cli() -> CliOpts {
         bench_frames,
         screenshot,
         start_tick,
+        cl_interp_secs,
         hud_profile,
         hud_minmode,
         match_hud_mode,
@@ -595,7 +606,7 @@ struct AsyncLoadResult {
     pak: Option<Arc<ZipPak>>,
     models: Option<ClassModelPack>,
     elapsed_ms: f64,
-    jump_to_tick: Option<i32>,
+    jump_to_tick: Option<f64>,
 }
 
 struct BatchScanResult {
@@ -632,7 +643,8 @@ struct ViewerApp {
     vsync: bool,
     bench_frames: Option<u64>,
     screenshot: Option<PathBuf>,
-    start_tick_override: Option<i32>,
+    start_tick_override: Option<f64>,
+    cl_interp_secs: f32,
     win_width: Option<u32>,
     win_height: Option<u32>,
 
@@ -925,6 +937,7 @@ impl ViewerApp {
             bench_frames: opts.bench_frames,
             screenshot: opts.screenshot.clone(),
             start_tick_override: opts.start_tick,
+            cl_interp_secs: opts.cl_interp_secs,
             win_width: opts.win_width,
             win_height: opts.win_height,
             gui,
@@ -1136,7 +1149,7 @@ impl ViewerApp {
         self.gui.batch_scan_progress.clear();
     }
 
-    fn request_load_demo(&mut self, path: PathBuf, jump_to_tick: Option<i32>) {
+    fn request_load_demo(&mut self, path: PathBuf, jump_to_tick: Option<f64>) {
         let fname = path
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
@@ -1315,11 +1328,10 @@ impl ViewerApp {
                         .or_else(|| {
                             tl.highlights
                                 .first()
-                                .map(|h| (h.start_tick - 132).max(tl.min_tick()))
+                                .map(|h| (h.start_tick - 132).max(tl.min_tick()) as f64)
                         })
-                        .unwrap_or_else(|| tl.min_tick())
-                        .clamp(tl.min_tick(), tl.max_tick())
-                        as f64;
+                        .unwrap_or_else(|| tl.min_tick() as f64)
+                        .clamp(tl.min_tick() as f64, tl.max_tick() as f64);
 
                     let hl_cnt = tl.highlights.len();
                     let kill_cnt = tl.kills.len() as u32;
@@ -1346,7 +1358,11 @@ impl ViewerApp {
                     };
 
                     if let Some(tl_ref) = &self.timeline {
-                        tl_ref.sample_into(self.cur_tick, &mut self.sampled);
+                        tl_ref.sample_into_with_interp(
+                            self.cur_tick,
+                            self.cl_interp_secs,
+                            &mut self.sampled,
+                        );
                         if self.sampled.pov_origin != [0.0; 3] {
                             self.free_pos = self.sampled.pov_origin;
                             self.free_pitch = self.sampled.pov_angles[0];
@@ -1548,10 +1564,10 @@ impl ViewerApp {
             if let Some(tl) = &self.timeline {
                 self.cur_tick = (clip.start_tick as f64)
                     .clamp(tl.min_tick() as f64, tl.max_tick() as f64);
-                tl.sample_into(self.cur_tick, &mut self.sampled);
+                tl.sample_into_with_interp(self.cur_tick, self.cl_interp_secs, &mut self.sampled);
             }
         } else {
-            self.request_load_demo(clip.demo_path, Some(clip.start_tick));
+            self.request_load_demo(clip.demo_path, Some(clip.start_tick as f64));
         }
     }
 
@@ -1700,7 +1716,7 @@ impl ViewerApp {
 
         let t_samp = if prof_frame { Some(Instant::now()) } else { None };
         if let Some(tl) = &self.timeline {
-            tl.sample_into(self.cur_tick, &mut self.sampled);
+            tl.sample_into_with_interp(self.cur_tick, self.cl_interp_secs, &mut self.sampled);
         }
         let sample_ns = t_samp.map_or(0, |t| t.elapsed().as_nanos() as u64);
 
@@ -1815,7 +1831,7 @@ impl ViewerApp {
             self.cur_tick = t;
             self.gui.playing_sequence = false;
             if let Some(tl) = &self.timeline {
-                tl.sample_into(self.cur_tick, &mut self.sampled);
+                tl.sample_into_with_interp(self.cur_tick, self.cl_interp_secs, &mut self.sampled);
             }
         }
         if actions.toggle_play {
@@ -1851,7 +1867,7 @@ impl ViewerApp {
         if let Some(dir) = actions.jump_highlight_dir {
             self.jump_highlight(dir);
             if let Some(tl) = &self.timeline {
-                tl.sample_into(self.cur_tick, &mut self.sampled);
+                tl.sample_into_with_interp(self.cur_tick, self.cl_interp_secs, &mut self.sampled);
             }
         }
         if actions.toggle_vsync {
@@ -2248,15 +2264,42 @@ impl ViewerApp {
                     healing_mask |= 1u128 << h;
                 }
             }
+            let entity_tick = self.sampled.entity_tick_f;
+            let entity_tick_i = entity_tick.floor() as i32;
+            let pov_eid_u8 = self
+                .timeline
+                .as_ref()
+                .and_then(|tl| tl.pov_entity_id)
+                .map(|e| e as u8);
+            let mut player_tick_by_eid = [entity_tick; 128];
+            let mut min_player_tick_i = entity_tick_i;
+            for (p, &pt) in self
+                .sampled
+                .players
+                .iter()
+                .zip(self.sampled.player_ticks_f.iter())
+            {
+                let eid = p.entity_id as usize;
+                if eid < 128 {
+                    player_tick_by_eid[eid] = pt;
+                    min_player_tick_i = min_player_tick_i.min(pt.floor() as i32);
+                }
+            }
+            if let Some(pe) = pov_eid_u8 {
+                if (pe as usize) < 128 {
+                    player_tick_by_eid[pe as usize] = self.cur_tick;
+                }
+            }
             let lookback_ticks = ((2.6 / tick_interval.max(0.005)).ceil() as i32).max(16);
             let cur_tick_i = self.cur_tick.floor() as i32;
             if let Some(tl) = &self.timeline {
-                for ev in tl.anim_events_in_range(cur_tick_i - lookback_ticks, cur_tick_i) {
+                for ev in tl.anim_events_in_range(min_player_tick_i - lookback_ticks, cur_tick_i) {
                     let eid = ev.entity_id as usize;
                     if eid == 0 || eid >= 128 {
                         continue;
                     }
-                    let elapsed = ((self.cur_tick - ev.tick as f64) * tick_interval as f64) as f32;
+                    let ref_tick = player_tick_by_eid[eid];
+                    let elapsed = ((ref_tick - ev.tick as f64) * tick_interval as f64) as f32;
                     if elapsed < 0.0 {
                         continue;
                     }
@@ -2447,11 +2490,17 @@ impl ViewerApp {
 
                 // Note: live TF2 does NOT allocate dynamic lights for Ubered or burning players,
                 // and Dead Ringer (`TF_COND_FEIGN_DEATH`) extinguishes/suppresses fire while cloaked!
+                let p_tick = if p.is_pov() {
+                    self.cur_tick
+                } else {
+                    player_tick_by_eid[(p.entity_id as usize).min(127)]
+                };
+                let p_tick_i = p_tick.floor() as i32;
                 let hide_cloak_fire = p.is_feign_death() && is_cloaked;
                 let burn_level = if p.is_burning() && !is_invuln && !hide_cloak_fire && self.gui.show_combat_fx {
                     self.timeline
                         .as_ref()
-                        .map(|tl| tl.burn_level_at(p.entity_id, self.cur_tick))
+                        .map(|tl| tl.burn_level_at(p.entity_id, p_tick))
                         .unwrap_or(0.0)
                 } else {
                     0.0
@@ -2620,7 +2669,7 @@ impl ViewerApp {
                                         .max(0.1);
                                     let mut burst_start = atk1_burst_start[eid];
                                     if burst_start > i32::MIN / 4 {
-                                        let win_start = cur_tick_i - lookback_ticks;
+                                        let win_start = p_tick_i - lookback_ticks;
                                         if burst_start - win_start <= 20 {
                                             if let Some(tl) = &self.timeline {
                                                 let mut idx = tl
@@ -2652,7 +2701,7 @@ impl ViewerApp {
                                         let last_el = ((last_atk1_tick[eid] - burst_start) as f64
                                             * tick_interval as f64)
                                             .max(0.0) as f32;
-                                        let total_el = ((self.cur_tick - burst_start as f64)
+                                        let total_el = ((p_tick - burst_start as f64)
                                             * tick_interval as f64)
                                             .max(0.0) as f32;
                                         let final_cycle_end = ((last_el / dur).floor() + 1.0) * dur;
@@ -2672,7 +2721,7 @@ impl ViewerApp {
 
                             let anim_st = &mut self.player_anim_states[eid];
                             anim_st.update(
-                                self.cur_tick,
+                                p_tick,
                                 tick_interval,
                                 p.origin,
                                 p.vel,
@@ -4019,6 +4068,9 @@ impl ViewerApp {
                                     if self.bone_mats.len() + prop_anim.mesh_bones.len()
                                         <= MAX_BONE_MATRICES
                                     {
+                                        let entity_time_secs =
+                                            (self.sampled.entity_tick_f * tl.tick_interval as f64)
+                                                as f32;
                                         prop_anim.evaluate(
                                             dp.sequence,
                                             dp.seq_start_tick,
@@ -4027,9 +4079,9 @@ impl ViewerApp {
                                             dp.client_side_anim,
                                             &dp.pose_params,
                                             &dp.overlays,
-                                            self.cur_tick,
+                                            self.sampled.entity_tick_f,
                                             tl.tick_interval as f64,
-                                            time_secs,
+                                            entity_time_secs,
                                             &mut self.bone_mats,
                                         )
                                     } else {
@@ -5112,6 +5164,7 @@ impl ApplicationHandler for ViewerApp {
             .unwrap_or(if self.gui.visible { 920.0 } else { 900.0 });
         let attrs = WindowAttributes::default()
             .with_title(title)
+            .with_decorations(self.screenshot.is_none())
             .with_inner_size(LogicalSize::new(win_w, win_h));
         let t_win = Instant::now();
         let window = Arc::new(
@@ -5350,11 +5403,12 @@ impl ApplicationHandler for ViewerApp {
                 .or_else(|| {
                     tl.highlights
                         .first()
-                        .map(|h| (h.start_tick - 132).max(tl.min_tick()))
+                        .map(|h| (h.start_tick - 132).max(tl.min_tick()) as f64)
                 })
-                .unwrap_or_else(|| tl.min_tick()) as f64;
+                .unwrap_or_else(|| tl.min_tick() as f64)
+                .clamp(tl.min_tick() as f64, tl.max_tick() as f64);
             let mut samp = SampledFrame::default();
-            tl.sample_into(st, &mut samp);
+            tl.sample_into_with_interp(st, self.cl_interp_secs, &mut samp);
             let pos = if samp.pov_origin != [0.0; 3] {
                 samp.pov_origin
             } else {

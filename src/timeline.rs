@@ -588,6 +588,11 @@ pub struct PlayerTrack {
     pub max_tick: i32,
     pub ticks: Vec<i32>,
     pub samples: Vec<PlayerSnapshot>,
+    /// Per-sample lead of the smoothed `m_flSimulationTime` coordinate over `NetMessage::Tick`
+    /// (`(demo_tick + cur_shift) - server_tick`, clamped to `-16..=24` ticks). Used when
+    /// `--cl-interp > 0` to reproduce Valve's exact `C_BaseEntity::Interpolate` lookup by
+    /// `m_flSimulationTime`!
+    pub sim_lead: Vec<i8>,
     /// Precomputed contiguous burning intervals `(start_tick, valid_end_tick)` for O(1) `burn_level_at`.
     pub burn_runs: Vec<(i32, i32)>,
 }
@@ -606,6 +611,9 @@ pub struct DynamicPropTrack {
 pub struct SampledFrame {
     pub tick_f: f64,
     pub tick: i32,
+    /// Remote-entity render clock (`tick_f - cl_interp / tick_interval`), matching Source's
+    /// `C_BaseEntity::Interpolate` split clock (`== tick_f` when `cl_interp == 0`).
+    pub entity_tick_f: f64,
     pub pov_origin: [f32; 3],
     pub pov_angles: [f32; 3],
     pub pov_obs_mode: u8,
@@ -614,6 +622,10 @@ pub struct SampledFrame {
     pub pov_viewmodel: PovViewModelSnapshot,
     pub pov_bob: PovViewModelBob,
     pub players: Vec<PlayerSnapshot>,
+    /// Per-player effective continuous tick parallel to `players` (equals `tick_f` for local POV
+    /// or when `cl_interp == 0`, and `tick_f - (TIME_TO_TICKS(cl_interp) + 1 + sim_lead)` for
+    /// remote players when `cl_interp > 0`).
+    pub player_ticks_f: Vec<f64>,
     pub projectiles: Vec<ProjectileSnapshot>,
     pub dynamic_props: Vec<DynamicPropSnapshot>,
     pub wearables: Vec<WearableSnapshot>,
@@ -624,6 +636,7 @@ pub struct SampledFrame {
     pub match_hud: Option<MatchHudState>,
     // Internal sequential playback cursors (always validated; fall back to binary search on seeks).
     cursor_tick_idx: usize,
+    cursor_entity_tick_idx: usize,
     cursor_player_idx: Vec<usize>,
     cursor_prop_idx: Vec<usize>,
 }
@@ -916,6 +929,8 @@ impl DemoTimeline {
         // Temporary per-tick local spectator `m_vecViewOffset[2]` used after PCHIP track smoothing
         // to bind `OBS_MODE_IN_EYE` / `OBS_MODE_CHASE` camera height cleanly to the observed player.
         let mut obs_pov_vz: Vec<f32> = Vec::with_capacity(est_ticks);
+        // Temporary `(demo_tick, server_tick)` pairs for exact `m_flSimulationTime` lead tracking.
+        let mut demo_srv_ticks: Vec<(i32, i32)> = Vec::with_capacity(est_ticks);
         let mut last_alive_feet: Option<[f32; 3]> = None;
         let mut p_builders: Vec<PlayerTrackBuilder> =
             (0..128).map(|_| PlayerTrackBuilder::new()).collect();
@@ -960,6 +975,7 @@ impl DemoTimeline {
         // POV-demo synthesis state (`TE_PlayerAnimEvent` & `TE_FireBullets` exclude the local POV client!)
         let mut pov_last_in_attack_tick = i32::MIN / 2;
         let mut pov_last_in_attack2_tick = i32::MIN / 2;
+        let mut pov_in_attack2_edges: Vec<i32> = Vec::with_capacity(256);
         let mut pov_prev_weapon_ehandle = 0u32;
         let mut pov_weapon_switch_tick = i32::MIN / 2;
         let mut pov_prev_clip = -1i16;
@@ -1004,6 +1020,9 @@ impl DemoTimeline {
                             pov_last_in_attack_tick = tick;
                         }
                         if (buttons & IN_ATTACK2) != 0 {
+                            if tick > pov_last_in_attack2_tick + 1 {
+                                pov_in_attack2_edges.push(tick);
+                            }
                             pov_last_in_attack2_tick = tick;
                         }
                     }
@@ -3264,6 +3283,9 @@ impl DemoTimeline {
                                 if let Some(last_vz) = obs_pov_vz.last_mut() {
                                     *last_vz = cur_obs_pov_vz;
                                 }
+                                if let Some(last_srv) = demo_srv_ticks.last_mut() {
+                                    *last_srv = (tick, world.server_tick);
+                                }
                                 continue;
                             }
                         }
@@ -3284,6 +3306,7 @@ impl DemoTimeline {
                             vm: vm_snap,
                         });
                         obs_pov_vz.push(cur_obs_pov_vz);
+                        demo_srv_ticks.push((tick, world.server_tick));
                     } else {
                         if !world.fired_weapons.is_empty() {
                             world.fired_weapons.clear();
@@ -3409,6 +3432,7 @@ impl DemoTimeline {
                 max_tick,
                 ticks: ticks_v,
                 samples: samples_v,
+                sim_lead: Vec::new(),
                 burn_runs: Vec::new(),
             });
             track_sim_ticks.push(sims_v);
@@ -3420,12 +3444,23 @@ impl DemoTimeline {
         smooth_and_finalize_player_tracks(
             &mut player_tracks,
             &track_sim_ticks,
+            &demo_srv_ticks,
             &mut anim_events,
             tick_interval,
         );
         drop(track_sim_ticks);
+        drop(demo_srv_ticks);
         finalize_spectator_pov_camera(&mut ticks, &player_tracks, &obs_pov_vz, tick_interval);
         drop(obs_pov_vz);
+        if !is_stv {
+            finalize_pov_predicted_zoom(
+                &mut ticks,
+                &mut player_tracks,
+                pov_entity_id,
+                &pov_in_attack2_edges,
+                tick_interval,
+            );
+        }
         finalize_projectile_directions(&ticks, &mut projectiles_flat, &proj_meta);
         drop(proj_meta);
         crate::prof::mark("tl.smooth_and_jumps", t_smooth);
@@ -3560,9 +3595,27 @@ impl DemoTimeline {
         (self.max_tick() - self.min_tick()).max(0) as f64 * self.tick_interval as f64
     }
 
-    /// Instant O(log N) lookup + smooth sub-tick linear/angular interpolation into `out`.
+    /// Instant O(log N) lookup + smooth sub-tick linear/angular interpolation into `out`
+    /// with zero entity interpolation delay (`cl_interp = 0`).
     pub fn sample_into(&self, tick_f: f64, out: &mut SampledFrame) {
+        self.sample_into_with_interp(tick_f, 0.0, out);
+    }
+
+    /// Instant O(log N) lookup + smooth sub-tick linear/angular interpolation into `out`,
+    /// optionally emulating Source's `cl_interp` split clock (`C_BaseEntity::Interpolate`):
+    /// - POV camera (alive first-person), local POV player, POV viewmodel, HUD timers, killfeed,
+    ///   and objectives sample at `tick_f`.
+    /// - Remote players, projectiles, dynamic props, remote wearables, medibeams, and spectated
+    ///   `OBS_MODE_IN_EYE` / `OBS_MODE_CHASE` target cameras sample at
+    ///   `entity_tick_f = tick_f - entity_interp_secs / tick_interval`.
+    pub fn sample_into_with_interp(
+        &self,
+        tick_f: f64,
+        entity_interp_secs: f32,
+        out: &mut SampledFrame,
+    ) {
         out.players.clear();
+        out.player_ticks_f.clear();
         out.projectiles.clear();
         out.dynamic_props.clear();
         out.wearables.clear();
@@ -3575,41 +3628,84 @@ impl DemoTimeline {
         if self.ticks.is_empty() {
             return;
         }
-        let clamped = tick_f.clamp(self.min_tick() as f64, self.max_tick() as f64);
+        let min_t = self.min_tick() as f64;
+        let max_t = self.max_tick() as f64;
+        let clamped = tick_f.clamp(min_t, max_t);
         out.tick_f = clamped;
         let target = clamped.floor() as i32;
         out.tick = target;
 
         let n_ticks = self.ticks.len();
-        let mut idx = out.cursor_tick_idx;
-        if idx < n_ticks
-            && self.ticks[idx].tick <= target
-            && (idx + 1 >= n_ticks || self.ticks[idx + 1].tick > target)
-        {
-            // Sequential same-tick hit (common during sub-tick interpolation & pause)
-        } else if idx + 1 < n_ticks
-            && self.ticks[idx + 1].tick <= target
-            && (idx + 2 >= n_ticks || self.ticks[idx + 2].tick > target)
-        {
-            idx += 1;
-        } else {
-            idx = match self.ticks.binary_search_by_key(&target, |t| t.tick) {
-                Ok(i) => i,
-                Err(i) => i.saturating_sub(1),
+        let bracket = |ticks: &[TimelineTick], t_f: f64, cursor: &mut usize| -> (usize, f32) {
+            let tgt = t_f.floor() as i32;
+            let mut i = *cursor;
+            if i < n_ticks
+                && ticks[i].tick <= tgt
+                && (i + 1 >= n_ticks || ticks[i + 1].tick > tgt)
+            {
+                // Sequential same-tick hit (common during sub-tick interpolation & pause)
+            } else if i + 1 < n_ticks
+                && ticks[i + 1].tick <= tgt
+                && (i + 2 >= n_ticks || ticks[i + 2].tick > tgt)
+            {
+                i += 1;
+            } else {
+                i = match ticks.binary_search_by_key(&tgt, |t| t.tick) {
+                    Ok(pos) => pos,
+                    Err(pos) => pos.saturating_sub(1),
+                };
+            }
+            *cursor = i;
+            let ta = ticks[i].tick;
+            let tb = ticks.get(i + 1).map_or(ta, |t| t.tick);
+            let span = (tb - ta) as f64;
+            let al = if span > 0.0 && span <= 16.0 {
+                ((t_f - ta as f64) / span).clamp(0.0, 1.0) as f32
+            } else {
+                0.0
             };
-        }
-        out.cursor_tick_idx = idx;
+            (i, al)
+        };
+
+        let (idx, alpha) = bracket(&self.ticks, clamped, &mut out.cursor_tick_idx);
         let a = &self.ticks[idx];
         let b = self.ticks.get(idx + 1).unwrap_or(a);
 
-        let span = (b.tick - a.tick) as f64;
-        let alpha = if span > 0.0 && span <= 16.0 {
-            ((clamped - a.tick as f64) / span).clamp(0.0, 1.0) as f32
+        let use_interp = entity_interp_secs > 1e-6;
+        let tick_dt = self.tick_interval.max(0.001) as f64;
+        // Exact Valve `C_BaseEntity::GetInterpolationAmount` (`c_baseentity.cpp:5901`):
+        //   TICKS_TO_TIME( TIME_TO_TICKS( GetClientInterpAmount() ) + serverTickMultiple )
+        let base_interp_ticks = if use_interp {
+            (0.5 + (entity_interp_secs as f64) / tick_dt).floor() + 1.0
         } else {
             0.0
         };
+        let (entity_clamped, e_idx, e_alpha) = if use_interp {
+            let ec = (clamped - base_interp_ticks).clamp(min_t, max_t);
+            let (ei, eal) = bracket(&self.ticks, ec, &mut out.cursor_entity_tick_idx);
+            (ec, ei, eal)
+        } else {
+            out.cursor_entity_tick_idx = idx;
+            (clamped, idx, alpha)
+        };
+        out.entity_tick_f = entity_clamped;
+        let ea = &self.ticks[e_idx];
+        let eb = self.ticks.get(e_idx + 1).unwrap_or(ea);
 
-        // Guard against camera teleport or observer mode/target switch interpolation
+        let track_sim_lead = |tr: &PlayerTrack, ref_tick: i32| -> f64 {
+            if tr.sim_lead.is_empty() || tr.ticks.is_empty() {
+                return 0.0;
+            }
+            let pos = tr.ticks.partition_point(|&t| t <= ref_tick).saturating_sub(1);
+            let li = pos.min(tr.sim_lead.len() - 1);
+            tr.sim_lead[li].max(0) as f64
+        };
+
+        // Guard against camera teleport or observer mode/target switch interpolation.
+        // Alive POV (`mode == 0`) uses the un-delayed `cmd_info` clock (`clamped`); spectated
+        // `OBS_MODE_IN_EYE` (4) / `OBS_MODE_CHASE` (5) cameras are re-anchored right below to the
+        // target's already `cl_interp` + `sim_lead`-sampled pose in `out.players` (even if the
+        // spectator just switched observer modes within the interpolation window!).
         out.pov_obs_mode = a.pov_obs_mode;
         out.pov_obs_target = a.pov_obs_target;
         if a.pov_obs_mode == b.pov_obs_mode
@@ -3636,20 +3732,33 @@ impl DemoTimeline {
             out.cursor_player_idx.resize(self.player_tracks.len(), 0);
         }
         for (ti, track) in self.player_tracks.iter().enumerate() {
-            if a.tick < track.min_tick || a.tick > track.max_tick {
+            let is_pov_track = match self.pov_entity_id {
+                Some(pe) => track.entity_id as u16 == pe,
+                None => track.samples.first().is_some_and(|s| s.is_pov()),
+            };
+            let (ta_tick, tb_tick, t_clamped, t_alpha) = if !use_interp || is_pov_track {
+                (a.tick, b.tick, clamped, alpha)
+            } else {
+                let lead = track_sim_lead(track, a.tick);
+                let pc = (clamped - base_interp_ticks - lead).clamp(min_t, max_t);
+                let pf = pc.floor() as i32;
+                let pfrac = (pc - pf as f64).clamp(0.0, 1.0) as f32;
+                (pf, pf + 1, pc, pfrac)
+            };
+            if ta_tick < track.min_tick || ta_tick > track.max_tick {
                 continue;
             }
             let n = track.ticks.len();
             let c = out.cursor_player_idx[ti];
-            let (ia, exact_hit) = if c < n && track.ticks[c] == a.tick {
+            let (ia, exact_hit) = if c < n && track.ticks[c] == ta_tick {
                 (c, true)
-            } else if c + 1 < n && track.ticks[c + 1] == a.tick {
+            } else if c + 1 < n && track.ticks[c + 1] == ta_tick {
                 out.cursor_player_idx[ti] = c + 1;
                 (c + 1, true)
-            } else if c + 1 < n && track.ticks[c] < a.tick && a.tick < track.ticks[c + 1] {
+            } else if c + 1 < n && track.ticks[c] < ta_tick && ta_tick < track.ticks[c + 1] {
                 (c, false)
             } else {
-                match track.ticks.binary_search(&a.tick) {
+                match track.ticks.binary_search(&ta_tick) {
                     Ok(i) => {
                         out.cursor_player_idx[ti] = i;
                         (i, true)
@@ -3669,25 +3778,25 @@ impl DemoTimeline {
                 if sa.is_pov() && sa.is_alive() {
                     pov_speed_a = (sa.vel[0] * sa.vel[0] + sa.vel[1] * sa.vel[1]).sqrt();
                 }
-                if alpha > 0.0 && b.tick > a.tick {
-                    if track.ticks.get(ia + 1) == Some(&b.tick) {
+                if t_alpha > 0.0 && tb_tick > ta_tick {
+                    if track.ticks.get(ia + 1) == Some(&tb_tick) {
                         let sb = track.samples[ia + 1];
                         if sb.is_pov() && sb.is_alive() {
                             pov_speed_b = (sb.vel[0] * sb.vel[0] + sb.vel[1] * sb.vel[1]).sqrt();
                         }
                         if dist3_sq(sa.origin, sb.origin) < 192.0 * 192.0 {
-                            snap.origin = lerp3(sa.origin, sb.origin, alpha);
-                            snap.vel = lerp3(sa.vel, sb.vel, alpha);
-                            snap.pitch = lerp_angle(sa.pitch, sb.pitch, alpha);
-                            snap.yaw = lerp_angle(sa.yaw, sb.yaw, alpha);
+                            snap.origin = lerp3(sa.origin, sb.origin, t_alpha);
+                            snap.vel = lerp3(sa.vel, sb.vel, t_alpha);
+                            snap.pitch = lerp_angle(sa.pitch, sb.pitch, t_alpha);
+                            snap.yaw = lerp_angle(sa.yaw, sb.yaw, t_alpha);
                             snap.invis_pct = (sa.invis_pct as f32
-                                + (sb.invis_pct as f32 - sa.invis_pct as f32) * alpha)
+                                + (sb.invis_pct as f32 - sa.invis_pct as f32) * t_alpha)
                                 .round()
                                 .clamp(0.0, 255.0) as u8;
                         }
                     } else if let Some(&tb) = track.ticks.get(ia + 1) {
-                        // Entering a brief PVS blink right after `a.tick`: keep C0-continuous
-                        // motion from `a.tick` toward `tb` instead of stalling for 1 tick!
+                        // Entering a brief PVS blink right after `ta_tick`: keep C0-continuous
+                        // motion from `ta_tick` toward `tb` instead of stalling for 1 tick!
                         let ta = track.ticks[ia];
                         let gap_ticks = tb - ta;
                         if gap_ticks > 0 && gap_ticks <= max_bridge_ticks && !sa.is_pov() {
@@ -3697,7 +3806,7 @@ impl DemoTimeline {
                                 sb,
                                 ta,
                                 tb,
-                                clamped,
+                                t_clamped,
                                 self.tick_interval,
                             ) {
                                 snap = bridged;
@@ -3706,6 +3815,7 @@ impl DemoTimeline {
                     }
                 }
                 out.players.push(snap);
+                out.player_ticks_f.push(t_clamped);
             } else if ia + 1 < n {
                 let ta = track.ticks[ia];
                 let tb = track.ticks[ia + 1];
@@ -3713,10 +3823,25 @@ impl DemoTimeline {
                 if gap_ticks > 0 && gap_ticks <= max_bridge_ticks && !sa.is_pov() {
                     let sb = track.samples[ia + 1];
                     if let Some(bridged) =
-                        bridge_pvs_blink_player(sa, sb, ta, tb, clamped, self.tick_interval)
+                        bridge_pvs_blink_player(sa, sb, ta, tb, t_clamped, self.tick_interval)
                     {
                         out.players.push(bridged);
+                        out.player_ticks_f.push(t_clamped);
                     }
+                }
+            }
+        }
+
+        if use_interp && matches!(a.pov_obs_mode, 4 | 5) && a.pov_obs_target != 0 {
+            if let Some(tp) = out
+                .players
+                .iter()
+                .find(|p| p.entity_id == a.pov_obs_target && p.is_alive())
+            {
+                let eye_z = tf2_class_view_offset_z(tp.class_id, tp.is_ducking());
+                out.pov_origin = [tp.origin[0], tp.origin[1], tp.origin[2] + eye_z];
+                if a.pov_obs_mode == 4 {
+                    out.pov_angles = [tp.pitch, tp.yaw, 0.0];
                 }
             }
         }
@@ -3737,8 +3862,10 @@ impl DemoTimeline {
             out.pov_bob = eval_tf2_viewmodel_bob(bob_time, speed);
         }
 
-        let pra = &self.projectiles_flat[a.proj_start as usize..a.proj_start as usize + a.proj_len as usize];
-        let prb = &self.projectiles_flat[b.proj_start as usize..b.proj_start as usize + b.proj_len as usize];
+        let pra = &self.projectiles_flat
+            [ea.proj_start as usize..ea.proj_start as usize + ea.proj_len as usize];
+        let prb = &self.projectiles_flat
+            [eb.proj_start as usize..eb.proj_start as usize + eb.proj_len as usize];
         for &sa in pra {
             let mut snap = sa;
             if let Some(&sb) = prb
@@ -3746,28 +3873,28 @@ impl DemoTimeline {
                 .find(|x| x.entity_id == sa.entity_id && x.serial == sa.serial)
             {
                 let dsq = dist3_sq(sa.origin, sb.origin);
-                if dsq < 256.0 * 256.0 && alpha > 0.0 {
-                    snap.origin = lerp3(sa.origin, sb.origin, alpha);
+                if dsq < 256.0 * 256.0 && e_alpha > 0.0 {
+                    snap.origin = lerp3(sa.origin, sb.origin, e_alpha);
                     if sa.team == sb.team {
                         snap.angles = [
-                            lerp_angle(sa.angles[0], sb.angles[0], alpha),
-                            lerp_angle(sa.angles[1], sb.angles[1], alpha),
-                            lerp_angle(sa.angles[2], sb.angles[2], alpha),
+                            lerp_angle(sa.angles[0], sb.angles[0], e_alpha),
+                            lerp_angle(sa.angles[1], sb.angles[1], e_alpha),
+                            lerp_angle(sa.angles[2], sb.angles[2], e_alpha),
                         ];
                         let dot = sa.dir[0] * sb.dir[0]
                             + sa.dir[1] * sb.dir[1]
                             + sa.dir[2] * sb.dir[2];
                         if dot > 0.0 {
-                            let d = lerp3(sa.dir, sb.dir, alpha);
+                            let d = lerp3(sa.dir, sb.dir, e_alpha);
                             let lsq = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
                             if lsq > 1e-6 {
                                 let inv = 1.0 / lsq.sqrt();
                                 snap.dir = [d[0] * inv, d[1] * inv, d[2] * inv];
                             }
-                        } else if alpha >= 0.5 {
+                        } else if e_alpha >= 0.5 {
                             snap.dir = sb.dir;
                         }
-                    } else if alpha >= 0.5 {
+                    } else if e_alpha >= 0.5 {
                         snap.angles = sb.angles;
                         snap.dir = sb.dir;
                     }
@@ -3780,7 +3907,7 @@ impl DemoTimeline {
             out.cursor_prop_idx.resize(self.prop_tracks.len(), 0);
         }
         for (pi, tr) in self.prop_tracks.iter().enumerate() {
-            if a.tick < tr.min_tick || a.tick > tr.max_tick {
+            if ea.tick < tr.min_tick || ea.tick > tr.max_tick {
                 continue;
             }
             let n = tr.ticks.len();
@@ -3788,16 +3915,16 @@ impl DemoTimeline {
                 0
             } else {
                 let c = out.cursor_prop_idx[pi];
-                if c < n && tr.ticks[c] <= a.tick && (c + 1 >= n || tr.ticks[c + 1] > a.tick) {
+                if c < n && tr.ticks[c] <= ea.tick && (c + 1 >= n || tr.ticks[c + 1] > ea.tick) {
                     c
                 } else if c + 1 < n
-                    && tr.ticks[c + 1] <= a.tick
-                    && (c + 2 >= n || tr.ticks[c + 2] > a.tick)
+                    && tr.ticks[c + 1] <= ea.tick
+                    && (c + 2 >= n || tr.ticks[c + 2] > ea.tick)
                 {
                     out.cursor_prop_idx[pi] = c + 1;
                     c + 1
                 } else {
-                    let pos = tr.ticks.partition_point(|&t| t <= a.tick);
+                    let pos = tr.ticks.partition_point(|&t| t <= ea.tick);
                     if pos == 0 {
                         continue;
                     }
@@ -3809,19 +3936,22 @@ impl DemoTimeline {
                 continue;
             };
             let mut snap = sa;
-            if alpha > 0.0 && b.tick > a.tick && ia + 1 < tr.ticks.len() && tr.ticks[ia + 1] <= b.tick
+            if e_alpha > 0.0
+                && eb.tick > ea.tick
+                && ia + 1 < tr.ticks.len()
+                && tr.ticks[ia + 1] <= eb.tick
             {
                 let mut ib = ia + 1;
-                while ib + 1 < tr.ticks.len() && tr.ticks[ib + 1] <= b.tick {
+                while ib + 1 < tr.ticks.len() && tr.ticks[ib + 1] <= eb.tick {
                     ib += 1;
                 }
                 if let Some(sb) = tr.states[ib] {
                     if dist3_sq(sa.origin, sb.origin) < 256.0 * 256.0 {
-                        snap.origin = lerp3(sa.origin, sb.origin, alpha);
+                        snap.origin = lerp3(sa.origin, sb.origin, e_alpha);
                         snap.angles = [
-                            lerp_angle(sa.angles[0], sb.angles[0], alpha),
-                            lerp_angle(sa.angles[1], sb.angles[1], alpha),
-                            lerp_angle(sa.angles[2], sb.angles[2], alpha),
+                            lerp_angle(sa.angles[0], sb.angles[0], e_alpha),
+                            lerp_angle(sa.angles[1], sb.angles[1], e_alpha),
+                            lerp_angle(sa.angles[2], sb.angles[2], e_alpha),
                         ];
                     }
                 }
@@ -3837,7 +3967,8 @@ impl DemoTimeline {
                     if let Some(sb) = tr.states[ia + 1] {
                         if sa.model_index == sb.model_index {
                             let t_prop =
-                                ((clamped - ta as f64) / dt_prop as f64).clamp(0.0, 1.0) as f32;
+                                ((entity_clamped - ta as f64) / dt_prop as f64).clamp(0.0, 1.0)
+                                    as f32;
                             if t_prop > 0.0 {
                                 if !sa.client_side_anim
                                     && !sb.client_side_anim
@@ -3896,12 +4027,30 @@ impl DemoTimeline {
             }
         }
         out.pov_viewmodel = a.vm;
-        let wa = &self.wearables_flat
-            [a.wearable_start as usize..a.wearable_start as usize + a.wearable_len as usize];
-        out.wearables.extend_from_slice(wa);
+        if use_interp {
+            let pov_u8 = self.pov_entity_id.map(|p| p as u8);
+            let wa = &self.wearables_flat
+                [a.wearable_start as usize..a.wearable_start as usize + a.wearable_len as usize];
+            for &w in wa {
+                if pov_u8 == Some(w.owner_entity) {
+                    out.wearables.push(w);
+                }
+            }
+            let wea = &self.wearables_flat
+                [ea.wearable_start as usize..ea.wearable_start as usize + ea.wearable_len as usize];
+            for &w in wea {
+                if pov_u8 != Some(w.owner_entity) {
+                    out.wearables.push(w);
+                }
+            }
+        } else {
+            let wa = &self.wearables_flat
+                [a.wearable_start as usize..a.wearable_start as usize + a.wearable_len as usize];
+            out.wearables.extend_from_slice(wa);
+        }
 
         let ba = &self.medibeams_flat
-            [a.beam_start as usize..a.beam_start as usize + a.beam_len as usize];
+            [ea.beam_start as usize..ea.beam_start as usize + ea.beam_len as usize];
         out.medibeams.extend_from_slice(ba);
 
         if !self.objective_ticks.is_empty() {
@@ -4434,6 +4583,7 @@ fn finalize_entity_track_jumps(
 fn smooth_and_finalize_player_tracks(
     player_tracks: &mut [PlayerTrack],
     track_sim_ticks: &[Vec<i32>],
+    demo_srv_ticks: &[(i32, i32)],
     anim_events: &mut Vec<PlayerAnimEvent>,
     tick_interval: f32,
 ) {
@@ -4468,7 +4618,16 @@ fn smooth_and_finalize_player_tracks(
         let mut scratch = SmoothScratch::default();
         for (tr, sims) in player_tracks.iter_mut().zip(track_sim_ticks.iter()) {
             let eid = tr.entity_id as usize;
-            smooth_entity_track(&tr.ticks, &mut tr.samples, sims, tick_interval, &mut scratch);
+            tr.sim_lead.resize(tr.samples.len(), 0);
+            smooth_entity_track(
+                &tr.ticks,
+                &mut tr.samples,
+                sims,
+                demo_srv_ticks,
+                &mut tr.sim_lead,
+                tick_interval,
+                &mut scratch,
+            );
             finalize_entity_track_jumps(
                 eid,
                 &tr.ticks,
@@ -4515,10 +4674,13 @@ fn smooth_and_finalize_player_tracks(
                         let mut tr = locked[idx].lock().unwrap();
                         let eid = tr.entity_id as usize;
                         let tr_ref: &mut PlayerTrack = &mut tr;
+                        tr_ref.sim_lead.resize(tr_ref.samples.len(), 0);
                         smooth_entity_track(
                             &tr_ref.ticks,
                             &mut tr_ref.samples,
                             &track_sim_ticks[idx],
+                            demo_srv_ticks,
+                            &mut tr_ref.sim_lead,
                             tick_interval,
                             &mut scratch,
                         );
@@ -4603,6 +4765,7 @@ fn shortest_angle_delta(from: f32, to: f32) -> f32 {
 #[derive(Default)]
 struct SmoothScratch {
     shifts: Vec<i32>,
+    seg_shifts: Vec<i32>,
     kf_t: Vec<f64>,
     kf_x: Vec<f64>,
     kf_y: Vec<f64>,
@@ -4620,6 +4783,8 @@ fn smooth_entity_track(
     ticks: &[i32],
     samples: &mut [PlayerSnapshot],
     sim_ticks: &[i32],
+    demo_srv_ticks: &[(i32, i32)],
+    sim_lead_out: &mut [i8],
     tick_interval: f32,
     sc: &mut SmoothScratch,
 ) {
@@ -4656,6 +4821,11 @@ fn smooth_entity_track(
         let seg_t = &ticks[i..j];
         let seg_s = &mut samples[i..j];
         let seg_sim = &sim_ticks[i..j];
+        let seg_lead = if sim_lead_out.len() >= j {
+            &mut sim_lead_out[i..j]
+        } else {
+            &mut []
+        };
         if seg_is_pov {
             if seg_s.len() >= 2 && seg_s.iter().all(|s| s.vel == [0.0; 3]) {
                 recompute_segment_velocities(seg_t, seg_s, tick_interval);
@@ -4663,7 +4833,7 @@ fn smooth_entity_track(
         } else if seg_s.len() == 1 {
             seg_s[0].vel = [0.0; 3];
         } else {
-            smooth_non_pov_segment(seg_t, seg_s, seg_sim, tick_interval, sc);
+            smooth_non_pov_segment(seg_t, seg_s, seg_sim, demo_srv_ticks, seg_lead, tick_interval, sc);
         }
         i = j;
     }
@@ -4673,6 +4843,8 @@ fn smooth_non_pov_segment(
     seg_t: &[i32],
     seg: &mut [PlayerSnapshot],
     seg_sim: &[i32],
+    demo_srv_ticks: &[(i32, i32)],
+    seg_lead: &mut [i8],
     tick_interval: f32,
     sc: &mut SmoothScratch,
 ) {
@@ -4708,6 +4880,8 @@ fn smooth_non_pov_segment(
     let sim0 = seg_sim[0];
     let dt0 = seg_t[0];
     let mut cur_shift = seg_shift.unwrap_or(0);
+    sc.seg_shifts.clear();
+    sc.seg_shifts.resize(n, cur_shift);
     let t0 = if seg_shift.is_some() && sim0 != i32::MIN {
         ((sim0 - cur_shift) as f64).clamp(dt0 as f64 - 8.0, dt0 as f64 + 8.0)
     } else {
@@ -4735,6 +4909,7 @@ fn smooth_non_pov_segment(
             && (last_sim == i32::MIN || (sim_tick > last_sim && (sim_tick - last_sim) <= 16));
         let state_changed = s.origin != last_orig || s.yaw != last_yaw || s.pitch != last_pitch;
         if !sim_advanced && !state_changed {
+            sc.seg_shifts[k] = cur_shift;
             continue;
         }
 
@@ -4781,6 +4956,7 @@ fn smooth_non_pov_segment(
                 last_orig = s.origin;
                 last_yaw = s.yaw;
                 last_pitch = s.pitch;
+                sc.seg_shifts[k] = cur_shift;
                 continue;
             }
             cand
@@ -4789,9 +4965,11 @@ fn smooth_non_pov_segment(
                 last_sim = sim_tick;
                 cur_shift = sim_tick - demo_tick;
             }
+            sc.seg_shifts[k] = cur_shift;
             continue;
         };
 
+        sc.seg_shifts[k] = cur_shift;
         unwrapped_yaw += shortest_angle_delta(last_yaw, s.yaw) as f64;
         sc.kf_t.push(t_new);
         sc.kf_x.push(s.origin[0] as f64);
@@ -4806,6 +4984,24 @@ fn smooth_non_pov_segment(
         last_orig = s.origin;
         last_yaw = s.yaw;
         last_pitch = s.pitch;
+    }
+
+    // Record exact per-sample lead `(demo_tick + cur_shift) - server_tick` so `sample_into_with_interp`
+    // matches Valve `C_BaseEntity::Interpolate` keyed by `m_flSimulationTime`!
+    if seg_shift.is_some() && !demo_srv_ticks.is_empty() && seg_lead.len() == n {
+        let mut sc_idx = demo_srv_ticks
+            .partition_point(|&(dt, _)| dt < seg_t[0])
+            .min(demo_srv_ticks.len().saturating_sub(1));
+        for k in 0..n {
+            let dt = seg_t[k];
+            while sc_idx + 1 < demo_srv_ticks.len() && demo_srv_ticks[sc_idx + 1].0 <= dt {
+                sc_idx += 1;
+            }
+            let (sdt, srv) = demo_srv_ticks[sc_idx];
+            if srv > 0 && (sdt - dt).abs() <= 4 {
+                seg_lead[k] = (dt + sc.seg_shifts[k] - srv).clamp(-16, 24) as i8;
+            }
+        }
     }
 
     // 3. Resample every tick in the segment along the C¹ monotonic PCHIP curve
@@ -5211,6 +5407,98 @@ fn finalize_spectator_pov_camera(
     }
 }
 
+/// Align server-confirmed POV Sniper scope-in transitions (`!is_zoomed -> is_zoomed`) back to
+/// the local player's recorded `dem_usercmd` `IN_ATTACK2` press tick (`t_cmd`), matching live TF2's
+/// immediate client-side zoom prediction (`CL_RunPrediction`) instead of waiting for online RTT.
+fn finalize_pov_predicted_zoom(
+    ticks: &mut [TimelineTick],
+    player_tracks: &mut [PlayerTrack],
+    pov_entity_id: Option<u16>,
+    pov_in_attack2_edges: &[i32],
+    tick_interval: f32,
+) {
+    let Some(pov_eid) = pov_entity_id else {
+        return;
+    };
+    if ticks.is_empty() || pov_in_attack2_edges.is_empty() {
+        return;
+    }
+    let Some(tr) = player_tracks
+        .iter_mut()
+        .find(|t| t.entity_id as u16 == pov_eid)
+    else {
+        return;
+    };
+    if tr.ticks.len() < 2 {
+        return;
+    }
+    let tick_dt = tick_interval.max(0.005);
+    let max_rtt_ticks = (0.18 / tick_dt).round() as i32; // up to ~180 ms online RTT
+    let zoom_dur = 0.10f32; // Valve TF_WEAPON_SNIPERRIFLE_ZOOM_TIME
+    let zoom_spline_ticks = (zoom_dur / tick_dt).ceil() as i32 + 2;
+
+    for i in 1..tr.samples.len() {
+        let prev = tr.samples[i - 1];
+        let cur = tr.samples[i];
+        if prev.is_zoomed() || !cur.is_zoomed() || !cur.is_alive() || cur.class_id != 2 {
+            continue;
+        }
+        let t_srv = tr.ticks[i];
+        let pos = pov_in_attack2_edges.partition_point(|&t| t < t_srv);
+        if pos == 0 {
+            continue;
+        }
+        let t_cmd = pov_in_attack2_edges[pos - 1];
+        let rtt = t_srv - t_cmd;
+        if rtt <= 0 || rtt > max_rtt_ticks {
+            continue;
+        }
+        let start_p = tr.ticks.partition_point(|&t| t < t_cmd);
+        if start_p >= i || tr.ticks[start_p] > t_cmd + 1 {
+            continue;
+        }
+        let valid_span = (start_p..i).all(|k| {
+            let s = tr.samples[k];
+            s.is_alive() && s.class_id == 2 && !s.is_zoomed()
+        });
+        if !valid_span {
+            continue;
+        }
+        let ti_cmd = ticks.partition_point(|ts| ts.tick < t_cmd);
+        let ti_srv = ticks.partition_point(|ts| ts.tick < t_srv);
+        if ti_cmd >= ticks.len() || ti_srv >= ticks.len() {
+            continue;
+        }
+        if (ti_cmd..=ti_srv).any(|k| ticks[k].pov_obs_mode != 0) {
+            continue;
+        }
+        for k in start_p..i {
+            tr.samples[k].cond |= 1 << 1;
+        }
+        let max_end_tick = t_srv + zoom_spline_ticks;
+        let mut p_cursor = start_p;
+        for ts in &mut ticks[ti_cmd..] {
+            if ts.tick > max_end_tick || ts.pov_obs_mode != 0 {
+                break;
+            }
+            while p_cursor + 1 < tr.ticks.len() && tr.ticks[p_cursor + 1] <= ts.tick {
+                p_cursor += 1;
+            }
+            if !tr.samples[p_cursor].is_zoomed() {
+                break;
+            }
+            let elapsed = ((ts.tick - t_cmd) as f32) * tick_dt;
+            if elapsed < zoom_dur {
+                let u = (elapsed / zoom_dur).clamp(0.0, 1.0);
+                let s = u * u * (3.0 - 2.0 * u);
+                ts.pov_hud.active_fov_43 = 90.0 + (20.0 - 90.0) * s;
+            } else {
+                ts.pov_hud.active_fov_43 = 20.0;
+            }
+        }
+    }
+}
+
 const PMETA_STRAIGHT: u8 = 1 << 0;
 const PMETA_HAS_EXACT_IV: u8 = 1 << 1;
 
@@ -5544,6 +5832,7 @@ mod tests {
             max_tick,
             ticks,
             samples,
+            sim_lead: Vec::new(),
             burn_runs,
         }
     }
@@ -5573,7 +5862,8 @@ mod tests {
         }
 
         let mut sc = SmoothScratch::default();
-        smooth_entity_track(&tick_nums, &mut players, &sims, 0.015, &mut sc);
+        let mut lead = vec![0i8; players.len()];
+        smooth_entity_track(&tick_nums, &mut players, &sims, &[], &mut lead, 0.015, &mut sc);
 
         // Every single tick should move smoothly at ~4.5 HU/tick with zero stalls and +300 HU/s vel!
         for t in 1..=25 {
@@ -5608,7 +5898,8 @@ mod tests {
             sims.push(500 + t);
         }
         let mut sc = SmoothScratch::default();
-        smooth_entity_track(&tick_nums, &mut players, &sims, 0.015, &mut sc);
+        let mut lead = vec![0i8; players.len()];
+        smooth_entity_track(&tick_nums, &mut players, &sims, &[], &mut lead, 0.015, &mut sc);
         for t in 0..=20 {
             assert!(
                 players[t].origin[0] <= 45.001,
@@ -5789,14 +6080,15 @@ mod tests {
                 .filter(|ev| ev.entity_id as usize == eid && ev.kind == PlayerAnimEventKind::Jump)
                 .map(|ev| ev.tick)
                 .collect();
-            smooth_entity_track(&tr.ticks, &mut tr.samples, sims, dt, &mut sc);
+            let mut lead = vec![0i8; tr.samples.len()];
+            smooth_entity_track(&tr.ticks, &mut tr.samples, sims, &[], &mut lead, dt, &mut sc);
             finalize_entity_track_jumps(eid, &tr.ticks, &mut tr.samples, &jump_ticks, &[], dt, &mut extra_a);
         }
         ev_a.extend(extra_a);
         ev_a.sort_by_key(|e| (e.tick, e.entity_id));
 
         // Parallel production path
-        smooth_and_finalize_player_tracks(&mut tracks_b, &sims_all, &mut ev_b, dt);
+        smooth_and_finalize_player_tracks(&mut tracks_b, &sims_all, &[], &mut ev_b, dt);
 
         assert_eq!(tracks_a.len(), tracks_b.len());
         for (ta, tb) in tracks_a.iter().zip(tracks_b.iter()) {
@@ -7295,5 +7587,246 @@ mod cloak_tests {
         assert!((eval_tf2_spy_invis(0, 101.2, 100.0) - 0.60).abs() < 1e-4);
         // Fully visible when unstealthed past complete time
         assert_eq!(eval_tf2_spy_invis(0, 100.0, 100.5), 0.0);
+    }
+
+    #[test]
+    fn sample_into_with_interp_splits_pov_and_remote_clocks() {
+        use super::*;
+        use crate::demo::DemoHeader;
+
+        let make_player = |eid: u8, x: f32, pov: bool| PlayerSnapshot {
+            entity_id: eid,
+            team: if pov { 2 } else { 3 },
+            class_id: 3,
+            flags: 1 | if pov { 4 } else { 0 },
+            health: 200,
+            uber_pct: 0,
+            invis_pct: 0,
+            weapon_model_index: 0,
+            body: 0,
+            clip1: 4,
+            cond: 0,
+            origin: [x, 0.0, 0.0],
+            vel: [0.0; 3],
+            pitch: 0.0,
+            yaw: 0.0,
+        };
+        let make_proj = |x: f32| ProjectileSnapshot {
+            entity_id: 50,
+            serial: 1,
+            model_index: 10,
+            team: 3,
+            critical: false,
+            flags: 0,
+            origin: [x, 0.0, 0.0],
+            dir: [1.0, 0.0, 0.0],
+            angles: [0.0; 3],
+        };
+        let make_tick = |t: i32, px: f32, p_idx: u32| TimelineTick {
+            tick: t,
+            pov_origin: [px, 0.0, 68.0],
+            pov_angles: [0.0, 0.0, 0.0],
+            pov_obs_mode: 0,
+            pov_obs_target: 0,
+            pov_hud: PovHudSnapshot::default(),
+            vm: PovViewModelSnapshot::default(),
+            proj_start: p_idx,
+            proj_len: 1,
+            wearable_start: 0,
+            wearable_len: 0,
+            beam_start: 0,
+            beam_len: 0,
+        };
+
+        let mut tl = DemoTimeline {
+            header: DemoHeader {
+                demo_protocol: 3,
+                network_protocol: 24,
+                server_name: String::new(),
+                client_name: String::new(),
+                map_name: "test".into(),
+                game_directory: "tf".into(),
+                playback_time: 1.0,
+                playback_ticks: 10,
+                playback_frames: 10,
+                signon_length: 0,
+            },
+            tick_interval: 0.015,
+            is_stv: false,
+            pov_entity_id: Some(1),
+            player_names: vec![String::new(); 128],
+            model_precache: Vec::new(),
+            dynamic_models: Vec::new(),
+            materials: Vec::new(),
+            ticks: (100..=110)
+                .enumerate()
+                .map(|(i, t)| make_tick(t, (t - 100) as f32 * 10.0, i as u32))
+                .collect(),
+            pov_bob_keys: Vec::new(),
+            player_tracks: vec![
+                PlayerTrack {
+                    entity_id: 1,
+                    min_tick: 100,
+                    max_tick: 110,
+                    ticks: (100..=110).collect(),
+                    samples: (100..=110)
+                        .map(|t| make_player(1, (t - 100) as f32 * 10.0, true))
+                        .collect(),
+                    sim_lead: vec![0; 11],
+                    burn_runs: Vec::new(),
+                },
+                PlayerTrack {
+                    entity_id: 2,
+                    min_tick: 100,
+                    max_tick: 110,
+                    ticks: (100..=110).collect(),
+                    samples: (100..=110)
+                        .map(|t| make_player(2, 500.0 + (t - 100) as f32 * 10.0, false))
+                        .collect(),
+                    // Simulates online player whose m_flSimulationTime sits +4 ticks ahead of server_tick
+                    sim_lead: vec![4; 11],
+                    burn_runs: Vec::new(),
+                },
+            ],
+            player_track_by_eid: [u16::MAX; 128],
+            projectiles_flat: (100..=110)
+                .map(|t| make_proj(1000.0 + (t - 100) as f32 * 20.0))
+                .collect(),
+            prop_tracks: Vec::new(),
+            observed_prop_seeds: Vec::new(),
+            objective_ticks: Vec::new(),
+            objective_states: Vec::new(),
+            match_hud_ticks: Vec::new(),
+            match_hud_states: Vec::new(),
+            wearables_flat: Vec::new(),
+            medibeams_flat: Vec::new(),
+            explosions: Vec::new(),
+            blood_events: Vec::new(),
+            ragdolls: Vec::new(),
+            damage_numbers: Vec::new(),
+            airblasts: Vec::new(),
+            muzzle_flashes: Vec::new(),
+            tracers: Vec::new(),
+            sniper_rails: Vec::new(),
+            kills: Vec::new(),
+            feed_events: Vec::new(),
+            damage_indicators: Vec::new(),
+            pov_cp_touch: Vec::new(),
+            anim_events: Vec::new(),
+            highlights: Vec::new(),
+            clips: Vec::new(),
+            used_models: UsedDemoModels::default(),
+        };
+        tl.player_track_by_eid[1] = 0;
+        tl.player_track_by_eid[2] = 1;
+
+        let mut f = SampledFrame::default();
+        // cl_interp = 0.015152s -> TIME_TO_TICKS = 1, + serverTickMultiple(1) = 2 ticks base;
+        // remote player eid=2 has sim_lead=+4 -> total 6 ticks behind (109 - 6 = 103).
+        tl.sample_into_with_interp(109.0, 0.015152, &mut f);
+        assert!((f.tick_f - 109.0).abs() < 1e-6);
+        assert!((f.entity_tick_f - 107.0).abs() < 1e-6);
+        assert!((f.pov_origin[0] - 90.0).abs() < 1e-3);
+        let pov = f.players.iter().find(|p| p.entity_id == 1).unwrap();
+        let rem = f.players.iter().find(|p| p.entity_id == 2).unwrap();
+        assert!((pov.origin[0] - 90.0).abs() < 1e-3, "POV stays at tick 109");
+        assert!(
+            (rem.origin[0] - 530.0).abs() < 1e-3,
+            "Remote lags by base(2) + sim_lead(4) = 6 ticks to tick 103, got {}",
+            rem.origin[0]
+        );
+        assert!(
+            (f.projectiles[0].origin[0] - 1140.0).abs() < 1e-3,
+            "Projectile lags by base(2) ticks to tick 107, got {}",
+            f.projectiles[0].origin[0]
+        );
+
+        // OBS_MODE_IN_EYE right after switching from OBS_MODE_CHASE (mode 5 -> 4 at tick 106):
+        // camera must still anchor to remote target eid=2 at tick 103 (base 2 + sim_lead 4)!
+        for t in 100..=110 {
+            let ti = (t - 100) as usize;
+            tl.ticks[ti].pov_obs_mode = if t >= 106 { 4 } else { 5 };
+            tl.ticks[ti].pov_obs_target = 2;
+            tl.player_tracks[1].samples[ti].yaw = 100.0 + (t - 100) as f32 * 5.0;
+        }
+        tl.sample_into_with_interp(109.0, 0.015152, &mut f);
+        assert!(
+            (f.pov_origin[0] - 530.0).abs() < 1e-3,
+            "OBS_MODE_IN_EYE camera anchors to target at tick 103, got {}",
+            f.pov_origin[0]
+        );
+        assert!(
+            (f.pov_angles[1] - 115.0).abs() < 1e-3,
+            "OBS_MODE_IN_EYE yaw uses target yaw at tick 103 (115 deg), got {}",
+            f.pov_angles[1]
+        );
+    }
+
+    #[test]
+    fn finalize_pov_predicted_zoom_anchors_to_usercmd_in_attack2() {
+        use super::*;
+
+        let mut ticks: Vec<TimelineTick> = (95..=115)
+            .map(|t| TimelineTick {
+                tick: t,
+                pov_origin: [0.0; 3],
+                pov_angles: [0.0; 3],
+                pov_obs_mode: 0,
+                pov_obs_target: 0,
+                pov_hud: PovHudSnapshot {
+                    active_fov_43: if t >= 104 { 20.0 } else { 0.0 },
+                    ..Default::default()
+                },
+                vm: PovViewModelSnapshot::default(),
+                proj_start: 0,
+                proj_len: 0,
+                wearable_start: 0,
+                wearable_len: 0,
+                beam_start: 0,
+                beam_len: 0,
+            })
+            .collect();
+        let mut tracks = vec![PlayerTrack {
+            entity_id: 5,
+            min_tick: 95,
+            max_tick: 115,
+            ticks: (95..=115).collect(),
+            samples: (95..=115)
+                .map(|t| PlayerSnapshot {
+                    entity_id: 5,
+                    team: 2,
+                    class_id: 2, // Sniper
+                    flags: 1 | 4,
+                    health: 125,
+                    uber_pct: 0,
+                    invis_pct: 0,
+                    weapon_model_index: 0,
+                    body: 0,
+                    clip1: 25,
+                    cond: if t >= 104 { 1 << 1 } else { 0 },
+                    origin: [0.0; 3],
+                    vel: [0.0; 3],
+                    pitch: 0.0,
+                    yaw: 0.0,
+                })
+                .collect(),
+            sim_lead: Vec::new(),
+            burn_runs: Vec::new(),
+        }];
+
+        // False RMB press at tick 96 (no server zoom), real RMB press at tick 99 (server confirms at 104)
+        finalize_pov_predicted_zoom(&mut ticks, &mut tracks, Some(5), &[96, 99], 0.015);
+
+        assert!(!tracks[0].samples[96 - 95].is_zoomed(), "unconfirmed RMB must not zoom");
+        assert!(tracks[0].samples[99 - 95].is_zoomed(), "confirmed zoom starts at t_cmd=99");
+        assert!(tracks[0].samples[103 - 95].is_zoomed());
+        assert!((ticks[99 - 95].pov_hud.active_fov_43 - 90.0).abs() < 0.01);
+        assert!(
+            ticks[102 - 95].pov_hud.active_fov_43 > 55.0
+                && ticks[102 - 95].pov_hud.active_fov_43 < 65.0,
+            "mid-spline at t=102 (0.045s) expected ~60.25, got {}",
+            ticks[102 - 95].pov_hud.active_fov_43
+        );
+        assert!((ticks[106 - 95].pov_hud.active_fov_43 - 20.0).abs() < 0.01);
     }
 }

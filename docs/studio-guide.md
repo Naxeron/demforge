@@ -22,7 +22,12 @@ demforge-view [OPTIONS] [demo.dem | demo_folder/]
 | `--vsync` | Force VSync ON (`FIFO`). *(Default in interactive mode.)* |
 | `--uncapped` | Force VSync OFF (`IMMEDIATE` → `MAILBOX` → `FIFO`). *(Default under `--bench-frames`.)* |
 | `--no-gui` | Start in fullscreen 3D monitor mode (hides Studio panels; press `H`, `F1`, or `Esc` to restore). |
-| `--tick <N>` | Start playback at tick `<N>` (applied to the initial demo load). |
+| `--tick <N>` | Start playback at tick `<N>` (supports fractional sub-ticks, e.g. `44000.5`). |
+| `--cl-interp <SEC>` | Emulate Source `C_BaseEntity::Interpolate` entity interpolation delay in seconds (e.g. `0.015152` or `0.0303`), applying Valve's `TIME_TO_TICKS(cl_interp) + 1 + sim_lead` split clock between POV camera/HUD and remote players/projectiles/props. *(Default: `0`.)* |
+| `--hud <MODE>` | VGUI2 HUD profile: `vanilla` *(default)*, `auto`, `off`, or a custom HUD name under `tf/custom/`. |
+| `--hud-minmode` | Enable TF2 HUD minimal mode (`cl_hud_minmode 1`). |
+| `--match-hud <MODE>` | Top Casual Match HUD bar: `auto` *(default)*, `on`, or `off` (`tf_use_match_hud`). |
+| `--width <PX>`, `--height <PX>` | Initial window size in logical pixels (`--screenshot` renders borderless at the exact requested dimensions). |
 | `--screenshot <FILE>` | Render and save a binary PPM (`P6`) screenshot to `<FILE>`, then exit. |
 | `--bench-frames <N>` | Render `<N>` timed frames (after 1 warmup frame), print FPS + p50/p99 frame/draw timings, and exit. |
 | `-h`, `--help` | Print usage and shortcut summary. |
