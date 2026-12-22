@@ -3627,8 +3627,24 @@ impl ViewerApp {
                             }
                             // World transform rotates legs by Valve `feet_yaw`, while the 3x4 aimmatrix
                             // handles `±45°` upper-body yaw twist and full up/down pitch aiming!
+                            // Also apply Valve `C_TFPlayer::BuildTransformations` mid-air duck-jump
+                            // smooth Z counter-offset (`±20 HU` over `0.15 s`).
+                            let duck_z_off = self
+                                .timeline
+                                .as_ref()
+                                .map(|tl| {
+                                    tl.duck_jump_z_offset(
+                                        p.entity_id,
+                                        p_tick,
+                                        airborne,
+                                        p.is_ducking(),
+                                    )
+                                })
+                                .unwrap_or(0.0);
+                            let p_render_origin =
+                                [p.origin[0], p.origin[1], p.origin[2] + duck_z_off];
                             let world_p_3x4 =
-                                transform_3x4(p.origin, [0.0, anim_st.feet_yaw, 0.0], 1.0);
+                                transform_3x4(p_render_origin, [0.0, anim_st.feet_yaw, 0.0], 1.0);
                             let world_p_mat4 = mat3x4_to_col_major_mat4(world_p_3x4);
                             let aim_yaw = anim_st.aim_yaw(p.yaw);
 
@@ -3985,8 +4001,20 @@ impl ViewerApp {
                         let draw_count =
                             (self.model_draws.len() as u32).saturating_sub(player_first_draw);
                         if draw_count > 0 {
+                            let duck_z_off = self
+                                .timeline
+                                .as_ref()
+                                .map(|tl| {
+                                    tl.duck_jump_z_offset(
+                                        p.entity_id,
+                                        p_tick,
+                                        airborne,
+                                        p.is_ducking(),
+                                    )
+                                })
+                                .unwrap_or(0.0);
                             self.player_shadow_casters.push(PlayerShadowCaster {
-                                origin: p.origin,
+                                origin: [p.origin[0], p.origin[1], p.origin[2] + duck_z_off],
                                 ducking: p.is_ducking(),
                                 first_draw: player_first_draw,
                                 draw_count,
@@ -8659,6 +8687,95 @@ fn emit_combat_fx(
             },
         );
     }
+
+    // 8. Exact Valve `CSniperDot::DrawModel` (`tf_weapon_sniperrifle.cpp:1468-1623`):
+    // dual additive laser dot sprites (`effects/sniperdot_red/blue.vmt`) for zoomed Snipers!
+    if pbank.sniperdot_tex_ids[0] != 0 || pbank.sniperdot_tex_ids[1] != 0 {
+        let pov_eid = tl.pov_entity_id.map(|e| e as u8).unwrap_or(0);
+        let active_fp_eid = if cam_mode == CameraMode::Pov {
+            if sampled.pov_obs_mode == 4 && sampled.pov_obs_target != 0 {
+                sampled.pov_obs_target
+            } else if sampled.pov_obs_mode == 0 {
+                pov_eid
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        let push_sniper_dot = |center: [f32; 3],
+                               full_size: f32,
+                               strength: f32,
+                               team: u8,
+                               out_v: &mut Vec<FxVertex>| {
+            let tex_id = if team == 3 {
+                pbank.sniperdot_tex_ids[1]
+            } else {
+                pbank.sniperdot_tex_ids[0]
+            };
+            if tex_id == 0 {
+                return;
+            }
+            let emit_layer = |diam: f32, alpha: f32, out_v: &mut Vec<FxVertex>| {
+                let r = diam * 0.5;
+                let rx = [cam_right[0] * r, cam_right[1] * r, cam_right[2] * r];
+                let uy = [cam_up[0] * r, cam_up[1] * r, cam_up[2] * r];
+                let c0 = [center[0] - rx[0] - uy[0], center[1] - rx[1] - uy[1], center[2] - rx[2] - uy[2]];
+                let c1 = [center[0] + rx[0] - uy[0], center[1] + rx[1] - uy[1], center[2] + rx[2] - uy[2]];
+                let c2 = [center[0] + rx[0] + uy[0], center[1] + rx[1] + uy[1], center[2] + rx[2] + uy[2]];
+                let c3 = [center[0] - rx[0] + uy[0], center[1] - rx[1] + uy[1], center[2] - rx[2] + uy[2]];
+                let col = [1.0, 1.0, 1.0, alpha];
+                let params = [0.0, 2.4, 0.0, 1.0]; // UnlitGeneric $additive 1 $vertexalpha 1 (compensates sRGB BC1 decode)
+                let v0 = FxVertex::sprite_card(c0, [0.0, 1.0], [0.0, 1.0], col, params, tex_id);
+                let v1 = FxVertex::sprite_card(c1, [1.0, 1.0], [1.0, 1.0], col, params, tex_id);
+                let v2 = FxVertex::sprite_card(c2, [1.0, 0.0], [1.0, 0.0], col, params, tex_id);
+                let v3 = FxVertex::sprite_card(c3, [0.0, 0.0], [0.0, 0.0], col, params, tex_id);
+                out_v.extend_from_slice(&[v0, v1, v2, v0, v2, v3]);
+            };
+            // Outer halo (`alpha ~ 160/255`) + charge-scaled inner core (`alpha = 255/255`)
+            emit_layer(full_size, 0.62, out_v);
+            emit_layer(full_size * strength.clamp(0.1, 1.0), 1.0, out_v);
+        };
+
+        for p in &sampled.players {
+            if !p.is_alive() || p.class_id != 2 || !p.is_zoomed() {
+                continue;
+            }
+            if p.entity_id == active_fp_eid {
+                // First-person zoomed Sniper: clamped to `c_fMaxSizeDistVR = 384.0`, `flSize = 2.4`
+                let end_raw = trace_bullet_endpoint(cam_pos, cam_fwd, p.entity_id, p.team, sampled, bsp_tree);
+                let dx = end_raw[0] - cam_pos[0];
+                let dy = end_raw[1] - cam_pos[1];
+                let dz = end_raw[2] - cam_pos[2];
+                let dist = (dx * dx + dy * dy + dz * dz).sqrt().min(384.0);
+                let back = (dist - 4.0).max(8.0);
+                let pos = [
+                    cam_pos[0] + cam_fwd[0] * back,
+                    cam_pos[1] + cam_fwd[1] * back,
+                    cam_pos[2] + cam_fwd[2] * back,
+                ];
+                let strength = (sampled.pov_hud.charge_pct as f32 / 100.0).clamp(0.1, 1.0);
+                push_sniper_dot(pos, 2.4, strength, p.team, out);
+            } else {
+                // Remote zoomed Sniper: full world trace, `flSize = 6.0`
+                let eye = [
+                    p.origin[0],
+                    p.origin[1],
+                    p.origin[2] + if p.is_ducking() { 45.0 } else { 75.0 },
+                ];
+                let (sp, cp) = p.pitch.to_radians().sin_cos();
+                let (sy, cy) = p.yaw.to_radians().sin_cos();
+                let dir = [cp * cy, cp * sy, -sp];
+                let end_raw = trace_bullet_endpoint(eye, dir, p.entity_id, p.team, sampled, bsp_tree);
+                let pos = [
+                    end_raw[0] - dir[0] * 4.0,
+                    end_raw[1] - dir[1] * 4.0,
+                    end_raw[2] - dir[2] * 4.0,
+                ];
+                push_sniper_dot(pos, 6.0, 0.5, p.team, out);
+            }
+        }
+    }
 }
 
 /// Exact Valve `CUniformRandomStream` (Park-Miller Lehmer + Bays-Durham shuffle,
@@ -9126,14 +9243,14 @@ fn emit_world_decals(
             if let Some(surf) = entry.as_mut() {
                 let h = ((ex.tick as u32).wrapping_mul(2654435761) ^ (idx as u32)) as f32;
                 let rot = (h * 0.001).rem_euclid(std::f32::consts::TAU);
-                let base_r = if surf.is_brush { 28.0 } else { 22.0 };
+                let base_r = if surf.is_brush { 42.0 } else { 32.0 };
                 let is_brush = surf.is_brush;
                 emit_cached_surface(
                     surf,
                     idx as u32,
                     base_r * ex.radius_scale.clamp(0.5, 1.3),
                     rot,
-                    0.78,
+                    0.56,
                     false,
                     is_brush,
                     scorch_tex,
@@ -9167,37 +9284,39 @@ fn emit_world_decals(
                     .sqrt();
                 let mut best: Option<([f32; 3], [f32; 3], f32)> = None;
                 if nlen > 0.25 {
-                    let d = [be.normal[0] / nlen, be.normal[1] / nlen, be.normal[2] / nlen];
-                    for sign in [-1.0f32, 1.0f32] {
-                        let pa = be.pos;
-                        let pb = [
-                            be.pos[0] + d[0] * sign * 96.0,
-                            be.pos[1] + d[1] * sign * 96.0,
-                            be.pos[2] + d[2] * sign * 96.0,
-                        ];
-                        if let Some((frac, hn)) = bsp_tree.trace_brush_ray(pa, pb) {
-                            if frac > 0.02 && frac < 0.99 {
-                                let hlen = (hn[0] * hn[0] + hn[1] * hn[1] + hn[2] * hn[2]).sqrt();
-                                if hlen > 0.5 && best.map_or(true, |b| frac < b.2) {
-                                    best = Some((
-                                        [
-                                            pa[0] + (pb[0] - pa[0]) * frac,
-                                            pa[1] + (pb[1] - pa[1]) * frac,
-                                            pa[2] + (pb[2] - pa[2]) * frac,
-                                        ],
-                                        [hn[0] / hlen, hn[1] / hlen, hn[2] / hlen],
-                                        frac,
-                                    ));
-                                }
+                    // Valve `tf_player.cpp:10861`: `TE_TFBlood(..., -vecDir, ...)` encodes
+                    // `m_vecNormal = -vecDir`, so exit-spray blood decals trace along `-d`.
+                    // Start at `be.pos` with `frac > 0.02` so floor-level blast self-damage blood
+                    // (which never calls `TraceBleed` in TF2) doesn't paint phantom puddles.
+                    let d = [-be.normal[0] / nlen, -be.normal[1] / nlen, -be.normal[2] / nlen];
+                    let pa = be.pos;
+                    let pb = [
+                        be.pos[0] + d[0] * 128.0,
+                        be.pos[1] + d[1] * 128.0,
+                        be.pos[2] + d[2] * 128.0,
+                    ];
+                    if let Some((frac, hn)) = bsp_tree.trace_brush_ray(pa, pb) {
+                        if frac > 0.02 && frac < 0.99 {
+                            let hlen = (hn[0] * hn[0] + hn[1] * hn[1] + hn[2] * hn[2]).sqrt();
+                            if hlen > 0.5 {
+                                best = Some((
+                                    [
+                                        pa[0] + (pb[0] - pa[0]) * frac,
+                                        pa[1] + (pb[1] - pa[1]) * frac,
+                                        pa[2] + (pb[2] - pa[2]) * frac,
+                                    ],
+                                    [hn[0] / hlen, hn[1] / hlen, hn[2] / hlen],
+                                    frac,
+                                ));
                             }
                         }
                     }
                 }
-                if best.is_none() {
-                    let pa = be.pos;
-                    let pb = [be.pos[0], be.pos[1], be.pos[2] - 88.0];
+                if best.is_none() && nlen <= 0.25 {
+                    let pa = [be.pos[0], be.pos[1], be.pos[2] + 6.0];
+                    let pb = [be.pos[0], be.pos[1], be.pos[2] - 122.0];
                     if let Some((frac, hn)) = bsp_tree.trace_brush_ray(pa, pb) {
-                        if frac > 0.02 && frac < 0.99 {
+                        if frac > 0.001 && frac < 0.99 {
                             let hlen = (hn[0] * hn[0] + hn[1] * hn[1] + hn[2] * hn[2]).sqrt();
                             if hlen > 0.5 {
                                 best = Some((

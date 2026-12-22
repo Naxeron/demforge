@@ -9059,7 +9059,7 @@ impl VkRenderer {
                             1.0 / (self.swapchain_extent.width.max(1) as f32),
                             1.0 / (self.swapchain_extent.height.max(1) as f32),
                             (vh as f32 / 1080.0).clamp(0.75, 1.35),
-                            0.94,
+                            1.0,
                         ],
                     };
                     self.device.cmd_bind_pipeline(
@@ -11643,7 +11643,7 @@ unsafe fn create_glow_pipelines(
             false,
             vk::CullModeFlags::NONE,
             vk::FrontFace::COUNTER_CLOCKWISE,
-            BlendMode::Additive,
+            BlendMode::Premultiplied,
         )?;
         device.destroy_shader_module(tile_vert, None);
         device.destroy_shader_module(comp_frag, None);

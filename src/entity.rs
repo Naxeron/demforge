@@ -151,7 +151,10 @@ pub struct PlayerEntityState {
     pub velocity: [f32; 3],
     pub eye_pitch: f32,
     pub eye_yaw: f32,
+    /// `DT_BasePlayer::m_vecViewOffset[2]`.
     pub view_offset_z: f32,
+    /// `DT_Local::m_vecPunchAngle` (recoil / damage view punch added to POV & In-Eye camera angles).
+    pub punch_angle: [f32; 3],
     pub flags: i32,
     pub health: i32,
     pub life_state: i32,
@@ -225,6 +228,7 @@ impl Default for PlayerEntityState {
             eye_pitch: 0.0,
             eye_yaw: 0.0,
             view_offset_z: 68.0,
+            punch_angle: [0.0; 3],
             // Assume grounded until `m_fFlags` is actually received
             flags: FL_ONGROUND,
             health: 0,
@@ -332,6 +336,7 @@ pub struct MedigunState {
     pub healing_target: u16,
     pub charge_level: f32,
     pub charge_release: bool,
+    pub healing: bool,
     pub holstered: bool,
     pub item_def_index: u16,
 }
@@ -363,10 +368,12 @@ pub struct WeaponState {
     pub tracer_style: BulletTracerStyle,
     pub muzzle_parity: u8,
     pub last_muzzle_tick: i32,
-    /// True if `m_AttributeList` contains `killstreak_tier` (attr 2025) with non-zero tier value.
+    /// True if `m_AttributeList` / `m_NetworkedDynamicAttributesForDemos` contains `killstreak_tier` (attr 2025) with non-zero tier value.
     pub has_killstreak_tier: bool,
-    /// Tracked `m_iRawValue32` prop index paired with attr `2025` so clearing/overwriting the slot resets `has_killstreak_tier`.
-    pub ks_attr_prop: i16,
+    /// Per-list (`0=m_AttributeList`, `1=m_NetworkedDynamicAttributesForDemos`) slot index holding attr `2025` (`u8::MAX` = absent).
+    pub ks_slot: [u8; 2],
+    /// Per-list active killstreak flag so shrinking `lengthprop20` or overwriting a baseline slot clears stale state cleanly!
+    pub ks_active: [bool; 2],
 }
 
 impl Default for WeaponState {
@@ -390,7 +397,8 @@ impl Default for WeaponState {
             muzzle_parity: 0,
             last_muzzle_tick: i32::MIN / 2,
             has_killstreak_tier: false,
-            ks_attr_prop: -1,
+            ks_slot: [u8::MAX; 2],
+            ks_active: [false; 2],
         }
     }
 }
@@ -973,11 +981,15 @@ pub struct ProjectileState {
     pub angles: [f32; 3],
     pub initial_vel: [f32; 3],
     pub critical: bool,
+    /// Unwrapped server simulation tick (`m_flSimulationTime` via `RecvProxy_SimulationTime`).
+    pub sim_tick: i32,
+    /// Whether `sim_tick` has been decoded from a live entity delta (not class `instancebaseline`).
+    pub has_sim_tick: bool,
 }
 
 /// Tracked player cosmetic / hat / shield / backpack (`CTFWearable` with bone-merge).
 /// `active` persists across `LEAVE_PVS` until explicit `delete` so cosmetics never flicker across PVS seams.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct WearableState {
     pub active: bool,
     pub in_pvs: bool,
@@ -996,6 +1008,44 @@ pub struct WearableState {
     pub paint_rgb: u32,
     /// TF2 `set item tint RGB 2` (attr 261, BLU team paint `0x00RRGGBB`, `0` = none).
     pub paint_rgb2: u32,
+    /// Per-list (`0=m_AttributeList`, `1=m_NetworkedDynamicAttributesForDemos`) active slot tracking
+    /// for attrs 142 (`paint_rgb`), 261 (`paint_rgb2`), and 542 (`item_style`), preventing
+    /// `CTFWearable` `instancebaseline` paint/style values from leaking onto unpainted hats when
+    /// delta packets shrink `m_Attributes.lengthprop20` or overwrite baseline slots!
+    pub paint1_slot: [u8; 2],
+    pub paint1_val: [u32; 2],
+    pub paint2_slot: [u8; 2],
+    pub paint2_val: [u32; 2],
+    pub style_slot: [u8; 2],
+    pub style_val: [u8; 2],
+}
+
+impl Default for WearableState {
+    fn default() -> Self {
+        Self {
+            active: false,
+            in_pvs: false,
+            owner_entity: 0,
+            move_parent: 0,
+            weapon_assoc: 0,
+            model_index: 0,
+            item_def_index: 0,
+            body: 0,
+            skin: 0,
+            team: 0,
+            effects: 0,
+            item_style: 0,
+            disguise_wearable: false,
+            paint_rgb: 0,
+            paint_rgb2: 0,
+            paint1_slot: [u8::MAX; 2],
+            paint1_val: [0; 2],
+            paint2_slot: [u8::MAX; 2],
+            paint2_val: [0; 2],
+            style_slot: [u8::MAX; 2],
+            style_val: [0; 2],
+        }
+    }
 }
 
 /// Tracked first-person POV viewmodel (`CTFViewModel` — arms + active animation sequence).
@@ -2127,6 +2177,9 @@ impl EntityWorld {
                 if class.kind == ClassKind::Player && eid < self.players.len() {
                     self.players[eid].sim_tick = 0;
                     self.players[eid].has_sim_tick = false;
+                } else if class.kind == ClassKind::Projectile {
+                    self.projectiles[eid].sim_tick = 0;
+                    self.projectiles[eid].has_sim_tick = false;
                 }
             }
             self.decode_entity_props(eid, class, tick, r)?;
@@ -2715,6 +2768,8 @@ impl EntityWorld {
                     angles: [0.0; 3],
                     initial_vel: [0.0; 3],
                     critical: false,
+                    sim_tick: 0,
+                    has_sim_tick: false,
                 };
                 self.active_projectiles.insert(eid);
             }
@@ -3020,8 +3075,10 @@ impl EntityWorld {
                 HotDecoder::Vector { elem, is_normal } => {
                     let (v, next) = decode_vec3_cold(br, elem, is_normal)?;
                     br = next;
-                    if matches!(hp.track, TrackSlot::OriginVec3) {
-                        p.origin = v;
+                    match hp.track {
+                        TrackSlot::OriginVec3 => p.origin = v,
+                        TrackSlot::PunchAngle => p.punch_angle = v,
+                        _ => {}
                     }
                 }
                 HotDecoder::FallbackCold(ci) => {
@@ -3085,7 +3142,7 @@ impl EntityWorld {
                         HotDecoder::IntVarS => br.read_svarint32()?,
                         _ => unreachable!(),
                     };
-                    apply_weapon_i32(w, hp.track, v, prop_idx, tick, record_muzzle, class.muzzle_style, &mut muzzle_fired);
+                    apply_weapon_i32(w, hp.track, v, tick, record_muzzle, class.muzzle_style, &mut muzzle_fired);
                 }
                 HotDecoder::Float(fd) => {
                     let v = fd.decode(&mut br)?;
@@ -3235,6 +3292,7 @@ impl EntityWorld {
         let fast = &class.fast_props;
         let tracked = &class.tracked_props;
         let cold = &class.props;
+        let server_tick = self.server_tick;
         let pr = &mut self.projectiles[eid];
         let mut count = 0u64;
 
@@ -3263,7 +3321,7 @@ impl EntityWorld {
                         HotDecoder::IntVarS => br.read_svarint32()?,
                         _ => unreachable!(),
                     };
-                    apply_proj_i32(pr, hp.track, v);
+                    apply_proj_i32(pr, hp.track, v, server_tick, eid);
                 }
                 HotDecoder::Float(fd) => {
                     let v = fd.decode(&mut br)?;
@@ -3323,7 +3381,6 @@ impl EntityWorld {
         let mut count = 0u64;
         let mut changed = false;
         let mut item_def_changed = false;
-        let mut pending_attr: (i32, u16) = (-1, 0);
 
         while let Some(diff) = br.read_prop_index_delta()? {
             prop_idx += 1 + diff as i32;
@@ -3350,7 +3407,7 @@ impl EntityWorld {
                         HotDecoder::IntVarS => br.read_svarint32()?,
                         _ => unreachable!(),
                     };
-                    apply_wearable_i32(wr, hp.track, v, prop_idx, &mut pending_attr, &mut changed, &mut item_def_changed);
+                    apply_wearable_i32(wr, hp.track, v, &mut changed, &mut item_def_changed);
                 }
                 other => {
                     other.skip(&mut br, cold)?;
@@ -3419,7 +3476,7 @@ impl EntityWorld {
         eid: usize,
         kind: ClassKind,
         slot: TrackSlot,
-        prop_idx: i32,
+        _prop_idx: i32,
         tick: i32,
         record_muzzle: bool,
         val: DecodedValue,
@@ -3458,6 +3515,9 @@ impl EntityWorld {
                         if z > 8.0 && z < 128.0 {
                             p.view_offset_z = z;
                         }
+                    }
+                    (TrackSlot::PunchAngle, DecodedValue::Vec3(pa)) => {
+                        p.punch_angle = pa;
                     }
                     (TrackSlot::ActiveWeapon, DecodedValue::Int(h)) => {
                         p.active_weapon_ehandle = h as u32;
@@ -3572,6 +3632,7 @@ impl EntityWorld {
                 match (slot, val) {
                     (TrackSlot::ChargeLevel, DecodedValue::Float(c)) => m.charge_level = c,
                     (TrackSlot::ChargeRelease, DecodedValue::Int(b)) => m.charge_release = b != 0,
+                    (TrackSlot::MedigunHealing, DecodedValue::Int(b)) => m.healing = b != 0,
                     (TrackSlot::MedigunHolstered, DecodedValue::Int(b)) => m.holstered = b != 0,
                     (TrackSlot::ItemDefIndex, DecodedValue::Int(id)) => {
                         m.item_def_index = id.clamp(0, u16::MAX as i32) as u16;
@@ -3591,24 +3652,14 @@ impl EntityWorld {
                     (TrackSlot::WeaponClip1, DecodedValue::Int(c)) => {
                         self.weapons[eid].clip1 = (c - 1).clamp(-1, 999) as i16;
                     }
-                    (TrackSlot::AttrDefIndex, DecodedValue::Int(def_id)) => {
-                        let w = &mut self.weapons[eid];
-                        if def_id == 2025 {
-                            w.ks_attr_prop = (prop_idx + 1) as i16;
-                            w.has_killstreak_tier = true;
-                        } else if w.ks_attr_prop == (prop_idx + 1) as i16 {
-                            w.ks_attr_prop = -1;
-                            w.has_killstreak_tier = false;
-                        }
+                    (TrackSlot::AttrLen(list), DecodedValue::Int(len)) => {
+                        apply_weapon_attr_len(&mut self.weapons[eid], list, len);
                     }
-                    (TrackSlot::AttrRawVal, DecodedValue::Int(raw_i)) => {
-                        let w = &mut self.weapons[eid];
-                        if prop_idx as i16 == w.ks_attr_prop {
-                            let raw = raw_i as u32;
-                            let f = f32::from_bits(raw);
-                            w.has_killstreak_tier = (f.is_finite() && f >= 0.5 && f <= 10.0)
-                                || (1..=3).contains(&raw);
-                        }
+                    (TrackSlot::AttrDefIndex(packed), DecodedValue::Int(def_id)) => {
+                        apply_weapon_attr_def(&mut self.weapons[eid], packed, def_id);
+                    }
+                    (TrackSlot::AttrRawVal(packed), DecodedValue::Int(raw_i)) => {
+                        apply_weapon_attr_val(&mut self.weapons[eid], packed, raw_i as u32);
                     }
                     _ => {}
                 }
@@ -3646,22 +3697,14 @@ impl EntityWorld {
                     (TrackSlot::WeaponCritFire, DecodedValue::Int(cf)) => {
                         w.crit_fire = cf != 0;
                     }
-                    (TrackSlot::AttrDefIndex, DecodedValue::Int(def_id)) => {
-                        if def_id == 2025 {
-                            w.ks_attr_prop = (prop_idx + 1) as i16;
-                            w.has_killstreak_tier = true;
-                        } else if w.ks_attr_prop == (prop_idx + 1) as i16 {
-                            w.ks_attr_prop = -1;
-                            w.has_killstreak_tier = false;
-                        }
+                    (TrackSlot::AttrLen(list), DecodedValue::Int(len)) => {
+                        apply_weapon_attr_len(w, list, len);
                     }
-                    (TrackSlot::AttrRawVal, DecodedValue::Int(raw_i)) => {
-                        if prop_idx as i16 == w.ks_attr_prop {
-                            let raw = raw_i as u32;
-                            let f = f32::from_bits(raw);
-                            w.has_killstreak_tier = (f.is_finite() && f >= 0.5 && f <= 10.0)
-                                || (1..=3).contains(&raw);
-                        }
+                    (TrackSlot::AttrDefIndex(packed), DecodedValue::Int(def_id)) => {
+                        apply_weapon_attr_def(w, packed, def_id);
+                    }
+                    (TrackSlot::AttrRawVal(packed), DecodedValue::Int(raw_i)) => {
+                        apply_weapon_attr_val(w, packed, raw_i as u32);
                     }
                     _ => {}
                 }
@@ -3779,6 +3822,12 @@ impl EntityWorld {
                     }
                     (TrackSlot::Angles, DecodedValue::Vec3(a)) => pr.angles = a,
                     (TrackSlot::TeamNum, DecodedValue::Int(t)) => pr.team = t.clamp(0, 255) as u8,
+                    (TrackSlot::SimTime, DecodedValue::Int(addt)) => {
+                        if self.server_tick > 0 {
+                            pr.sim_tick = decode_simulation_tick(self.server_tick, eid, addt);
+                            pr.has_sim_tick = true;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -4126,6 +4175,15 @@ impl EntityWorld {
                             wr.disguise_wearable = v;
                             changed = true;
                         }
+                    }
+                    (TrackSlot::AttrLen(list), DecodedValue::Int(len)) => {
+                        apply_wearable_attr_len(wr, list, len, &mut changed);
+                    }
+                    (TrackSlot::AttrDefIndex(packed), DecodedValue::Int(def_id)) => {
+                        apply_wearable_attr_def(wr, packed, def_id, &mut changed);
+                    }
+                    (TrackSlot::AttrRawVal(packed), DecodedValue::Int(raw_i)) => {
+                        apply_wearable_attr_val(wr, packed, raw_i as u32, &mut changed);
                     }
                     _ => {}
                 }
@@ -5105,12 +5163,48 @@ fn apply_player_f32(p: &mut PlayerEntityState, track: TrackSlot, v: f32) {
 }
 
 #[inline]
+fn apply_weapon_attr_len(w: &mut WeaponState, list: u8, len: i32) {
+    let li = (list as usize).min(1);
+    let n = len.clamp(0, 255) as u8;
+    if w.ks_slot[li] != u8::MAX && w.ks_slot[li] >= n {
+        w.ks_slot[li] = u8::MAX;
+        w.ks_active[li] = false;
+        w.has_killstreak_tier = w.ks_active[0] || w.ks_active[1];
+    }
+}
+
+#[inline]
+fn apply_weapon_attr_def(w: &mut WeaponState, packed: u8, def_id: i32) {
+    let li = ((packed >> 5) as usize).min(1);
+    let slot = packed & 31;
+    if def_id == 2025 {
+        w.ks_slot[li] = slot;
+        w.ks_active[li] = true;
+        w.has_killstreak_tier = true;
+    } else if w.ks_slot[li] == slot {
+        w.ks_slot[li] = u8::MAX;
+        w.ks_active[li] = false;
+        w.has_killstreak_tier = w.ks_active[0] || w.ks_active[1];
+    }
+}
+
+#[inline]
+fn apply_weapon_attr_val(w: &mut WeaponState, packed: u8, raw: u32) {
+    let li = ((packed >> 5) as usize).min(1);
+    let slot = packed & 31;
+    if w.ks_slot[li] == slot {
+        let f = f32::from_bits(raw);
+        w.ks_active[li] = (f.is_finite() && f >= 0.5 && f <= 10.0) || (1..=3).contains(&raw);
+        w.has_killstreak_tier = w.ks_active[0] || w.ks_active[1];
+    }
+}
+
+#[inline]
 #[allow(clippy::too_many_arguments)]
 fn apply_weapon_i32(
     w: &mut WeaponState,
     track: TrackSlot,
     v: i32,
-    prop_idx: i32,
     tick: i32,
     record_muzzle: bool,
     muzzle_style: MuzzleFlashStyle,
@@ -5143,23 +5237,9 @@ fn apply_weapon_i32(
                 }
             }
         }
-        TrackSlot::AttrDefIndex => {
-            if v == 2025 {
-                w.ks_attr_prop = (prop_idx + 1) as i16;
-                w.has_killstreak_tier = true;
-            } else if w.ks_attr_prop == (prop_idx + 1) as i16 {
-                w.ks_attr_prop = -1;
-                w.has_killstreak_tier = false;
-            }
-        }
-        TrackSlot::AttrRawVal => {
-            let raw = v as u32;
-            if prop_idx as i16 == w.ks_attr_prop {
-                let f = f32::from_bits(raw);
-                w.has_killstreak_tier =
-                    (f.is_finite() && f >= 0.5 && f <= 10.0) || (1..=3).contains(&raw);
-            }
-        }
+        TrackSlot::AttrLen(list) => apply_weapon_attr_len(w, list, v),
+        TrackSlot::AttrDefIndex(packed) => apply_weapon_attr_def(w, packed, v),
+        TrackSlot::AttrRawVal(packed) => apply_weapon_attr_val(w, packed, v as u32),
         _ => {}
     }
 }
@@ -5393,7 +5473,7 @@ fn apply_dynprop_f32(dp: &mut DynamicPropState, track: TrackSlot, v: f32, change
 }
 
 #[inline]
-fn apply_proj_i32(pr: &mut ProjectileState, track: TrackSlot, v: i32) {
+fn apply_proj_i32(pr: &mut ProjectileState, track: TrackSlot, v: i32, server_tick: i32, eid: usize) {
     match track {
         TrackSlot::OwnerEntity => pr.owner_entity = (v as u32 & 0x7FF) as u16,
         TrackSlot::Critical => pr.critical = v != 0,
@@ -5402,7 +5482,126 @@ fn apply_proj_i32(pr: &mut ProjectileState, track: TrackSlot, v: i32) {
         TrackSlot::Effects => pr.effects = (v as u32 & 0xFFFF) as u16,
         TrackSlot::ModelIndex => pr.model_index = encode_model_index(v),
         TrackSlot::TeamNum => pr.team = v.clamp(0, 255) as u8,
+        TrackSlot::SimTime => {
+            if server_tick > 0 {
+                pr.sim_tick = decode_simulation_tick(server_tick, eid, v);
+                pr.has_sim_tick = true;
+            }
+        }
         _ => {}
+    }
+}
+
+#[inline]
+fn sync_wearable_attrs(wr: &mut WearableState, changed: &mut bool) {
+    let p1 = if wr.paint1_val[0] != 0 {
+        wr.paint1_val[0]
+    } else {
+        wr.paint1_val[1]
+    };
+    let p2 = if wr.paint2_val[0] != 0 {
+        wr.paint2_val[0]
+    } else {
+        wr.paint2_val[1]
+    };
+    let st = if wr.style_val[0] != 0 {
+        wr.style_val[0]
+    } else {
+        wr.style_val[1]
+    };
+    if wr.paint_rgb != p1 {
+        wr.paint_rgb = p1;
+        *changed = true;
+    }
+    if wr.paint_rgb2 != p2 {
+        wr.paint_rgb2 = p2;
+        *changed = true;
+    }
+    if wr.item_style != st {
+        wr.item_style = st;
+        *changed = true;
+    }
+}
+
+#[inline]
+fn apply_wearable_attr_len(wr: &mut WearableState, list: u8, len: i32, changed: &mut bool) {
+    let li = (list as usize).min(1);
+    let n = len.clamp(0, 255) as u8;
+    let mut dirty = false;
+    if wr.paint1_slot[li] != u8::MAX && wr.paint1_slot[li] >= n {
+        wr.paint1_slot[li] = u8::MAX;
+        wr.paint1_val[li] = 0;
+        dirty = true;
+    }
+    if wr.paint2_slot[li] != u8::MAX && wr.paint2_slot[li] >= n {
+        wr.paint2_slot[li] = u8::MAX;
+        wr.paint2_val[li] = 0;
+        dirty = true;
+    }
+    if wr.style_slot[li] != u8::MAX && wr.style_slot[li] >= n {
+        wr.style_slot[li] = u8::MAX;
+        wr.style_val[li] = 0;
+        dirty = true;
+    }
+    if dirty {
+        sync_wearable_attrs(wr, changed);
+    }
+}
+
+#[inline]
+fn apply_wearable_attr_def(wr: &mut WearableState, packed: u8, def_id: i32, changed: &mut bool) {
+    let li = ((packed >> 5) as usize).min(1);
+    let slot = packed & 31;
+    let mut dirty = false;
+    if wr.paint1_slot[li] == slot && def_id != 142 {
+        wr.paint1_slot[li] = u8::MAX;
+        wr.paint1_val[li] = 0;
+        dirty = true;
+    }
+    if wr.paint2_slot[li] == slot && def_id != 261 {
+        wr.paint2_slot[li] = u8::MAX;
+        wr.paint2_val[li] = 0;
+        dirty = true;
+    }
+    if wr.style_slot[li] == slot && def_id != 542 {
+        wr.style_slot[li] = u8::MAX;
+        wr.style_val[li] = 0;
+        dirty = true;
+    }
+    match def_id {
+        142 => wr.paint1_slot[li] = slot,
+        261 => wr.paint2_slot[li] = slot,
+        542 => wr.style_slot[li] = slot,
+        _ => {}
+    }
+    if dirty {
+        sync_wearable_attrs(wr, changed);
+    }
+}
+
+#[inline]
+fn apply_wearable_attr_val(wr: &mut WearableState, packed: u8, raw: u32, changed: &mut bool) {
+    let li = ((packed >> 5) as usize).min(1);
+    let slot = packed & 31;
+    let f = f32::from_bits(raw);
+    if !f.is_finite() || f < 0.0 {
+        return;
+    }
+    let mut dirty = false;
+    if wr.paint1_slot[li] == slot {
+        wr.paint1_val[li] = (f as u32) & 0x00FF_FFFF;
+        dirty = true;
+    }
+    if wr.paint2_slot[li] == slot {
+        wr.paint2_val[li] = (f as u32) & 0x00FF_FFFF;
+        dirty = true;
+    }
+    if wr.style_slot[li] == slot {
+        wr.style_val[li] = (f as u32).min(255) as u8;
+        dirty = true;
+    }
+    if dirty {
+        sync_wearable_attrs(wr, changed);
     }
 }
 
@@ -5411,8 +5610,6 @@ fn apply_wearable_i32(
     wr: &mut WearableState,
     track: TrackSlot,
     v: i32,
-    prop_idx: i32,
-    pending_attr: &mut (i32, u16),
     changed: &mut bool,
     item_def_changed: &mut bool,
 ) {
@@ -5489,46 +5686,9 @@ fn apply_wearable_i32(
                 *item_def_changed = true;
             }
         }
-        TrackSlot::AttrDefIndex => {
-            if v == 142 || v == 261 || v == 542 {
-                *pending_attr = (prop_idx + 1, v as u16);
-            } else {
-                *pending_attr = (-1, 0);
-            }
-        }
-        TrackSlot::AttrRawVal => {
-            let raw = v as u32;
-            if prop_idx == pending_attr.0 {
-                let f = f32::from_bits(raw);
-                if f.is_finite() && f >= 0.0 {
-                    match pending_attr.1 {
-                        142 => {
-                            let rgb = (f as u32) & 0x00FF_FFFF;
-                            if wr.paint_rgb != rgb {
-                                wr.paint_rgb = rgb;
-                                *changed = true;
-                            }
-                        }
-                        261 => {
-                            let rgb = (f as u32) & 0x00FF_FFFF;
-                            if wr.paint_rgb2 != rgb {
-                                wr.paint_rgb2 = rgb;
-                                *changed = true;
-                            }
-                        }
-                        542 => {
-                            let st = (f as u32).min(255) as u8;
-                            if wr.item_style != st {
-                                wr.item_style = st;
-                                *changed = true;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                *pending_attr = (-1, 0);
-            }
-        }
+        TrackSlot::AttrLen(list) => apply_wearable_attr_len(wr, list, v, changed),
+        TrackSlot::AttrDefIndex(packed) => apply_wearable_attr_def(wr, packed, v, changed),
+        TrackSlot::AttrRawVal(packed) => apply_wearable_attr_val(wr, packed, v as u32, changed),
         TrackSlot::TeamNum => {
             let t = v.clamp(0, 255) as u8;
             if wr.team != t {
@@ -6820,5 +6980,37 @@ mod tests {
             prev_u = eff;
         }
         assert!((prev_u - 90.0).abs() < 0.01, "must end at 90.0°, got {prev_u}");
+    }
+
+    #[test]
+    fn wearable_attr_len_and_def_overwrite_clear_leaked_baseline_paint() {
+        use super::{
+            apply_wearable_attr_def, apply_wearable_attr_len, apply_wearable_attr_val,
+            WearableState,
+        };
+        let mut wr = WearableState::default();
+        let mut changed = false;
+        let salmon_bits = (0xE9967Au32 as f32).to_bits();
+        // Dynamic list 1, slot 0 (`packed = (1 << 5) | 0 = 32`) carries baseline paint 142 (salmon).
+        apply_wearable_attr_def(&mut wr, 32, 142, &mut changed);
+        apply_wearable_attr_val(&mut wr, 32, salmon_bits, &mut changed);
+        assert_eq!(wr.paint_rgb, 0xE9967A);
+
+        // New entity reusing the same class baseline sends `lengthprop20 = 0` for list 1:
+        // stale baseline paint MUST be cleared back to unpainted (`0`).
+        changed = false;
+        apply_wearable_attr_len(&mut wr, 1, 0, &mut changed);
+        assert!(changed);
+        assert_eq!(wr.paint_rgb, 0);
+
+        // Overwriting slot 0 in list 0 from paint (`142`) to an unrelated attribute (`500`)
+        // must also clear `paint_rgb` immediately.
+        apply_wearable_attr_def(&mut wr, 0, 142, &mut changed);
+        apply_wearable_attr_val(&mut wr, 0, salmon_bits, &mut changed);
+        assert_eq!(wr.paint_rgb, 0xE9967A);
+        changed = false;
+        apply_wearable_attr_def(&mut wr, 0, 500, &mut changed);
+        assert!(changed);
+        assert_eq!(wr.paint_rgb, 0);
     }
 }

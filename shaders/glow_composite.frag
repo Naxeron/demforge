@@ -26,50 +26,53 @@ void main() {
     vec2 uv_lo = pc.uv_bounds.xy + pc.params.xy * 0.5;
     vec2 uv_hi = pc.uv_bounds.zw - pc.params.xy * 0.5;
 
-    const vec2 dirs[8] = vec2[8](
-        vec2( 1.0,  0.0),
-        vec2(-1.0,  0.0),
-        vec2( 0.0,  1.0),
-        vec2( 0.0, -1.0),
-        vec2( 0.70710678,  0.70710678),
-        vec2(-0.70710678,  0.70710678),
-        vec2( 0.70710678, -0.70710678),
-        vec2(-0.70710678, -0.70710678)
+    // Exact Valve `materials/dev/halo_add_to_screen.vmt` (`$PIXSHADER "haloaddoutline_ps20"`,
+    // `$ALPHA_BLEND_COLOR_OVERLAY 1` -> `ONE, ONE_MINUS_SRC_ALPHA`): crisp 2px outline taking
+    // the max of offset taps around the stenciled silhouette. Include cardinal + 1px inner taps
+    // alongside the 4 diagonal `(±2, ±2)` taps so 1px-thin dropped weapons never break into dots.
+    const vec2 offsets[12] = vec2[12](
+        vec2( 2.0,  2.0),
+        vec2( 2.0, -2.0),
+        vec2(-2.0,  2.0),
+        vec2(-2.0, -2.0),
+        vec2( 2.0,  0.0),
+        vec2(-2.0,  0.0),
+        vec2( 0.0,  2.0),
+        vec2( 0.0, -2.0),
+        vec2( 1.0,  1.0),
+        vec2( 1.0, -1.0),
+        vec2(-1.0,  1.0),
+        vec2(-1.0, -1.0)
     );
 
-    const float INV_COV_DENOM = 1.0 / ((1.00 + 0.62 + 0.24 + 0.06) * 8.0 * 0.42);
+    vec3 best_rgb = vec3(0.0);
+    float best_a = 0.0;
+    float best_score = 0.0;
 
-    vec3 col_acc = vec3(0.0);
-    float w_acc = 0.0;
-
-    // Smooth 4-ring 32-tap 2D Gaussian halo reproducing Valve's `_rt_SmallFB0 -> _rt_SmallFB1`
-    // quarter-res separable Gaussian blur (`glow_outline_effect.cpp` `halo_add_to_screen`):
-    // Tight ~2.5-3.2px pure-team-color rim matching live TF2 crispness without bloated smudge.
-    const float radii[4] = float[4](0.65, 1.25, 1.95, 2.70);
-    const float weights[4] = float[4](1.00, 0.62, 0.24, 0.06);
-
-    for (int r = 0; r < 4; ++r) {
-        vec2 step_r = step_px * radii[r];
-        float rw = weights[r];
-        for (int i = 0; i < 8; ++i) {
-            vec2 suv = clamp(uv + dirs[i] * step_r, uv_lo, uv_hi);
-            vec4 s = textureLod(u_glow_mask, suv, 0.0);
-            // Reject MSAA-mixed edges between occluded silhouettes and unoccluded cutouts (`rgb == 0, a == 1`)
-            // so visible teammates/buildings never pick up faint ghost halos.
-            if (max(s.r, max(s.g, s.b)) > 0.28 && s.a > 0.38) {
-                col_acc += s.rgb * rw;
-                w_acc += s.a * rw;
+    for (int i = 0; i < 12; ++i) {
+        vec2 suv = clamp(uv + offsets[i] * step_px, uv_lo, uv_hi);
+        vec4 s = textureLod(u_glow_mask, suv, 0.0);
+        float smax = max(s.r, max(s.g, s.b));
+        // Accept even 1/4-MSAA glowing edges (`s.a >= 0.05`, `smax/s.a > 0.42`) while cleanly
+        // rejecting unoccluded cutouts (`rgb == 0, a == 1`) and cutout-dominated MSAA mixes.
+        if (s.a > 0.05 && smax > 0.42 * s.a) {
+            if (smax > best_score) {
+                best_score = smax;
+                best_rgb = s.rgb;
+                best_a = s.a;
             }
         }
     }
 
-    if (w_acc < 0.001) {
+    if (best_a < 0.05) {
         discard;
     }
 
-    vec3 glow_srgb = clamp(col_acc / w_acc, 0.0, 1.0);
-    float cov = clamp(w_acc * INV_COV_DENOM, 0.0, 1.0);
-    float halo = pow(cov, 0.80) * pc.params.w;
-    vec3 glow_lin = srgb_to_linear(glow_srgb) * halo;
-    out_color = vec4(glow_lin, 0.0);
+    // Valve `haloaddoutline_ps2x.fxc` (`ONE, ONE_MINUS_SRC_ALPHA`):
+    // `flLuminance = max(r, g, b); result.a = flLuminance;`
+    // Un-premultiply color by MSAA coverage before linearizing so thin-prop edges stay vivid.
+    vec3 base_srgb = clamp(best_rgb / best_a, 0.0, 1.0);
+    float cov = clamp(best_a * pc.params.w, 0.0, 1.0);
+    float lum = max(base_srgb.r, max(base_srgb.g, base_srgb.b));
+    out_color = vec4(srgb_to_linear(base_srgb) * cov, lum * cov);
 }

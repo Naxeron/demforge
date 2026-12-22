@@ -1022,6 +1022,8 @@ pub struct ParticleBank {
     /// Stock TF2 world combat decal slots inside `textures` (same descriptor set `fx_desc_set` used by `fx.frag` mode 8!):
     /// `[0..4]=decals/blood1..4.vtf`, `[4]=decals/scorch1.vtf`.
     pub decal_tex_ids: [u32; 5],
+    /// Sniper rifle laser dot sprites (`[0]=effects/sniperdot_red.vtf`, `[1]=effects/sniperdot_blue.vtf`).
+    pub sniperdot_tex_ids: [u32; 2],
     /// Animated 121-frame `effects/tiledfire/fireLayeredSlowTiled512.vtf` atlas slot in `textures` (for POV `effects/imcookin`).
     pub burn_tiled_tex_id: u32,
     /// Packed atlas metadata `(cols << 16) | frame_count` for `burn_tiled_tex_id`.
@@ -1040,6 +1042,7 @@ impl ParticleBank {
             textures: vec![DecodedVtf::solid_rgba8(1, 1, vec![255, 255, 255, 255], true)],
             legacy_fx_tex_ids: [0; 6],
             decal_tex_ids: [0; 5],
+            sniperdot_tex_ids: [0; 2],
             burn_tiled_tex_id: 0,
             burn_tiled_meta: 0,
             burn_screen_mask_tex_id: 0,
@@ -1125,6 +1128,11 @@ impl ParticleBank {
 
         // Load `effects/imcookin_2.vtf` border mask for authentic first-person burning screen overlay!
         let (burn_screen_mask_tex_id, _) = load_vtf_and_sheet("materials/effects/imcookin_2.vtf");
+
+        // Load `effects/sniperdot_red/blue.vtf` for authentic `CSniperDot` laser sights!
+        let (sniperdot_red_id, _) = load_vtf_and_sheet("materials/effects/sniperdot_red.vtf");
+        let (sniperdot_blue_id, _) = load_vtf_and_sheet("materials/effects/sniperdot_blue.vtf");
+        let sniperdot_tex_ids = [sniperdot_red_id, sniperdot_blue_id];
 
         let mut resolve_vmt = |raw_vmt: &str| -> usize {
             let clean = raw_vmt
@@ -1379,6 +1387,7 @@ impl ParticleBank {
             textures,
             legacy_fx_tex_ids,
             decal_tex_ids,
+            sniperdot_tex_ids,
             burn_tiled_tex_id,
             burn_tiled_meta,
             burn_screen_mask_tex_id,
@@ -10937,6 +10946,7 @@ mod tests {
             textures: Vec::new(),
             legacy_fx_tex_ids: [0; 6],
             decal_tex_ids: [0; 5],
+            sniperdot_tex_ids: [0; 2],
             burn_tiled_tex_id: 0,
             burn_tiled_meta: 0,
             burn_screen_mask_tex_id: 0,
@@ -11246,6 +11256,7 @@ mod tests {
             textures: Vec::new(),
             legacy_fx_tex_ids: [0; 6],
             decal_tex_ids: [0; 5],
+            sniperdot_tex_ids: [0; 2],
             burn_tiled_tex_id: 0,
             burn_tiled_meta: 0,
             burn_screen_mask_tex_id: 0,
@@ -11393,6 +11404,7 @@ mod tests {
             textures: Vec::new(),
             legacy_fx_tex_ids: [0; 6],
             decal_tex_ids: [0; 5],
+            sniperdot_tex_ids: [0; 2],
             burn_tiled_tex_id: 0,
             burn_tiled_meta: 0,
             burn_screen_mask_tex_id: 0,

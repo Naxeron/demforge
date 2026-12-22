@@ -345,6 +345,7 @@ pub enum TrackSlot {
     EyePitch,        // m_angEyeAngles[0]
     EyeYaw,          // m_angEyeAngles[1]
     ViewOffsetZ,     // m_vecViewOffset[2]
+    PunchAngle,      // DT_Local::m_vecPunchAngle (recoil/damage camera & viewmodel kick)
     ActiveWeapon,    // m_hActiveWeapon
     Body,            // m_nBody (player/prop bodygroup bitmask, scene-tracked only)
     PlayerCond,      // m_nPlayerCond (TF_COND_* bitmask 0..31, scene-tracked only)
@@ -377,6 +378,7 @@ pub enum TrackSlot {
     // Medigun & weapon fields
     ChargeLevel,      // m_flChargeLevel
     ChargeRelease,    // CWeaponMedigun::m_bChargeRelease (active Uber/Kritz/QF/Vacc pop)
+    MedigunHealing,   // CWeaponMedigun::m_bHealing (true while actively healing a target)
     MedigunHolstered, // CWeaponMedigun::m_bHolstered (false when Medigun is active)
     ItemDefIndex,     // CEconEntity::m_iItemDefinitionIndex (35=Kritz, 411=Quick-Fix, 998=Vaccinator)
     OwnerEntity,      // m_hOwnerEntity / m_hOwner / m_hThrower
@@ -491,8 +493,9 @@ pub enum TrackSlot {
     ViewModelWeapon,      // m_hWeapon
     DisguiseWearable,     // m_bDisguiseWearable
     WeaponAssociatedWith, // CTFWearable::m_hWeaponAssociatedWith (EHandle)
-    AttrDefIndex,         // DT_ScriptCreatedAttribute::m_iAttributeDefinitionIndex
-    AttrRawVal,           // DT_ScriptCreatedAttribute::m_iRawValue32
+    AttrLen(u8),          // _LPT_m_Attributes_20::lengthprop20 (list 0=m_AttributeList, 1=m_NetworkedDynamicAttributesForDemos)
+    AttrDefIndex(u8),     // DT_ScriptCreatedAttribute::m_iAttributeDefinitionIndex (packed: (list << 5) | slot)
+    AttrRawVal(u8),       // DT_ScriptCreatedAttribute::m_iRawValue32 (packed: (list << 5) | slot)
     // TempEntity fields (`CTEPlayerAnimEvent` / `CTEFireBullets` / `CTETFExplosion` / `CTETFParticleEffect`)
     TePlayer,         // m_hPlayer (EHandle) or m_iPlayer (0-based slot)
     TeEvent,          // m_iEvent (`PlayerAnimEvent_t`)
@@ -1783,8 +1786,19 @@ fn classify_track_slot(
     table: &str,
     prop: &str,
     ty: SendPropType,
+    attr_list_id: u8,
     track_scene: bool,
 ) -> TrackSlot {
+    let pack_attr_slot = || -> Option<u8> {
+        let slot = parent_prop.parse::<u8>().ok()?;
+        if slot < 20 {
+            Some((attr_list_id << 5) | slot)
+        } else {
+            None
+        }
+    };
+    let is_attr_len =
+        table.starts_with("_LPT_m_Attributes_") && prop.starts_with("lengthprop");
     match kind {
         ClassKind::Player => match (table, prop, ty) {
             (_, "m_vecOrigin", SendPropType::VectorXy) => TrackSlot::OriginXY,
@@ -1801,6 +1815,7 @@ fn classify_track_slot(
             (_, "m_angEyeAngles[0]", _) => TrackSlot::EyePitch,
             (_, "m_angEyeAngles[1]", _) => TrackSlot::EyeYaw,
             (_, "m_vecViewOffset[2]", _) => TrackSlot::ViewOffsetZ,
+            (_, "m_vecPunchAngle", SendPropType::Vector) if track_scene => TrackSlot::PunchAngle,
             (_, "m_hActiveWeapon", _) => TrackSlot::ActiveWeapon,
             (_, "m_nBody", _) if track_scene => TrackSlot::Body,
             (_, "m_nPlayerCond", _) if track_scene => TrackSlot::PlayerCond,
@@ -1841,8 +1856,10 @@ fn classify_track_slot(
             _ => TrackSlot::None,
         },
         ClassKind::Medigun => match prop {
+            _ if track_scene && is_attr_len => TrackSlot::AttrLen(attr_list_id),
             "m_flChargeLevel" => TrackSlot::ChargeLevel,
             "m_bChargeRelease" if track_scene => TrackSlot::ChargeRelease,
+            "m_bHealing" if track_scene => TrackSlot::MedigunHealing,
             "m_bHolstered" if track_scene => TrackSlot::MedigunHolstered,
             "m_iItemDefinitionIndex" if track_scene => TrackSlot::ItemDefIndex,
             "m_hOwnerEntity" | "m_hOwner" => TrackSlot::OwnerEntity,
@@ -1850,11 +1867,16 @@ fn classify_track_slot(
             "m_iWorldModelIndex" if track_scene => TrackSlot::WorldModelIndex,
             "m_nModelIndex" if track_scene => TrackSlot::ModelIndex,
             "m_iClip1" if track_scene => TrackSlot::WeaponClip1,
-            "m_iAttributeDefinitionIndex" if track_scene => TrackSlot::AttrDefIndex,
-            "m_iRawValue32" if track_scene => TrackSlot::AttrRawVal,
+            "m_iAttributeDefinitionIndex" if track_scene => {
+                pack_attr_slot().map_or(TrackSlot::None, TrackSlot::AttrDefIndex)
+            }
+            "m_iRawValue32" if track_scene => {
+                pack_attr_slot().map_or(TrackSlot::None, TrackSlot::AttrRawVal)
+            }
             _ => TrackSlot::None,
         },
         ClassKind::Weapon => match prop {
+            _ if track_scene && is_attr_len => TrackSlot::AttrLen(attr_list_id),
             "m_iWorldModelIndex" => TrackSlot::WorldModelIndex,
             "m_nModelIndex" => TrackSlot::ModelIndex,
             "m_hOwnerEntity" | "m_hOwner" => TrackSlot::OwnerEntity,
@@ -1867,8 +1889,12 @@ fn classify_track_slot(
             "m_iWeaponState" if track_scene => TrackSlot::WeaponState,
             "m_bCritFire" if track_scene => TrackSlot::WeaponCritFire,
             "m_nMuzzleFlashParity" if track_scene => TrackSlot::MuzzleFlashParity,
-            "m_iAttributeDefinitionIndex" if track_scene => TrackSlot::AttrDefIndex,
-            "m_iRawValue32" if track_scene => TrackSlot::AttrRawVal,
+            "m_iAttributeDefinitionIndex" if track_scene => {
+                pack_attr_slot().map_or(TrackSlot::None, TrackSlot::AttrDefIndex)
+            }
+            "m_iRawValue32" if track_scene => {
+                pack_attr_slot().map_or(TrackSlot::None, TrackSlot::AttrRawVal)
+            }
             _ => TrackSlot::None,
         },
         ClassKind::FlameManager => match prop {
@@ -1892,6 +1918,7 @@ fn classify_track_slot(
             ("m_nModelIndex", _) => TrackSlot::ModelIndex,
             ("m_angRotation", SendPropType::Vector) => TrackSlot::Angles,
             ("m_iTeamNum", _) => TrackSlot::TeamNum,
+            ("m_flSimulationTime", _) if track_scene => TrackSlot::SimTime,
             _ => TrackSlot::None,
         },
         ClassKind::DynamicProp => match (table, prop, ty) {
@@ -2090,6 +2117,7 @@ fn classify_track_slot(
             _ => TrackSlot::None,
         },
         ClassKind::Wearable => match prop {
+            _ if is_attr_len => TrackSlot::AttrLen(attr_list_id),
             "m_nModelIndex" => TrackSlot::ModelIndex,
             "m_nSkin" => TrackSlot::Skin,
             "m_nBody" => TrackSlot::Body,
@@ -2100,8 +2128,10 @@ fn classify_track_slot(
             "m_bDisguiseWearable" => TrackSlot::DisguiseWearable,
             "m_hWeaponAssociatedWith" => TrackSlot::WeaponAssociatedWith,
             "m_iItemDefinitionIndex" => TrackSlot::ItemDefIndex,
-            "m_iAttributeDefinitionIndex" => TrackSlot::AttrDefIndex,
-            "m_iRawValue32" => TrackSlot::AttrRawVal,
+            "m_iAttributeDefinitionIndex" => {
+                pack_attr_slot().map_or(TrackSlot::None, TrackSlot::AttrDefIndex)
+            }
+            "m_iRawValue32" => pack_attr_slot().map_or(TrackSlot::None, TrackSlot::AttrRawVal),
             _ => TrackSlot::None,
         },
         ClassKind::ViewModel => match prop {
@@ -2221,7 +2251,7 @@ fn flatten_send_table<'a>(
     collect_excludes(tables, root_dt, excludes);
 
     flat.clear();
-    gather_props(tables, root_dt, "", excludes, kind, track_scene, flat)?;
+    gather_props(tables, root_dt, "", excludes, kind, 0, track_scene, flat)?;
 
     // Exact Valve `SendTable_SortByChangesOften`:
     // Moves `SPROP_CHANGES_OFTEN` props to front using pairwise swaps (NOT stable sort!).
@@ -2255,12 +2285,14 @@ fn collect_excludes<'a>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn gather_props<'a>(
     tables: &'a FxHashMap<String, RawSendTable>,
     dt_name: &str,
     parent_prop: &str,
     excludes: &FxHashSet<(&'a str, &'a str)>,
     kind: ClassKind,
+    attr_list_id: u8,
     track_scene: bool,
     out: &mut Vec<(u32, CompiledProp)>,
 ) -> Result<(), DemoError> {
@@ -2271,6 +2303,7 @@ fn gather_props<'a>(
         parent_prop,
         excludes,
         kind,
+        attr_list_id,
         track_scene,
         &mut tmp,
         out,
@@ -2286,6 +2319,7 @@ fn gather_props_iterate<'a>(
     parent_prop: &str,
     excludes: &FxHashSet<(&'a str, &'a str)>,
     kind: ClassKind,
+    attr_list_id: u8,
     track_scene: bool,
     tmp: &mut Vec<(u32, CompiledProp)>,
     out: &mut Vec<(u32, CompiledProp)>,
@@ -2302,6 +2336,11 @@ fn gather_props_iterate<'a>(
             continue;
         }
         if prop.ty == SendPropType::DataTable {
+            let child_attr_list = if prop.name == "m_NetworkedDynamicAttributesForDemos" {
+                1
+            } else {
+                attr_list_id
+            };
             if (prop.flags & SPROP_COLLAPSIBLE) != 0 {
                 gather_props_iterate(
                     tables,
@@ -2309,6 +2348,7 @@ fn gather_props_iterate<'a>(
                     parent_prop,
                     excludes,
                     kind,
+                    child_attr_list,
                     track_scene,
                     tmp,
                     out,
@@ -2320,6 +2360,7 @@ fn gather_props_iterate<'a>(
                     &prop.name,
                     excludes,
                     kind,
+                    child_attr_list,
                     track_scene,
                     out,
                 )?;
@@ -2331,8 +2372,15 @@ fn gather_props_iterate<'a>(
                 None
             };
             let decoder = PropDecoder::from_raw(prop, arr_elem)?;
-            let track =
-                classify_track_slot(kind, parent_prop, table_name, &prop.name, prop.ty, track_scene);
+            let track = classify_track_slot(
+                kind,
+                parent_prop,
+                table_name,
+                &prop.name,
+                prop.ty,
+                attr_list_id,
+                track_scene,
+            );
             tmp.push((prop.flags, CompiledProp { decoder, track }));
         }
     }

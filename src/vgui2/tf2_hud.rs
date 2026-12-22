@@ -1333,6 +1333,7 @@ impl Tf2VguiHud {
                     vh,
                     input.timeline,
                     input.cur_tick as i32,
+                    pov.map(|p| p.team).unwrap_or(0),
                     spectator_top_bar_h,
                 );
             }
@@ -2532,21 +2533,20 @@ impl Tf2VguiHud {
     ) {
         let vp_min = [0.0f32, 0.0];
         let vp_size = [vw as f32, vh as f32];
-        // Valve `CTFHudSpectatorExtras` (`tf_hud_spectator_extras.cpp`): proportional `"DefaultSmall"`
-        // (regular weight Verdana, matching live TF2's unbolded teammate X-Ray labels) and a
-        // compact ~23x2 proportional-unit health bar (`~70x6 px` at 1440p).
-        let name_font = self.scheme.resolve_font("DefaultSmall", vh, true);
+        // Exact Valve `CTFHudSpectatorExtras::Paint` (`tf_hud_spectator_extras.h:47`, `.cpp:365-415`):
+        // `"SpectatorVerySmall"` font, fixed-pixel `70x6` health bar at `(iX - 35, iY - 10)` with
+        // background `(127, 127, 127, 255)`, name at `iY - 35`, and `GetTeamGlowColor()` RGB!
+        let name_font = self.scheme.resolve_font("SpectatorVerySmall", vh, true);
         let team_col = if pov.team == 3 {
-            VguiColor::rgba(148, 196, 232, 255)
+            VguiColor::rgba(125, 168, 196, 255) // 0.49, 0.66, 0.77
         } else {
-            VguiColor::rgba(216, 68, 58, 255)
+            VguiColor::rgba(189, 59, 59, 255) // 0.74, 0.23, 0.23
         };
-        let bg_bar_col = VguiColor::rgba(118, 118, 118, 235);
-        let name_h = name_font.tall_px.max(6) as f32;
-        let bar_w = VguiScheme::proportional_scale(vh, 23).max(24) as f32;
-        let bar_h = VguiScheme::proportional_scale(vh, 2).max(2) as f32;
-        let bar_off_y = VguiScheme::proportional_scale(vh, 3).max(2) as f32;
-        let name_off_y = bar_off_y + name_h + VguiScheme::proportional_scale(vh, 1).max(1) as f32;
+        let bg_bar_col = VguiColor::rgba(127, 127, 127, 255);
+        let bar_w = 70.0f32;
+        let bar_h = 6.0f32;
+        let bar_off_y = 10.0f32;
+        let name_off_y = 35.0f32;
 
         let obs_target = if !pov.is_alive() {
             input.sampled.pov_obs_target
@@ -4349,8 +4349,12 @@ impl Tf2VguiHud {
         if let Some(sb) = root.find_child_mut("SetupBG") {
             sb.visible = in_setup;
         }
+        let overtime_col = overtime_pulse_color(cur_time, &self.scheme);
         if let Some(ol) = root.find_child_mut("OvertimeLabel") {
             ol.visible = mh.in_overtime;
+            if mh.in_overtime {
+                ol.fgcolor = overtime_col;
+            }
         }
         if let Some(ob) = root.find_child_mut("OvertimeBG") {
             ob.visible = mh.in_overtime;
@@ -4436,12 +4440,16 @@ impl Tf2VguiHud {
             &mut self.koth_classic
         };
 
+        let overtime_col = overtime_pulse_color(cur_time, &self.scheme);
         if let Some(bt) = root.find_descendant_mut("BlueTimer") {
             if let Some(v) = bt.find_child_mut("TimePanelValue") {
                 format_timer_mmss_into(&mut v.label_text, blu_s);
             }
             if let Some(ol) = bt.find_child_mut("OvertimeLabel") {
                 ol.visible = mh.in_overtime && blu_s <= 0.5;
+                if ol.visible {
+                    ol.fgcolor = overtime_col;
+                }
             }
             if let Some(ob) = bt.find_child_mut("OvertimeBG") {
                 ob.visible = mh.in_overtime && blu_s <= 0.5;
@@ -4453,6 +4461,9 @@ impl Tf2VguiHud {
             }
             if let Some(ol) = rt.find_child_mut("OvertimeLabel") {
                 ol.visible = mh.in_overtime && red_s <= 0.5;
+                if ol.visible {
+                    ol.fgcolor = overtime_col;
+                }
             }
             if let Some(ob) = rt.find_child_mut("OvertimeBG") {
                 ob.visible = mh.in_overtime && red_s <= 0.5;
@@ -5119,6 +5130,7 @@ impl Tf2VguiHud {
         vh: i32,
         tl: &DemoTimeline,
         cur_tick: i32,
+        pov_team: u8,
         spectator_top_bar_h: i32,
     ) {
         let cfg = self.death_notice_cfg.clone();
@@ -5139,6 +5151,18 @@ impl Tf2VguiHud {
                 }
                 // `silent_kill` (Your Eternal Reward): hidden from enemies, visible only to local killer!
                 if ev.silent_kill && (pov_e == 0 || ev.killer_entity != pov_e) {
+                    continue;
+                }
+                // Exact Valve `CHudBaseDeathNotice::FireGameEvent` (`hud_basedeathnotice.cpp:425-443`):
+                // Dead Ringer feign (`TF_DEATH_FEIGN_DEATH = 32`) is ONLY shown to the enemy team,
+                // hidden from the feigning Spy and their teammates!
+                if should_hide_feign_notice(
+                    ev.death_flags,
+                    ev.victim_entity,
+                    ev.victim_team,
+                    pov_e,
+                    pov_team,
+                ) {
                     continue;
                 }
                 let age = cur_tick - ev.tick;
@@ -5225,8 +5249,12 @@ impl Tf2VguiHud {
             false,
         );
         let base_x = compute_pos(Some(&cfg.xpos), 0, wide, vw, vh, true);
-        let base_y = compute_pos(Some(&cfg.ypos), 0, tall, vh, vh, true) + spectator_top_bar_h;
+        // Exact Valve `CHudBaseDeathNotice::Paint` + `TFViewport::GetDeathMessageStartHeight()`
+        // (`hud_basedeathnotice.cpp:135`, `tf_viewport.cpp:421-435`): `ypos + YRES(2) + TopBar.tall`.
+        let y_start = VguiScheme::proportional_scale(vh, 2) + spectator_top_bar_h;
+        let base_y = compute_pos(Some(&cfg.ypos), 0, tall, vh, vh, true) + y_start;
         let line_h = VguiScheme::proportional_scale(vh, cfg.line_height).max(14) as f32;
+        let bg_h = (line_h - 2.0).max(8.0);
         let line_sp = VguiScheme::proportional_scale(vh, cfg.line_spacing).max(2) as f32;
         let corner_r = VguiScheme::proportional_scale(vh, cfg.corner_radius).max(0) as f32;
         let x_margin = VguiScheme::proportional_scale(vh, 10).max(6) as f32;
@@ -5280,7 +5308,7 @@ impl Tf2VguiHud {
                         base_x as f32
                     };
                     self.surface
-                        .draw_rounded_rect(x, y, total_w, line_h, corner_r, 15, bg_col);
+                        .draw_rounded_rect(x, y + 1.0, total_w, bg_h, corner_r, 15, bg_col);
                     let mut cx = x + x_margin;
                     if let Some((tid, uv, iw, ih)) = icon_opt {
                         self.surface.draw_textured_rect(
@@ -5356,7 +5384,7 @@ impl Tf2VguiHud {
                         base_x as f32
                     };
                     self.surface
-                        .draw_rounded_rect(x, y, total_w, line_h, corner_r, 15, bg_col);
+                        .draw_rounded_rect(x, y + 1.0, total_w, bg_h, corner_r, 15, bg_col);
                     let mut cx = x + x_margin;
                     self.surface.draw_text(&fspec, cx, ty, &atk_raw, team_c(ev.killer_team));
                     cx += kw;
@@ -5565,7 +5593,7 @@ impl Tf2VguiHud {
             };
 
             self.surface
-                .draw_rounded_rect(x, y, total_w, line_h, corner_r, 15, bg_col);
+                .draw_rounded_rect(x, y + 1.0, total_w, bg_h, corner_r, 15, bg_col);
 
             let mut cx = x + x_margin;
             if !left_primary.is_empty() {
@@ -5907,9 +5935,8 @@ impl Tf2VguiHud {
             } else {
                 1.0 - ((pct - cfg.fade_out_pct) / (1.0 - cfg.fade_out_pct).max(0.01)).clamp(0.0, 1.0)
             };
-            // Linear-space additive blend is perceptually stronger than Source DX9 sRGB additive;
-            // attenuate curve to match live TF2's soft translucent red damage arcs.
-            let alpha = (alpha_f.powf(1.35) * 175.0).round() as u8;
+            // Match live TF2's vivid additive red directional damage arcs (`tf_hud_damageindicator.cpp`).
+            let alpha = (alpha_f.powf(1.15) * 220.0).round() as u8;
             if alpha == 0 {
                 continue;
             }
@@ -6161,6 +6188,45 @@ fn medigun_display_name(def: u16) -> &'static str {
         998 => "Vaccinator",
         _ => "Medi Gun",
     }
+}
+
+/// Exact Valve `CHudBaseDeathNotice::FireGameEvent` (`hud_basedeathnotice.cpp:425-443`):
+/// Dead Ringer feign (`TF_DEATH_FEIGN_DEATH = 32`) is hidden from the feigning Spy and teammates,
+/// and shown only to the enemy team (and SourceTV spectators where `pov_entity == 0`).
+fn should_hide_feign_notice(
+    death_flags: i32,
+    victim_entity: u8,
+    victim_team: u8,
+    pov_entity: u8,
+    pov_team: u8,
+) -> bool {
+    if (death_flags & 32) == 0 || pov_entity == 0 {
+        return false;
+    }
+    victim_entity == pov_entity
+        || (pov_team >= 2 && victim_team >= 2 && pov_team == victim_team)
+}
+
+/// Exact Valve `scripts/hudanimations_tf.txt::OvertimeLabelPulseRed`:
+/// 0.6 s periodic linear triangle pulse between `RedSolid` `(192,28,0)` and `TanLight` `(235,226,202)`.
+fn overtime_pulse_color(cur_time: f64, scheme: &VguiScheme) -> VguiColor {
+    let tan = scheme.get_color("TanLight", VguiColor::rgba(235, 226, 202, 255));
+    let red = scheme.get_color("RedSolid", VguiColor::rgba(192, 28, 0, 255));
+    let phase = cur_time.rem_euclid(0.6) as f32;
+    let t_tan = if phase < 0.3 {
+        phase / 0.3
+    } else {
+        1.0 - (phase - 0.3) / 0.3
+    };
+    let lerp_u8 = |a: u8, b: u8| -> u8 {
+        (a as f32 + (b as f32 - a as f32) * t_tan).round().clamp(0.0, 255.0) as u8
+    };
+    VguiColor::rgba(
+        lerp_u8(red.r, tan.r),
+        lerp_u8(red.g, tan.g),
+        lerp_u8(red.b, tan.b),
+        255,
+    )
 }
 
 fn parse_death_notice_cfg(hudlayout: &KvNode, scheme: &VguiScheme) -> DeathNoticeConfig {
@@ -6521,7 +6587,8 @@ pub(crate) fn pretty_map_display_name(raw: &str) -> String {
 
 #[cfg(test)]
 mod parity_unit_tests {
-    use super::pretty_map_display_name;
+    use super::{overtime_pulse_color, pretty_map_display_name, should_hide_feign_notice};
+    use crate::vgui2::scheme::VguiScheme;
 
     #[test]
     fn formats_tf2_spectator_map_display_names() {
@@ -6532,5 +6599,31 @@ mod parity_unit_tests {
         assert_eq!(pretty_map_display_name("koth_suijin"), "Suijin");
         assert_eq!(pretty_map_display_name("pl_barnblitz_pro6"), "Barnblitz");
         assert_eq!(pretty_map_display_name("maps/pl_swiftwater_final1.bsp"), "Swiftwater");
+    }
+
+    #[test]
+    fn overtime_pulse_color_cycles_red_to_tan_over_0_6s() {
+        let scheme = VguiScheme::default();
+        let c0 = overtime_pulse_color(0.0, &scheme);
+        let c_mid = overtime_pulse_color(0.15, &scheme);
+        let c_peak = overtime_pulse_color(0.30, &scheme);
+        let c_wrap = overtime_pulse_color(0.60, &scheme);
+        assert_eq!((c0.r, c0.g, c0.b), (192, 28, 0));
+        assert_eq!((c_peak.r, c_peak.g, c_peak.b), (235, 226, 202));
+        assert_eq!((c_wrap.r, c_wrap.g, c_wrap.b), (192, 28, 0));
+        assert!(c_mid.r > c0.r && c_mid.r < c_peak.r);
+        assert!(c_mid.g > c0.g && c_mid.g < c_peak.g);
+    }
+
+    #[test]
+    fn dead_ringer_feign_filter_matches_valve_team_rules() {
+        // Real kills are never hidden.
+        assert!(!should_hide_feign_notice(0, 7, 2, 7, 2));
+        // Feign hidden from the feigning Spy and their teammates.
+        assert!(should_hide_feign_notice(32, 7, 2, 7, 2));
+        assert!(should_hide_feign_notice(32, 7, 2, 9, 2));
+        // Feign shown to enemy team and STV spectators (`pov_entity == 0`).
+        assert!(!should_hide_feign_notice(32, 7, 2, 12, 3));
+        assert!(!should_hide_feign_notice(32, 7, 2, 0, 0));
     }
 }

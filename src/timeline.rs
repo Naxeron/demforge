@@ -185,6 +185,9 @@ pub struct ProjectileSnapshot {
     pub team: u8,
     pub critical: bool,
     pub flags: u8,
+    /// Per-projectile `m_flSimulationTime - server_tick` lead (`-16..=24` ticks) for exact
+    /// Valve `C_BaseEntity::Interpolate` alignment when `--cl-interp > 0`.
+    pub sim_lead: i8,
     pub origin: [f32; 3],
     pub dir: [f32; 3],
     pub angles: [f32; 3],
@@ -824,6 +827,10 @@ pub struct TimelineTick {
     pub tick: i32,
     pub pov_origin: [f32; 3],
     pub pov_angles: [f32; 3],
+    /// `DT_Local::m_vecPunchAngle` at this tick (applied to alive POV & `OBS_MODE_IN_EYE`).
+    pub pov_punch: [f32; 3],
+    /// Smooth spectator eye height (`OBS_MODE_IN_EYE` `GetViewOffset().z` or `OBS_MODE_CHASE` `VEC_VIEW`).
+    pub pov_obs_vz: f32,
     pub proj_start: u32,
     pub proj_len: u16,
     pub wearable_start: u32,
@@ -1938,51 +1945,56 @@ impl DemoTimeline {
                                                 &st,
                                                 &world,
                                             );
-                                            if (ev.death_flags & 32) == 0 {
-                                                let atk_info = st.players_by_userid.get(&ev.attacker);
-                                                let ast_info = if ev.assister != 0 {
-                                                    st.players_by_userid.get(&ev.assister)
-                                                } else {
-                                                    None
-                                                };
-                                                let vic_info = st.players_by_userid.get(&ev.userid);
-                                                let atk_eid = atk_info
-                                                    .map(|p| p.entity_id as u8)
-                                                    .unwrap_or(0);
-                                                let ast_eid = ast_info
-                                                    .map(|p| p.entity_id as u8)
-                                                    .unwrap_or(0);
-                                                let vic_eid = vic_info
-                                                    .map(|p| p.entity_id as u8)
-                                                    .unwrap_or(0);
-                                                let atk_team = world
-                                                    .players
-                                                    .get(atk_eid as usize)
-                                                    .map(|p| p.team as u8)
-                                                    .unwrap_or(0);
-                                                let ast_team = world
-                                                    .players
-                                                    .get(ast_eid as usize)
-                                                    .map(|p| p.team as u8)
-                                                    .unwrap_or(0);
-                                                let vic_team = world
-                                                    .players
-                                                    .get(vic_eid as usize)
-                                                    .map(|p| p.team as u8)
-                                                    .unwrap_or(0);
-                                                let atk_name = atk_info
-                                                    .map(|p| p.name.clone())
-                                                    .unwrap_or_default();
-                                                let ast_name = ast_info
-                                                    .map(|p| p.name.clone())
-                                                    .unwrap_or_default();
-                                                let vic_name = vic_info
-                                                    .map(|p| p.name.clone())
-                                                    .unwrap_or_default();
-                                                let local_inv = pov_entity_id.map_or(false, |pe| {
-                                                    let p8 = pe as u8;
-                                                    p8 == atk_eid || p8 == ast_eid || p8 == vic_eid
-                                                });
+                                            let is_feign = (ev.death_flags & 32) != 0;
+                                            let atk_info = st.players_by_userid.get(&ev.attacker);
+                                            let ast_info = if ev.assister != 0 {
+                                                st.players_by_userid.get(&ev.assister)
+                                            } else {
+                                                None
+                                            };
+                                            let vic_info = st.players_by_userid.get(&ev.userid);
+                                            let atk_eid = atk_info
+                                                .map(|p| p.entity_id as u8)
+                                                .unwrap_or(0);
+                                            let ast_eid = ast_info
+                                                .map(|p| p.entity_id as u8)
+                                                .unwrap_or(0);
+                                            let vic_eid = vic_info
+                                                .map(|p| p.entity_id as u8)
+                                                .unwrap_or(0);
+                                            let atk_team = world
+                                                .players
+                                                .get(atk_eid as usize)
+                                                .map(|p| p.team as u8)
+                                                .unwrap_or(0);
+                                            let ast_team = world
+                                                .players
+                                                .get(ast_eid as usize)
+                                                .map(|p| p.team as u8)
+                                                .unwrap_or(0);
+                                            let vic_team = world
+                                                .players
+                                                .get(vic_eid as usize)
+                                                .map(|p| p.team as u8)
+                                                .unwrap_or(0);
+                                            let atk_name = atk_info
+                                                .map(|p| p.name.clone())
+                                                .unwrap_or_default();
+                                            let ast_name = ast_info
+                                                .map(|p| p.name.clone())
+                                                .unwrap_or_default();
+                                            let vic_name = vic_info
+                                                .map(|p| p.name.clone())
+                                                .unwrap_or_default();
+                                            let local_inv = pov_entity_id.map_or(false, |pe| {
+                                                let p8 = pe as u8;
+                                                p8 == atk_eid || p8 == ast_eid || p8 == vic_eid
+                                            });
+                                            // Dead Ringer feigns (`death_flags & 32`) are excluded from
+                                            // real `kills` / highlight scoring, but MUST still be emitted
+                                            // to `feed_events` (shown to the enemy team per
+                                            // `hud_basedeathnotice.cpp:425-443`)!
+                                            if !is_feign {
                                                 kills.push(KillMarker {
                                                     tick,
                                                     attacker: atk_name.clone(),
@@ -2005,63 +2017,65 @@ impl DemoTimeline {
                                                     penetrate_count: ev.penetrate_count,
                                                     silent_kill: ev.silent_kill,
                                                 });
-                                                feed_events.push(HudFeedEvent {
-                                                    tick,
-                                                    kind: HudFeedKind::Kill,
-                                                    killer_name: atk_name.clone(),
-                                                    assister_name: ast_name.clone(),
-                                                    victim_name: vic_name.clone(),
-                                                    weapon_or_info: ev.weapon.clone(),
-                                                    killer_entity: atk_eid,
-                                                    assister_entity: ast_eid,
-                                                    victim_entity: vic_eid,
-                                                    killer_team: atk_team,
-                                                    assister_team: ast_team,
-                                                    victim_team: vic_team,
-                                                    local_involved: local_inv,
-                                                    custom_kill: ev.custom_kill,
-                                                    damage_bits: ev.damage_bits,
-                                                    death_flags: ev.death_flags,
-                                                    crit_type: ev.crit_type,
-                                                    streak_count: ev.kill_streak_wep,
-                                                    penetrate_count: ev.penetrate_count,
-                                                    silent_kill: ev.silent_kill,
-                                                    extra_int: 0,
-                                                });
-                                                // Additional Domination / Revenge rows (`tf_hud_deathnotice.cpp:832-851`)
-                                                for (flag_bit, who_eid, who_name, who_team, kind) in [
-                                                    (1, atk_eid, &atk_name, atk_team, HudFeedKind::Domination),
-                                                    (2, ast_eid, &ast_name, ast_team, HudFeedKind::Domination),
-                                                    (4, atk_eid, &atk_name, atk_team, HudFeedKind::Revenge),
-                                                    (8, ast_eid, &ast_name, ast_team, HudFeedKind::Revenge),
-                                                ] {
-                                                    if (ev.death_flags & flag_bit) != 0 && who_eid != 0 {
-                                                        feed_events.push(HudFeedEvent {
-                                                            tick,
-                                                            kind,
-                                                            killer_name: who_name.clone(),
-                                                            assister_name: String::new(),
-                                                            victim_name: vic_name.clone(),
-                                                            weapon_or_info: String::new(),
-                                                            killer_entity: who_eid,
-                                                            assister_entity: 0,
-                                                            victim_entity: vic_eid,
-                                                            killer_team: who_team,
-                                                            assister_team: 0,
-                                                            victim_team: vic_team,
-                                                            local_involved: pov_entity_id.map_or(false, |pe| pe as u8 == who_eid || pe as u8 == vic_eid),
-                                                            custom_kill: 0,
-                                                            damage_bits: 0,
-                                                            death_flags: 0,
-                                                            crit_type: 0,
-                                                            streak_count: 0,
-                                                            penetrate_count: 0,
-                                                            silent_kill: false,
-                                                            extra_int: 0,
-                                                        });
-                                                    }
+                                            }
+                                            feed_events.push(HudFeedEvent {
+                                                tick,
+                                                kind: HudFeedKind::Kill,
+                                                killer_name: atk_name.clone(),
+                                                assister_name: ast_name.clone(),
+                                                victim_name: vic_name.clone(),
+                                                weapon_or_info: ev.weapon.clone(),
+                                                killer_entity: atk_eid,
+                                                assister_entity: ast_eid,
+                                                victim_entity: vic_eid,
+                                                killer_team: atk_team,
+                                                assister_team: ast_team,
+                                                victim_team: vic_team,
+                                                local_involved: local_inv,
+                                                custom_kill: ev.custom_kill,
+                                                damage_bits: ev.damage_bits,
+                                                death_flags: ev.death_flags,
+                                                crit_type: ev.crit_type,
+                                                streak_count: ev.kill_streak_wep,
+                                                penetrate_count: ev.penetrate_count,
+                                                silent_kill: ev.silent_kill,
+                                                extra_int: 0,
+                                            });
+                                            // Additional Domination / Revenge rows (`tf_hud_deathnotice.cpp:832-851`)
+                                            for (flag_bit, who_eid, who_name, who_team, kind) in [
+                                                (1, atk_eid, &atk_name, atk_team, HudFeedKind::Domination),
+                                                (2, ast_eid, &ast_name, ast_team, HudFeedKind::Domination),
+                                                (4, atk_eid, &atk_name, atk_team, HudFeedKind::Revenge),
+                                                (8, ast_eid, &ast_name, ast_team, HudFeedKind::Revenge),
+                                            ] {
+                                                if (ev.death_flags & flag_bit) != 0 && who_eid != 0 {
+                                                    feed_events.push(HudFeedEvent {
+                                                        tick,
+                                                        kind,
+                                                        killer_name: who_name.clone(),
+                                                        assister_name: String::new(),
+                                                        victim_name: vic_name.clone(),
+                                                        weapon_or_info: String::new(),
+                                                        killer_entity: who_eid,
+                                                        assister_entity: 0,
+                                                        victim_entity: vic_eid,
+                                                        killer_team: who_team,
+                                                        assister_team: 0,
+                                                        victim_team: vic_team,
+                                                        local_involved: pov_entity_id.map_or(false, |pe| pe as u8 == who_eid || pe as u8 == vic_eid),
+                                                        custom_kill: 0,
+                                                        damage_bits: 0,
+                                                        death_flags: ev.death_flags,
+                                                        crit_type: 0,
+                                                        streak_count: 0,
+                                                        penetrate_count: 0,
+                                                        silent_kill: false,
+                                                        extra_int: 0,
+                                                    });
                                                 }
-                                                // Killstreak milestone banners (`5, 10, 15, 20, ...`) & streak ended (>= 10)!
+                                            }
+                                            // Killstreak milestone banners (`5, 10, 15, 20, ...`) & streak ended (>= 10)!
+                                            if !is_feign {
                                                 for (ks, who_eid, who_name, who_team) in [
                                                     (ev.kill_streak_total, atk_eid, &atk_name, atk_team),
                                                     (ev.kill_streak_assist, ast_eid, &ast_name, ast_team),
@@ -2368,16 +2382,24 @@ impl DemoTimeline {
 
                     if !is_signon && saw_entities && tick >= 0 {
                         let mut pov_origin = cmd_info.active_origin();
-                        let pov_angles = cmd_info.active_view_angles();
+                        let mut pov_angles = cmd_info.active_view_angles();
+                        let mut pov_punch = [0.0f32; 3];
                         let mut pov_obs_mode = 0u8;
                         let mut pov_obs_target = 0u8;
                         let mut cur_obs_pov_vz = 0.0f32;
                         if let Some(pov_eid) = pov_entity_id {
                             if let Some(p) = world.players.get(pov_eid as usize) {
+                                pov_punch = p.punch_angle;
                                 if p.in_pvs && pov_origin != [0.0; 3] {
                                     if p.life_state == 0 {
                                         last_alive_feet = Some(pov_origin);
                                         pov_origin[2] += p.view_offset_z;
+                                        // Exact Valve `C_BasePlayer::CalcFirstPersonView` (`c_baseplayer.cpp:1730` / `in_camera`):
+                                        // `demo_recorder` captures pre-punch `engine->GetViewAngles()`, then the
+                                        // renderer adds `DT_Local::m_vecPunchAngle` on top!
+                                        pov_angles[0] = (pov_angles[0] + pov_punch[0]).clamp(-89.0, 89.0);
+                                        pov_angles[1] = wrap_angle_360(pov_angles[1] + pov_punch[1]);
+                                        pov_angles[2] += pov_punch[2];
                                     } else {
                                         pov_obs_mode = p.observer_mode;
                                         cur_obs_pov_vz = p.view_offset_z;
@@ -2396,25 +2418,29 @@ impl DemoTimeline {
                                                 // `OBS_MODE_IN_EYE` (4) / `OBS_MODE_CHASE` (5):
                                                 // record target & initial eye position here; finalized
                                                 // after PCHIP player track smoothing in
-                                                // `finalize_spectator_pov_camera` for silky motion and
-                                                // exact standing/crouching class eye height.
+                                                // `finalize_spectator_pov_camera`.
                                                 if let Some((teid, tp)) = target_player {
                                                     pov_obs_target = teid;
                                                     let vz = if tp.life_state == 0 {
-                                                        let stand = tf2_class_view_offset_z(
-                                                            tp.class_id as u8,
-                                                            false,
-                                                        );
-                                                        if p.observer_mode == 4
-                                                            && p.view_offset_z >= 38.0
-                                                            && p.view_offset_z <= stand + 4.0
-                                                        {
-                                                            p.view_offset_z.min(stand)
+                                                        if p.observer_mode == 5 {
+                                                            // Exact Valve `C_BasePlayer::GetChaseCamViewOffset` (`c_baseplayer.cpp:1429`):
+                                                            // `VEC_VIEW` (72 HU) standing / `VEC_DUCK_VIEW` (45 HU) ducking!
+                                                            if tp.is_ducking() { 45.0 } else { 72.0 }
                                                         } else {
-                                                            tf2_class_view_offset_z(
+                                                            let stand = tf2_class_view_offset_z(
                                                                 tp.class_id as u8,
-                                                                tp.is_ducking(),
-                                                            )
+                                                                false,
+                                                            );
+                                                            if p.view_offset_z >= 38.0
+                                                                && p.view_offset_z <= stand + 4.0
+                                                            {
+                                                                p.view_offset_z.min(stand)
+                                                            } else {
+                                                                tf2_class_view_offset_z(
+                                                                    tp.class_id as u8,
+                                                                    tp.is_ducking(),
+                                                                )
+                                                            }
                                                         }
                                                     } else {
                                                         14.0
@@ -2518,7 +2544,9 @@ impl DemoTimeline {
                                         flags |= MEDIBEAM_FLAG_CUSTOM_OVERHEAL;
                                     }
                                     let t = m.healing_target as usize;
-                                    let valid_target = t >= 1
+                                    let valid_target = m.healing
+                                        && held_active
+                                        && t >= 1
                                         && t < world.players.len()
                                         && h != t
                                         && world.players[t].in_pvs
@@ -2872,6 +2900,11 @@ impl DemoTimeline {
                             let meta = (if is_straight { PMETA_STRAIGHT } else { 0 })
                                 | (if has_exact_iv { PMETA_HAS_EXACT_IV } else { 0 })
                                 | (pr.deflected.min(15) << 4);
+                            let proj_sim_lead = if pr.has_sim_tick && world.server_tick > 0 {
+                                (pr.sim_tick - world.server_tick).clamp(-16, 24) as i8
+                            } else {
+                                0
+                            };
                             proj_meta.push(meta);
                             projectiles_flat.push(ProjectileSnapshot {
                                 entity_id: eid as u16,
@@ -2880,6 +2913,7 @@ impl DemoTimeline {
                                 team: owner_team,
                                 critical: pr.critical,
                                 flags: pflags,
+                                sim_lead: proj_sim_lead,
                                 origin: pr.origin,
                                 dir: init_dir,
                                 angles: pr.angles,
@@ -3574,6 +3608,8 @@ impl DemoTimeline {
                                     tick,
                                     pov_origin,
                                     pov_angles,
+                                    pov_punch,
+                                    pov_obs_vz: cur_obs_pov_vz,
                                     proj_start,
                                     proj_len,
                                     wearable_start,
@@ -3599,6 +3635,8 @@ impl DemoTimeline {
                             tick,
                             pov_origin,
                             pov_angles,
+                            pov_punch,
+                            pov_obs_vz: cur_obs_pov_vz,
                             proj_start,
                             proj_len,
                             wearable_start,
@@ -4166,10 +4204,43 @@ impl DemoTimeline {
                 .iter()
                 .find(|p| p.entity_id == a.pov_obs_target && p.is_alive())
             {
-                let eye_z = tf2_class_view_offset_z(tp.class_id, tp.is_ducking());
+                let eye_z = if a.pov_obs_mode == 5 {
+                    // Exact Valve `C_BasePlayer::GetChaseCamViewOffset` (`c_baseplayer.cpp:1429`):
+                    // `VEC_VIEW` (72 HU) standing / `VEC_DUCK_VIEW` (45 HU) ducking!
+                    if tp.is_ducking() { 45.0 } else { 72.0 }
+                } else {
+                    // `OBS_MODE_IN_EYE`: preserve smooth spectator `GetViewOffset()` (`pov_obs_vz`)
+                    // computed in `finalize_spectator_pov_camera` (`c_baseplayer.cpp:1754`).
+                    let stand = tf2_class_view_offset_z(tp.class_id, false);
+                    if a.pov_obs_vz >= 38.0 && a.pov_obs_vz <= stand + 4.0 {
+                        let vz_b = if b.pov_obs_mode == a.pov_obs_mode
+                            && b.pov_obs_target == a.pov_obs_target
+                            && b.pov_obs_vz >= 38.0
+                            && b.pov_obs_vz <= stand + 4.0
+                        {
+                            b.pov_obs_vz
+                        } else {
+                            a.pov_obs_vz
+                        };
+                        (a.pov_obs_vz + (vz_b - a.pov_obs_vz) * alpha).min(stand)
+                    } else {
+                        tf2_class_view_offset_z(tp.class_id, tp.is_ducking())
+                    }
+                };
                 out.pov_origin = [tp.origin[0], tp.origin[1], tp.origin[2] + eye_z];
                 if a.pov_obs_mode == 4 {
-                    out.pov_angles = [tp.pitch, tp.yaw, 0.0];
+                    let punch = if b.pov_obs_mode == a.pov_obs_mode
+                        && b.pov_obs_target == a.pov_obs_target
+                    {
+                        lerp3(a.pov_punch, b.pov_punch, alpha)
+                    } else {
+                        a.pov_punch
+                    };
+                    out.pov_angles = [
+                        (tp.pitch + punch[0]).clamp(-89.0, 89.0),
+                        wrap_angle_360(tp.yaw + punch[1]),
+                        punch[2],
+                    ];
                 }
             }
         }
@@ -4190,45 +4261,92 @@ impl DemoTimeline {
             out.pov_bob = eval_tf2_viewmodel_bob(bob_time, speed);
         }
 
-        let pra = &self.projectiles_flat
-            [ea.proj_start as usize..ea.proj_start as usize + ea.proj_len as usize];
-        let prb = &self.projectiles_flat
-            [eb.proj_start as usize..eb.proj_start as usize + eb.proj_len as usize];
-        for &sa in pra {
+        let lerp_proj = |sa: ProjectileSnapshot,
+                         pr_next: &[ProjectileSnapshot],
+                         t_al: f32|
+         -> ProjectileSnapshot {
             let mut snap = sa;
-            if let Some(&sb) = prb
+            if let Some(&sb) = pr_next
                 .iter()
                 .find(|x| x.entity_id == sa.entity_id && x.serial == sa.serial)
             {
                 let dsq = dist3_sq(sa.origin, sb.origin);
-                if dsq < 256.0 * 256.0 && e_alpha > 0.0 {
-                    snap.origin = lerp3(sa.origin, sb.origin, e_alpha);
+                if dsq < 256.0 * 256.0 && t_al > 0.0 {
+                    snap.origin = lerp3(sa.origin, sb.origin, t_al);
                     if sa.team == sb.team {
                         snap.angles = [
-                            lerp_angle(sa.angles[0], sb.angles[0], e_alpha),
-                            lerp_angle(sa.angles[1], sb.angles[1], e_alpha),
-                            lerp_angle(sa.angles[2], sb.angles[2], e_alpha),
+                            lerp_angle(sa.angles[0], sb.angles[0], t_al),
+                            lerp_angle(sa.angles[1], sb.angles[1], t_al),
+                            lerp_angle(sa.angles[2], sb.angles[2], t_al),
                         ];
                         let dot = sa.dir[0] * sb.dir[0]
                             + sa.dir[1] * sb.dir[1]
                             + sa.dir[2] * sb.dir[2];
                         if dot > 0.0 {
-                            let d = lerp3(sa.dir, sb.dir, e_alpha);
+                            let d = lerp3(sa.dir, sb.dir, t_al);
                             let lsq = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
                             if lsq > 1e-6 {
                                 let inv = 1.0 / lsq.sqrt();
                                 snap.dir = [d[0] * inv, d[1] * inv, d[2] * inv];
                             }
-                        } else if e_alpha >= 0.5 {
+                        } else if t_al >= 0.5 {
                             snap.dir = sb.dir;
                         }
-                    } else if e_alpha >= 0.5 {
+                    } else if t_al >= 0.5 {
                         snap.angles = sb.angles;
                         snap.dir = sb.dir;
                     }
                 }
             }
-            out.projectiles.push(snap);
+            snap
+        };
+
+        let pra = &self.projectiles_flat
+            [ea.proj_start as usize..ea.proj_start as usize + ea.proj_len as usize];
+        let prb = &self.projectiles_flat
+            [eb.proj_start as usize..eb.proj_start as usize + eb.proj_len as usize];
+        for &sa in pra {
+            let lead = if use_interp && sa.sim_lead > 0 {
+                sa.sim_lead as f64
+            } else {
+                0.0
+            };
+            if lead > 0.0 {
+                let pc = (clamped - base_interp_ticks - lead).clamp(min_t, max_t);
+                let mut tmp_cur = e_idx;
+                let (pi_a, p_al) = bracket(&self.ticks, pc, &mut tmp_cur);
+                let pa_tick = &self.ticks[pi_a];
+                let pb_tick = self.ticks.get(pi_a + 1).unwrap_or(pa_tick);
+                let slice_a = &self.projectiles_flat[pa_tick.proj_start as usize
+                    ..pa_tick.proj_start as usize + pa_tick.proj_len as usize];
+                if let Some(&da) = slice_a
+                    .iter()
+                    .find(|x| x.entity_id == sa.entity_id && x.serial == sa.serial)
+                {
+                    let slice_b = &self.projectiles_flat[pb_tick.proj_start as usize
+                        ..pb_tick.proj_start as usize + pb_tick.proj_len as usize];
+                    out.projectiles.push(lerp_proj(da, slice_b, p_al));
+                } else {
+                    // Projectile spawned within the last `sim_lead` ticks: clamp to its earliest
+                    // recorded spawn sample matching Source `CInterpolatedVar::Interpolate`.
+                    let mut earliest = sa;
+                    for ti in (pi_a + 1)..=e_idx {
+                        let tk = &self.ticks[ti];
+                        let sl = &self.projectiles_flat[tk.proj_start as usize
+                            ..tk.proj_start as usize + tk.proj_len as usize];
+                        if let Some(&first) = sl
+                            .iter()
+                            .find(|x| x.entity_id == sa.entity_id && x.serial == sa.serial)
+                        {
+                            earliest = first;
+                            break;
+                        }
+                    }
+                    out.projectiles.push(earliest);
+                }
+            } else {
+                out.projectiles.push(lerp_proj(sa, prb, e_alpha));
+            }
         }
 
         if out.cursor_prop_idx.len() < self.prop_tracks.len() {
@@ -4527,6 +4645,107 @@ impl DemoTimeline {
         }
         let elapsed = ((tick_f - start_tick as f64) * self.tick_interval as f64).max(0.0) as f32;
         eval_tf2_burn_level(elapsed)
+    }
+
+    /// Exact Valve `C_TFPlayer::BuildTransformations` mid-air crouch-jump bone Z smoothing
+    /// (`c_tf_player.cpp:9155-9196`): when `FL_DUCKING` toggles while airborne, `FinishDuck` /
+    /// `FinishUnDuck` instantaneously shifts `m_vecOrigin.z` by `±20 HU` (`VEC_HULL - VEC_DUCK_HULL`).
+    /// Valve counter-shifts all rendered bones smoothly back over `0.15 s` (`m_flDuckJumpInterp`).
+    /// Stateless track lookup so direct `--tick` seeks, pausing, and reverse scrubbing match live TF2!
+    pub fn duck_jump_z_offset(
+        &self,
+        entity_id: u8,
+        tick_f: f64,
+        is_airborne: bool,
+        is_ducking: bool,
+    ) -> f32 {
+        if !is_airborne {
+            return 0.0;
+        }
+        let idx_slot = self
+            .player_track_by_eid
+            .get(entity_id as usize)
+            .copied()
+            .unwrap_or(u16::MAX);
+        let track = if idx_slot != u16::MAX {
+            &self.player_tracks[idx_slot as usize]
+        } else {
+            let Some(tr) = self.player_tracks.iter().find(|tr| tr.entity_id == entity_id) else {
+                return 0.0;
+            };
+            tr
+        };
+        let dt = self.tick_interval.max(0.005) as f64;
+        let max_win_ticks = (0.16 / dt).ceil() as i32;
+        let target = tick_f.floor() as i32;
+        if target < track.min_tick || target > track.max_tick || track.ticks.is_empty() {
+            return 0.0;
+        }
+        let mut idx = track.ticks.partition_point(|&t| t <= target);
+        if idx == 0 {
+            return 0.0;
+        }
+        idx -= 1;
+        // Require the current/latest track sample to be close to `target`
+        if target - track.ticks[idx] > 4 {
+            return 0.0;
+        }
+        const DUCK_HULL_DIFF: f32 = 20.0; // (82 - 0) - (62 - 0) = 20 HU
+        const INTERP_DUR: f32 = 0.15;
+
+        if is_ducking {
+            // Walk back while continuously alive, airborne, and ducking to find `m_flFirstDuckJumpInterp`
+            let mut first_duck_tick = track.ticks[idx];
+            let mut j = idx;
+            while j > 0 {
+                let prev_t = track.ticks[j - 1];
+                if target - prev_t > max_win_ticks || track.ticks[j] - prev_t > 6 {
+                    // Air-ducking already started before the 0.15s window -> fully settled (0.0)
+                    if target - prev_t > max_win_ticks {
+                        return 0.0;
+                    }
+                    break;
+                }
+                let ps = track.samples[j - 1];
+                if !ps.is_alive() || !ps.is_airborne() || !ps.is_ducking() {
+                    break;
+                }
+                first_duck_tick = prev_t;
+                j -= 1;
+            }
+            let elapsed = ((tick_f - first_duck_tick as f64) * dt).max(0.0) as f32;
+            if elapsed < INTERP_DUR {
+                let ratio = (elapsed / INTERP_DUR).clamp(0.0, 1.0);
+                -DUCK_HULL_DIFF * (1.0 - ratio)
+            } else {
+                0.0
+            }
+        } else {
+            // Currently airborne & NOT ducking: walk back up to 0.15s while airborne to see if
+            // player just uncrouched in midair (`m_flLastDuckJumpInterp`).
+            let mut j = idx;
+            while j > 0 {
+                let prev_t = track.ticks[j - 1];
+                if target - prev_t > max_win_ticks || track.ticks[j] - prev_t > 6 {
+                    break;
+                }
+                let ps = track.samples[j - 1];
+                if !ps.is_alive() || !ps.is_airborne() {
+                    break;
+                }
+                if ps.is_ducking() {
+                    let first_unduck_tick = track.ticks[j];
+                    let elapsed = ((tick_f - first_unduck_tick as f64) * dt).max(0.0) as f32;
+                    if elapsed < INTERP_DUR {
+                        let ratio = (elapsed / INTERP_DUR).clamp(0.0, 1.0);
+                        return DUCK_HULL_DIFF * (1.0 - ratio);
+                    }
+                    break;
+                }
+                j -= 1;
+            }
+            0.0
+        }
     }
 
     /// Sample up to `max_pts` recent historical positions for a live projectile (head -> tail),
@@ -5757,12 +5976,18 @@ fn finalize_spectator_pov_camera(
         };
 
         let desired_vz = if tp.is_alive() {
-            let stand = tf2_class_view_offset_z(tp.class_id, false);
-            let raw_vz = obs_pov_vz.get(i).copied().unwrap_or(0.0);
-            if mode == 4 && raw_vz >= 38.0 && raw_vz <= stand + 4.0 {
-                raw_vz.min(stand)
+            if mode == 5 {
+                // Exact Valve `C_BasePlayer::GetChaseCamViewOffset` (`c_baseplayer.cpp:1429`):
+                // `VEC_VIEW` (72 HU) standing / `VEC_DUCK_VIEW` (45 HU) ducking!
+                if tp.is_ducking() { 45.0 } else { 72.0 }
             } else {
-                tf2_class_view_offset_z(tp.class_id, tp.is_ducking())
+                let stand = tf2_class_view_offset_z(tp.class_id, false);
+                let raw_vz = obs_pov_vz.get(i).copied().unwrap_or(0.0);
+                if raw_vz >= 38.0 && raw_vz <= stand + 4.0 {
+                    raw_vz.min(stand)
+                } else {
+                    tf2_class_view_offset_z(tp.class_id, tp.is_ducking())
+                }
             }
         } else {
             14.0
@@ -5778,12 +6003,17 @@ fn finalize_spectator_pov_camera(
             cur_vz = desired_vz;
         }
 
+        ts.pov_obs_vz = cur_vz;
         ts.pov_origin = [tp.origin[0], tp.origin[1], tp.origin[2] + cur_vz];
-        // Valve `CalcInEyeCamView` (`c_baseplayer.cpp:1728`) uses `target->EyeAngles()`;
+        // Valve `CalcInEyeCamView` (`c_baseplayer.cpp:1728`) uses `target->EyeAngles() + GetPunchAngle()`;
         // `cmd_info.view_angles` can stall for 6-10 ticks during remote target turns!
         // `OBS_MODE_CHASE` (5) keeps the spectator's own orbit angles from `cmd_info`.
         if mode == 4 && tp.is_alive() {
-            ts.pov_angles = [tp.pitch, tp.yaw, 0.0];
+            ts.pov_angles = [
+                (tp.pitch + ts.pov_punch[0]).clamp(-89.0, 89.0),
+                wrap_angle_360(tp.yaw + ts.pov_punch[1]),
+                ts.pov_punch[2],
+            ];
         }
 
         prev_mode = mode;
@@ -6208,6 +6438,8 @@ mod tests {
             tick,
             pov_origin: [0.0; 3],
             pov_angles: [0.0; 3],
+            pov_punch: [0.0; 3],
+            pov_obs_vz: 0.0,
             proj_start: 0,
             proj_len: 0,
             wearable_start: 0,
@@ -6961,6 +7193,7 @@ mod tests {
                     team: 2,
                     critical: false,
                     flags: 0,
+                    sim_lead: 0,
                     origin: rkt_positions[t_off],
                     dir: init_dir,
                     angles: [85.7, 285.7, 0.0],
@@ -6975,6 +7208,7 @@ mod tests {
                     team: 3,
                     critical: false,
                     flags: 0,
+                    sim_lead: 0,
                     origin: [500.0, 1000.0, -900.0],
                     dir: [0.0, 1.0, 0.0],
                     angles: [0.0, 90.0, 0.0],
@@ -6989,6 +7223,7 @@ mod tests {
                 team: at,
                 critical: false,
                 flags: 0,
+                sim_lead: 0,
                 origin: apos,
                 dir: adir,
                 angles: aang,
@@ -7002,6 +7237,7 @@ mod tests {
                     team: 2,
                     critical: false,
                     flags: 0,
+                    sim_lead: 0,
                     origin: flare_positions[t_off],
                     dir: flare_init_dir,
                     angles: [0.0, 90.0, 0.0],
@@ -7713,10 +7949,11 @@ mod tests {
         }
         let tracks = vec![mk_track(13, track_ticks, samples)];
         finalize_spectator_pov_camera(&mut ticks, &tracks, &obs_vz, 0.015);
-        // Chase mode: exact Soldier standing height (128 + 68 = 196), keeps spectator orbit angles
-        assert!((ticks[0].pov_origin[2] - 196.0).abs() < 0.01);
+        // Chase mode: exact Valve `GetChaseCamViewOffset` (`VEC_VIEW = 72 HU` -> `128 + 72 = 200`),
+        // keeps spectator orbit angles (`c_baseplayer.cpp:1429`).
+        assert!((ticks[0].pov_origin[2] - 200.0).abs() < 0.01);
         assert!((ticks[0].pov_angles[1] - 10.0).abs() < 0.01);
-        // In-Eye mode: exact Soldier standing height (196), synced PCHIP target origin & eye angles
+        // In-Eye mode: exact Soldier standing height (`128 + 68 = 196`), synced PCHIP target origin & eye angles
         assert!((ticks[4].pov_origin[0] - 20.0).abs() < 0.01);
         assert!((ticks[4].pov_origin[2] - 196.0).abs() < 0.01);
         assert!((ticks[4].pov_angles[0] - (-2.5)).abs() < 0.01);
@@ -8059,6 +8296,7 @@ mod cloak_tests {
             team: 3,
             critical: false,
             flags: 0,
+            sim_lead: 0,
             origin: [x, 0.0, 0.0],
             dir: [1.0, 0.0, 0.0],
             angles: [0.0; 3],
@@ -8067,6 +8305,8 @@ mod cloak_tests {
             tick: t,
             pov_origin: [px, 0.0, 68.0],
             pov_angles: [0.0, 0.0, 0.0],
+            pov_punch: [0.0; 3],
+            pov_obs_vz: 0.0,
             pov_obs_mode: 0,
             pov_obs_target: 0,
             pov_hud_idx: 0,
@@ -8204,6 +8444,52 @@ mod cloak_tests {
             "OBS_MODE_IN_EYE yaw uses target yaw at tick 103 (115 deg), got {}",
             f.pov_angles[1]
         );
+
+        // `DT_Local::m_vecPunchAngle` applies 1.0x in `OBS_MODE_IN_EYE` (`c_baseplayer.cpp:1759`).
+        tl.ticks[9].pov_punch = [-2.5, 1.25, 0.5];
+        tl.sample_into_with_interp(109.0, 0.015152, &mut f);
+        assert!((f.pov_angles[0] - (-2.5)).abs() < 1e-3);
+        assert!((f.pov_angles[1] - 116.25).abs() < 1e-3);
+        assert!((f.pov_angles[2] - 0.5).abs() < 1e-3);
+
+        // `OBS_MODE_CHASE` uses exact `GetChaseCamViewOffset`: 72 HU standing / 45 HU ducking.
+        // (`PlayerSnapshot::flags`: bit0=alive, bit1=airborne, bit2=pov, bit3=ducking.)
+        tl.ticks[9].pov_obs_mode = 5;
+        tl.player_tracks[1].samples[3].flags = 1; // alive, standing
+        tl.sample_into_with_interp(109.0, 0.015152, &mut f);
+        assert!((f.pov_origin[2] - 72.0).abs() < 1e-3, "standing chase eye_z=72, got {}", f.pov_origin[2]);
+        tl.player_tracks[1].samples[3].flags = 1 | 8; // alive + ducking
+        tl.sample_into_with_interp(109.0, 0.015152, &mut f);
+        assert!((f.pov_origin[2] - 45.0).abs() < 1e-3, "ducking chase eye_z=45, got {}", f.pov_origin[2]);
+
+        // Projectile per-entity `sim_lead`: +3 ticks on top of base(2) -> 109 - 5 = 104 (`1080.0`).
+        for pr in &mut tl.projectiles_flat {
+            pr.sim_lead = 3;
+        }
+        tl.sample_into_with_interp(109.0, 0.015152, &mut f);
+        assert!(
+            (f.projectiles[0].origin[0] - 1080.0).abs() < 1e-3,
+            "Projectile with sim_lead=3 lags by base(2)+3=5 ticks to tick 104 (1080.0), got {}",
+            f.projectiles[0].origin[0]
+        );
+
+        // Mid-air crouch-jump bone Z smoothing (`C_TFPlayer::BuildTransformations`, `m_bDuckJumpInterp`):
+        // ticks 100..=104 alive+airborne standing (flags=1|2), ticks 105..=110 alive+airborne ducking (flags=1|2|8).
+        for (i, s) in tl.player_tracks[1].samples.iter_mut().enumerate() {
+            s.flags = if i < 5 { 1 | 2 } else { 1 | 2 | 8 };
+        }
+        // At exact duck edge (t=105.0, dt=0.0s): counter-shift is -20.0 HU.
+        assert!((tl.duck_jump_z_offset(2, 105.0, true, true) - (-20.0)).abs() < 0.01);
+        // Halfway through 0.15s (t=110.0, dt=5*0.015=0.075s): counter-shift is -10.0 HU.
+        assert!((tl.duck_jump_z_offset(2, 110.0, true, true) - (-10.0)).abs() < 0.05);
+        // Grounded player always returns 0.0 HU.
+        assert_eq!(tl.duck_jump_z_offset(2, 105.0, false, true), 0.0);
+        // Mid-air unduck (ducking -> standing at t=105): counter-shift is +20.0 HU -> +10.0 HU.
+        for (i, s) in tl.player_tracks[1].samples.iter_mut().enumerate() {
+            s.flags = if i < 5 { 1 | 2 | 8 } else { 1 | 2 };
+        }
+        assert!((tl.duck_jump_z_offset(2, 105.0, true, false) - 20.0).abs() < 0.01);
+        assert!((tl.duck_jump_z_offset(2, 110.0, true, false) - 10.0).abs() < 0.05);
     }
 
     #[test]
@@ -8225,6 +8511,8 @@ mod cloak_tests {
                 tick: t,
                 pov_origin: [0.0; 3],
                 pov_angles: [0.0; 3],
+                pov_punch: [0.0; 3],
+                pov_obs_vz: 0.0,
                 pov_obs_mode: 0,
                 pov_obs_target: 0,
                 pov_hud_idx: if t >= 104 { 1 } else { 0 },
