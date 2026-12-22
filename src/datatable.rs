@@ -3,7 +3,7 @@
 
 use crate::bitreader::BitReader;
 use crate::demo::DemoError;
-use std::collections::{HashMap, HashSet};
+use crate::fxhash::{FxHashMap, FxHashSet};
 
 // SendProp flags from `source-sdk-2013/src/public/dt_common.h`
 pub const SPROP_UNSIGNED: u32 = 1 << 0;
@@ -1250,8 +1250,6 @@ impl FastProp {
 
 #[derive(Debug, Clone)]
 pub struct CompiledProp {
-    pub table_name: String,
-    pub prop_name: String,
     pub decoder: PropDecoder,
     pub track: TrackSlot,
 }
@@ -1368,7 +1366,8 @@ impl DataTables {
     /// Parse a `dem_datatables` frame; when `track_scene` is true, also track dynamic map props,
     /// Engineer buildings, moving doors/payload carts, and player active weapon world models.
     pub fn parse_with_scene(r: &mut BitReader<'_>, track_scene: bool) -> Result<Self, DemoError> {
-        let mut raw_tables: HashMap<String, RawSendTable> = HashMap::with_capacity(256);
+        let mut raw_tables: FxHashMap<String, RawSendTable> =
+            FxHashMap::with_capacity_and_hasher(256, Default::default());
 
         while r.read_bit()? {
             let needs_decoder = r.read_bit()?;
@@ -1465,6 +1464,10 @@ impl DataTables {
             (max_id as usize) + 1
         ];
 
+        let mut excludes: FxHashSet<(&str, &str)> =
+            FxHashSet::with_capacity_and_hasher(64, Default::default());
+        let mut flat_scratch: Vec<(u32, CompiledProp)> = Vec::with_capacity(256);
+
         for info in class_infos {
             let kind = classify_server_class(&info.class_name, &raw_tables, &info.dt_name, track_scene);
             let muzzle_style = if kind == ClassKind::Weapon {
@@ -1477,7 +1480,14 @@ impl DataTables {
             } else {
                 BulletTracerStyle::None
             };
-            let flat = flatten_send_table(&raw_tables, &info.dt_name, kind, track_scene)?;
+            let flat = flatten_send_table(
+                &raw_tables,
+                &info.dt_name,
+                kind,
+                track_scene,
+                &mut excludes,
+                &mut flat_scratch,
+            )?;
             let tracked_class = kind != ClassKind::Other;
             let (fast_props, tracked_props) = CompiledClass::build_fast_tables(&flat, tracked_class);
             let is_straight_proj = matches!(
@@ -1655,7 +1665,7 @@ fn classify_weapon_hud_flags(class_name: &str) -> u8 {
 }
 
 fn send_table_inherits(
-    tables: &HashMap<String, RawSendTable>,
+    tables: &FxHashMap<String, RawSendTable>,
     dt_name: &str,
     target_dt: &str,
     depth: usize,
@@ -1681,19 +1691,19 @@ fn send_table_inherits(
 
 fn classify_server_class(
     name: &str,
-    tables: &HashMap<String, RawSendTable>,
+    tables: &FxHashMap<String, RawSendTable>,
     dt_name: &str,
     track_scene: bool,
 ) -> ClassKind {
     match name {
         "CTFPlayer" => ClassKind::Player,
         "CWeaponMedigun" => ClassKind::Medigun,
-        "CTFPlayerResource" => ClassKind::PlayerResource,
-        _ if name.starts_with("CTFProjectile_") || name == "CTFGrenadePipebombProjectile" => {
-            ClassKind::Projectile
-        }
         _ if track_scene => {
-            if name == "CTFObjectiveResource" || name == "CBaseTeamObjectiveResource" {
+            if name == "CTFPlayerResource" {
+                ClassKind::PlayerResource
+            } else if name.starts_with("CTFProjectile_") || name == "CTFGrenadePipebombProjectile" {
+                ClassKind::Projectile
+            } else if name == "CTFObjectiveResource" || name == "CBaseTeamObjectiveResource" {
                 ClassKind::ObjectiveResource
             } else if name == "CTeamRoundTimer" {
                 ClassKind::RoundTimer
@@ -1834,9 +1844,9 @@ fn classify_track_slot(
             "m_bHolstered" if track_scene => TrackSlot::MedigunHolstered,
             "m_iItemDefinitionIndex" if track_scene => TrackSlot::ItemDefIndex,
             "m_hOwnerEntity" | "m_hOwner" => TrackSlot::OwnerEntity,
-            "m_hHealingTarget" => TrackSlot::HealingTarget,
-            "m_iWorldModelIndex" => TrackSlot::WorldModelIndex,
-            "m_nModelIndex" => TrackSlot::ModelIndex,
+            "m_hHealingTarget" if track_scene => TrackSlot::HealingTarget,
+            "m_iWorldModelIndex" if track_scene => TrackSlot::WorldModelIndex,
+            "m_nModelIndex" if track_scene => TrackSlot::ModelIndex,
             "m_iClip1" if track_scene => TrackSlot::WeaponClip1,
             "m_iAttributeDefinitionIndex" if track_scene => TrackSlot::AttrDefIndex,
             "m_iRawValue32" if track_scene => TrackSlot::AttrRawVal,
@@ -2193,17 +2203,21 @@ fn classify_track_slot(
 
 /// Exact replication of Valve's `CSendTablePrecalc::BuildHierarchy` +
 /// `SendTable_SortByChangesOften` in-place swap sort.
-fn flatten_send_table(
-    tables: &HashMap<String, RawSendTable>,
+/// Zero-allocation exclude probing (`FxHashSet<(&str, &str)>` borrowing `tables`) and
+/// reusable `flat` scratch buffer.
+fn flatten_send_table<'a>(
+    tables: &'a FxHashMap<String, RawSendTable>,
     root_dt: &str,
     kind: ClassKind,
     track_scene: bool,
+    excludes: &mut FxHashSet<(&'a str, &'a str)>,
+    flat: &mut Vec<(u32, CompiledProp)>,
 ) -> Result<Vec<CompiledProp>, DemoError> {
-    let mut excludes: HashSet<(String, String)> = HashSet::new();
-    collect_excludes(tables, root_dt, &mut excludes);
+    excludes.clear();
+    collect_excludes(tables, root_dt, excludes);
 
-    let mut flat: Vec<(u32, CompiledProp)> = Vec::with_capacity(128);
-    gather_props(tables, root_dt, "", &excludes, kind, track_scene, &mut flat)?;
+    flat.clear();
+    gather_props(tables, root_dt, "", excludes, kind, track_scene, flat)?;
 
     // Exact Valve `SendTable_SortByChangesOften`:
     // Moves `SPROP_CHANGES_OFTEN` props to front using pairwise swaps (NOT stable sort!).
@@ -2217,31 +2231,31 @@ fn flatten_send_table(
         }
     }
 
-    Ok(flat.into_iter().map(|(_, p)| p).collect())
+    Ok(flat.drain(..).map(|(_, p)| p).collect())
 }
 
-fn collect_excludes(
-    tables: &HashMap<String, RawSendTable>,
+fn collect_excludes<'a>(
+    tables: &'a FxHashMap<String, RawSendTable>,
     dt_name: &str,
-    excludes: &mut HashSet<(String, String)>,
+    excludes: &mut FxHashSet<(&'a str, &'a str)>,
 ) {
     let Some(table) = tables.get(dt_name) else {
         return;
     };
     for prop in &table.props {
         if (prop.flags & SPROP_EXCLUDE) != 0 {
-            excludes.insert((prop.exclude_or_dt_name.clone(), prop.name.clone()));
+            excludes.insert((prop.exclude_or_dt_name.as_str(), prop.name.as_str()));
         } else if prop.ty == SendPropType::DataTable {
             collect_excludes(tables, &prop.exclude_or_dt_name, excludes);
         }
     }
 }
 
-fn gather_props(
-    tables: &HashMap<String, RawSendTable>,
+fn gather_props<'a>(
+    tables: &'a FxHashMap<String, RawSendTable>,
     dt_name: &str,
     parent_prop: &str,
-    excludes: &HashSet<(String, String)>,
+    excludes: &FxHashSet<(&'a str, &'a str)>,
     kind: ClassKind,
     track_scene: bool,
     out: &mut Vec<(u32, CompiledProp)>,
@@ -2262,11 +2276,11 @@ fn gather_props(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn gather_props_iterate(
-    tables: &HashMap<String, RawSendTable>,
+fn gather_props_iterate<'a>(
+    tables: &'a FxHashMap<String, RawSendTable>,
     dt_name: &str,
     parent_prop: &str,
-    excludes: &HashSet<(String, String)>,
+    excludes: &FxHashSet<(&'a str, &'a str)>,
     kind: ClassKind,
     track_scene: bool,
     tmp: &mut Vec<(u32, CompiledProp)>,
@@ -2275,11 +2289,12 @@ fn gather_props_iterate(
     let Some(table) = tables.get(dt_name) else {
         return Ok(());
     };
+    let table_name = table.name.as_str();
     for (idx, prop) in table.props.iter().enumerate() {
         if (prop.flags & (SPROP_INSIDEARRAY | SPROP_EXCLUDE)) != 0 {
             continue;
         }
-        if excludes.contains(&(table.name.clone(), prop.name.clone())) {
+        if !excludes.is_empty() && excludes.contains(&(table_name, prop.name.as_str())) {
             continue;
         }
         if prop.ty == SendPropType::DataTable {
@@ -2313,16 +2328,8 @@ fn gather_props_iterate(
             };
             let decoder = PropDecoder::from_raw(prop, arr_elem)?;
             let track =
-                classify_track_slot(kind, parent_prop, &table.name, &prop.name, prop.ty, track_scene);
-            tmp.push((
-                prop.flags,
-                CompiledProp {
-                    table_name: table.name.clone(),
-                    prop_name: prop.name.clone(),
-                    decoder,
-                    track,
-                },
-            ));
+                classify_track_slot(kind, parent_prop, table_name, &prop.name, prop.ty, track_scene);
+            tmp.push((prop.flags, CompiledProp { decoder, track }));
         }
     }
     Ok(())

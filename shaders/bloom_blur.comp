@@ -1,0 +1,43 @@
+#version 460
+
+#ifdef BLUR_H
+layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
+#else
+layout(local_size_x = 8, local_size_y = 32, local_size_z = 1) in;
+#endif
+
+layout(set = 0, binding = 0) uniform sampler2D u_tex0;
+layout(set = 0, binding = 6, rgba16f) writeonly uniform image2D u_dst;
+
+layout(push_constant) uniform BloomPush {
+    vec4 uv_bounds;
+    vec4 params;        // x = bw, y = bh, z = inv_bw, w = inv_bh
+    vec4 overlay;
+} pc;
+
+void main() {
+    ivec2 dim = ivec2(int(pc.params.x), int(pc.params.y));
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= dim.x || gid.y >= dim.y) {
+        return;
+    }
+
+    vec2 texel = pc.params.zw;
+    vec2 v_uv = (vec2(gid) + 0.5) * texel;
+#ifdef BLUR_H
+    vec2 dir = vec2(texel.x, 0.0);
+#else
+    vec2 dir = vec2(0.0, texel.y);
+#endif
+
+    // Wide smooth 9-tap separable Gaussian blur (linearly sampled; blurs both bloom RGB & HDR lum A)
+    const float w[5] = float[5](0.204164, 0.180174, 0.123832, 0.066282, 0.027630);
+    const float o[5] = float[5](0.0, 1.384615, 3.230769, 5.076923, 6.923077);
+    vec4 sum = textureLod(u_tex0, v_uv, 0.0) * w[0];
+    for (int i = 1; i < 5; ++i) {
+        vec2 off = dir * o[i];
+        sum += textureLod(u_tex0, clamp(v_uv + off, vec2(0.002), vec2(0.998)), 0.0) * w[i];
+        sum += textureLod(u_tex0, clamp(v_uv - off, vec2(0.002), vec2(0.998)), 0.0) * w[i];
+    }
+    imageStore(u_dst, gid, sum);
+}

@@ -52,29 +52,57 @@ pub struct EventDescriptor {
 /// Fast enum tag assigned at schema-load time so per-event dispatch is a single
 /// integer switch rather than string comparison.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 pub enum KnownEventKind {
-    Other,
-    PlayerDeath,
-    PlayerHurt,
-    PlayerSpawn,
-    PlayerTeam,
-    PlayerChangeClass,
-    PlayerChangeName,
-    PlayerDisconnect,
-    PlayerChargeDeployed,
-    MedicDeath,
-    RoundStart,
-    RoundWin,
-    ObjectDestroyed,
-    NpcHurt,
-    PlayerHealed,
-    BuildingHealed,
-    TeamplayPointCaptured,
-    TeamplayCaptureBlocked,
-    TeamplayFlagEvent,
-    ControlPointStartTouch,
-    ControlPointEndTouch,
+    Other = 0,
+    PlayerDeath = 1,
+    PlayerHurt = 2,
+    PlayerSpawn = 3,
+    PlayerTeam = 4,
+    PlayerChangeClass = 5,
+    PlayerChangeName = 6,
+    PlayerDisconnect = 7,
+    PlayerChargeDeployed = 8,
+    MedicDeath = 9,
+    RoundStart = 10,
+    RoundWin = 11,
+    ObjectDestroyed = 12,
+    NpcHurt = 13,
+    PlayerHealed = 14,
+    BuildingHealed = 15,
+    TeamplayPointCaptured = 16,
+    TeamplayCaptureBlocked = 17,
+    TeamplayFlagEvent = 18,
+    ControlPointStartTouch = 19,
+    ControlPointEndTouch = 20,
 }
+
+impl KnownEventKind {
+    #[inline(always)]
+    pub const fn bit(self) -> u32 {
+        1u32 << (self as u8)
+    }
+}
+
+/// Event kind mask for `analyzer.rs` (`--fast` and `--full` CLI scans).
+pub const EVENT_MASK_ANALYZER: u32 = KnownEventKind::PlayerDeath.bit()
+    | KnownEventKind::PlayerHurt.bit()
+    | KnownEventKind::MedicDeath.bit();
+
+/// Event kind mask for `timeline.rs` (`demforge-view` full scene/HUD reconstruction).
+pub const EVENT_MASK_TIMELINE: u32 = KnownEventKind::PlayerHurt.bit()
+    | KnownEventKind::NpcHurt.bit()
+    | KnownEventKind::PlayerHealed.bit()
+    | KnownEventKind::BuildingHealed.bit()
+    | KnownEventKind::PlayerDeath.bit()
+    | KnownEventKind::MedicDeath.bit()
+    | KnownEventKind::ObjectDestroyed.bit()
+    | KnownEventKind::TeamplayPointCaptured.bit()
+    | KnownEventKind::TeamplayCaptureBlocked.bit()
+    | KnownEventKind::TeamplayFlagEvent.bit()
+    | KnownEventKind::ControlPointStartTouch.bit()
+    | KnownEventKind::ControlPointEndTouch.bit()
+    | KnownEventKind::RoundStart.bit();
 
 #[derive(Debug, Clone)]
 pub enum EventValue {
@@ -302,21 +330,24 @@ impl GameEventSchema {
         self.by_id.iter().filter(|o| o.is_some()).count()
     }
 
-    /// Decode a `svc_GameEvent` sub-stream. Returns `(descriptor, values)` only
-    /// for tracked events; skips untracked events without allocating.
-    pub fn decode_event(
-        &self,
+    /// Decode a `svc_GameEvent` sub-stream into a caller-owned reusable `Vec<EventValue>`,
+    /// skipping any event whose `KnownEventKind` bit is not set in `allowed_mask` in O(1)
+    /// without decoding fields or allocating.
+    #[inline]
+    pub fn decode_event_into<'a>(
+        &'a self,
         r: &mut BitReader<'_>,
-        decode_all: bool,
-    ) -> Result<Option<(&EventDescriptor, Vec<EventValue>)>, DemoError> {
+        allowed_mask: u32,
+        out: &mut Vec<EventValue>,
+    ) -> Result<Option<&'a EventDescriptor>, DemoError> {
         let id = r.read_u32(9)? as u16;
         let Some(desc) = self.get(id) else {
             return Ok(None);
         };
-        if !decode_all && desc.kind == KnownEventKind::Other {
+        if (allowed_mask & desc.kind.bit()) == 0 {
             return Ok(None);
         }
-        let mut values = Vec::with_capacity(desc.fields.len());
+        out.clear();
         for f in &desc.fields {
             let val = match f.ty {
                 EventFieldType::Local => EventValue::Int(0),
@@ -327,9 +358,28 @@ impl GameEventSchema {
                 EventFieldType::Byte => EventValue::Int(r.read_u8()? as i32),
                 EventFieldType::Bool => EventValue::Bool(r.read_bit()?),
             };
-            values.push(val);
+            out.push(val);
         }
-        Ok(Some((desc, values)))
+        Ok(Some(desc))
+    }
+
+    /// Decode a `svc_GameEvent` sub-stream. Returns `(descriptor, values)` only
+    /// for tracked events; skips untracked events without allocating.
+    pub fn decode_event(
+        &self,
+        r: &mut BitReader<'_>,
+        decode_all: bool,
+    ) -> Result<Option<(&EventDescriptor, Vec<EventValue>)>, DemoError> {
+        let mask = if decode_all {
+            u32::MAX
+        } else {
+            !KnownEventKind::Other.bit()
+        };
+        let mut values = Vec::new();
+        match self.decode_event_into(r, mask, &mut values)? {
+            Some(desc) => Ok(Some((desc, values))),
+            None => Ok(None),
+        }
     }
 }
 

@@ -5,13 +5,13 @@ use crate::bitreader::PaddedBuf;
 use crate::datatable::DataTables;
 use crate::demo::{parse_header, DemoError, DemoFrame, DemoHeader, FrameIter};
 use crate::entity::{iter_u128_ones, EntityWorld};
+use crate::fxhash::FxHashMap;
 use crate::gameevent::{
     parse_player_death, parse_player_hurt, EventDescriptor, EventValue, GameEventSchema,
-    KnownEventKind, PlayerDeathEvent,
+    KnownEventKind, PlayerDeathEvent, EVENT_MASK_ANALYZER,
 };
 use crate::netmsg::{read_net_message_fast, NetMessage, ServerInfo};
 use crate::stringtable::StringTableStore;
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 // Official TF2 `TF_DMG_CUSTOM_*` values from `source-sdk-2013/src/game/shared/tf/tf_shareddefs.h`
@@ -214,23 +214,28 @@ pub(crate) struct HighlightTracker {
     cfg: AnalyzerConfig,
     filter_lower: Option<String>,
     total_kills: u32,
-    stats_by_uid: HashMap<u16, PlayerStats>,
+    stats_by_uid: FxHashMap<u16, PlayerStats>,
     highlights: Vec<Highlight>,
-    active_streaks: HashMap<u16, PendingStreak>,
-    aim_history: Box<[AimRing; 128]>,
+    active_streaks: FxHashMap<u16, PendingStreak>,
+    aim_history: Vec<AimRing>,
 }
 
 impl HighlightTracker {
     pub(crate) fn new(cfg: AnalyzerConfig) -> Self {
         let filter_lower = cfg.player_filter.as_ref().map(|s| s.to_lowercase());
+        let aim_history = if cfg.mode == ScanMode::FullSpatial {
+            vec![AimRing::default(); 128]
+        } else {
+            Vec::new()
+        };
         Self {
             cfg,
             filter_lower,
             total_kills: 0,
-            stats_by_uid: HashMap::new(),
+            stats_by_uid: FxHashMap::default(),
             highlights: Vec::new(),
-            active_streaks: HashMap::new(),
-            aim_history: Box::new([AimRing::default(); 128]),
+            active_streaks: FxHashMap::default(),
+            aim_history,
         }
     }
 
@@ -364,13 +369,33 @@ pub fn analyze_buffer(
     buf: &PaddedBuf,
     cfg: &AnalyzerConfig,
 ) -> Result<DemoReport, DemoError> {
+    if cfg.mode == ScanMode::FullSpatial {
+        analyze_buffer_impl::<true>(path, buf, cfg)
+    } else {
+        analyze_buffer_impl::<false>(path, buf, cfg)
+    }
+}
+
+fn analyze_buffer_impl<const FULL_SPATIAL: bool>(
+    path: &Path,
+    buf: &PaddedBuf,
+    cfg: &AnalyzerConfig,
+) -> Result<DemoReport, DemoError> {
     let header = parse_header(buf)?;
     let mut iter = FrameIter::new(buf);
 
     let mut schema = GameEventSchema::default();
-    let mut st = StringTableStore::default();
+    let mut st = if FULL_SPATIAL {
+        StringTableStore::for_analyzer()
+    } else {
+        StringTableStore::for_fast_events()
+    };
     let mut dt = DataTables::default();
-    let mut world = EntityWorld::new();
+    let mut world = if FULL_SPATIAL {
+        EntityWorld::new_analyzer()
+    } else {
+        EntityWorld::new_empty()
+    };
 
     let mut server_info: Option<ServerInfo> = None;
     let mut tick_interval = 0.015f32;
@@ -379,13 +404,12 @@ pub fn analyze_buffer(
 
     let mut total_net_msgs = 0u64;
     let mut tracker = HighlightTracker::new(cfg.clone());
-
-    let full_spatial = cfg.mode == ScanMode::FullSpatial;
+    let mut ev_vals: Vec<EventValue> = Vec::with_capacity(24);
 
     while let Some(frame) = iter.next_frame()? {
         match frame {
             DemoFrame::DataTables { mut payload, .. } => {
-                if full_spatial {
+                if FULL_SPATIAL {
                     dt = DataTables::parse(&mut payload)?;
                 }
             }
@@ -399,7 +423,7 @@ pub fn analyze_buffer(
                 ..
             } => {
                 // Record exact POV view angles from `DemoCmdInfo` for local player
-                if full_spatial {
+                if FULL_SPATIAL {
                     if let Some(pov_eid) = pov_entity_id {
                         let ang = cmd_info.active_view_angles();
                         tracker.record_pov_aim(pov_eid, tick, ang[0], ang[1]);
@@ -410,7 +434,9 @@ pub fn analyze_buffer(
                     total_net_msgs += 1;
                     match msg {
                         NetMessage::Tick { tick: srv_tick, .. } => {
-                            world.set_server_tick(srv_tick);
+                            if FULL_SPATIAL {
+                                world.set_server_tick(srv_tick);
+                            }
                         }
                         NetMessage::ServerInfo(info) => {
                             if info.tick_interval > 0.0 {
@@ -464,8 +490,8 @@ pub fn analyze_buffer(
                             update_baseline,
                             mut data,
                             ..
-                        } => {
-                            if full_spatial && !dt.classes.is_empty() {
+                        } if FULL_SPATIAL => {
+                            if !dt.classes.is_empty() {
                                 world.apply_packet_entities(
                                     tick,
                                     is_delta,
@@ -481,10 +507,12 @@ pub fn analyze_buffer(
                             }
                         }
                         NetMessage::GameEvent { mut data } => {
-                            if let Some((desc, vals)) = schema.decode_event(&mut data, false)? {
+                            if let Some(desc) =
+                                schema.decode_event_into(&mut data, EVENT_MASK_ANALYZER, &mut ev_vals)?
+                            {
                                 match desc.kind {
                                     KnownEventKind::PlayerDeath => {
-                                        let ev = parse_player_death(tick, desc, &vals);
+                                        let ev = parse_player_death(tick, desc, &ev_vals);
                                         tracker.on_player_death(
                                             &ev,
                                             tick_interval,
@@ -494,7 +522,7 @@ pub fn analyze_buffer(
                                         );
                                     }
                                     KnownEventKind::PlayerHurt => {
-                                        let ev = parse_player_hurt(tick, desc, &vals);
+                                        let ev = parse_player_hurt(tick, desc, &ev_vals);
                                         tracker.on_player_hurt(
                                             ev.attacker,
                                             ev.userid,
@@ -506,7 +534,7 @@ pub fn analyze_buffer(
                                         tracker.on_medic_death(
                                             tick,
                                             desc,
-                                            &vals,
+                                            &ev_vals,
                                             pov_entity_id,
                                             &st,
                                             &world,
@@ -557,7 +585,7 @@ pub fn analyze_buffer(
 }
 
 fn ensure_player_stat<'a>(
-    stats: &'a mut HashMap<u16, PlayerStats>,
+    stats: &'a mut FxHashMap<u16, PlayerStats>,
     st: &StringTableStore,
     uid: u16,
 ) -> &'a mut PlayerStats {
@@ -616,8 +644,8 @@ fn process_death(
     st: &StringTableStore,
     world: &EntityWorld,
     aim_history: &[AimRing],
-    stats: &mut HashMap<u16, PlayerStats>,
-    active_streaks: &mut HashMap<u16, PendingStreak>,
+    stats: &mut FxHashMap<u16, PlayerStats>,
+    active_streaks: &mut FxHashMap<u16, PendingStreak>,
     highlights: &mut Vec<Highlight>,
 ) {
     // Update victim deaths & flush victim's streak if dead (ignore Dead Ringer feign = death_flags & 32)
@@ -918,7 +946,7 @@ fn process_medic_death_event(
     cfg: &AnalyzerConfig,
     st: &StringTableStore,
     world: &EntityWorld,
-    stats: &mut HashMap<u16, PlayerStats>,
+    stats: &mut FxHashMap<u16, PlayerStats>,
     highlights: &mut Vec<Highlight>,
 ) {
     let mut userid = 0u16;

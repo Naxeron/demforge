@@ -267,6 +267,48 @@ pub struct Tf2VguiHud {
     pub has_active_damage_numbers: bool,
 
     last_solved_size: (i32, i32),
+
+    // Reusable per-panel variable & animation-override scratch maps (zero per-frame heap allocs!)
+    empty_vars: HashMap<String, String>,
+    empty_anim: HashMap<String, PanelAnimOverride>,
+    scratch_anim: HashMap<String, PanelAnimOverride>,
+    vars_health: HashMap<String, String>,
+    vars_ammo: HashMap<String, String>,
+    vars_medic: HashMap<String, String>,
+    vars_escort: HashMap<String, String>,
+    vars_cp: HashMap<String, String>,
+    vars_timer: HashMap<String, String>,
+}
+
+#[inline]
+fn set_i32_var(map: &mut HashMap<String, String>, key: &str, val: i32) {
+    use std::fmt::Write;
+    if let Some(s) = map.get_mut(key) {
+        s.clear();
+        let _ = write!(s, "{val}");
+    } else {
+        let mut s = String::with_capacity(12);
+        let _ = write!(s, "{val}");
+        map.insert(key.to_owned(), s);
+    }
+}
+
+#[inline]
+fn assign_str_if_changed(dst: &mut String, src: &str) {
+    if dst != src {
+        dst.clear();
+        dst.push_str(src);
+    }
+}
+
+#[inline]
+fn format_timer_mmss_into(dst: &mut String, secs: f32) {
+    use std::fmt::Write;
+    let total = secs.floor().max(0.0) as u32;
+    let m = total / 60;
+    let s = total % 60;
+    dst.clear();
+    let _ = write!(dst, "{m}:{s:02}");
 }
 
 impl Tf2VguiHud {
@@ -1083,6 +1125,15 @@ impl Tf2VguiHud {
             damage_los_cache: Vec::new(),
             has_active_damage_numbers: false,
             last_solved_size: (0, 0),
+            empty_vars: HashMap::new(),
+            empty_anim: HashMap::new(),
+            scratch_anim: HashMap::with_capacity(8),
+            vars_health: HashMap::with_capacity(2),
+            vars_ammo: HashMap::with_capacity(2),
+            vars_medic: HashMap::with_capacity(2),
+            vars_escort: HashMap::with_capacity(2),
+            vars_cp: HashMap::with_capacity(2),
+            vars_timer: HashMap::with_capacity(1),
         }
     }
 
@@ -1447,8 +1498,6 @@ impl Tf2VguiHud {
         if self.custom_layout_panels.is_empty() {
             return;
         }
-        let empty_vars = HashMap::new();
-        let empty_anim = HashMap::new();
         for panel in &mut self.custom_layout_panels {
             panel.solve_tree(
                 0,
@@ -1460,14 +1509,14 @@ impl Tf2VguiHud {
                 &self.scheme,
                 &mut self.surface,
                 &self.localize,
-                &empty_vars,
+                &self.empty_vars,
             );
             panel.paint_tree(
                 &self.fs,
                 &self.scheme,
                 &self.localize,
-                &empty_vars,
-                &empty_anim,
+                &self.empty_vars,
+                &self.empty_anim,
                 &mut self.surface,
                 255,
                 false,
@@ -1504,9 +1553,8 @@ impl Tf2VguiHud {
         };
         let max_buffed = ((max_hp as f32 * 1.5) / 5.0).floor() * 5.0;
 
-        let mut vars = HashMap::with_capacity(2);
-        vars.insert("health".to_owned(), format!("{hp}"));
-        vars.insert("maxhealth".to_owned(), format!("{max_hp}"));
+        set_i32_var(&mut self.vars_health, "health", hp as i32);
+        set_i32_var(&mut self.vars_health, "maxhealth", max_hp as i32);
 
         // Update HudPlayerClass children (live 3D `classmodelpanel` OR 2D portrait + Spy cloak + team bg)
         if let Some(cls_panel) = self.player_status_root.find_child_mut("HudPlayerClass") {
@@ -1550,7 +1598,7 @@ impl Tf2VguiHud {
                 };
                 if let Some(ci) = cls_panel.find_child_mut("PlayerStatusClassImage") {
                     ci.visible = ci.enabled;
-                    ci.image = cls_img.to_owned();
+                    assign_str_if_changed(&mut ci.image, cls_img);
                     ci.active_team = pov.team;
                 }
                 if let Some(bg) = cls_panel.find_child_mut("PlayerStatusClassImageBG") {
@@ -1578,7 +1626,7 @@ impl Tf2VguiHud {
                 &self.scheme,
                 &mut self.surface,
                 &self.localize,
-                &vars,
+                &self.vars_health,
             );
             if let Some(hp_panel) = self.player_status_root.find_child("HudPlayerHealth") {
                 if let Some(bi) = hp_panel.find_child("PlayerStatusHealthBonusImage") {
@@ -1588,7 +1636,7 @@ impl Tf2VguiHud {
         }
 
         // Update HudPlayerHealth children & animations (`tf_hud_playerstatus.cpp:756-880`)
-        let mut anim_ov: HashMap<String, PanelAnimOverride> = HashMap::new();
+        self.scratch_anim.clear();
         let pos_adj_px = VguiScheme::proportional_scale(vh, self.health_bonus_pos_adj);
         let warn_col = self.health_death_warning_color;
         let warn_frac = self.health_death_warning;
@@ -1638,7 +1686,7 @@ impl Tf2VguiHud {
                         cur_time as f32,
                         &self.scheme,
                         &self.health_base_colors,
-                        &mut anim_ov,
+                        &mut self.scratch_anim,
                     );
                 } else if (hp as f32) < (max_hp as f32 * warn_frac) {
                     bi.visible = true;
@@ -1655,7 +1703,7 @@ impl Tf2VguiHud {
                         cur_time as f32,
                         &self.scheme,
                         &self.health_base_colors,
-                        &mut anim_ov,
+                        &mut self.scratch_anim,
                     );
                 } else {
                     bi.visible = false;
@@ -1674,14 +1722,14 @@ impl Tf2VguiHud {
             &self.scheme,
             &mut self.surface,
             &self.localize,
-            &vars,
+            &self.vars_health,
         );
         self.player_status_root.paint_tree(
             &self.fs,
             &self.scheme,
             &self.localize,
-            &vars,
-            &anim_ov,
+            &self.vars_health,
+            &self.scratch_anim,
             &mut self.surface,
             255,
             false,
@@ -1711,13 +1759,12 @@ impl Tf2VguiHud {
             return;
         }
 
-        let mut vars = HashMap::with_capacity(2);
         let (show_clip, show_res, show_noclip) = if has_clip {
-            vars.insert("ammo".to_owned(), format!("{}", pov.clip1));
-            vars.insert("ammoinreserve".to_owned(), format!("{}", ph.reserve_ammo.max(0)));
+            set_i32_var(&mut self.vars_ammo, "ammo", pov.clip1 as i32);
+            set_i32_var(&mut self.vars_ammo, "ammoinreserve", ph.reserve_ammo.max(0) as i32);
             (true, has_reserve, false)
         } else {
-            vars.insert("ammo".to_owned(), format!("{}", ph.reserve_ammo));
+            set_i32_var(&mut self.vars_ammo, "ammo", ph.reserve_ammo as i32);
             (false, false, true)
         };
 
@@ -1744,7 +1791,7 @@ impl Tf2VguiHud {
         } else {
             ph.reserve_ammo <= 10
         };
-        let mut anim_ov = HashMap::new();
+        self.scratch_anim.clear();
         if let Some(li) = self.ammo_root.find_child_mut("HudWeaponLowAmmoImage") {
             li.visible = low_ammo && li.enabled;
             li.draw_color = VguiColor::rgba(255, 0, 0, 255);
@@ -1755,7 +1802,7 @@ impl Tf2VguiHud {
                 cur_time as f32,
                 &self.scheme,
                 &self.ammo_base_colors,
-                &mut anim_ov,
+                &mut self.scratch_anim,
             );
         }
 
@@ -1769,14 +1816,14 @@ impl Tf2VguiHud {
             &self.scheme,
             &mut self.surface,
             &self.localize,
-            &vars,
+            &self.vars_ammo,
         );
         self.ammo_root.paint_tree(
             &self.fs,
             &self.scheme,
             &self.localize,
-            &vars,
-            &anim_ov,
+            &self.vars_ammo,
+            &self.scratch_anim,
             &mut self.surface,
             255,
             false,
@@ -1793,9 +1840,8 @@ impl Tf2VguiHud {
     ) {
         let pct = pov.uber_pct.min(100);
         let is_vacc = (sampled.pov_hud.weapon_hud_flags & WEAPON_HUD_VACCINATOR) != 0;
-        let mut vars = HashMap::with_capacity(2);
-        vars.insert("charge".to_owned(), format!("{pct}"));
-        vars.insert("charge_count".to_owned(), format!("{}", pct / 25));
+        set_i32_var(&mut self.vars_medic, "charge", pct as i32);
+        set_i32_var(&mut self.vars_medic, "charge_count", (pct / 25) as i32);
 
         if let Some(bg) = self.medic_charge_root.find_child_mut("Background") {
             bg.active_team = pov.team;
@@ -1810,11 +1856,16 @@ impl Tf2VguiHud {
             cm.visible = !is_vacc;
             cm.progress = pct as f32 / 100.0;
         }
-        for i in 1..=4 {
-            let name = format!("ChargeMeter{i}");
-            if let Some(cm) = self.medic_charge_root.find_child_mut(&name) {
+        const CHARGE_METERS: [&str; 4] = [
+            "ChargeMeter1",
+            "ChargeMeter2",
+            "ChargeMeter3",
+            "ChargeMeter4",
+        ];
+        for (idx, name) in CHARGE_METERS.iter().enumerate() {
+            if let Some(cm) = self.medic_charge_root.find_child_mut(name) {
                 cm.visible = is_vacc;
-                let lo = (i - 1) as f32 * 25.0;
+                let lo = idx as f32 * 25.0;
                 cm.progress = ((pct as f32 - lo) / 25.0).clamp(0.0, 1.0);
             }
         }
@@ -1822,14 +1873,14 @@ impl Tf2VguiHud {
             ri.visible = is_vacc;
         }
 
-        let mut anim_ov = HashMap::new();
+        self.scratch_anim.clear();
         if pct >= 100 {
             self.anim.evaluate_event_at(
                 "HudMedicCharged",
                 cur_time as f32,
                 &self.scheme,
                 &self.medic_base_colors,
-                &mut anim_ov,
+                &mut self.scratch_anim,
             );
         }
 
@@ -1843,14 +1894,14 @@ impl Tf2VguiHud {
             &self.scheme,
             &mut self.surface,
             &self.localize,
-            &vars,
+            &self.vars_medic,
         );
         self.medic_charge_root.paint_tree(
             &self.fs,
             &self.scheme,
             &self.localize,
-            &vars,
-            &anim_ov,
+            &self.vars_medic,
+            &self.scratch_anim,
             &mut self.surface,
             255,
             false,
@@ -4271,7 +4322,6 @@ impl Tf2VguiHud {
         use_match_hud: bool,
     ) {
         let secs = eval_timer_secs(&mh.main_timer, cur_time);
-        let time_str = format_timer_mmss(secs);
         let root = if use_match_hud {
             &mut self.time_panel_match
         } else {
@@ -4280,14 +4330,17 @@ impl Tf2VguiHud {
 
         if let Some(bg) = root.find_child_mut("TimePanelBG") {
             let is_red = pov.map_or(false, |p| p.team == 2);
-            bg.image = if is_red {
-                "../hud/objectives_timepanel_red_bg".to_owned()
-            } else {
-                "../hud/objectives_timepanel_blue_bg".to_owned()
-            };
+            assign_str_if_changed(
+                &mut bg.image,
+                if is_red {
+                    "../hud/objectives_timepanel_red_bg"
+                } else {
+                    "../hud/objectives_timepanel_blue_bg"
+                },
+            );
         }
         if let Some(lbl) = root.find_child_mut("TimePanelValue") {
-            lbl.label_text = time_str;
+            format_timer_mmss_into(&mut lbl.label_text, secs);
         }
         let in_setup = mh.in_setup || mh.main_timer.in_setup;
         if let Some(sl) = root.find_child_mut("SetupLabel") {
@@ -4311,7 +4364,6 @@ impl Tf2VguiHud {
 
         // Exact Valve `ServerTimeLimitLabel` (`tf_time_panel.cpp:743-805`):
         // Valve gates this on `tf_hud_show_servertimelimit` (default `0` in stock TF2!).
-        let mut vars = HashMap::with_capacity(1);
         let show_srv_tl = false
             && mh.mp_timelimit_mins > 0
             && !in_setup
@@ -4330,7 +4382,9 @@ impl Tf2VguiHud {
             } else {
                 format!("{mins:02}:{rem_s:02}")
             };
-            vars.insert("servertimeleft".to_owned(), s);
+            self.vars_timer.insert("servertimeleft".to_owned(), s);
+        } else if !self.vars_timer.is_empty() {
+            self.vars_timer.clear();
         }
         if let Some(sl) = root.find_child_mut("ServerTimeLimitLabel") {
             sl.visible = show_srv_tl;
@@ -4339,7 +4393,6 @@ impl Tf2VguiHud {
             sb.visible = show_srv_tl;
         }
 
-        let empty_anim = HashMap::new();
         root.solve_tree(
             0,
             0,
@@ -4350,14 +4403,14 @@ impl Tf2VguiHud {
             &self.scheme,
             &mut self.surface,
             &self.localize,
-            &vars,
+            &self.vars_timer,
         );
         root.paint_tree(
             &self.fs,
             &self.scheme,
             &self.localize,
-            &vars,
-            &empty_anim,
+            &self.vars_timer,
+            &self.empty_anim,
             &mut self.surface,
             255,
             false,
@@ -4385,7 +4438,7 @@ impl Tf2VguiHud {
 
         if let Some(bt) = root.find_descendant_mut("BlueTimer") {
             if let Some(v) = bt.find_child_mut("TimePanelValue") {
-                v.label_text = format_timer_mmss(blu_s);
+                format_timer_mmss_into(&mut v.label_text, blu_s);
             }
             if let Some(ol) = bt.find_child_mut("OvertimeLabel") {
                 ol.visible = mh.in_overtime && blu_s <= 0.5;
@@ -4396,7 +4449,7 @@ impl Tf2VguiHud {
         }
         if let Some(rt) = root.find_descendant_mut("RedTimer") {
             if let Some(v) = rt.find_child_mut("TimePanelValue") {
-                v.label_text = format_timer_mmss(red_s);
+                format_timer_mmss_into(&mut v.label_text, red_s);
             }
             if let Some(ol) = rt.find_child_mut("OvertimeLabel") {
                 ol.visible = mh.in_overtime && red_s <= 0.5;
@@ -4409,10 +4462,18 @@ impl Tf2VguiHud {
         if let Some(act) = root.find_child_mut("ActiveTimerBG") {
             if !use_match_hud && owner == 3 {
                 act.visible = true;
-                act.xpos_str = blue_ax.to_string();
+                let s = blue_ax.to_string();
+                if act.xpos_str != s {
+                    act.xpos_str = s;
+                    act.solved = false;
+                }
             } else if !use_match_hud && owner == 2 {
                 act.visible = true;
-                act.xpos_str = red_ax.to_string();
+                let s = red_ax.to_string();
+                if act.xpos_str != s {
+                    act.xpos_str = s;
+                    act.solved = false;
+                }
             } else {
                 act.visible = false;
             }
@@ -4506,16 +4567,14 @@ impl Tf2VguiHud {
             }
         }
 
-        let mut vars = HashMap::with_capacity(2);
-        vars.insert("numcappers".to_owned(), format!("{}", escort.num_cappers));
-        vars.insert(
-            "recede".to_owned(),
-            if show_recede {
-                format!("{}", recede_rem as i32 + 1)
-            } else {
-                String::new()
-            },
-        );
+        set_i32_var(&mut self.vars_escort, "numcappers", escort.num_cappers as i32);
+        if show_recede {
+            set_i32_var(&mut self.vars_escort, "recede", recede_rem as i32 + 1);
+        } else if let Some(s) = self.vars_escort.get_mut("recede") {
+            s.clear();
+        } else {
+            self.vars_escort.insert("recede".to_owned(), String::new());
+        }
 
         // Pass 1: solve container + `LevelBar` + `EscortItemPanel` unpinned dimensions
         root.solve_tree(
@@ -4528,7 +4587,7 @@ impl Tf2VguiHud {
             &self.scheme,
             &mut self.surface,
             &self.localize,
-            &vars,
+            &self.vars_escort,
         );
 
         // Exact Valve `CTFHudEscort::OnTick()` (`tf_hud_escort.cpp:757-766`):
@@ -4555,17 +4614,16 @@ impl Tf2VguiHud {
                 &self.scheme,
                 &mut self.surface,
                 &self.localize,
-                &vars,
+                &self.vars_escort,
             );
         }
 
-        let empty_anim = HashMap::new();
         root.paint_tree(
             &self.fs,
             &self.scheme,
             &self.localize,
-            &vars,
-            &empty_anim,
+            &self.vars_escort,
+            &self.empty_anim,
             &mut self.surface,
             255,
             true,
@@ -4849,16 +4907,15 @@ impl Tf2VguiHud {
                 };
                 let overlay_mat =
                     resolve_cp_material(&timeline.materials, obj.overlay_index(cp, owner));
-                let mut cp_vars = HashMap::with_capacity(2);
                 // Valve `tf_english.txt`: `"ControlPointIconCappers" "x%numcappers%"`!
-                cp_vars.insert("numcappers".to_owned(), format!("{cappers}"));
-                cp_vars.insert("cappers".to_owned(), format!("{cappers}"));
+                set_i32_var(&mut self.vars_cp, "numcappers", cappers as i32);
+                set_i32_var(&mut self.vars_cp, "cappers", cappers as i32);
 
                 self.cp_icon_template.bounds_override = Some([x, y, icon_w, icon_h]);
                 if let Some(ov) = self.cp_icon_template.find_child_mut("OverlayImage") {
                     if let Some(ref om) = overlay_mat {
                         ov.visible = true;
-                        ov.image = om.clone();
+                        assign_str_if_changed(&mut ov.image, om);
                         ov.icon_raw_mat = true;
                     } else {
                         ov.visible = false;
@@ -4889,14 +4946,14 @@ impl Tf2VguiHud {
                     &self.scheme,
                     &mut self.surface,
                     &self.localize,
-                    &cp_vars,
+                    &self.vars_cp,
                 );
                 self.cp_icon_template.paint_tree(
                     &self.fs,
                     &self.scheme,
                     &self.localize,
-                    &cp_vars,
-                    &empty_anim,
+                    &self.vars_cp,
+                    &self.empty_anim,
                     &mut self.surface,
                     255,
                     false,
@@ -5951,13 +6008,6 @@ fn eval_timer_secs(t: &RoundTimerState, cur_time: f64) -> f32 {
     } else {
         t.time_remaining.max(0.0)
     }
-}
-
-fn format_timer_mmss(secs: f32) -> String {
-    let total = secs.floor().max(0.0) as u32;
-    let m = total / 60;
-    let s = total % 60;
-    format!("{m}:{s:02}")
 }
 
 fn class_base_hp(class_id: u8) -> i16 {

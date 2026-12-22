@@ -10546,9 +10546,11 @@ impl ParticleWorldManager {
             }
         }
 
-        // Strict back-to-front painter's sort: O(N) 3-pass (11-11-10 bit) LSD radix sort on upper 32 bits!
+        // Strict back-to-front painter's sort: since lower 32 bits `q_idx` are strictly unique,
+        // `sort_unstable` produces the EXACT same total order as stable LSD radix sort while
+        // avoiding 4 KiB histogram init for small/medium counts (`n < 512`)!
         let n = self.sort_keys.len();
-        if n < 64 {
+        if n < 512 {
             self.sort_keys.sort_unstable();
         } else {
             radix_sort_upper32_u64(&mut self.sort_keys, &mut self.sort_scratch);
@@ -10617,21 +10619,22 @@ impl ParticleWorldManager {
     }
 }
 
-/// 3-pass stable LSD radix sort (11 + 11 + 10 = 32 bits) on the upper 32 bits of `u64` keys.
-/// Single histogram pass computes all 3 histograms simultaneously; preserves ascending `q_idx`
-/// order in the lower 32 bits on exact distance ties!
+/// 4-pass 8-bit L1-resident stable LSD radix sort (4 KiB total histograms, down from 20 KiB!)
+/// on the upper 32 bits of `u64` keys, automatically skipping any constant byte pass.
 fn radix_sort_upper32_u64(keys: &mut Vec<u64>, scratch: &mut Vec<u64>) {
     let n = keys.len();
-    let mut h0 = [0u32; 2048];
-    let mut h1 = [0u32; 2048];
-    let mut h2 = [0u32; 1024];
+    let mut h0 = [0u32; 256];
+    let mut h1 = [0u32; 256];
+    let mut h2 = [0u32; 256];
+    let mut h3 = [0u32; 256];
     for &k in keys.iter() {
         let u = (k >> 32) as usize;
-        h0[u & 0x7FF] += 1;
-        h1[(u >> 11) & 0x7FF] += 1;
-        h2[u >> 22] += 1;
+        h0[u & 0xFF] += 1;
+        h1[(u >> 8) & 0xFF] += 1;
+        h2[(u >> 16) & 0xFF] += 1;
+        h3[u >> 24] += 1;
     }
-    let prefix = |h: &mut [u32]| -> bool {
+    let prefix = |h: &mut [u32; 256]| -> bool {
         let mut sum = 0u32;
         let mut all_same = false;
         for c in h.iter_mut() {
@@ -10647,55 +10650,37 @@ fn radix_sort_upper32_u64(keys: &mut Vec<u64>, scratch: &mut Vec<u64>) {
     let skip0 = prefix(&mut h0);
     let skip1 = prefix(&mut h1);
     let skip2 = prefix(&mut h2);
+    let skip3 = prefix(&mut h3);
 
     scratch.resize(n, 0);
     let mut src_is_keys = true;
 
-    if !skip0 {
-        for &k in keys.iter() {
-            let b = ((k >> 32) as usize) & 0x7FF;
-            let dst = h0[b] as usize;
-            h0[b] = (dst + 1) as u32;
-            scratch[dst] = k;
+    let mut run_pass = |h: &mut [u32; 256], shift: u32, skip: bool, src_in_keys: &mut bool| {
+        if skip {
+            return;
         }
-        src_is_keys = false;
-    }
-    if !skip1 {
-        if src_is_keys {
+        if *src_in_keys {
             for &k in keys.iter() {
-                let b = ((k >> 43) as usize) & 0x7FF;
-                let dst = h1[b] as usize;
-                h1[b] = (dst + 1) as u32;
+                let b = ((k >> shift) as usize) & 0xFF;
+                let dst = h[b] as usize;
+                h[b] = (dst + 1) as u32;
                 scratch[dst] = k;
             }
         } else {
             for &k in scratch.iter() {
-                let b = ((k >> 43) as usize) & 0x7FF;
-                let dst = h1[b] as usize;
-                h1[b] = (dst + 1) as u32;
+                let b = ((k >> shift) as usize) & 0xFF;
+                let dst = h[b] as usize;
+                h[b] = (dst + 1) as u32;
                 keys[dst] = k;
             }
         }
-        src_is_keys = !src_is_keys;
-    }
-    if !skip2 {
-        if src_is_keys {
-            for &k in keys.iter() {
-                let b = (k >> 54) as usize;
-                let dst = h2[b] as usize;
-                h2[b] = (dst + 1) as u32;
-                scratch[dst] = k;
-            }
-        } else {
-            for &k in scratch.iter() {
-                let b = (k >> 54) as usize;
-                let dst = h2[b] as usize;
-                h2[b] = (dst + 1) as u32;
-                keys[dst] = k;
-            }
-        }
-        src_is_keys = !src_is_keys;
-    }
+        *src_in_keys = !*src_in_keys;
+    };
+
+    run_pass(&mut h0, 32, skip0, &mut src_is_keys);
+    run_pass(&mut h1, 40, skip1, &mut src_is_keys);
+    run_pass(&mut h2, 48, skip2, &mut src_is_keys);
+    run_pass(&mut h3, 56, skip3, &mut src_is_keys);
     if !src_is_keys {
         std::mem::swap(keys, scratch);
     }

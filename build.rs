@@ -72,7 +72,7 @@ fn main() {
         "shaders/hud.vert",
         "shaders/hud.frag",
         "shaders/post.vert",
-        "shaders/bloom.frag",
+        "shaders/bloom_extract.comp",
         "shaders/exposure.comp",
         "shaders/composite.frag",
         "shaders/egui.vert",
@@ -102,6 +102,8 @@ fn main() {
         ("shaders/model.frag", "model_opaque.frag.spv", "-DOPAQUE_ONLY"),
         ("shaders/model.frag", "model_nocull.frag.spv", "-DMODEL_NOCULL"),
         ("shaders/model.frag", "model_cloak.frag.spv", "-DMODEL_CLOAK"),
+        ("shaders/bloom_blur.comp", "bloom_blur_h.comp.spv", "-DBLUR_H"),
+        ("shaders/bloom_blur.comp", "bloom_blur_v.comp.spv", "-DBLUR_V"),
     ] {
         compile(src, out_name, Some(def));
     }

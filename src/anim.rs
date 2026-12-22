@@ -191,6 +191,67 @@ impl AnimClip {
 
 const MAX_STACK_BONES: usize = 128;
 
+/// Safe, zero-memset reusable pose scratch pool per thread (eliminates ~10-30 KiB/call
+/// stack zero-fills on `[[0.0f32; 3]; 128]` / `[[0.0, 0.0, 0.0, 1.0]; 128]` scratch buffers!).
+struct PoseScratchPool {
+    pos: Vec<Vec<[f32; 3]>>,
+    quat: Vec<Vec<[f32; 4]>>,
+}
+
+impl PoseScratchPool {
+    fn new() -> Self {
+        Self {
+            pos: Vec::with_capacity(8),
+            quat: Vec::with_capacity(8),
+        }
+    }
+
+    #[inline]
+    fn acquire(&mut self, nb: usize) -> (Vec<[f32; 3]>, Vec<[f32; 4]>) {
+        let mut p = self.pos.pop().unwrap_or_else(|| Vec::with_capacity(nb.max(MAX_STACK_BONES)));
+        let mut q = self.quat.pop().unwrap_or_else(|| Vec::with_capacity(nb.max(MAX_STACK_BONES)));
+        if p.len() < nb {
+            p.resize(nb, [0.0; 3]);
+        }
+        if q.len() < nb {
+            q.resize(nb, [0.0, 0.0, 0.0, 1.0]);
+        }
+        (p, q)
+    }
+
+    #[inline]
+    fn release(&mut self, p: Vec<[f32; 3]>, q: Vec<[f32; 4]>) {
+        if self.pos.len() < 12 {
+            self.pos.push(p);
+            self.quat.push(q);
+        }
+    }
+}
+
+thread_local! {
+    static POSE_SCRATCH_POOL: std::cell::RefCell<PoseScratchPool> =
+        std::cell::RefCell::new(PoseScratchPool::new());
+}
+
+#[inline]
+fn with_pose_scratch<R>(nb: usize, f: impl FnOnce(&mut [[f32; 3]], &mut [[f32; 4]]) -> R) -> R {
+    let (mut p, mut q) = POSE_SCRATCH_POOL.with(|cell| cell.borrow_mut().acquire(nb));
+    let res = f(&mut p[..nb], &mut q[..nb]);
+    POSE_SCRATCH_POOL.with(|cell| cell.borrow_mut().release(p, q));
+    res
+}
+
+#[inline(always)]
+fn normalize_frame_slice(_clip: &AnimClip, b0: usize, b1: usize, frac: f32) -> (usize, usize, f32) {
+    if b0 == b1 || frac <= 1e-6 {
+        (b0, b0, 0.0)
+    } else if frac >= 1.0 - 1e-6 {
+        (b1, b1, 0.0)
+    } else {
+        (b0, b1, frac)
+    }
+}
+
 /// Locomotion animation clip supporting either a single clip or Valve's 9-way `3x3` blend grid
 /// (`[SW, S, SE, W, Center, E, NW, N, NE]` indexed by `move_y` cols × `move_x` rows).
 #[derive(Debug, Clone)]
@@ -293,19 +354,51 @@ impl LocomotionClip {
                     return;
                 }
 
-                // Zero-scratch fused 1D (2-corner) and 2D (4-corner) per-bone bilinear sampling!
+                // Zero-scratch fused 1D (2-corner) and 2D (4-corner) per-bone bilinear sampling
+                // with hoisted frame bounds & branch-free slice iteration!
                 if x_lo || x_hi {
                     let c = if x_hi { c1 } else { c0 };
                     let ca = &g[r0 * 3 + c];
                     let cb = &g[r1 * 3 + c];
                     let (a0, a1, af) = ca.frame_bases(cycle, wrap);
+                    let (a0, a1, af) = normalize_frame_slice(ca, a0, a1, af);
                     let (b0, b1, bf) = cb.frame_bases(cycle, wrap);
+                    let (b0, b1, bf) = normalize_frame_slice(cb, b0, b1, bf);
                     let n = nb.min(ca.num_bones).min(cb.num_bones);
-                    for i in 0..n {
-                        let (pa, qa) = ca.sample_bone_at(a0, a1, af, i);
-                        let (pb, qb) = cb.sample_bone_at(b0, b1, bf, i);
-                        out_pos[i] = lerp3(pa, pb, sy);
-                        out_quat[i] = nlerp_quat(qa, qb, sy);
+                    let ap0 = &ca.pos[a0..a0 + n];
+                    let ap1 = &ca.pos[a1..a1 + n];
+                    let aq0 = &ca.quat[a0..a0 + n];
+                    let aq1 = &ca.quat[a1..a1 + n];
+                    let bp0 = &cb.pos[b0..b0 + n];
+                    let bp1 = &cb.pos[b1..b1 + n];
+                    let bq0 = &cb.quat[b0..b0 + n];
+                    let bq1 = &cb.quat[b1..b1 + n];
+                    let op = &mut out_pos[..n];
+                    let oq = &mut out_quat[..n];
+                    if af > 0.0 && bf > 0.0 {
+                        for i in 0..n {
+                            let pa = lerp3(ap0[i], ap1[i], af);
+                            let qa = nlerp_quat(aq0[i], aq1[i], af);
+                            let pb = lerp3(bp0[i], bp1[i], bf);
+                            let qb = nlerp_quat(bq0[i], bq1[i], bf);
+                            op[i] = lerp3(pa, pb, sy);
+                            oq[i] = nlerp_quat(qa, qb, sy);
+                        }
+                    } else {
+                        for i in 0..n {
+                            let (pa, qa) = if af > 0.0 {
+                                (lerp3(ap0[i], ap1[i], af), nlerp_quat(aq0[i], aq1[i], af))
+                            } else {
+                                (ap0[i], aq0[i])
+                            };
+                            let (pb, qb) = if bf > 0.0 {
+                                (lerp3(bp0[i], bp1[i], bf), nlerp_quat(bq0[i], bq1[i], bf))
+                            } else {
+                                (bp0[i], bq0[i])
+                            };
+                            op[i] = lerp3(pa, pb, sy);
+                            oq[i] = nlerp_quat(qa, qb, sy);
+                        }
                     }
                     return;
                 }
@@ -314,42 +407,130 @@ impl LocomotionClip {
                     let ca = &g[r * 3 + c0];
                     let cb = &g[r * 3 + c1];
                     let (a0, a1, af) = ca.frame_bases(cycle, wrap);
+                    let (a0, a1, af) = normalize_frame_slice(ca, a0, a1, af);
                     let (b0, b1, bf) = cb.frame_bases(cycle, wrap);
+                    let (b0, b1, bf) = normalize_frame_slice(cb, b0, b1, bf);
                     let n = nb.min(ca.num_bones).min(cb.num_bones);
-                    for i in 0..n {
-                        let (pa, qa) = ca.sample_bone_at(a0, a1, af, i);
-                        let (pb, qb) = cb.sample_bone_at(b0, b1, bf, i);
-                        out_pos[i] = lerp3(pa, pb, sx);
-                        out_quat[i] = nlerp_quat(qa, qb, sx);
+                    let ap0 = &ca.pos[a0..a0 + n];
+                    let ap1 = &ca.pos[a1..a1 + n];
+                    let aq0 = &ca.quat[a0..a0 + n];
+                    let aq1 = &ca.quat[a1..a1 + n];
+                    let bp0 = &cb.pos[b0..b0 + n];
+                    let bp1 = &cb.pos[b1..b1 + n];
+                    let bq0 = &cb.quat[b0..b0 + n];
+                    let bq1 = &cb.quat[b1..b1 + n];
+                    let op = &mut out_pos[..n];
+                    let oq = &mut out_quat[..n];
+                    if af > 0.0 && bf > 0.0 {
+                        for i in 0..n {
+                            let pa = lerp3(ap0[i], ap1[i], af);
+                            let qa = nlerp_quat(aq0[i], aq1[i], af);
+                            let pb = lerp3(bp0[i], bp1[i], bf);
+                            let qb = nlerp_quat(bq0[i], bq1[i], bf);
+                            op[i] = lerp3(pa, pb, sx);
+                            oq[i] = nlerp_quat(qa, qb, sx);
+                        }
+                    } else {
+                        for i in 0..n {
+                            let (pa, qa) = if af > 0.0 {
+                                (lerp3(ap0[i], ap1[i], af), nlerp_quat(aq0[i], aq1[i], af))
+                            } else {
+                                (ap0[i], aq0[i])
+                            };
+                            let (pb, qb) = if bf > 0.0 {
+                                (lerp3(bp0[i], bp1[i], bf), nlerp_quat(bq0[i], bq1[i], bf))
+                            } else {
+                                (bp0[i], bq0[i])
+                            };
+                            op[i] = lerp3(pa, pb, sx);
+                            oq[i] = nlerp_quat(qa, qb, sx);
+                        }
                     }
                     return;
                 }
 
-                // General 4-corner bilinear blend fused in registers (zero temp stack buffers!)
+                // General 4-corner bilinear blend fused in registers with hoisted frame slices!
                 let c00 = &g[r0 * 3 + c0];
                 let c10 = &g[r0 * 3 + c1];
                 let c01 = &g[r1 * 3 + c0];
                 let c11 = &g[r1 * 3 + c1];
                 let (b00_0, b00_1, f00) = c00.frame_bases(cycle, wrap);
+                let (b00_0, b00_1, f00) = normalize_frame_slice(c00, b00_0, b00_1, f00);
                 let (b10_0, b10_1, f10) = c10.frame_bases(cycle, wrap);
+                let (b10_0, b10_1, f10) = normalize_frame_slice(c10, b10_0, b10_1, f10);
                 let (b01_0, b01_1, f01) = c01.frame_bases(cycle, wrap);
+                let (b01_0, b01_1, f01) = normalize_frame_slice(c01, b01_0, b01_1, f01);
                 let (b11_0, b11_1, f11) = c11.frame_bases(cycle, wrap);
+                let (b11_0, b11_1, f11) = normalize_frame_slice(c11, b11_0, b11_1, f11);
                 let n = nb
                     .min(c00.num_bones)
                     .min(c10.num_bones)
                     .min(c01.num_bones)
                     .min(c11.num_bones);
-                for i in 0..n {
-                    let (p00, q00) = c00.sample_bone_at(b00_0, b00_1, f00, i);
-                    let (p10, q10) = c10.sample_bone_at(b10_0, b10_1, f10, i);
-                    let pr0 = lerp3(p00, p10, sx);
-                    let qr0 = nlerp_quat(q00, q10, sx);
-                    let (p01, q01) = c01.sample_bone_at(b01_0, b01_1, f01, i);
-                    let (p11, q11) = c11.sample_bone_at(b11_0, b11_1, f11, i);
-                    let pr1 = lerp3(p01, p11, sx);
-                    let qr1 = nlerp_quat(q01, q11, sx);
-                    out_pos[i] = lerp3(pr0, pr1, sy);
-                    out_quat[i] = nlerp_quat(qr0, qr1, sy);
+                let p00_0 = &c00.pos[b00_0..b00_0 + n];
+                let p00_1 = &c00.pos[b00_1..b00_1 + n];
+                let q00_0 = &c00.quat[b00_0..b00_0 + n];
+                let q00_1 = &c00.quat[b00_1..b00_1 + n];
+                let p10_0 = &c10.pos[b10_0..b10_0 + n];
+                let p10_1 = &c10.pos[b10_1..b10_1 + n];
+                let q10_0 = &c10.quat[b10_0..b10_0 + n];
+                let q10_1 = &c10.quat[b10_1..b10_1 + n];
+                let p01_0 = &c01.pos[b01_0..b01_0 + n];
+                let p01_1 = &c01.pos[b01_1..b01_1 + n];
+                let q01_0 = &c01.quat[b01_0..b01_0 + n];
+                let q01_1 = &c01.quat[b01_1..b01_1 + n];
+                let p11_0 = &c11.pos[b11_0..b11_0 + n];
+                let p11_1 = &c11.pos[b11_1..b11_1 + n];
+                let q11_0 = &c11.quat[b11_0..b11_0 + n];
+                let q11_1 = &c11.quat[b11_1..b11_1 + n];
+                let op = &mut out_pos[..n];
+                let oq = &mut out_quat[..n];
+                if f00 > 0.0 && f10 > 0.0 && f01 > 0.0 && f11 > 0.0 {
+                    for i in 0..n {
+                        let p00 = lerp3(p00_0[i], p00_1[i], f00);
+                        let q00 = nlerp_quat(q00_0[i], q00_1[i], f00);
+                        let p10 = lerp3(p10_0[i], p10_1[i], f10);
+                        let q10 = nlerp_quat(q10_0[i], q10_1[i], f10);
+                        let pr0 = lerp3(p00, p10, sx);
+                        let qr0 = nlerp_quat(q00, q10, sx);
+                        let p01 = lerp3(p01_0[i], p01_1[i], f01);
+                        let q01 = nlerp_quat(q01_0[i], q01_1[i], f01);
+                        let p11 = lerp3(p11_0[i], p11_1[i], f11);
+                        let q11 = nlerp_quat(q11_0[i], q11_1[i], f11);
+                        let pr1 = lerp3(p01, p11, sx);
+                        let qr1 = nlerp_quat(q01, q11, sx);
+                        op[i] = lerp3(pr0, pr1, sy);
+                        oq[i] = nlerp_quat(qr0, qr1, sy);
+                    }
+                } else {
+                    for i in 0..n {
+                        let (p00, q00) = if f00 > 0.0 {
+                            (lerp3(p00_0[i], p00_1[i], f00), nlerp_quat(q00_0[i], q00_1[i], f00))
+                        } else {
+                            (p00_0[i], q00_0[i])
+                        };
+                        let (p10, q10) = if f10 > 0.0 {
+                            (lerp3(p10_0[i], p10_1[i], f10), nlerp_quat(q10_0[i], q10_1[i], f10))
+                        } else {
+                            (p10_0[i], q10_0[i])
+                        };
+                        let pr0 = lerp3(p00, p10, sx);
+                        let qr0 = nlerp_quat(q00, q10, sx);
+                        let (p01, q01) = if f01 > 0.0 {
+                            (lerp3(p01_0[i], p01_1[i], f01), nlerp_quat(q01_0[i], q01_1[i], f01))
+                        } else {
+                            (p01_0[i], q01_0[i])
+                        };
+                        let (p11, q11) = if f11 > 0.0 {
+                            (lerp3(p11_0[i], p11_1[i], f11), nlerp_quat(q11_0[i], q11_1[i], f11))
+                        } else {
+                            (p11_0[i], q11_0[i])
+                        };
+                        let pr1 = lerp3(p01, p11, sx);
+                        let qr1 = nlerp_quat(q01, q11, sx);
+                        op[i] = lerp3(pr0, pr1, sy);
+                        oq[i] = nlerp_quat(qr0, qr1, sy);
+                    }
                 }
             }
         }
@@ -829,64 +1010,54 @@ impl OverlaySeq {
                 }
             }
 
-            let mut tmp_p_s = [[0.0f32; 3]; MAX_STACK_BONES];
-            let mut tmp_q_s = [[0.0f32, 0.0, 0.0, 1.0]; MAX_STACK_BONES];
-            let mut tmp_p_h = Vec::new();
-            let mut tmp_q_h = Vec::new();
-            let (tmp_p, tmp_q): (&mut [[f32; 3]], &mut [[f32; 4]]) = if nb <= MAX_STACK_BONES {
-                (&mut tmp_p_s[..nb], &mut tmp_q_s[..nb])
-            } else {
-                tmp_p_h.resize(nb, [0.0f32; 3]);
-                tmp_q_h.resize(nb, [0.0f32, 0.0, 0.0, 1.0]);
-                (&mut tmp_p_h, &mut tmp_q_h)
-            };
-
-            if self.is_looping || self.is_realtime {
-                clip.sample(eval_cycle, move_x, move_y, tmp_p, tmp_q);
-            } else {
-                clip.sample_clamped(eval_cycle, move_x, move_y, tmp_p, tmp_q);
-            }
-
-            // For non-delta override layers with embedded aimmatrix autolayers (e.g., Heavy
-            // `layer_attackStand_PRIMARY_spoolup` / `_spooldown`), apply the aim layers onto
-            // the layer's own pose BEFORE weighted bone blending so bones with partial weight
-            // (`bip_pelvis=0.5..bip_spine_3=0.9`) blend smoothly between aimed base and aimed
-            // overlay with exact 1.0x aim instead of double-aiming.
-            if !self.is_delta && !self.aim_autolayers.is_empty() {
-                apply_aim_autolayers(
-                    &self.aim_autolayers,
-                    aim_matrices,
-                    eval_cycle,
-                    1.0,
-                    move_x,
-                    move_y,
-                    aim_yaw_deg,
-                    aim_pitch_deg,
-                    tmp_p,
-                    tmp_q,
-                );
-            }
-
-            for i in 0..nb {
-                let bw = if has_wl { self.bone_weights[i] } else { 1.0 };
-                let s2 = w_clamped * bw;
-                if s2 <= 1e-5 {
-                    continue;
-                }
-                if self.is_delta {
-                    pos[i][0] += tmp_p[i][0] * s2;
-                    pos[i][1] += tmp_p[i][1] * s2;
-                    pos[i][2] += tmp_p[i][2] * s2;
-                    quat[i] = if self.is_post {
-                        quat_ma(quat[i], s2, tmp_q[i])
-                    } else {
-                        quat_sm(s2, tmp_q[i], quat[i])
-                    };
+            with_pose_scratch(nb, |tmp_p, tmp_q| {
+                if self.is_looping || self.is_realtime {
+                    clip.sample(eval_cycle, move_x, move_y, tmp_p, tmp_q);
                 } else {
-                    pos[i] = lerp3(pos[i], tmp_p[i], s2);
-                    quat[i] = nlerp_quat(quat[i], tmp_q[i], s2);
+                    clip.sample_clamped(eval_cycle, move_x, move_y, tmp_p, tmp_q);
                 }
-            }
+
+                // For non-delta override layers with embedded aimmatrix autolayers (e.g., Heavy
+                // `layer_attackStand_PRIMARY_spoolup` / `_spooldown`), apply the aim layers onto
+                // the layer's own pose BEFORE weighted bone blending so bones with partial weight
+                // (`bip_pelvis=0.5..bip_spine_3=0.9`) blend smoothly between aimed base and aimed
+                // overlay with exact 1.0x aim instead of double-aiming.
+                if !self.is_delta && !self.aim_autolayers.is_empty() {
+                    apply_aim_autolayers(
+                        &self.aim_autolayers,
+                        aim_matrices,
+                        eval_cycle,
+                        1.0,
+                        move_x,
+                        move_y,
+                        aim_yaw_deg,
+                        aim_pitch_deg,
+                        tmp_p,
+                        tmp_q,
+                    );
+                }
+
+                for i in 0..nb {
+                    let bw = if has_wl { self.bone_weights[i] } else { 1.0 };
+                    let s2 = w_clamped * bw;
+                    if s2 <= 1e-5 {
+                        continue;
+                    }
+                    if self.is_delta {
+                        pos[i][0] += tmp_p[i][0] * s2;
+                        pos[i][1] += tmp_p[i][1] * s2;
+                        pos[i][2] += tmp_p[i][2] * s2;
+                        quat[i] = if self.is_post {
+                            quat_ma(quat[i], s2, tmp_q[i])
+                        } else {
+                            quat_sm(s2, tmp_q[i], quat[i])
+                        };
+                    } else {
+                        pos[i] = lerp3(pos[i], tmp_p[i], s2);
+                        quat[i] = nlerp_quat(quat[i], tmp_q[i], s2);
+                    }
+                }
+            });
         }
 
         apply_autolayers(
@@ -2398,28 +2569,18 @@ impl ClassAnimSet {
                     apply_aim(&sc.aim_run, up_p, up_q, app);
                 } else {
                     let t = (move_mag - 0.02) / 0.18;
-                    let mut run_p_s = [[0.0f32; 3]; MAX_STACK_BONES];
-                    let mut run_q_s = [[0.0f32, 0.0, 0.0, 1.0]; MAX_STACK_BONES];
-                    let mut run_p_h = Vec::new();
-                    let mut run_q_h = Vec::new();
-                    let (run_p, run_q): (&mut [[f32; 3]], &mut [[f32; 4]]) =
-                        if nb <= MAX_STACK_BONES {
-                            (&mut run_p_s[..nb], &mut run_q_s[..nb])
+                    with_pose_scratch(nb, |run_p, run_q| {
+                        sc.stand.sample_cycle(st.cycle, up_p, up_q);
+                        sc.run.sample(st.cycle, st.move_x, st.move_y, run_p, run_q);
+                        if sc.aim_stand == sc.aim_run {
+                            blend_pose_in_place(up_p, up_q, run_p, run_q, t);
+                            apply_aim(&sc.aim_stand, up_p, up_q, app);
                         } else {
-                            run_p_h.resize(nb, [0.0f32; 3]);
-                            run_q_h.resize(nb, [0.0f32, 0.0, 0.0, 1.0]);
-                            (&mut run_p_h, &mut run_q_h)
-                        };
-                    sc.stand.sample_cycle(st.cycle, up_p, up_q);
-                    sc.run.sample(st.cycle, st.move_x, st.move_y, run_p, run_q);
-                    if sc.aim_stand == sc.aim_run {
-                        blend_pose_in_place(up_p, up_q, run_p, run_q, t);
-                        apply_aim(&sc.aim_stand, up_p, up_q, app);
-                    } else {
-                        apply_aim(&sc.aim_stand, up_p, up_q, app);
-                        apply_aim(&sc.aim_run, run_p, run_q, app);
-                        blend_pose_in_place(up_p, up_q, run_p, run_q, t);
-                    }
+                            apply_aim(&sc.aim_stand, up_p, up_q, app);
+                            apply_aim(&sc.aim_run, run_p, run_q, app);
+                            blend_pose_in_place(up_p, up_q, run_p, run_q, t);
+                        }
+                    });
                 }
             };
 
@@ -2434,29 +2595,19 @@ impl ClassAnimSet {
                     apply_aim(&sc.aim_crouch_walk, cr_p, cr_q, app);
                 } else {
                     let t = (move_mag - 0.02) / 0.18;
-                    let mut cw_p_s = [[0.0f32; 3]; MAX_STACK_BONES];
-                    let mut cw_q_s = [[0.0f32, 0.0, 0.0, 1.0]; MAX_STACK_BONES];
-                    let mut cw_p_h = Vec::new();
-                    let mut cw_q_h = Vec::new();
-                    let (cw_p, cw_q): (&mut [[f32; 3]], &mut [[f32; 4]]) = if nb <= MAX_STACK_BONES
-                    {
-                        (&mut cw_p_s[..nb], &mut cw_q_s[..nb])
-                    } else {
-                        cw_p_h.resize(nb, [0.0f32; 3]);
-                        cw_q_h.resize(nb, [0.0f32, 0.0, 0.0, 1.0]);
-                        (&mut cw_p_h, &mut cw_q_h)
-                    };
-                    sc.crouch.sample_cycle(st.cycle, cr_p, cr_q);
-                    sc.crouch_walk
-                        .sample(st.cycle, st.move_x, st.move_y, cw_p, cw_q);
-                    if sc.aim_crouch == sc.aim_crouch_walk {
-                        blend_pose_in_place(cr_p, cr_q, cw_p, cw_q, t);
-                        apply_aim(&sc.aim_crouch, cr_p, cr_q, app);
-                    } else {
-                        apply_aim(&sc.aim_crouch, cr_p, cr_q, app);
-                        apply_aim(&sc.aim_crouch_walk, cw_p, cw_q, app);
-                        blend_pose_in_place(cr_p, cr_q, cw_p, cw_q, t);
-                    }
+                    with_pose_scratch(nb, |cw_p, cw_q| {
+                        sc.crouch.sample_cycle(st.cycle, cr_p, cr_q);
+                        sc.crouch_walk
+                            .sample(st.cycle, st.move_x, st.move_y, cw_p, cw_q);
+                        if sc.aim_crouch == sc.aim_crouch_walk {
+                            blend_pose_in_place(cr_p, cr_q, cw_p, cw_q, t);
+                            apply_aim(&sc.aim_crouch, cr_p, cr_q, app);
+                        } else {
+                            apply_aim(&sc.aim_crouch, cr_p, cr_q, app);
+                            apply_aim(&sc.aim_crouch_walk, cw_p, cw_q, app);
+                            blend_pose_in_place(cr_p, cr_q, cw_p, cw_q, t);
+                        }
+                    });
                 }
             };
 
@@ -2465,20 +2616,11 @@ impl ClassAnimSet {
             } else if st.crouch_blend >= 0.999 {
                 eval_crouch(p, q, applied);
             } else {
-                let mut tmp_p_s = [[0.0f32; 3]; MAX_STACK_BONES];
-                let mut tmp_q_s = [[0.0f32, 0.0, 0.0, 1.0]; MAX_STACK_BONES];
-                let mut tmp_p_h = Vec::new();
-                let mut tmp_q_h = Vec::new();
-                let (tmp_p, tmp_q): (&mut [[f32; 3]], &mut [[f32; 4]]) = if nb <= MAX_STACK_BONES {
-                    (&mut tmp_p_s[..nb], &mut tmp_q_s[..nb])
-                } else {
-                    tmp_p_h.resize(nb, [0.0f32; 3]);
-                    tmp_q_h.resize(nb, [0.0f32, 0.0, 0.0, 1.0]);
-                    (&mut tmp_p_h, &mut tmp_q_h)
-                };
-                eval_upright(p, q, applied);
-                eval_crouch(tmp_p, tmp_q, applied);
-                blend_pose_in_place(p, q, tmp_p, tmp_q, st.crouch_blend);
+                with_pose_scratch(nb, |tmp_p, tmp_q| {
+                    eval_upright(p, q, applied);
+                    eval_crouch(tmp_p, tmp_q, applied);
+                    blend_pose_in_place(p, q, tmp_p, tmp_q, st.crouch_blend);
+                });
             }
         };
 
@@ -2527,28 +2669,18 @@ impl ClassAnimSet {
                         apply_aim(aim_dr, up_p, up_q, app);
                     } else {
                         let t = (move_mag - 0.02) / 0.18;
-                        let mut run_p_s = [[0.0f32; 3]; MAX_STACK_BONES];
-                        let mut run_q_s = [[0.0f32, 0.0, 0.0, 1.0]; MAX_STACK_BONES];
-                        let mut run_p_h = Vec::new();
-                        let mut run_q_h = Vec::new();
-                        let (run_p, run_q): (&mut [[f32; 3]], &mut [[f32; 4]]) =
-                            if nb <= MAX_STACK_BONES {
-                                (&mut run_p_s[..nb], &mut run_q_s[..nb])
+                        with_pose_scratch(nb, |run_p, run_q| {
+                            dep_stand.sample_cycle(st.cycle, up_p, up_q);
+                            dep_run.sample(st.cycle, st.move_x, st.move_y, run_p, run_q);
+                            if aim_ds == aim_dr {
+                                blend_pose_in_place(up_p, up_q, run_p, run_q, t);
+                                apply_aim(aim_ds, up_p, up_q, app);
                             } else {
-                                run_p_h.resize(nb, [0.0f32; 3]);
-                                run_q_h.resize(nb, [0.0f32, 0.0, 0.0, 1.0]);
-                                (&mut run_p_h, &mut run_q_h)
-                            };
-                        dep_stand.sample_cycle(st.cycle, up_p, up_q);
-                        dep_run.sample(st.cycle, st.move_x, st.move_y, run_p, run_q);
-                        if aim_ds == aim_dr {
-                            blend_pose_in_place(up_p, up_q, run_p, run_q, t);
-                            apply_aim(aim_ds, up_p, up_q, app);
-                        } else {
-                            apply_aim(aim_ds, up_p, up_q, app);
-                            apply_aim(aim_dr, run_p, run_q, app);
-                            blend_pose_in_place(up_p, up_q, run_p, run_q, t);
-                        }
+                                apply_aim(aim_ds, up_p, up_q, app);
+                                apply_aim(aim_dr, run_p, run_q, app);
+                                blend_pose_in_place(up_p, up_q, run_p, run_q, t);
+                            }
+                        });
                     }
                 };
 
@@ -2562,28 +2694,18 @@ impl ClassAnimSet {
                         apply_aim(aim_dcw, cr_p, cr_q, app);
                     } else {
                         let t = (move_mag - 0.02) / 0.18;
-                        let mut cw_p_s = [[0.0f32; 3]; MAX_STACK_BONES];
-                        let mut cw_q_s = [[0.0f32, 0.0, 0.0, 1.0]; MAX_STACK_BONES];
-                        let mut cw_p_h = Vec::new();
-                        let mut cw_q_h = Vec::new();
-                        let (cw_p, cw_q): (&mut [[f32; 3]], &mut [[f32; 4]]) =
-                            if nb <= MAX_STACK_BONES {
-                                (&mut cw_p_s[..nb], &mut cw_q_s[..nb])
+                        with_pose_scratch(nb, |cw_p, cw_q| {
+                            dep_crouch.sample_cycle(st.cycle, cr_p, cr_q);
+                            dep_cwalk.sample(st.cycle, st.move_x, st.move_y, cw_p, cw_q);
+                            if aim_dc == aim_dcw {
+                                blend_pose_in_place(cr_p, cr_q, cw_p, cw_q, t);
+                                apply_aim(aim_dc, cr_p, cr_q, app);
                             } else {
-                                cw_p_h.resize(nb, [0.0f32; 3]);
-                                cw_q_h.resize(nb, [0.0f32, 0.0, 0.0, 1.0]);
-                                (&mut cw_p_h, &mut cw_q_h)
-                            };
-                        dep_crouch.sample_cycle(st.cycle, cr_p, cr_q);
-                        dep_cwalk.sample(st.cycle, st.move_x, st.move_y, cw_p, cw_q);
-                        if aim_dc == aim_dcw {
-                            blend_pose_in_place(cr_p, cr_q, cw_p, cw_q, t);
-                            apply_aim(aim_dc, cr_p, cr_q, app);
-                        } else {
-                            apply_aim(aim_dc, cr_p, cr_q, app);
-                            apply_aim(aim_dcw, cw_p, cw_q, app);
-                            blend_pose_in_place(cr_p, cr_q, cw_p, cw_q, t);
-                        }
+                                apply_aim(aim_dc, cr_p, cr_q, app);
+                                apply_aim(aim_dcw, cw_p, cw_q, app);
+                                blend_pose_in_place(cr_p, cr_q, cw_p, cw_q, t);
+                            }
+                        });
                     }
                 };
 
@@ -2592,20 +2714,11 @@ impl ClassAnimSet {
             } else if st.crouch_blend >= 0.999 {
                 eval_crouch_dep(p, q, applied);
             } else {
-                let mut tmp_p_s = [[0.0f32; 3]; MAX_STACK_BONES];
-                let mut tmp_q_s = [[0.0f32, 0.0, 0.0, 1.0]; MAX_STACK_BONES];
-                let mut tmp_p_h = Vec::new();
-                let mut tmp_q_h = Vec::new();
-                let (tmp_p, tmp_q): (&mut [[f32; 3]], &mut [[f32; 4]]) = if nb <= MAX_STACK_BONES {
-                    (&mut tmp_p_s[..nb], &mut tmp_q_s[..nb])
-                } else {
-                    tmp_p_h.resize(nb, [0.0f32; 3]);
-                    tmp_q_h.resize(nb, [0.0f32, 0.0, 0.0, 1.0]);
-                    (&mut tmp_p_h, &mut tmp_q_h)
-                };
-                eval_upright_dep(p, q, applied);
-                eval_crouch_dep(tmp_p, tmp_q, applied);
-                blend_pose_in_place(p, q, tmp_p, tmp_q, st.crouch_blend);
+                with_pose_scratch(nb, |tmp_p, tmp_q| {
+                    eval_upright_dep(p, q, applied);
+                    eval_crouch_dep(tmp_p, tmp_q, applied);
+                    blend_pose_in_place(p, q, tmp_p, tmp_q, st.crouch_blend);
+                });
             }
         };
 
@@ -2615,21 +2728,11 @@ impl ClassAnimSet {
             } else if st.deployed_blend >= 0.999 {
                 eval_ground_deployed(p, q, applied);
             } else {
-                let mut dep_p_s = [[0.0f32; 3]; MAX_STACK_BONES];
-                let mut dep_q_s = [[0.0f32, 0.0, 0.0, 1.0]; MAX_STACK_BONES];
-                let mut dep_p_h = Vec::new();
-                let mut dep_q_h = Vec::new();
-                let (dep_p, dep_q): (&mut [[f32; 3]], &mut [[f32; 4]]) =
-                    if nb <= MAX_STACK_BONES {
-                        (&mut dep_p_s[..nb], &mut dep_q_s[..nb])
-                    } else {
-                        dep_p_h.resize(nb, [0.0f32; 3]);
-                        dep_q_h.resize(nb, [0.0f32, 0.0, 0.0, 1.0]);
-                        (&mut dep_p_h, &mut dep_q_h)
-                    };
-                eval_ground_normal(p, q, applied);
-                eval_ground_deployed(dep_p, dep_q, applied);
-                blend_pose_in_place(p, q, dep_p, dep_q, st.deployed_blend);
+                with_pose_scratch(nb, |dep_p, dep_q| {
+                    eval_ground_normal(p, q, applied);
+                    eval_ground_deployed(dep_p, dep_q, applied);
+                    blend_pose_in_place(p, q, dep_p, dep_q, st.deployed_blend);
+                });
             }
         };
 
@@ -2681,51 +2784,42 @@ impl ClassAnimSet {
             } else {
                 // Smooth 100ms crossfade centered at TF2's 0.50s `JUMP_START -> JUMP_FLOAT` threshold
                 let t = (elapsed - 0.45) / 0.10;
-                let mut jf_p_s = [[0.0f32; 3]; MAX_STACK_BONES];
-                let mut jf_q_s = [[0.0f32, 0.0, 0.0, 1.0]; MAX_STACK_BONES];
-                let mut jf_p_h = Vec::new();
-                let mut jf_q_h = Vec::new();
-                let (jf_p, jf_q): (&mut [[f32; 3]], &mut [[f32; 4]]) = if nb <= MAX_STACK_BONES {
-                    (&mut jf_p_s[..nb], &mut jf_q_s[..nb])
-                } else {
-                    jf_p_h.resize(nb, [0.0f32; 3]);
-                    jf_q_h.resize(nb, [0.0f32, 0.0, 0.0, 1.0]);
-                    (&mut jf_p_h, &mut jf_q_h)
-                };
-                sc.jump_start
-                    .sample_clamped(js_cycle, st.move_x, st.move_y, p, q);
-                apply_autolayers(
-                    &sc.jump_start_layers,
-                    js_cycle,
-                    1.0,
-                    st.time_secs,
-                    st.move_x,
-                    st.move_y,
-                    aim_yaw_deg,
-                    aim_pitch_deg,
-                    &self.aim_matrices,
-                    p,
-                    q,
-                );
-                apply_aim(&sc.aim_jump_start, p, q, applied);
+                with_pose_scratch(nb, |jf_p, jf_q| {
+                    sc.jump_start
+                        .sample_clamped(js_cycle, st.move_x, st.move_y, p, q);
+                    apply_autolayers(
+                        &sc.jump_start_layers,
+                        js_cycle,
+                        1.0,
+                        st.time_secs,
+                        st.move_x,
+                        st.move_y,
+                        aim_yaw_deg,
+                        aim_pitch_deg,
+                        &self.aim_matrices,
+                        p,
+                        q,
+                    );
+                    apply_aim(&sc.aim_jump_start, p, q, applied);
 
-                sc.jump_float
-                    .sample(st.cycle, st.move_x, st.move_y, jf_p, jf_q);
-                apply_autolayers(
-                    &sc.jump_float_layers,
-                    st.cycle,
-                    1.0,
-                    st.time_secs,
-                    st.move_x,
-                    st.move_y,
-                    aim_yaw_deg,
-                    aim_pitch_deg,
-                    &self.aim_matrices,
-                    jf_p,
-                    jf_q,
-                );
-                apply_aim(&sc.aim_jump_float, jf_p, jf_q, applied);
-                blend_pose_in_place(p, q, jf_p, jf_q, t);
+                    sc.jump_float
+                        .sample(st.cycle, st.move_x, st.move_y, jf_p, jf_q);
+                    apply_autolayers(
+                        &sc.jump_float_layers,
+                        st.cycle,
+                        1.0,
+                        st.time_secs,
+                        st.move_x,
+                        st.move_y,
+                        aim_yaw_deg,
+                        aim_pitch_deg,
+                        &self.aim_matrices,
+                        jf_p,
+                        jf_q,
+                    );
+                    apply_aim(&sc.aim_jump_float, jf_p, jf_q, applied);
+                    blend_pose_in_place(p, q, jf_p, jf_q, t);
+                });
             }
         };
 
@@ -2755,32 +2849,22 @@ impl ClassAnimSet {
         } else if st.jump_blend <= 0.001 && st.air_blend <= 0.001 {
             eval_ground(out_pos, out_quat, &mut applied_aim);
         } else {
-            let mut tmp_p_s = [[0.0f32; 3]; MAX_STACK_BONES];
-            let mut tmp_q_s = [[0.0f32, 0.0, 0.0, 1.0]; MAX_STACK_BONES];
-            let mut tmp_p_h = Vec::new();
-            let mut tmp_q_h = Vec::new();
-            let (tmp_p, tmp_q): (&mut [[f32; 3]], &mut [[f32; 4]]) = if nb <= MAX_STACK_BONES {
-                (&mut tmp_p_s[..nb], &mut tmp_q_s[..nb])
-            } else {
-                tmp_p_h.resize(nb, [0.0f32; 3]);
-                tmp_q_h.resize(nb, [0.0f32, 0.0, 0.0, 1.0]);
-                (&mut tmp_p_h, &mut tmp_q_h)
-            };
+            with_pose_scratch(nb, |tmp_p, tmp_q| {
+                if st.jump_blend >= 0.999 {
+                    eval_jump(out_pos, out_quat, &mut applied_aim);
+                } else if st.jump_blend <= 0.001 {
+                    eval_ground(out_pos, out_quat, &mut applied_aim);
+                } else {
+                    eval_ground(out_pos, out_quat, &mut applied_aim);
+                    eval_jump(tmp_p, tmp_q, &mut applied_aim);
+                    blend_pose_in_place(out_pos, out_quat, tmp_p, tmp_q, st.jump_blend);
+                }
 
-            if st.jump_blend >= 0.999 {
-                eval_jump(out_pos, out_quat, &mut applied_aim);
-            } else if st.jump_blend <= 0.001 {
-                eval_ground(out_pos, out_quat, &mut applied_aim);
-            } else {
-                eval_ground(out_pos, out_quat, &mut applied_aim);
-                eval_jump(tmp_p, tmp_q, &mut applied_aim);
-                blend_pose_in_place(out_pos, out_quat, tmp_p, tmp_q, st.jump_blend);
-            }
-
-            if st.air_blend > 0.001 {
-                eval_airwalk(tmp_p, tmp_q, &mut applied_aim);
-                blend_pose_in_place(out_pos, out_quat, tmp_p, tmp_q, st.air_blend);
-            }
+                if st.air_blend > 0.001 {
+                    eval_airwalk(tmp_p, tmp_q, &mut applied_aim);
+                    blend_pose_in_place(out_pos, out_quat, tmp_p, tmp_q, st.air_blend);
+                }
+            });
         }
 
         applied_aim
@@ -2801,116 +2885,112 @@ impl ClassAnimSet {
         let nb = self.mesh_bones.len();
         let bone_offset = out_gpu_mats.len() as u32;
 
-        let mut pos_stack = [[0.0f32; 3]; MAX_STACK_BONES];
-        let mut quat_stack = [[0.0f32, 0.0, 0.0, 1.0]; MAX_STACK_BONES];
-        let mut pos_heap = Vec::new();
-        let mut quat_heap = Vec::new();
-        let (local_pos, local_quat): (&mut [[f32; 3]], &mut [[f32; 4]]) = if nb <= MAX_STACK_BONES {
-            (&mut pos_stack[..nb], &mut quat_stack[..nb])
-        } else {
-            pos_heap.resize(nb, [0.0f32; 3]);
-            quat_heap.resize(nb, [0.0f32, 0.0, 0.0, 1.0]);
-            (&mut pos_heap, &mut quat_heap)
-        };
-
-        let sc = self.stance_clips(anim_state.stance);
-        let mut applied_aim = self.eval_stance_pose(
-            sc,
-            anim_state,
-            aim_yaw_deg,
-            aim_pitch_deg,
-            local_pos,
-            local_quat,
-        );
-
-        // Smooth weapon-switch stance crossfade
-        if anim_state.stance_blend < 0.999 && anim_state.prev_stance != anim_state.stance {
-            let mut prev_p_s = [[0.0f32; 3]; MAX_STACK_BONES];
-            let mut prev_q_s = [[0.0f32, 0.0, 0.0, 1.0]; MAX_STACK_BONES];
-            let mut prev_p_h = Vec::new();
-            let mut prev_q_h = Vec::new();
-            let (prev_p, prev_q): (&mut [[f32; 3]], &mut [[f32; 4]]) = if nb <= MAX_STACK_BONES {
-                (&mut prev_p_s[..nb], &mut prev_q_s[..nb])
-            } else {
-                prev_p_h.resize(nb, [0.0f32; 3]);
-                prev_q_h.resize(nb, [0.0f32, 0.0, 0.0, 1.0]);
-                (&mut prev_p_h, &mut prev_q_h)
-            };
-            let prev_sc = self.stance_clips(anim_state.prev_stance);
-            let prev_aim = self.eval_stance_pose(
-                prev_sc,
+        with_pose_scratch(nb, |local_pos, local_quat| {
+            let sc = self.stance_clips(anim_state.stance);
+            let mut applied_aim = self.eval_stance_pose(
+                sc,
                 anim_state,
                 aim_yaw_deg,
                 aim_pitch_deg,
-                prev_p,
-                prev_q,
-            );
-            applied_aim = applied_aim || prev_aim;
-            // Blend from `prev` (weight 1 - stance_blend) toward `cur` (weight stance_blend)
-            blend_pose_in_place(
                 local_pos,
                 local_quat,
-                prev_p,
-                prev_q,
-                1.0 - anim_state.stance_blend,
             );
-        }
 
-        // Overlay active Valve gesture slots (`C_BaseAnimatingOverlay::AccumulateLayers`):
-        // 1. `GESTURE_SLOT_ATTACK_AND_RELOAD`: firing recoil, melee swing, spoolup/down, reload
-        let stance_age = anim_state.time_secs - anim_state.stance_change_time;
-        let mut applied_action = false;
-        if let Some((kind, elapsed, variant)) = anim_state.action_gesture {
-            // Suppress firing/reload gesture from a previously holstered weapon right after weapon switch
-            let from_prev_stance = stance_age >= 0.0 && stance_age < elapsed && stance_age < 1.5;
-            if !from_prev_stance && elapsed >= 0.0 {
-                let crouch_pose = anim_state.crouch_blend > 0.5;
-                let seq_opt: Option<&OverlaySeq> = match kind {
-                    ActionGestureKind::AttackPrimary => {
-                        if crouch_pose {
-                            if (variant & 1) != 0 {
-                                sc.attack_crouch_alt
-                                    .as_ref()
-                                    .or(sc.attack_crouch.as_ref())
-                                    .or(sc.attack_stand_alt.as_ref())
-                                    .or(sc.attack_stand.as_ref())
+            // Smooth weapon-switch stance crossfade
+            if anim_state.stance_blend < 0.999 && anim_state.prev_stance != anim_state.stance {
+                with_pose_scratch(nb, |prev_p, prev_q| {
+                    let prev_sc = self.stance_clips(anim_state.prev_stance);
+                    let prev_aim = self.eval_stance_pose(
+                        prev_sc,
+                        anim_state,
+                        aim_yaw_deg,
+                        aim_pitch_deg,
+                        prev_p,
+                        prev_q,
+                    );
+                    applied_aim = applied_aim || prev_aim;
+                    // Blend from `prev` (weight 1 - stance_blend) toward `cur` (weight stance_blend)
+                    blend_pose_in_place(
+                        local_pos,
+                        local_quat,
+                        prev_p,
+                        prev_q,
+                        1.0 - anim_state.stance_blend,
+                    );
+                });
+            }
+
+            // Overlay active Valve gesture slots (`C_BaseAnimatingOverlay::AccumulateLayers`):
+            // 1. `GESTURE_SLOT_ATTACK_AND_RELOAD`: firing recoil, melee swing, spoolup/down, reload
+            let stance_age = anim_state.time_secs - anim_state.stance_change_time;
+            let mut applied_action = false;
+            if let Some((kind, elapsed, variant)) = anim_state.action_gesture {
+                // Suppress firing/reload gesture from a previously holstered weapon right after weapon switch
+                let from_prev_stance = stance_age >= 0.0 && stance_age < elapsed && stance_age < 1.5;
+                if !from_prev_stance && elapsed >= 0.0 {
+                    let crouch_pose = anim_state.crouch_blend > 0.5;
+                    let seq_opt: Option<&OverlaySeq> = match kind {
+                        ActionGestureKind::AttackPrimary => {
+                            if crouch_pose {
+                                if (variant & 1) != 0 {
+                                    sc.attack_crouch_alt
+                                        .as_ref()
+                                        .or(sc.attack_crouch.as_ref())
+                                        .or(sc.attack_stand_alt.as_ref())
+                                        .or(sc.attack_stand.as_ref())
+                                } else {
+                                    sc.attack_crouch.as_ref().or(sc.attack_stand.as_ref())
+                                }
+                            } else if (variant & 1) != 0 {
+                                sc.attack_stand_alt.as_ref().or(sc.attack_stand.as_ref())
                             } else {
-                                sc.attack_crouch.as_ref().or(sc.attack_stand.as_ref())
+                                sc.attack_stand.as_ref()
                             }
-                        } else if (variant & 1) != 0 {
-                            sc.attack_stand_alt.as_ref().or(sc.attack_stand.as_ref())
-                        } else {
-                            sc.attack_stand.as_ref()
                         }
-                    }
-                    ActionGestureKind::AttackSecondary => {
-                        sc.attack_secondary.as_ref().or(sc.attack_stand.as_ref())
-                    }
-                    ActionGestureKind::AttackPre => {
-                        if crouch_pose {
-                            sc.attack_pre_crouch.as_ref().or(sc.attack_pre.as_ref())
-                        } else {
-                            sc.attack_pre.as_ref()
+                        ActionGestureKind::AttackSecondary => {
+                            sc.attack_secondary.as_ref().or(sc.attack_stand.as_ref())
                         }
-                    }
-                    ActionGestureKind::AttackPost => {
-                        if crouch_pose {
-                            sc.attack_post_crouch.as_ref().or(sc.attack_post.as_ref())
-                        } else {
-                            sc.attack_post.as_ref()
+                        ActionGestureKind::AttackPre => {
+                            if crouch_pose {
+                                sc.attack_pre_crouch.as_ref().or(sc.attack_pre.as_ref())
+                            } else {
+                                sc.attack_pre.as_ref()
+                            }
                         }
-                    }
-                    ActionGestureKind::ReloadStart => sc.reload_start.as_ref(),
-                    ActionGestureKind::ReloadLoop => {
-                        sc.reload_loop.as_ref().or(sc.reload_start.as_ref())
-                    }
-                    ActionGestureKind::ReloadEnd => sc.reload_end.as_ref(),
-                };
-                if let Some(seq) = seq_opt {
-                    let dur = seq.duration_secs.max(0.03);
-                    if seq.is_looping {
-                        if elapsed < dur * 1.35 || anim_state.is_healing_beam {
-                            let cycle = wrap01(elapsed * seq.cps);
+                        ActionGestureKind::AttackPost => {
+                            if crouch_pose {
+                                sc.attack_post_crouch.as_ref().or(sc.attack_post.as_ref())
+                            } else {
+                                sc.attack_post.as_ref()
+                            }
+                        }
+                        ActionGestureKind::ReloadStart => sc.reload_start.as_ref(),
+                        ActionGestureKind::ReloadLoop => {
+                            sc.reload_loop.as_ref().or(sc.reload_start.as_ref())
+                        }
+                        ActionGestureKind::ReloadEnd => sc.reload_end.as_ref(),
+                    };
+                    if let Some(seq) = seq_opt {
+                        let dur = seq.duration_secs.max(0.03);
+                        if seq.is_looping {
+                            if elapsed < dur * 1.35 || anim_state.is_healing_beam {
+                                let cycle = wrap01(elapsed * seq.cps);
+                                seq.apply(
+                                    cycle,
+                                    1.0,
+                                    anim_state.time_secs,
+                                    anim_state.move_x,
+                                    anim_state.move_y,
+                                    aim_yaw_deg,
+                                    aim_pitch_deg,
+                                    &self.aim_matrices,
+                                    local_pos,
+                                    local_quat,
+                                );
+                                applied_action = true;
+                            }
+                        } else if elapsed < dur {
+                            let cycle = (elapsed / dur).clamp(0.0, 1.0);
                             seq.apply(
                                 cycle,
                                 1.0,
@@ -2925,125 +3005,110 @@ impl ClassAnimSet {
                             );
                             applied_action = true;
                         }
-                    } else if elapsed < dur {
-                        let cycle = (elapsed / dur).clamp(0.0, 1.0);
-                        seq.apply(
-                            cycle,
-                            1.0,
-                            anim_state.time_secs,
-                            anim_state.move_x,
-                            anim_state.move_y,
-                            aim_yaw_deg,
-                            aim_pitch_deg,
-                            &self.aim_matrices,
-                            local_pos,
-                            local_quat,
-                        );
-                        applied_action = true;
                     }
                 }
             }
-        }
-        // Continuous Medic healing beam (`AttackStand_SECONDARY` loops while beam is active)
-        if !applied_action
-            && anim_state.is_healing_beam
-            && anim_state.stance == WeaponStance::Secondary
-        {
-            if let Some(seq) = sc.attack_stand.as_ref() {
-                let cycle = wrap01(anim_state.time_secs * seq.cps);
-                seq.apply(
-                    cycle,
-                    1.0,
-                    anim_state.time_secs,
-                    anim_state.move_x,
-                    anim_state.move_y,
-                    aim_yaw_deg,
-                    aim_pitch_deg,
-                    &self.aim_matrices,
-                    local_pos,
-                    local_quat,
-                );
-            }
-        }
-
-        // 2. `GESTURE_SLOT_JUMP`: Scout double-jump kick/spin & all-class jump-land knee bend
-        if let Some((jkind, elapsed)) = anim_state.jump_gesture {
-            if elapsed >= 0.0 {
-                let seq_opt: Option<&OverlaySeq> = match jkind {
-                    JumpGestureKind::DoubleJump => self.double_jump.as_ref(),
-                    JumpGestureKind::JumpLand => sc.jump_land.as_ref(),
-                };
-                if let Some(seq) = seq_opt {
-                    let dur = seq.duration_secs.max(0.03);
-                    if elapsed < dur {
-                        let cycle = (elapsed / dur).clamp(0.0, 1.0);
-                        seq.apply(
-                            cycle,
-                            1.0,
-                            anim_state.time_secs,
-                            anim_state.move_x,
-                            anim_state.move_y,
-                            aim_yaw_deg,
-                            aim_pitch_deg,
-                            &self.aim_matrices,
-                            local_pos,
-                            local_quat,
-                        );
-                    }
+            // Continuous Medic healing beam (`AttackStand_SECONDARY` loops while beam is active)
+            if !applied_action
+                && anim_state.is_healing_beam
+                && anim_state.stance == WeaponStance::Secondary
+            {
+                if let Some(seq) = sc.attack_stand.as_ref() {
+                    let cycle = wrap01(anim_state.time_secs * seq.cps);
+                    seq.apply(
+                        cycle,
+                        1.0,
+                        anim_state.time_secs,
+                        anim_state.move_x,
+                        anim_state.move_y,
+                        aim_yaw_deg,
+                        aim_pitch_deg,
+                        &self.aim_matrices,
+                        local_pos,
+                        local_quat,
+                    );
                 }
             }
-        }
 
-        // Fused global bone hierarchy + GPU skinning emit using compact SoA arrays
-        // (avoids touching 160B `MdlBone` and keeps `g` hot in YMM registers!).
-        out_globals.clear();
-        out_globals.reserve(nb);
-        out_gpu_mats.reserve(nb);
-        let parents = &self.bone_parents;
-        let p2b = &self.pose_to_bone;
-        if applied_aim {
-            for i in 0..nb {
-                let local_m = quat_pos_to_mat3x4(local_quat[i], local_pos[i]);
-                let par = parents[i];
-                let g = if par >= 0 && (par as usize) < i {
-                    mul_mat3x4(out_globals[par as usize], local_m)
-                } else {
-                    local_m
-                };
-                out_globals.push(g);
-                out_gpu_mats.push(mul_mat3x4(g, p2b[i]));
-            }
-        } else {
-            for i in 0..nb {
-                let local_m = quat_pos_to_mat3x4(local_quat[i], local_pos[i]);
-                let par = parents[i];
-                let g = if par >= 0 && (par as usize) < i {
-                    mul_mat3x4(out_globals[par as usize], local_m)
-                } else {
-                    local_m
-                };
-                out_globals.push(g);
-            }
-            let clamped_pitch = aim_pitch_deg.clamp(-65.0, 65.0);
-            if clamped_pitch.abs() > 1.5 {
-                if let Some(sp) = self.spine_pivot_idx {
-                    let pivot = [
-                        out_globals[sp][0][3],
-                        out_globals[sp][1][3],
-                        out_globals[sp][2][3],
-                    ];
-                    let pitch_m = pitch_around_pivot(pivot, (clamped_pitch * 0.65).to_radians());
-                    for i in 0..nb {
-                        if self.upper_body_mask[i] {
-                            out_globals[i] = mul_mat3x4(pitch_m, out_globals[i]);
+            // 2. `GESTURE_SLOT_JUMP`: Scout double-jump kick/spin & all-class jump-land knee bend
+            if let Some((jkind, elapsed)) = anim_state.jump_gesture {
+                if elapsed >= 0.0 {
+                    let seq_opt: Option<&OverlaySeq> = match jkind {
+                        JumpGestureKind::DoubleJump => self.double_jump.as_ref(),
+                        JumpGestureKind::JumpLand => sc.jump_land.as_ref(),
+                    };
+                    if let Some(seq) = seq_opt {
+                        let dur = seq.duration_secs.max(0.03);
+                        if elapsed < dur {
+                            let cycle = (elapsed / dur).clamp(0.0, 1.0);
+                            seq.apply(
+                                cycle,
+                                1.0,
+                                anim_state.time_secs,
+                                anim_state.move_x,
+                                anim_state.move_y,
+                                aim_yaw_deg,
+                                aim_pitch_deg,
+                                &self.aim_matrices,
+                                local_pos,
+                                local_quat,
+                            );
                         }
                     }
                 }
             }
-            for i in 0..nb {
-                out_gpu_mats.push(mul_mat3x4(out_globals[i], p2b[i]));
+
+            // Fused global bone hierarchy + GPU skinning emit using compact SoA arrays
+            // (avoids touching 160B `MdlBone` and keeps `g` hot in YMM registers!).
+            out_globals.clear();
+            out_globals.reserve(nb);
+            out_gpu_mats.reserve(nb);
+            let parents = &self.bone_parents;
+            let p2b = &self.pose_to_bone;
+            if applied_aim {
+                for i in 0..nb {
+                    let local_m = quat_pos_to_mat3x4(local_quat[i], local_pos[i]);
+                    let par = parents[i];
+                    let g = if par >= 0 && (par as usize) < i {
+                        mul_mat3x4(out_globals[par as usize], local_m)
+                    } else {
+                        local_m
+                    };
+                    out_globals.push(g);
+                    out_gpu_mats.push(mul_mat3x4(g, p2b[i]));
+                }
+            } else {
+                for i in 0..nb {
+                    let local_m = quat_pos_to_mat3x4(local_quat[i], local_pos[i]);
+                    let par = parents[i];
+                    let g = if par >= 0 && (par as usize) < i {
+                        mul_mat3x4(out_globals[par as usize], local_m)
+                    } else {
+                        local_m
+                    };
+                    out_globals.push(g);
+                }
+                let clamped_pitch = aim_pitch_deg.clamp(-65.0, 65.0);
+                if clamped_pitch.abs() > 1.5 {
+                    if let Some(sp) = self.spine_pivot_idx {
+                        let pivot = [
+                            out_globals[sp][0][3],
+                            out_globals[sp][1][3],
+                            out_globals[sp][2][3],
+                        ];
+                        let pitch_m = pitch_around_pivot(pivot, (clamped_pitch * 0.65).to_radians());
+                        for i in 0..nb {
+                            if self.upper_body_mask[i] {
+                                out_globals[i] = mul_mat3x4(pitch_m, out_globals[i]);
+                            }
+                        }
+                    }
+                }
+                for i in 0..nb {
+                    out_gpu_mats.push(mul_mat3x4(out_globals[i], p2b[i]));
+                }
             }
-        }
+        });
 
         let weapon_r = self.weapon_bone_idx.map(|wi| out_globals[wi]);
         let weapon_l = self.weapon_bone_l_idx.map(|wi| out_globals[wi]);
@@ -4442,200 +4507,198 @@ impl PropAnimSet {
             cycle.clamp(0.0, 1.0)
         };
 
-        // Stack-allocated scratch for <= MAX_STACK_BONES (covers all Valve buildables & props!)
-        let mut p1_stack = [[0.0f32; 3]; MAX_STACK_BONES];
-        let mut q1_stack = [[0.0f32, 0.0, 0.0, 1.0]; MAX_STACK_BONES];
-        let mut p2_stack = [[0.0f32; 3]; MAX_STACK_BONES];
-        let mut q2_stack = [[0.0f32, 0.0, 0.0, 1.0]; MAX_STACK_BONES];
-        let mut p3_stack = [[0.0f32; 3]; MAX_STACK_BONES];
-        let mut q3_stack = [[0.0f32, 0.0, 0.0, 1.0]; MAX_STACK_BONES];
-        let mut p1_heap = Vec::new();
-        let mut q1_heap = Vec::new();
-        let mut p2_heap = Vec::new();
-        let mut q2_heap = Vec::new();
-        let mut p3_heap = Vec::new();
-        let mut q3_heap = Vec::new();
-        let (p1, q1, p2, q2, p3, q3): (
-            &mut [[f32; 3]],
-            &mut [[f32; 4]],
-            &mut [[f32; 3]],
-            &mut [[f32; 4]],
-            &mut [[f32; 3]],
-            &mut [[f32; 4]],
-        ) = if nb <= MAX_STACK_BONES {
-            (
-                &mut p1_stack[..nb],
-                &mut q1_stack[..nb],
-                &mut p2_stack[..nb],
-                &mut q2_stack[..nb],
-                &mut p3_stack[..nb],
-                &mut q3_stack[..nb],
-            )
-        } else {
-            p1_heap.resize(nb, [0.0; 3]);
-            q1_heap.resize(nb, [0.0, 0.0, 0.0, 1.0]);
-            p2_heap.resize(nb, [0.0; 3]);
-            q2_heap.resize(nb, [0.0, 0.0, 0.0, 1.0]);
-            p3_heap.resize(nb, [0.0; 3]);
-            q3_heap.resize(nb, [0.0, 0.0, 0.0, 1.0]);
-            (
-                &mut p1_heap,
-                &mut q1_heap,
-                &mut p2_heap,
-                &mut q2_heap,
-                &mut p3_heap,
-                &mut q3_heap,
-            )
+        // 1. Valve `CalcPoseSingle` (fused in-register 1D/2D pose blend with zero 10.5 KiB stack fills!)
+        let eval_pose_into = |out_p: &mut [[f32; 3]], out_q: &mut [[f32; 4]]| {
+            if s0 < 0.001 {
+                if s1 < 0.001 {
+                    seq.clip_at(i0, i1).sample_inner(eff_cycle, wrap, out_p, out_q);
+                } else if s1 > 0.999 {
+                    seq.clip_at(i0, i1 + 1).sample_inner(eff_cycle, wrap, out_p, out_q);
+                } else {
+                    let ca = seq.clip_at(i0, i1);
+                    let cb = seq.clip_at(i0, i1 + 1);
+                    let (a0, a1, af) = ca.frame_bases(eff_cycle, wrap);
+                    let (b0, b1, bf) = cb.frame_bases(eff_cycle, wrap);
+                    let n = nb.min(ca.num_bones).min(cb.num_bones);
+                    for i in 0..n {
+                        let (pa, qa) = ca.sample_bone_at(a0, a1, af, i);
+                        let (pb, qb) = cb.sample_bone_at(b0, b1, bf, i);
+                        out_p[i] = lerp3(pa, pb, s1);
+                        out_q[i] = slerp_quat(qa, qb, s1);
+                    }
+                }
+            } else if s0 > 0.999 {
+                if s1 < 0.001 {
+                    seq.clip_at(i0 + 1, i1).sample_inner(eff_cycle, wrap, out_p, out_q);
+                } else if s1 > 0.999 {
+                    seq.clip_at(i0 + 1, i1 + 1)
+                        .sample_inner(eff_cycle, wrap, out_p, out_q);
+                } else {
+                    let ca = seq.clip_at(i0 + 1, i1);
+                    let cb = seq.clip_at(i0 + 1, i1 + 1);
+                    let (a0, a1, af) = ca.frame_bases(eff_cycle, wrap);
+                    let (b0, b1, bf) = cb.frame_bases(eff_cycle, wrap);
+                    let n = nb.min(ca.num_bones).min(cb.num_bones);
+                    for i in 0..n {
+                        let (pa, qa) = ca.sample_bone_at(a0, a1, af, i);
+                        let (pb, qb) = cb.sample_bone_at(b0, b1, bf, i);
+                        out_p[i] = lerp3(pa, pb, s1);
+                        out_q[i] = slerp_quat(qa, qb, s1);
+                    }
+                }
+            } else if s1 < 0.001 {
+                let ca = seq.clip_at(i0, i1);
+                let cb = seq.clip_at(i0 + 1, i1);
+                let (a0, a1, af) = ca.frame_bases(eff_cycle, wrap);
+                let (b0, b1, bf) = cb.frame_bases(eff_cycle, wrap);
+                let n = nb.min(ca.num_bones).min(cb.num_bones);
+                for i in 0..n {
+                    let (pa, qa) = ca.sample_bone_at(a0, a1, af, i);
+                    let (pb, qb) = cb.sample_bone_at(b0, b1, bf, i);
+                    out_p[i] = lerp3(pa, pb, s0);
+                    out_q[i] = slerp_quat(qa, qb, s0);
+                }
+            } else if s1 > 0.999 {
+                let ca = seq.clip_at(i0, i1 + 1);
+                let cb = seq.clip_at(i0 + 1, i1 + 1);
+                let (a0, a1, af) = ca.frame_bases(eff_cycle, wrap);
+                let (b0, b1, bf) = cb.frame_bases(eff_cycle, wrap);
+                let n = nb.min(ca.num_bones).min(cb.num_bones);
+                for i in 0..n {
+                    let (pa, qa) = ca.sample_bone_at(a0, a1, af, i);
+                    let (pb, qb) = cb.sample_bone_at(b0, b1, bf, i);
+                    out_p[i] = lerp3(pa, pb, s0);
+                    out_q[i] = slerp_quat(qa, qb, s0);
+                }
+            } else {
+                let c00 = seq.clip_at(i0, i1);
+                let c10 = seq.clip_at(i0 + 1, i1);
+                let c01 = seq.clip_at(i0, i1 + 1);
+                let c11 = seq.clip_at(i0 + 1, i1 + 1);
+                let (b00_0, b00_1, f00) = c00.frame_bases(eff_cycle, wrap);
+                let (b10_0, b10_1, f10) = c10.frame_bases(eff_cycle, wrap);
+                let (b01_0, b01_1, f01) = c01.frame_bases(eff_cycle, wrap);
+                let (b11_0, b11_1, f11) = c11.frame_bases(eff_cycle, wrap);
+                let n = nb
+                    .min(c00.num_bones)
+                    .min(c10.num_bones)
+                    .min(c01.num_bones)
+                    .min(c11.num_bones);
+                for i in 0..n {
+                    let (p00, q00) = c00.sample_bone_at(b00_0, b00_1, f00, i);
+                    let (p10, q10) = c10.sample_bone_at(b10_0, b10_1, f10, i);
+                    let pr0 = lerp3(p00, p10, s0);
+                    let qr0 = slerp_quat(q00, q10, s0);
+                    let (p01, q01) = c01.sample_bone_at(b01_0, b01_1, f01, i);
+                    let (p11, q11) = c11.sample_bone_at(b11_0, b11_1, f11, i);
+                    let pr1 = lerp3(p01, p11, s0);
+                    let qr1 = slerp_quat(q01, q11, s0);
+                    out_p[i] = lerp3(pr0, pr1, s1);
+                    out_q[i] = slerp_quat(qr0, qr1, s1);
+                }
+            }
         };
 
-        // 1. Valve `CalcPoseSingle` (1-cell, 1D pose blend, or 2D bilinear pose blend)
-        let blend_slerp = |dp: &mut [[f32; 3]],
-                           dq: &mut [[f32; 4]],
-                           sp: &[[f32; 3]],
-                           sq: &[[f32; 4]],
-                           t: f32| {
-            for i in 0..nb {
-                dp[i] = lerp3(dp[i], sp[i], t);
-                dq[i] = slerp_quat(dq[i], sq[i], t);
-            }
-        };
-        if s0 < 0.001 {
-            if s1 < 0.001 {
-                seq.clip_at(i0, i1).sample_inner(eff_cycle, wrap, p1, q1);
-            } else if s1 > 0.999 {
-                seq.clip_at(i0, i1 + 1).sample_inner(eff_cycle, wrap, p1, q1);
-            } else {
-                seq.clip_at(i0, i1).sample_inner(eff_cycle, wrap, p1, q1);
-                seq.clip_at(i0, i1 + 1).sample_inner(eff_cycle, wrap, p2, q2);
-                blend_slerp(p1, q1, p2, q2, s1);
-            }
-        } else if s0 > 0.999 {
-            if s1 < 0.001 {
-                seq.clip_at(i0 + 1, i1).sample_inner(eff_cycle, wrap, p1, q1);
-            } else if s1 > 0.999 {
-                seq.clip_at(i0 + 1, i1 + 1)
-                    .sample_inner(eff_cycle, wrap, p1, q1);
-            } else {
-                seq.clip_at(i0 + 1, i1).sample_inner(eff_cycle, wrap, p1, q1);
-                seq.clip_at(i0 + 1, i1 + 1)
-                    .sample_inner(eff_cycle, wrap, p2, q2);
-                blend_slerp(p1, q1, p2, q2, s1);
-            }
-        } else if s1 < 0.001 {
-            seq.clip_at(i0, i1).sample_inner(eff_cycle, wrap, p1, q1);
-            seq.clip_at(i0 + 1, i1).sample_inner(eff_cycle, wrap, p2, q2);
-            blend_slerp(p1, q1, p2, q2, s0);
-        } else if s1 > 0.999 {
-            seq.clip_at(i0, i1 + 1).sample_inner(eff_cycle, wrap, p1, q1);
-            seq.clip_at(i0 + 1, i1 + 1)
-                .sample_inner(eff_cycle, wrap, p2, q2);
-            blend_slerp(p1, q1, p2, q2, s0);
-        } else {
-            seq.clip_at(i0, i1).sample_inner(eff_cycle, wrap, p1, q1);
-            seq.clip_at(i0 + 1, i1).sample_inner(eff_cycle, wrap, p2, q2);
-            blend_slerp(p1, q1, p2, q2, s0);
-            seq.clip_at(i0, i1 + 1).sample_inner(eff_cycle, wrap, p2, q2);
-            seq.clip_at(i0 + 1, i1 + 1)
-                .sample_inner(eff_cycle, wrap, p3, q3);
-            blend_slerp(p2, q2, p3, q3, s0);
-            blend_slerp(p1, q1, p2, q2, s1);
-        }
-
-        // 2. Valve `SlerpBones` (handles `STUDIO_DELTA | STUDIO_POST`, `STUDIO_DELTA`, and normal blend;
-        //    sparse `active_bones` skips zero-weight bones on partial layers like Sentry aim_yaw/aim_pitch!)
+        // 2. Valve `SlerpBones`: direct zero-scratch write into `dst` for full-weight base sequences!
         let is_delta = (seq.flags & STUDIO_DELTA) != 0;
         let is_post = (seq.flags & STUDIO_POST) != 0;
-        if is_delta {
-            if !seq.active_bones.is_empty() {
-                for &(bi, bw) in &seq.active_bones {
-                    let i = bi as usize;
-                    if i >= nb {
-                        continue;
+        if !is_delta
+            && seq.active_bones.is_empty()
+            && seq.bone_weights.is_none()
+            && fl_weight >= 0.9999
+        {
+            eval_pose_into(dst_pos, dst_quat);
+        } else {
+            with_pose_scratch(nb, |p1, q1| {
+                eval_pose_into(p1, q1);
+                if is_delta {
+                    if !seq.active_bones.is_empty() {
+                        for &(bi, bw) in &seq.active_bones {
+                            let i = bi as usize;
+                            if i >= nb {
+                                continue;
+                            }
+                            let s2 = fl_weight * bw;
+                            if s2 <= 1e-5 {
+                                continue;
+                            }
+                            dst_quat[i] = if is_post {
+                                quat_ma(dst_quat[i], s2, q1[i])
+                            } else {
+                                quat_sm(s2, q1[i], dst_quat[i])
+                            };
+                            dst_pos[i][0] += p1[i][0] * s2;
+                            dst_pos[i][1] += p1[i][1] * s2;
+                            dst_pos[i][2] += p1[i][2] * s2;
+                        }
+                    } else if seq.bone_weights.is_none() {
+                        let s2 = fl_weight;
+                        for i in 0..nb {
+                            dst_quat[i] = if is_post {
+                                quat_ma(dst_quat[i], s2, q1[i])
+                            } else {
+                                quat_sm(s2, q1[i], dst_quat[i])
+                            };
+                            dst_pos[i][0] += p1[i][0] * s2;
+                            dst_pos[i][1] += p1[i][1] * s2;
+                            dst_pos[i][2] += p1[i][2] * s2;
+                        }
+                    } else if let Some(ref ws) = seq.bone_weights {
+                        for i in 0..nb {
+                            let s2 = fl_weight * ws.get(i).copied().unwrap_or(0.0);
+                            if s2 <= 1e-5 {
+                                continue;
+                            }
+                            dst_quat[i] = if is_post {
+                                quat_ma(dst_quat[i], s2, q1[i])
+                            } else {
+                                quat_sm(s2, q1[i], dst_quat[i])
+                            };
+                            dst_pos[i][0] += p1[i][0] * s2;
+                            dst_pos[i][1] += p1[i][1] * s2;
+                            dst_pos[i][2] += p1[i][2] * s2;
+                        }
                     }
-                    let s2 = fl_weight * bw;
-                    if s2 <= 1e-5 {
-                        continue;
+                } else if !seq.active_bones.is_empty() {
+                    for &(bi, bw) in &seq.active_bones {
+                        let i = bi as usize;
+                        if i >= nb {
+                            continue;
+                        }
+                        let s2 = (fl_weight * bw).clamp(0.0, 1.0);
+                        if s2 <= 1e-5 {
+                            continue;
+                        }
+                        if s2 >= 0.9999 {
+                            dst_pos[i] = p1[i];
+                            dst_quat[i] = q1[i];
+                        } else {
+                            dst_pos[i] = lerp3(dst_pos[i], p1[i], s2);
+                            dst_quat[i] = slerp_quat(dst_quat[i], q1[i], s2);
+                        }
                     }
-                    dst_quat[i] = if is_post {
-                        quat_ma(dst_quat[i], s2, q1[i])
-                    } else {
-                        quat_sm(s2, q1[i], dst_quat[i])
-                    };
-                    dst_pos[i][0] += p1[i][0] * s2;
-                    dst_pos[i][1] += p1[i][1] * s2;
-                    dst_pos[i][2] += p1[i][2] * s2;
-                }
-            } else if seq.bone_weights.is_none() {
-                let s2 = fl_weight;
-                for i in 0..nb {
-                    dst_quat[i] = if is_post {
-                        quat_ma(dst_quat[i], s2, q1[i])
-                    } else {
-                        quat_sm(s2, q1[i], dst_quat[i])
-                    };
-                    dst_pos[i][0] += p1[i][0] * s2;
-                    dst_pos[i][1] += p1[i][1] * s2;
-                    dst_pos[i][2] += p1[i][2] * s2;
-                }
-            } else if let Some(ref ws) = seq.bone_weights {
-                for i in 0..nb {
-                    let s2 = fl_weight * ws.get(i).copied().unwrap_or(0.0);
-                    if s2 <= 1e-5 {
-                        continue;
+                } else if seq.bone_weights.is_none() {
+                    let s2 = fl_weight.clamp(0.0, 1.0);
+                    for i in 0..nb {
+                        dst_pos[i] = lerp3(dst_pos[i], p1[i], s2);
+                        dst_quat[i] = slerp_quat(dst_quat[i], q1[i], s2);
                     }
-                    dst_quat[i] = if is_post {
-                        quat_ma(dst_quat[i], s2, q1[i])
-                    } else {
-                        quat_sm(s2, q1[i], dst_quat[i])
-                    };
-                    dst_pos[i][0] += p1[i][0] * s2;
-                    dst_pos[i][1] += p1[i][1] * s2;
-                    dst_pos[i][2] += p1[i][2] * s2;
+                } else if let Some(ref ws) = seq.bone_weights {
+                    for i in 0..nb {
+                        let s2 = (fl_weight * ws.get(i).copied().unwrap_or(0.0)).clamp(0.0, 1.0);
+                        if s2 <= 1e-5 {
+                            continue;
+                        }
+                        if s2 >= 0.9999 {
+                            dst_pos[i] = p1[i];
+                            dst_quat[i] = q1[i];
+                        } else {
+                            dst_pos[i] = lerp3(dst_pos[i], p1[i], s2);
+                            dst_quat[i] = slerp_quat(dst_quat[i], q1[i], s2);
+                        }
+                    }
                 }
-            }
-        } else if !seq.active_bones.is_empty() {
-            for &(bi, bw) in &seq.active_bones {
-                let i = bi as usize;
-                if i >= nb {
-                    continue;
-                }
-                let s2 = (fl_weight * bw).clamp(0.0, 1.0);
-                if s2 <= 1e-5 {
-                    continue;
-                }
-                if s2 >= 0.9999 {
-                    dst_pos[i] = p1[i];
-                    dst_quat[i] = q1[i];
-                } else {
-                    dst_pos[i] = lerp3(dst_pos[i], p1[i], s2);
-                    dst_quat[i] = slerp_quat(dst_quat[i], q1[i], s2);
-                }
-            }
-        } else if seq.bone_weights.is_none() {
-            let s2 = fl_weight.clamp(0.0, 1.0);
-            if s2 >= 0.9999 {
-                dst_pos[..nb].copy_from_slice(&p1[..nb]);
-                dst_quat[..nb].copy_from_slice(&q1[..nb]);
-            } else {
-                for i in 0..nb {
-                    dst_pos[i] = lerp3(dst_pos[i], p1[i], s2);
-                    dst_quat[i] = slerp_quat(dst_quat[i], q1[i], s2);
-                }
-            }
-        } else if let Some(ref ws) = seq.bone_weights {
-            for i in 0..nb {
-                let s2 = (fl_weight * ws.get(i).copied().unwrap_or(0.0)).clamp(0.0, 1.0);
-                if s2 <= 1e-5 {
-                    continue;
-                }
-                if s2 >= 0.9999 {
-                    dst_pos[i] = p1[i];
-                    dst_quat[i] = q1[i];
-                } else {
-                    dst_pos[i] = lerp3(dst_pos[i], p1[i], s2);
-                    dst_quat[i] = slerp_quat(dst_quat[i], q1[i], s2);
-                }
-            }
+            });
         }
 
         // 3. Valve `AddSequenceLayers` (e.g. Sentry `idle_off` -> `layer_aim_yaw` + `layer_aim_pitch`,
@@ -4798,119 +4861,115 @@ impl PropAnimSet {
         }
 
         let bone_offset = out_gpu_mats.len() as u32;
-        let mut pos_stack = [[0.0f32; 3]; MAX_STACK_BONES];
-        let mut quat_stack = [[0.0f32, 0.0, 0.0, 1.0]; MAX_STACK_BONES];
-        let mut pos_heap = Vec::new();
-        let mut quat_heap = Vec::new();
-        let (lpos, lquat): (&mut [[f32; 3]], &mut [[f32; 4]]) = if nb <= MAX_STACK_BONES {
-            (&mut pos_stack[..nb], &mut quat_stack[..nb])
-        } else {
-            pos_heap.resize(nb, [0.0; 3]);
-            quat_heap.resize(nb, [0.0, 0.0, 0.0, 1.0]);
-            (&mut pos_heap, &mut quat_heap)
-        };
-
-        // 1. Valve `InitPose`
-        for i in 0..nb {
-            lpos[i] = self.mesh_bones[i].pos;
-            lquat[i] = self.mesh_bones[i].quat;
-        }
-
-        // 2. Base sequence + its AutoLayers (`layer_aim_yaw`, `layer_aim_pitch`, `layer_direction`)
-        self.accumulate_pose(
-            seq_idx,
-            base_cycle,
-            1.0,
-            pose_params,
-            time_secs,
-            lpos,
-            lquat,
-            0,
-        );
-
-        // 3. Server-driven `DT_BaseAnimatingOverlay` layers sorted by `m_nOrder`
-        //    (e.g. Sentry `fire`, `fire_empty`, `fire_rocket`)
-        if has_active_overlays {
-            let mut active = [PropAnimOverlay::INACTIVE; 4];
-            let mut count = 0usize;
-            for &ov in overlays {
-                if ov.is_active() && count < 4 {
-                    active[count] = ov;
-                    count += 1;
+        with_pose_scratch(nb, |lpos, lquat| {
+            // 1. Valve `InitPose` (skip when base sequence unconditionally overwrites all `nb` bones!)
+            let base_overwrites_all = (sc.flags & STUDIO_DELTA) == 0
+                && sc.active_bones.is_empty()
+                && sc.bone_weights.is_none()
+                && sc.clips.iter().all(|c| c.num_bones >= nb);
+            if !base_overwrites_all {
+                for i in 0..nb {
+                    lpos[i] = self.mesh_bones[i].pos;
+                    lquat[i] = self.mesh_bones[i].quat;
                 }
             }
-            for i in 1..count {
-                let mut j = i;
-                while j > 0 && active[j].order < active[j - 1].order {
-                    active.swap(j, j - 1);
-                    j -= 1;
+
+            // 2. Base sequence + its AutoLayers (`layer_aim_yaw`, `layer_aim_pitch`, `layer_direction`)
+            self.accumulate_pose(
+                seq_idx,
+                base_cycle,
+                1.0,
+                pose_params,
+                time_secs,
+                lpos,
+                lquat,
+                0,
+            );
+
+            // 3. Server-driven `DT_BaseAnimatingOverlay` layers sorted by `m_nOrder`
+            //    (e.g. Sentry `fire`, `fire_empty`, `fire_rocket`)
+            if has_active_overlays {
+                let mut active = [PropAnimOverlay::INACTIVE; 4];
+                let mut count = 0usize;
+                for &ov in overlays {
+                    if ov.is_active() && count < 4 {
+                        active[count] = ov;
+                        count += 1;
+                    }
+                }
+                for i in 1..count {
+                    let mut j = i;
+                    while j > 0 && active[j].order < active[j - 1].order {
+                        active.swap(j, j - 1);
+                        j -= 1;
+                    }
+                }
+                for ov in &active[..count] {
+                    self.accumulate_pose(
+                        ov.sequence as usize,
+                        ov.cycle,
+                        ov.weight,
+                        pose_params,
+                        time_secs,
+                        lpos,
+                        lquat,
+                        0,
+                    );
                 }
             }
-            for ov in &active[..count] {
-                self.accumulate_pose(
-                    ov.sequence as usize,
-                    ov.cycle,
-                    ov.weight,
-                    pose_params,
-                    time_secs,
-                    lpos,
-                    lquat,
-                    0,
-                );
-            }
-        }
 
-        // 4. `STUDIO_AUTOPLAY` sequences (e.g. Breadmonster sapper idle wiggle)
-        for &ap_seq in &self.autoplay_seqs {
-            if let Some(Some(aps)) = self.sequences.get(ap_seq as usize) {
-                let c0 = aps.primary_clip();
-                let ap_span = (c0.num_frames.saturating_sub(1)).max(1) as f32;
-                let ap_cycle = wrap01(time_secs * c0.fps / ap_span);
-                self.accumulate_pose(
-                    ap_seq as usize,
-                    ap_cycle,
-                    1.0,
-                    pose_params,
-                    time_secs,
-                    lpos,
-                    lquat,
-                    0,
-                );
+            // 4. `STUDIO_AUTOPLAY` sequences (e.g. Breadmonster sapper idle wiggle)
+            for &ap_seq in &self.autoplay_seqs {
+                if let Some(Some(aps)) = self.sequences.get(ap_seq as usize) {
+                    let c0 = aps.primary_clip();
+                    let ap_span = (c0.num_frames.saturating_sub(1)).max(1) as f32;
+                    let ap_cycle = wrap01(time_secs * c0.fps / ap_span);
+                    self.accumulate_pose(
+                        ap_seq as usize,
+                        ap_cycle,
+                        1.0,
+                        pose_params,
+                        time_secs,
+                        lpos,
+                        lquat,
+                        0,
+                    );
+                }
             }
-        }
 
-        // 5. Bone hierarchy -> GPU skinning matrices (`global[b] * pose_to_bone[b]`)
-        //    Uses sound MaybeUninit stack buffer (eliminates 6 KB stack zero-fill per prop!).
-        out_gpu_mats.reserve(nb);
-        if nb <= MAX_STACK_BONES {
-            let mut globals: [std::mem::MaybeUninit<[[f32; 4]; 3]>; MAX_STACK_BONES] =
-                [const { std::mem::MaybeUninit::uninit() }; MAX_STACK_BONES];
-            for i in 0..nb {
-                let local_m = quat_pos_to_mat3x4(lquat[i], lpos[i]);
-                let par = self.mesh_bones[i].parent;
-                let g = if par >= 0 && (par as usize) < i {
-                    // SAFETY: `par < i`, so `globals[par]` was written in an earlier iteration.
-                    mul_mat3x4(unsafe { globals[par as usize].assume_init() }, local_m)
-                } else {
-                    local_m
-                };
-                globals[i].write(g);
-                out_gpu_mats.push(mul_mat3x4(g, self.mesh_bones[i].pose_to_bone));
+            // 5. Bone hierarchy -> GPU skinning matrices (`global[b] * pose_to_bone[b]`)
+            //    Uses sound MaybeUninit stack buffer (eliminates 6 KB stack zero-fill per prop!).
+            out_gpu_mats.reserve(nb);
+            if nb <= MAX_STACK_BONES {
+                let mut globals: [std::mem::MaybeUninit<[[f32; 4]; 3]>; MAX_STACK_BONES] =
+                    [const { std::mem::MaybeUninit::uninit() }; MAX_STACK_BONES];
+                for i in 0..nb {
+                    let local_m = quat_pos_to_mat3x4(lquat[i], lpos[i]);
+                    let par = self.mesh_bones[i].parent;
+                    let g = if par >= 0 && (par as usize) < i {
+                        // SAFETY: `par < i`, so `globals[par]` was written in an earlier iteration.
+                        mul_mat3x4(unsafe { globals[par as usize].assume_init() }, local_m)
+                    } else {
+                        local_m
+                    };
+                    globals[i].write(g);
+                    out_gpu_mats.push(mul_mat3x4(g, self.mesh_bones[i].pose_to_bone));
+                }
+            } else {
+                let mut globals = Vec::with_capacity(nb);
+                for i in 0..nb {
+                    let local_m = quat_pos_to_mat3x4(lquat[i], lpos[i]);
+                    let par = self.mesh_bones[i].parent;
+                    let g = if par >= 0 && (par as usize) < i {
+                        mul_mat3x4(globals[par as usize], local_m)
+                    } else {
+                        local_m
+                    };
+                    globals.push(g);
+                    out_gpu_mats.push(mul_mat3x4(g, self.mesh_bones[i].pose_to_bone));
+                }
             }
-        } else {
-            let mut globals = Vec::with_capacity(nb);
-            for i in 0..nb {
-                let local_m = quat_pos_to_mat3x4(lquat[i], lpos[i]);
-                let par = self.mesh_bones[i].parent;
-                let g = if par >= 0 && (par as usize) < i {
-                    mul_mat3x4(globals[par as usize], local_m)
-                } else {
-                    local_m
-                };
-                globals.push(g);
-                out_gpu_mats.push(mul_mat3x4(g, self.mesh_bones[i].pose_to_bone));
-            }
-        }
+        });
         bone_offset
     }
 }

@@ -195,17 +195,22 @@ impl<'a> BitReader<'a> {
         self.bit_pos >= self.end_bit
     }
 
+    #[cold]
+    #[inline(never)]
+    fn eof_err(requested_bits: usize, remaining_bits: usize) -> BitError {
+        BitError::UnexpectedEof {
+            requested_bits,
+            remaining_bits,
+        }
+    }
+
     #[inline(always)]
     pub fn skip_bits(&mut self, n: usize) -> Result<(), BitError> {
-        let next = self.bit_pos.checked_add(n).ok_or(BitError::UnexpectedEof {
-            requested_bits: n,
-            remaining_bits: self.bits_left(),
+        let next = self.bit_pos.checked_add(n).ok_or_else(|| {
+            Self::eof_err(n, self.bits_left())
         })?;
         if next > self.end_bit {
-            return Err(BitError::UnexpectedEof {
-                requested_bits: n,
-                remaining_bits: self.bits_left(),
-            });
+            return Err(Self::eof_err(n, self.bits_left()));
         }
         self.bit_pos = next;
         Ok(())
@@ -216,10 +221,7 @@ impl<'a> BitReader<'a> {
     pub fn skip_bits_small(&mut self, n: usize) -> Result<(), BitError> {
         let next = self.bit_pos + n;
         if next > self.end_bit {
-            return Err(BitError::UnexpectedEof {
-                requested_bits: n,
-                remaining_bits: self.bits_left(),
-            });
+            return Err(Self::eof_err(n, self.bits_left()));
         }
         self.bit_pos = next;
         Ok(())
@@ -248,10 +250,7 @@ impl<'a> BitReader<'a> {
         }
         let next = self.bit_pos + n;
         if next > self.end_bit {
-            return Err(BitError::UnexpectedEof {
-                requested_bits: n,
-                remaining_bits: self.bits_left(),
-            });
+            return Err(Self::eof_err(n, self.bits_left()));
         }
         let byte_idx = self.bit_pos >> 3;
         let bit_off = self.bit_pos & 7;
@@ -303,84 +302,92 @@ impl<'a> BitReader<'a> {
     /// Low 2 bits select width: 0->4 bits, 1->8 bits, 2->12 bits, 3->32 bits.
     #[inline(always)]
     pub fn read_ubitvar(&mut self) -> Result<u32, BitError> {
-        if self.bit_pos + 34 <= self.end_bit {
-            let byte_idx = self.bit_pos >> 3;
-            let bit_off = self.bit_pos & 7;
-            // SAFETY: `bit_pos + 34 <= end_bit <= logical_len * 8`, 16-byte tail padding holds >= 8 bytes.
-            let word = unsafe { (self.base.add(byte_idx) as *const u64).read_unaligned().to_le() }
-                >> bit_off;
-            let enc = (word & 3) as u32;
-            let w = if enc == 3 { 32u32 } else { 4 + (enc << 2) };
-            let mask = (1u64 << w) - 1;
-            self.bit_pos += 2 + w as usize;
-            return Ok(((word >> 2) & mask) as u32);
+        if self.bit_pos >= self.end_bit {
+            return Err(Self::eof_err(6, 0));
         }
-        let six = self.read_u32(6)?;
-        let encoding = six & 3;
-        if encoding == 0 {
-            return Ok(six >> 2);
+        let byte_idx = self.bit_pos >> 3;
+        let bit_off = self.bit_pos & 7;
+        // SAFETY: `bit_pos < end_bit <= logical_len * 8`, 16-byte tail padding holds >= 8 bytes.
+        let word =
+            unsafe { (self.base.add(byte_idx) as *const u64).read_unaligned().to_le() } >> bit_off;
+        let enc = (word & 3) as u32;
+        let w = (0x200C_0804u32 >> (enc << 3)) & 0xFF;
+        let consumed = 2 + w as usize;
+        let next = self.bit_pos + consumed;
+        if next > self.end_bit {
+            return Err(Self::eof_err(consumed, self.end_bit - self.bit_pos));
         }
-        // Rewind 4 bits and read the full width (8, 12, or 32)
-        self.bit_pos -= 4;
-        let bits = match encoding {
-            1 => 8,
-            2 => 12,
-            _ => 32,
-        };
-        self.read_u32(bits)
+        let mask = (1u64 << w) - 1;
+        self.bit_pos = next;
+        Ok(((word >> 2) & mask) as u32)
     }
 
     /// Combined Source Engine `svc_PacketEntities` per-entity header:
     /// Reads `UBitVar` entity delta + 2-bit `(leave_pvs, enter_or_delete)` from a single
-    /// unaligned `u64` load on the hot path (max 36 bits).
+    /// unaligned `u64` load (max 36 <= 57 valid bits, zero fallback path).
     #[inline(always)]
     pub fn read_entity_header(&mut self) -> Result<(u32, bool, bool), BitError> {
-        if self.bit_pos + 36 <= self.end_bit {
-            let byte_idx = self.bit_pos >> 3;
-            let bit_off = self.bit_pos & 7;
-            // SAFETY: `bit_pos + 36 <= end_bit <= logical_len * 8`, 16-byte tail padding holds >= 8 bytes.
-            let word = unsafe { (self.base.add(byte_idx) as *const u64).read_unaligned().to_le() }
-                >> bit_off;
-            let enc = (word & 3) as u32;
-            let w = if enc == 3 { 32u32 } else { 4 + (enc << 2) };
-            let mask = (1u64 << w) - 1;
-            let delta = ((word >> 2) & mask) as u32;
-            let flags = (word >> (2 + w)) & 3;
-            self.bit_pos += 4 + w as usize;
-            return Ok((delta, (flags & 1) != 0, (flags & 2) != 0));
+        if self.bit_pos >= self.end_bit {
+            return Err(Self::eof_err(8, 0));
         }
-        let delta = self.read_ubitvar()?;
-        let leave_pvs = self.read_bit()?;
-        let second = self.read_bit()?;
-        Ok((delta, leave_pvs, second))
+        let byte_idx = self.bit_pos >> 3;
+        let bit_off = self.bit_pos & 7;
+        // SAFETY: `bit_pos < end_bit <= logical_len * 8`, 16-byte tail padding holds >= 8 bytes.
+        let word =
+            unsafe { (self.base.add(byte_idx) as *const u64).read_unaligned().to_le() } >> bit_off;
+        let enc = (word & 3) as u32;
+        let w = (0x200C_0804u32 >> (enc << 3)) & 0xFF;
+        let consumed = 4 + w as usize;
+        let next = self.bit_pos + consumed;
+        if next > self.end_bit {
+            return Err(Self::eof_err(consumed, self.end_bit - self.bit_pos));
+        }
+        let mask = (1u64 << w) - 1;
+        let delta = ((word >> 2) & mask) as u32;
+        let flags = (word >> (2 + w)) & 3;
+        self.bit_pos = next;
+        Ok((delta, (flags & 1) != 0, (flags & 2) != 0))
     }
 
     /// Combined Source Engine `CDeltaBitsReader::ReadNextPropIndex`:
-    /// Reads 1-bit `has_more` + `UBitVar` delta from a single unaligned `u64` load on the hot path.
+    /// Reads 1-bit `has_more` + `UBitVar` delta from a single unaligned `u64` load
+    /// (max 35 <= 57 valid bits, zero fallback path, branchless width lookup).
     #[inline(always)]
     pub fn read_prop_index_delta(&mut self) -> Result<Option<u32>, BitError> {
-        if self.bit_pos + 35 <= self.end_bit {
-            let byte_idx = self.bit_pos >> 3;
-            let bit_off = self.bit_pos & 7;
-            let word = unsafe { (self.base.add(byte_idx) as *const u64).read_unaligned().to_le() }
-                >> bit_off;
-            if (word & 1) == 0 {
-                self.bit_pos += 1;
-                return Ok(None);
-            }
-            let enc = ((word >> 1) & 3) as u32;
-            let w = if enc == 3 { 32u32 } else { 4 + (enc << 2) };
-            let mask = (1u64 << w) - 1;
-            self.bit_pos += 3 + w as usize;
-            return Ok(Some(((word >> 3) & mask) as u32));
+        if self.bit_pos >= self.end_bit {
+            return Err(Self::eof_err(1, 0));
         }
-        if !self.read_bit()? {
+        let byte_idx = self.bit_pos >> 3;
+        let bit_off = self.bit_pos & 7;
+        // SAFETY: `bit_pos < end_bit <= logical_len * 8`, 16-byte tail padding holds >= 8 bytes.
+        let word =
+            unsafe { (self.base.add(byte_idx) as *const u64).read_unaligned().to_le() } >> bit_off;
+        if (word & 1) == 0 {
+            self.bit_pos += 1;
             return Ok(None);
         }
-        Ok(Some(self.read_ubitvar()?))
+        let enc = ((word >> 1) & 3) as u32;
+        let w = (0x200C_0804u32 >> (enc << 3)) & 0xFF;
+        let consumed = 3 + w as usize;
+        let next = self.bit_pos + consumed;
+        if next > self.end_bit {
+            return Err(Self::eof_err(consumed, self.end_bit - self.bit_pos));
+        }
+        let mask = (1u64 << w) - 1;
+        self.bit_pos = next;
+        Ok(Some(((word >> 3) & mask) as u32))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn skip_varint32_cold(mut r: BitReader<'a>) -> Result<BitReader<'a>, BitError> {
+        let (_, next) = Self::read_varint32_cold(r)?;
+        r = next;
+        Ok(r)
     }
 
     /// 3-instruction branchless skip for LEB128 `VarInt32` (up to 5 bytes).
+    /// Cold fallback takes `BitReader` by value so callers never spill `BitReader` to stack.
     #[inline(always)]
     pub fn skip_varint32(&mut self) -> Result<(), BitError> {
         if self.bit_pos + 40 <= self.end_bit {
@@ -396,59 +403,49 @@ impl<'a> BitReader<'a> {
             self.bit_pos += (term.trailing_zeros() + 1) as usize;
             return Ok(());
         }
-        let _ = self.read_varint32()?;
+        *self = Self::skip_varint32_cold(*self)?;
         Ok(())
     }
 
+    #[cold]
+    #[inline(never)]
+    fn read_varint32_cold(mut r: BitReader<'a>) -> Result<(u32, BitReader<'a>), BitError> {
+        let mut result: u32 = 0;
+        for shift in (0..35).step_by(7) {
+            let b = r.read_u8()? as u32;
+            result |= (b & 0x7F) << shift;
+            if (b & 0x80) == 0 {
+                return Ok((result, r));
+            }
+        }
+        Err(BitError::InvalidVarInt)
+    }
+
     /// Source Engine `bf_read::ReadVarInt32` (unsigned LEB128, up to 5 bytes).
+    /// Fast inline 1-2 byte path (covers >99% of Source varints, including `TempEntities` lengths);
+    /// 3-5 byte and near-EOF cases take `BitReader` by value so `BitReader` stays in registers!
     #[inline(always)]
     pub fn read_varint32(&mut self) -> Result<u32, BitError> {
-        if self.bit_pos + 40 <= self.end_bit {
+        if self.bit_pos + 16 <= self.end_bit {
             let byte_idx = self.bit_pos >> 3;
             let bit_off = self.bit_pos & 7;
-            // SAFETY: `bit_pos + 40 <= end_bit`, PaddedBuf guarantees 16 trailing zero bytes.
             let word =
-                unsafe { (self.base.add(byte_idx) as *const u64).read_unaligned().to_le() }
+                unsafe { (self.base.add(byte_idx) as *const u32).read_unaligned().to_le() }
                     >> bit_off;
-            let b0 = (word & 0xFF) as u32;
+            let b0 = word & 0xFF;
             if b0 < 0x80 {
                 self.bit_pos += 8;
                 return Ok(b0);
             }
-            let b1 = ((word >> 8) & 0xFF) as u32;
-            let r1 = (b0 & 0x7F) | ((b1 & 0x7F) << 7);
+            let b1 = (word >> 8) & 0xFF;
             if b1 < 0x80 {
                 self.bit_pos += 16;
-                return Ok(r1);
-            }
-            let b2 = ((word >> 16) & 0xFF) as u32;
-            let r2 = r1 | ((b2 & 0x7F) << 14);
-            if b2 < 0x80 {
-                self.bit_pos += 24;
-                return Ok(r2);
-            }
-            let b3 = ((word >> 24) & 0xFF) as u32;
-            let r3 = r2 | ((b3 & 0x7F) << 21);
-            if b3 < 0x80 {
-                self.bit_pos += 32;
-                return Ok(r3);
-            }
-            let b4 = ((word >> 32) & 0xFF) as u32;
-            if b4 < 0x80 {
-                self.bit_pos += 40;
-                return Ok(r3 | ((b4 & 0x7F) << 28));
-            }
-            return Err(BitError::InvalidVarInt);
-        }
-        let mut result: u32 = 0;
-        for shift in (0..35).step_by(7) {
-            let b = self.read_u8()? as u32;
-            result |= (b & 0x7F) << shift;
-            if (b & 0x80) == 0 {
-                return Ok(result);
+                return Ok((b0 & 0x7F) | (b1 << 7));
             }
         }
-        Err(BitError::InvalidVarInt)
+        let (v, next) = Self::read_varint32_cold(*self)?;
+        *self = next;
+        Ok(v)
     }
 
     /// Source Engine `bf_read::ReadSignedVarInt32` (ZigZag-encoded VarInt32).
@@ -459,129 +456,106 @@ impl<'a> BitReader<'a> {
     }
 
     /// Source Engine `bf_read::ReadBitCoord` (from `src/tier1/bitbuf.cpp`).
-    /// Single unaligned `u64` load on the hot path (max 22 bits).
+    /// Single unaligned `u64` load (max 22 <= 57 valid bits, zero fallback path).
     #[inline(always)]
     pub fn read_bit_coord(&mut self) -> Result<f32, BitError> {
         const COORD_INTEGER_BITS: usize = 14;
         const COORD_FRACTIONAL_BITS: usize = 5;
         const COORD_RESOLUTION: f32 = 1.0 / (1u32 << COORD_FRACTIONAL_BITS) as f32;
 
-        if self.bit_pos + 22 <= self.end_bit {
-            let byte_idx = self.bit_pos >> 3;
-            let bit_off = self.bit_pos & 7;
-            let word =
-                unsafe { (self.base.add(byte_idx) as *const u64).read_unaligned().to_le() }
-                    >> bit_off;
-            let flags = word & 3;
-            if flags == 0 {
-                self.bit_pos += 2;
-                return Ok(0.0);
-            }
-            let sign = ((word >> 2) & 1) != 0;
-            let mut cur = word >> 3;
-            let mut consumed = 3usize;
-            let int_val = if (flags & 1) != 0 {
-                let v = ((cur & 0x3FFF) as u32) + 1;
-                cur >>= COORD_INTEGER_BITS;
-                consumed += COORD_INTEGER_BITS;
-                v
-            } else {
-                0
-            };
-            let frac_val = if (flags & 2) != 0 {
-                consumed += COORD_FRACTIONAL_BITS;
-                (cur & 0x1F) as u32
-            } else {
-                0
-            };
-            self.bit_pos += consumed;
-            let val = int_val as f32 + frac_val as f32 * COORD_RESOLUTION;
-            return Ok(if sign { -val } else { val });
+        if self.bit_pos >= self.end_bit {
+            return Err(Self::eof_err(2, 0));
         }
-
-        let flags = self.read_u32(2)?;
-        let has_int = (flags & 1) != 0;
-        let has_frac = (flags & 2) != 0;
-        if !has_int && !has_frac {
+        let byte_idx = self.bit_pos >> 3;
+        let bit_off = self.bit_pos & 7;
+        // SAFETY: `bit_pos < end_bit <= logical_len * 8`, 16-byte tail padding holds >= 8 bytes.
+        let word =
+            unsafe { (self.base.add(byte_idx) as *const u64).read_unaligned().to_le() } >> bit_off;
+        let flags = word & 3;
+        if flags == 0 {
+            let next = self.bit_pos + 2;
+            if next > self.end_bit {
+                return Err(Self::eof_err(2, self.end_bit - self.bit_pos));
+            }
+            self.bit_pos = next;
             return Ok(0.0);
         }
-        let sign = self.read_bit()?;
-        let int_val = if has_int {
-            self.read_u32(COORD_INTEGER_BITS)? + 1
+        let sign = ((word >> 2) & 1) != 0;
+        let mut cur = word >> 3;
+        let mut consumed = 3usize;
+        let int_val = if (flags & 1) != 0 {
+            let v = ((cur & 0x3FFF) as u32) + 1;
+            cur >>= COORD_INTEGER_BITS;
+            consumed += COORD_INTEGER_BITS;
+            v
         } else {
             0
         };
-        let frac_val = if has_frac {
-            self.read_u32(COORD_FRACTIONAL_BITS)?
+        let frac_val = if (flags & 2) != 0 {
+            consumed += COORD_FRACTIONAL_BITS;
+            (cur & 0x1F) as u32
         } else {
             0
         };
+        let next = self.bit_pos + consumed;
+        if next > self.end_bit {
+            return Err(Self::eof_err(consumed, self.end_bit - self.bit_pos));
+        }
+        self.bit_pos = next;
         let val = int_val as f32 + frac_val as f32 * COORD_RESOLUTION;
         Ok(if sign { -val } else { val })
     }
 
-    /// Fast skip for `ReadBitCoord` with zero float math, zero `.rodata` loads, and zero branches on the hot path.
+    /// Fast skip for `ReadBitCoord` with zero float math, zero `.rodata` loads, and zero fallback.
     #[inline(always)]
     pub fn skip_bit_coord(&mut self) -> Result<(), BitError> {
-        if self.bit_pos + 22 <= self.end_bit {
-            let byte_idx = self.bit_pos >> 3;
-            let bit_off = self.bit_pos & 7;
-            let w = unsafe { (self.base.add(byte_idx) as *const u16).read_unaligned().to_le() };
-            let flags = ((w >> bit_off) & 3) as u32;
-            // Packed [2, 17, 8, 22] in immediate u32 (0x16, 0x08, 0x11, 0x02)
-            self.bit_pos += ((0x1608_1102u32 >> (flags << 3)) & 0xFF) as usize;
-            return Ok(());
+        if self.bit_pos >= self.end_bit {
+            return Err(Self::eof_err(2, 0));
         }
-        let flags = self.read_u32(2)?;
-        if flags != 0 {
-            let skip = 1
-                + if (flags & 1) != 0 { 14 } else { 0 }
-                + if (flags & 2) != 0 { 5 } else { 0 };
-            self.skip_bits(skip)?;
+        let byte_idx = self.bit_pos >> 3;
+        let bit_off = self.bit_pos & 7;
+        let w = unsafe { (self.base.add(byte_idx) as *const u16).read_unaligned().to_le() };
+        let flags = ((w >> bit_off) & 3) as u32;
+        // Packed [2, 17, 8, 22] in immediate u32 (0x16, 0x08, 0x11, 0x02)
+        let consumed = ((0x1608_1102u32 >> (flags << 3)) & 0xFF) as usize;
+        let next = self.bit_pos + consumed;
+        if next > self.end_bit {
+            return Err(Self::eof_err(consumed, self.end_bit - self.bit_pos));
         }
+        self.bit_pos = next;
         Ok(())
     }
 
-    /// Fast skip for `ReadBitCoordMP` with zero float math, zero `.rodata` loads, and zero branches on the hot path.
+    /// Fast skip for `ReadBitCoordMP` with zero float math, zero `.rodata` loads, and zero fallback.
     #[inline(always)]
     pub fn skip_bit_coord_mp(&mut self, integral: bool, low_precision: bool) -> Result<(), BitError> {
-        if self.bit_pos + 22 <= self.end_bit {
-            let byte_idx = self.bit_pos >> 3;
-            let bit_off = self.bit_pos & 7;
-            let w = unsafe { (self.base.add(byte_idx) as *const u16).read_unaligned().to_le() };
-            let flags = ((w >> bit_off) & 3) as u32;
-            // flags bit0 = in_bounds, bit1 = has_int
-            // integral: [2, 2, 17, 14] | low_prec: [6, 6, 20, 17] | regular: [8, 8, 22, 19]
-            let packed = if integral {
-                0x0E11_0202u32
-            } else if low_precision {
-                0x1114_0606u32
-            } else {
-                0x1316_0808u32
-            };
-            self.bit_pos += ((packed >> (flags << 3)) & 0xFF) as usize;
-            return Ok(());
+        if self.bit_pos >= self.end_bit {
+            return Err(Self::eof_err(2, 0));
         }
-        let flags = self.read_u32(2)?;
-        let in_bounds = (flags & 1) != 0;
-        let has_int = (flags & 2) != 0;
-        if integral {
-            if has_int {
-                self.skip_bits(1 + if in_bounds { 11 } else { 14 })?;
-            }
-            return Ok(());
-        }
-        let int_bits = if has_int {
-            if in_bounds { 11 } else { 14 }
+        let byte_idx = self.bit_pos >> 3;
+        let bit_off = self.bit_pos & 7;
+        let w = unsafe { (self.base.add(byte_idx) as *const u16).read_unaligned().to_le() };
+        let flags = ((w >> bit_off) & 3) as u32;
+        // flags bit0 = in_bounds, bit1 = has_int
+        // integral: [2, 2, 17, 14] | low_prec: [6, 6, 20, 17] | regular: [8, 8, 22, 19]
+        let packed = if integral {
+            0x0E11_0202u32
+        } else if low_precision {
+            0x1114_0606u32
         } else {
-            0
+            0x1316_0808u32
         };
-        let frac_bits = if low_precision { 3 } else { 5 };
-        self.skip_bits(1 + int_bits + frac_bits)
+        let consumed = ((packed >> (flags << 3)) & 0xFF) as usize;
+        let next = self.bit_pos + consumed;
+        if next > self.end_bit {
+            return Err(Self::eof_err(consumed, self.end_bit - self.bit_pos));
+        }
+        self.bit_pos = next;
+        Ok(())
     }
 
     /// Source Engine `bf_read::ReadBitCoordMP` (from `src/tier1/bitbuf.cpp`).
-    /// Single unaligned `u64` load on the hot path (max 22 bits).
+    /// Single unaligned `u64` load (max 22 <= 57 valid bits, zero fallback path).
     #[inline(always)]
     pub fn read_bit_coord_mp(&mut self, integral: bool, low_precision: bool) -> Result<f32, BitError> {
         const COORD_INTEGER_BITS: usize = 14;
@@ -589,87 +563,63 @@ impl<'a> BitReader<'a> {
         const COORD_FRACTIONAL_BITS: usize = 5;
         const COORD_FRACTIONAL_BITS_MP_LOW: usize = 3;
 
-        if self.bit_pos + 22 <= self.end_bit {
-            let byte_idx = self.bit_pos >> 3;
-            let bit_off = self.bit_pos & 7;
-            let word =
-                unsafe { (self.base.add(byte_idx) as *const u64).read_unaligned().to_le() }
-                    >> bit_off;
-            let in_bounds = (word & 1) != 0;
-            let has_int = (word & 2) != 0;
-
-            if integral {
-                if !has_int {
-                    self.bit_pos += 2;
-                    return Ok(0.0);
-                }
-                let sign = ((word >> 2) & 1) != 0;
-                let (int_bits, mask) = if in_bounds {
-                    (COORD_INTEGER_BITS_MP, 0x7FFu64)
-                } else {
-                    (COORD_INTEGER_BITS, 0x3FFFu64)
-                };
-                let int_val = (((word >> 3) & mask) as u32 + 1) as f32;
-                self.bit_pos += 3 + int_bits;
-                return Ok(if sign { -int_val } else { int_val });
-            }
-
-            let sign = ((word >> 2) & 1) != 0;
-            let (int_bits, int_val) = if has_int {
-                if in_bounds {
-                    (COORD_INTEGER_BITS_MP, (((word >> 3) & 0x7FF) as u32) + 1)
-                } else {
-                    (COORD_INTEGER_BITS, (((word >> 3) & 0x3FFF) as u32) + 1)
-                }
-            } else {
-                (0, 0)
-            };
-            let (frac_bits, frac_mask, res) = if low_precision {
-                (COORD_FRACTIONAL_BITS_MP_LOW, 0x7u64, 0.125f32)
-            } else {
-                (COORD_FRACTIONAL_BITS, 0x1Fu64, 0.03125f32)
-            };
-            let frac_val = ((word >> (3 + int_bits)) & frac_mask) as u32;
-            self.bit_pos += 3 + int_bits + frac_bits;
-            let val = int_val as f32 + frac_val as f32 * res;
-            return Ok(if sign { -val } else { val });
+        if self.bit_pos >= self.end_bit {
+            return Err(Self::eof_err(2, 0));
         }
-
-        let in_bounds = self.read_bit()?;
-        let has_int = self.read_bit()?;
+        let byte_idx = self.bit_pos >> 3;
+        let bit_off = self.bit_pos & 7;
+        let word =
+            unsafe { (self.base.add(byte_idx) as *const u64).read_unaligned().to_le() } >> bit_off;
+        let in_bounds = (word & 1) != 0;
+        let has_int = (word & 2) != 0;
 
         if integral {
             if !has_int {
+                let next = self.bit_pos + 2;
+                if next > self.end_bit {
+                    return Err(Self::eof_err(2, self.end_bit - self.bit_pos));
+                }
+                self.bit_pos = next;
                 return Ok(0.0);
             }
-            let sign = self.read_bit()?;
-            let int_bits = if in_bounds {
-                COORD_INTEGER_BITS_MP
+            let sign = ((word >> 2) & 1) != 0;
+            let (int_bits, mask) = if in_bounds {
+                (COORD_INTEGER_BITS_MP, 0x7FFu64)
             } else {
-                COORD_INTEGER_BITS
+                (COORD_INTEGER_BITS, 0x3FFFu64)
             };
-            let int_val = (self.read_u32(int_bits)? + 1) as f32;
+            let consumed = 3 + int_bits;
+            let next = self.bit_pos + consumed;
+            if next > self.end_bit {
+                return Err(Self::eof_err(consumed, self.end_bit - self.bit_pos));
+            }
+            let int_val = (((word >> 3) & mask) as u32 + 1) as f32;
+            self.bit_pos = next;
             return Ok(if sign { -int_val } else { int_val });
         }
 
-        let sign = self.read_bit()?;
-        let int_val = if has_int {
-            let int_bits = if in_bounds {
-                COORD_INTEGER_BITS_MP
+        let sign = ((word >> 2) & 1) != 0;
+        let (int_bits, int_val) = if has_int {
+            if in_bounds {
+                (COORD_INTEGER_BITS_MP, (((word >> 3) & 0x7FF) as u32) + 1)
             } else {
-                COORD_INTEGER_BITS
-            };
-            self.read_u32(int_bits)? + 1
+                (COORD_INTEGER_BITS, (((word >> 3) & 0x3FFF) as u32) + 1)
+            }
         } else {
-            0
+            (0, 0)
         };
-        let frac_bits = if low_precision {
-            COORD_FRACTIONAL_BITS_MP_LOW
+        let (frac_bits, frac_mask, res) = if low_precision {
+            (COORD_FRACTIONAL_BITS_MP_LOW, 0x7u64, 0.125f32)
         } else {
-            COORD_FRACTIONAL_BITS
+            (COORD_FRACTIONAL_BITS, 0x1Fu64, 0.03125f32)
         };
-        let frac_val = self.read_u32(frac_bits)?;
-        let res = 1.0 / (1u32 << frac_bits) as f32;
+        let consumed = 3 + int_bits + frac_bits;
+        let next = self.bit_pos + consumed;
+        if next > self.end_bit {
+            return Err(Self::eof_err(consumed, self.end_bit - self.bit_pos));
+        }
+        let frac_val = ((word >> (3 + int_bits)) & frac_mask) as u32;
+        self.bit_pos = next;
         let val = int_val as f32 + frac_val as f32 * res;
         Ok(if sign { -val } else { val })
     }
@@ -726,28 +676,92 @@ impl<'a> BitReader<'a> {
         Ok(())
     }
 
-    /// Read a null-terminated byte string into a reusable scratch buffer,
-    /// returning lossy UTF-8. Fast path avoids per-byte bit shifts when aligned.
-    pub fn read_cstring(&mut self) -> Result<String, BitError> {
+    /// Read a null-terminated byte string into a reusable `String` buffer (`out` is cleared),
+    /// returning lossy UTF-8. Zero heap allocation when `out` has sufficient capacity; uses
+    /// `memchr`-vectorized aligned scan and 7-byte SWAR unaligned extraction with stack buffer.
+    #[inline]
+    pub fn read_cstring_into(&mut self, out: &mut String) -> Result<(), BitError> {
         const MAX_STR: usize = 65536;
-        let mut bytes = Vec::with_capacity(32);
+        out.clear();
         if (self.bit_pos & 7) == 0 {
             let start = self.bit_pos >> 3;
             let max_bytes = (self.end_bit - self.bit_pos) >> 3;
-            let slice = unsafe { std::slice::from_raw_parts(self.base.add(start), max_bytes) };
-            for (i, &b) in slice.iter().enumerate() {
-                if b == 0 {
-                    self.bit_pos += (i + 1) * 8;
-                    return Ok(String::from_utf8_lossy(&slice[..i]).into_owned());
+            let limit = max_bytes.min(MAX_STR + 1);
+            let slice = unsafe { std::slice::from_raw_parts(self.base.add(start), limit) };
+            if let Some(pos) = slice.iter().position(|&b| b == 0) {
+                self.bit_pos += (pos + 1) * 8;
+                let s = &slice[..pos];
+                if s.is_ascii() {
+                    // SAFETY: ASCII is valid UTF-8.
+                    out.push_str(unsafe { std::str::from_utf8_unchecked(s) });
+                } else {
+                    out.push_str(&String::from_utf8_lossy(s));
                 }
-                if i >= MAX_STR {
+                return Ok(());
+            }
+            if max_bytes > MAX_STR {
+                return Err(BitError::StringTooLong);
+            }
+            return Err(Self::eof_err(8, 0));
+        }
+
+        let mut stack = [0u8; 256];
+        let mut len = 0usize;
+        let mut spilled: Vec<u8> = Vec::new();
+        let mut is_spilled = false;
+
+        // 7-byte SWAR unaligned extraction loop
+        while self.bit_pos + 56 <= self.end_bit {
+            let byte_idx = self.bit_pos >> 3;
+            let bit_off = self.bit_pos & 7;
+            let word =
+                unsafe { (self.base.add(byte_idx) as *const u64).read_unaligned().to_le() }
+                    >> bit_off;
+            let w = word | 0xFF00_0000_0000_0000u64;
+            let has_zero =
+                w.wrapping_sub(0x0101_0101_0101_0101u64) & !w & 0x8080_8080_8080_8080u64;
+            let chunk_bytes = word.to_le_bytes();
+            if has_zero != 0 {
+                let z = (has_zero.trailing_zeros() >> 3) as usize;
+                let cur_len = if is_spilled { spilled.len() } else { len };
+                if cur_len + z > MAX_STR {
                     return Err(BitError::StringTooLong);
                 }
+                self.bit_pos += (z + 1) * 8;
+                let s: &[u8] = if is_spilled {
+                    spilled.extend_from_slice(&chunk_bytes[..z]);
+                    &spilled
+                } else if len + z <= stack.len() {
+                    stack[len..len + z].copy_from_slice(&chunk_bytes[..z]);
+                    &stack[..len + z]
+                } else {
+                    spilled.reserve(len + z);
+                    spilled.extend_from_slice(&stack[..len]);
+                    spilled.extend_from_slice(&chunk_bytes[..z]);
+                    &spilled
+                };
+                if s.is_ascii() {
+                    out.push_str(unsafe { std::str::from_utf8_unchecked(s) });
+                } else {
+                    out.push_str(&String::from_utf8_lossy(s));
+                }
+                return Ok(());
             }
-            return Err(BitError::UnexpectedEof {
-                requested_bits: 8,
-                remaining_bits: 0,
-            });
+            self.bit_pos += 56;
+            if is_spilled {
+                if spilled.len() + 7 > MAX_STR {
+                    return Err(BitError::StringTooLong);
+                }
+                spilled.extend_from_slice(&chunk_bytes[..7]);
+            } else if len + 7 <= stack.len() {
+                stack[len..len + 7].copy_from_slice(&chunk_bytes[..7]);
+                len += 7;
+            } else {
+                spilled.reserve(len + 64);
+                spilled.extend_from_slice(&stack[..len]);
+                spilled.extend_from_slice(&chunk_bytes[..7]);
+                is_spilled = true;
+            }
         }
 
         loop {
@@ -755,15 +769,40 @@ impl<'a> BitReader<'a> {
             if b == 0 {
                 break;
             }
-            if bytes.len() >= MAX_STR {
-                return Err(BitError::StringTooLong);
+            if is_spilled {
+                if spilled.len() >= MAX_STR {
+                    return Err(BitError::StringTooLong);
+                }
+                spilled.push(b);
+            } else if len < stack.len() {
+                stack[len] = b;
+                len += 1;
+            } else {
+                spilled.reserve(len + 64);
+                spilled.extend_from_slice(&stack[..len]);
+                spilled.push(b);
+                is_spilled = true;
             }
-            bytes.push(b);
         }
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+        let s: &[u8] = if is_spilled { &spilled } else { &stack[..len] };
+        if s.is_ascii() {
+            out.push_str(unsafe { std::str::from_utf8_unchecked(s) });
+        } else {
+            out.push_str(&String::from_utf8_lossy(s));
+        }
+        Ok(())
     }
 
-    /// Skip a null-terminated string without allocating.
+    /// Read a null-terminated byte string, returning lossy UTF-8.
+    /// Zero wasted heap allocations on the aligned path; 7-byte SWAR + stack buffer when unaligned.
+    #[inline]
+    pub fn read_cstring(&mut self) -> Result<String, BitError> {
+        let mut s = String::new();
+        self.read_cstring_into(&mut s)?;
+        Ok(s)
+    }
+
+    /// Skip a null-terminated string without allocating (vectorized aligned + 7-byte SWAR unaligned).
     #[inline]
     pub fn skip_cstring(&mut self) -> Result<(), BitError> {
         const MAX_STR: usize = 65536;
@@ -775,15 +814,37 @@ impl<'a> BitReader<'a> {
                 self.bit_pos += (pos + 1) * 8;
                 return Ok(());
             }
-            return Err(BitError::UnexpectedEof {
-                requested_bits: 8,
-                remaining_bits: 0,
-            });
+            return Err(Self::eof_err(8, 0));
         }
-        for _ in 0..MAX_STR {
+        let mut total = 0usize;
+        while self.bit_pos + 56 <= self.end_bit {
+            let byte_idx = self.bit_pos >> 3;
+            let bit_off = self.bit_pos & 7;
+            let word =
+                unsafe { (self.base.add(byte_idx) as *const u64).read_unaligned().to_le() }
+                    >> bit_off;
+            let w = word | 0xFF00_0000_0000_0000u64;
+            let has_zero =
+                w.wrapping_sub(0x0101_0101_0101_0101u64) & !w & 0x8080_8080_8080_8080u64;
+            if has_zero != 0 {
+                let z = (has_zero.trailing_zeros() >> 3) as usize;
+                if total + z >= MAX_STR {
+                    return Err(BitError::StringTooLong);
+                }
+                self.bit_pos += (z + 1) * 8;
+                return Ok(());
+            }
+            self.bit_pos += 56;
+            total += 7;
+            if total >= MAX_STR {
+                return Err(BitError::StringTooLong);
+            }
+        }
+        while total < MAX_STR {
             if self.read_u8()? == 0 {
                 return Ok(());
             }
+            total += 1;
         }
         Err(BitError::StringTooLong)
     }

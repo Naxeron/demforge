@@ -248,26 +248,30 @@ vec3 eval_player_shadows(vec3 wp, vec3 geo_n, uint skip_slot) {
     while (mask != 0u) {
         uint si = findLSB(mask);
         mask &= mask - 1u;
-        GpuPlayerShadow s = u_shadows.shadows[si];
-        if (wp.z < s.params.z || wp.z > s.params.w) {
+        vec4 sp = u_shadows.shadows[si].params;
+        if (wp.z < sp.z || wp.z > sp.w) {
             continue;
         }
-        float u = dot(s.row_u.xyz, wp) + s.row_u.w;
-        float v = dot(s.row_v.xyz, wp) + s.row_v.w;
+        vec4 row_u = u_shadows.shadows[si].row_u;
+        vec4 row_v = u_shadows.shadows[si].row_v;
+        float u = dot(row_u.xyz, wp) + row_u.w;
+        float v = dot(row_v.xyz, wp) + row_v.w;
         if (u <= 0.01 || u >= 0.99 || v <= 0.01 || v >= 0.99) {
             continue;
         }
-        float z_ndc = dot(s.row_z.xyz, wp) + s.row_z.w;
+        vec4 row_z = u_shadows.shadows[si].row_z;
+        float z_ndc = dot(row_z.xyz, wp) + row_z.w;
         if (z_ndc <= 0.0 || z_ndc >= 1.0) {
             continue;
         }
-        float falloff = 1.0 - clamp((z_ndc - s.tile_falloff.z) * s.tile_falloff.w, 0.0, 1.0);
+        vec4 tf = u_shadows.shadows[si].tile_falloff;
+        float falloff = 1.0 - clamp((z_ndc - tf.z) * tf.w, 0.0, 1.0);
         if (falloff <= 0.002) {
             continue;
         }
-        float ref_z = z_ndc - s.params.x * slope_bias;
+        float ref_z = z_ndc - sp.x * slope_bias;
         float r = mix(1.75, 0.85, falloff) * inv_tile;
-        vec2 t0 = s.tile_falloff.xy;
+        vec2 t0 = tf.xy;
         vec2 auv = t0 + vec2(u, v) * tile_scale;
         vec2 ao1 = vec2(0.95, 0.35) * (r * tile_scale);
         vec2 ao2 = vec2(-0.35, 0.95) * (r * tile_scale);
@@ -280,7 +284,7 @@ vec3 eval_player_shadows(vec3 wp, vec3 geo_n, uint skip_slot) {
         lit +=      texture(u_shadow_atlas, vec3(clamp(auv + ao2, lo, hi), ref_z));
         lit +=      texture(u_shadow_atlas, vec3(clamp(auv - ao2, lo, hi), ref_z));
 
-        float cov = (1.0 - lit * 0.2) * falloff * s.params.y;
+        float cov = (1.0 - lit * 0.2) * falloff * sp.y;
         max_cov = max(max_cov, cov);
         if (max_cov >= 0.995) {
             break;
@@ -306,9 +310,9 @@ void main() {
     if (override_mat_id != 0u) {
         // Exact Valve `modelrender->ForcedMaterialOverride(*pOwner->GetInvulnMaterialRef())`
         // for Ubered third-person weapons, wearables/cosmetics, and POV viewmodels!
-        GpuModelMaterial omat = u_materials[override_mat_id];
-        tex_packed   = omat.fx_slots.z;
-        flags_packed = omat.fx_slots.w;
+        uvec2 ov_tf = u_materials[override_mat_id].fx_slots.zw;
+        tex_packed   = ov_tf.x;
+        flags_packed = ov_tf.y;
     }
 
     uint albedo_id = tex_packed & 0xFFFFu;
@@ -316,10 +320,11 @@ void main() {
     uint flags     = flags_packed & 0xFFFFu;
     uint mat_id    = flags_packed >> 16u;
 
-    GpuModelMaterial mat = u_materials[mat_id];
-    uint lightwarp_id = mat.tex_slots.x;
-    uint phong_exp_id = mat.tex_slots.y;
-    uint extra_flags  = mat.tex_slots.z;
+    // Lazy field loads from `u_materials[mat_id]` instead of loading all 128B into VGPRs upfront!
+    uvec4 tex_slots   = u_materials[mat_id].tex_slots;
+    uint lightwarp_id = tex_slots.x;
+    uint phong_exp_id = tex_slots.y;
+    uint extra_flags  = tex_slots.z;
 
 #ifdef OPAQUE_ONLY
     const bool is_alphatest        = false;
@@ -328,6 +333,7 @@ void main() {
     const bool is_translucent      = false;
     const bool is_modulate         = false;
     const bool is_mod2x            = false;
+    const bool is_refract_glass    = false;
 #elif defined(MODEL_NOCULL)
     bool is_alphatest              = (flags &   1u) != 0u;
     bool is_nocull                 = (flags &   4u) != 0u;
@@ -335,6 +341,7 @@ void main() {
     const bool is_translucent      = false;
     const bool is_modulate         = false;
     const bool is_mod2x            = false;
+    const bool is_refract_glass    = false;
 #else
     bool is_alphatest        = (flags &   1u) != 0u;
     bool is_nocull           = (flags &   4u) != 0u;
@@ -342,6 +349,7 @@ void main() {
     bool is_translucent      = (extra_flags &  256u) != 0u;
     bool is_modulate         = (extra_flags &  512u) != 0u;
     bool is_mod2x            = (extra_flags & 1024u) != 0u;
+    bool is_refract_glass    = (extra_flags & 262144u) != 0u;
 #endif
     bool is_selfillum        = (flags &   2u) != 0u;
     bool has_phong           = (flags &   8u) != 0u;
@@ -364,7 +372,6 @@ void main() {
     bool has_anim_bump         = (extra_flags &  32768u) != 0u;
     bool has_detail_add_si     = (extra_flags &  65536u) != 0u;
     bool clamp_uv              = (extra_flags & 131072u) != 0u;
-    bool is_refract_glass      = (extra_flags & 262144u) != 0u;
     bool has_item_tint         = (extra_flags & 524288u) != 0u;
     bool has_selfillum_mask    = (extra_flags & 1048576u) != 0u;
     bool has_item_paint        = (burn_packed & 0x04000000u) != 0u;
@@ -378,18 +385,24 @@ void main() {
 #endif
 
     float cur_time = max(u_scene.cam_pos_pad.w, 0.0);
-    vec2 uv1 = v_uv + mat.scroll_vel.xy * cur_time;
-    vec2 uv2 = v_uv + mat.scroll_vel.zw * cur_time;
+    vec4 scroll_vel = u_materials[mat_id].scroll_vel;
+    vec2 uv1 = v_uv + scroll_vel.xy * cur_time;
 
-    // Exact Valve `CSineProxy` (`mathproxy.cpp:412-414`)
+    // Exact Valve `CSineProxy` (`mathproxy.cpp:412-414`) — only evaluated when sine_color/sine_alpha is active!
     float sine_val = 1.0;
-    float sine_period = (!has_selfillum_fresnel) ? mat.fx_params.x : 0.0;
-    if (sine_period > 0.0001) {
-        float s01 = sin(6.28318530718 * (cur_time / sine_period)) * 0.5 + 0.5;
-        sine_val = mix(mat.fx_params.y, mat.fx_params.z, s01);
+    if ((sine_color || sine_alpha) && !has_selfillum_fresnel) {
+        vec3 s_params = u_materials[mat_id].fx_params.xyz;
+        if (s_params.x > 0.0001) {
+            float s01 = sin(6.28318530718 * (cur_time / s_params.x)) * 0.5 + 0.5;
+            sine_val = mix(s_params.y, s_params.z, s01);
+        }
     }
-    vec3 mat_col = mat.fx_color.rgb;
-    float mat_alpha = mat.fx_params.w;
+    vec3 mat_col = (is_modulate || is_unlit || is_refract_glass || has_item_tint || blend_tint_a)
+        ? u_materials[mat_id].fx_color.rgb
+        : vec3(1.0);
+    float mat_alpha = (is_modulate || is_unlit || is_additive || is_translucent)
+        ? u_materials[mat_id].fx_params.w
+        : 1.0;
     if (sine_color) {
         // Valve `SetModulationPixelShaderDynamicState_LinearColorSpace`: GammaToLinear
         mat_col *= pow(clamp(sine_val, 0.0, 2.0), 2.2);
@@ -439,8 +452,9 @@ void main() {
         vec3 rgb = t0.rgb * unlit_tint;
         float a = t0.a * mat_alpha;
         if (is_two_texture) {
-            uint tex2_id = mat.fx_slots.x;
+            uint tex2_id = u_materials[mat_id].fx_slots.x;
             if (tex2_id != 0u) {
+                vec2 uv2 = v_uv + scroll_vel.zw * cur_time;
                 vec4 t1 = texture(sampler2D(u_char_textures[nonuniformEXT(tex2_id)], u_world_sampler), uv2);
                 rgb *= t1.rgb;
             }
@@ -530,7 +544,7 @@ void main() {
         vec4 bsample;
         float bump_strength = (invuln_state >= 16u && invuln_state < 208u) ? 1.0 : 0.78;
         if (has_anim_bump) {
-            uint ab_meta = mat.fx_slots.x;
+            uint ab_meta = u_materials[mat_id].fx_slots.x;
             uint n_frames = max(ab_meta & 0xFFu, 1u);
             uint cols = max((ab_meta >> 8u) & 0xFFu, 1u);
             float fps = float(max((ab_meta >> 16u) & 0xFFu, 1u));
@@ -603,10 +617,10 @@ void main() {
     // - Steady full Uber (`invuln_state != 2`): `$selfIllumFresnelMinMaxExp = [0, 18, 13]`, `$phongboost = 1.0`
     // - Wearing off (`TF_COND_INVULNERABLE_WEARINGOFF`, `invuln_state == 2`):
     //   0.3s sine pulses `fmax` in `[-31..18]` (driving diffuse black on troughs!), `exp` in `[1..13]`, `phongboost` in `[0..1]`.
-    float eff_phong_boost = mat.phong_params.y;
-    float sif_min = mat.fx_params.x;
-    float sif_max = mat.fx_params.y;
-    float sif_exp = mat.fx_params.z;
+    float eff_phong_boost = has_phong ? u_materials[mat_id].phong_params.y : 0.0;
+    float sif_min = 0.0;
+    float sif_max = 0.0;
+    float sif_exp = 1.0;
     if (has_invuln_proxy) {
         if (invuln_state == 2u) {
             float s01 = sin(6.28318530718 * (cur_time / 0.3)) * 0.5 + 0.5;
@@ -620,6 +634,11 @@ void main() {
             sif_exp = 13.0;
             eff_phong_boost = 1.0;
         }
+    } else if (is_selfillum && has_selfillum_fresnel) {
+        vec3 fp = u_materials[mat_id].fx_params.xyz;
+        sif_min = fp.x;
+        sif_max = fp.y;
+        sif_exp = fp.z;
     }
 
     // Exact Valve `ItemTintColor` + `SelectFirstIfNonZero` + `$blendtintbybasealpha` +
@@ -690,7 +709,7 @@ void main() {
     // 3. Exact Valve Phong Specular (`$phong` + `$phongexponenttexture` + `$phongfresnelranges` + `$phongalbedotint`)
     //    Driven ONLY by real directional lights (sun + dominant local worldlight + dynamic lights),
     //    matching Valve `skin_ps20b.fxc:279-305` (no artificial isotropic ambient grey wash!).
-    uint char_cm_slot = mat.fx_slots.y;
+    uint char_cm_slot = (has_phong || has_rimlight || has_envmap) ? u_materials[mat_id].fx_slots.y : 0u;
     vec3 specular = vec3(0.0);
     vec3 spec_tint = vec3(1.0);
     float rim_mask = 1.0;
@@ -706,17 +725,18 @@ void main() {
     }
 
     if (has_phong) {
-        float phong_exp = max(mat.phong_params.x, 1.0);
-        float albedo_tint_mask = mat.phong_params.w;
+        vec4 p_params = u_materials[mat_id].phong_params;
+        float phong_exp = max(p_params.x, 1.0);
+        float albedo_tint_mask = p_params.w;
         if (phong_exp_id != 0u) {
             vec4 exp_s = texture(sampler2D(u_char_textures[nonuniformEXT(phong_exp_id)], u_world_sampler), v_uv);
-            phong_exp = max(exp_s.r * mat.phong_params.z, 1.0);
-            albedo_tint_mask = mat.phong_params.w * exp_s.g;
+            phong_exp = max(exp_s.r * p_params.z, 1.0);
+            albedo_tint_mask = p_params.w * exp_s.g;
             if (use_rimmask) {
                 rim_mask = exp_s.a;
             }
         }
-        float f_term = valve_fresnel(ndotv, mat.fresnel_rim.xyz);
+        float f_term = valve_fresnel(ndotv, u_materials[mat_id].fresnel_rim.xyz);
         float sun_spec_pow = (sun_vis > 0.0 && ndotl_pos > 0.0 && ldotr > 0.0)
             ? (pow(ldotr, phong_exp) * ndotl_pos)
             : 0.0;
@@ -741,8 +761,8 @@ void main() {
     vec3 rim = vec3(0.0);
     float rim_up = max(n.z, 0.0);
     if (has_rimlight) {
-        float rim_exp = max(mat.fresnel_rim.w, 1.0);
-        float rim_boost = mat.env_rim_tint.w;
+        float rim_exp = max(u_materials[mat_id].fresnel_rim.w, 1.0);
+        float rim_boost = u_materials[mat_id].env_rim_tint.w;
         // Valve folds directional rim into specular via `max()` (no `$phongmask` attenuation!),
         // then adds upward-masked view-ray ambient cube rim (`vRimAmbientCubeColor * $rimlightboost`).
         vec3 dir_rim = vec3(0.0);
@@ -773,6 +793,7 @@ void main() {
     // 5. Real baked BSP `env_cubemap` OR dedicated Uber studio cubemap (`effects/invun_red`, `effects/cubemapper`)
     vec3 env_spec = vec3(0.0);
     if (has_envmap) {
+        vec3 env_tint = u_materials[mat_id].env_rim_tint.rgb;
         if (char_cm_slot != 0u) {
             // Exact Valve `skin_ps20b.fxc:231-242`: crisp LOD 0 reflection, full view-angle chrome
             // (`$envmapfresnel 0`), masked by `baseColor.a` when `SELFILLUMFRESNEL == 1`!
@@ -784,7 +805,7 @@ void main() {
             float env_mask = has_selfillum_fresnel
                 ? (norm_alpha_envmask ? 0.0 : albedo.a)
                 : (norm_alpha_envmask && bump_id != 0u ? bump_alpha : (base_alpha_envmask ? albedo.a : 1.0));
-            env_spec = env_refl * mat.env_rim_tint.rgb * env_mask;
+            env_spec = env_refl * env_tint * env_mask;
         } else {
             vec3 env_refl = sample_entity_env(refl_v, 1.0);
             float env_mask = 1.0;
@@ -795,7 +816,7 @@ void main() {
             } else if (has_phong) {
                 env_mask = phong_mask;
             }
-            env_spec = env_refl * mat.env_rim_tint.rgb * (env_mask * (0.12 + 0.38 * fresnel4));
+            env_spec = env_refl * env_tint * (env_mask * (0.12 + 0.38 * fresnel4));
         }
     }
 
@@ -810,7 +831,7 @@ void main() {
     //    Applied to `diffuse_component` BEFORE adding `specular + rim + env_spec` so metallic chrome
     //    cubemaps & rim highlights stay intact even during negative-fmax wearoff flash troughs!
     if (is_selfillum) {
-        uint sip = mat.tex_slots.w;
+        uint sip = tex_slots.w;
         vec3 si_tint = vec3(float(sip & 0xFFu), float((sip >> 8u) & 0xFFu), float((sip >> 16u) & 0xFFu)) / 127.0;
         if (has_selfillum_fresnel) {
             // Uses UNBUMPED smooth vertex normal `geo_n` (`skin_ps20b.fxc:318`)!
@@ -820,13 +841,19 @@ void main() {
             float fl_sif = clamp(pow(v_ndotv, max(sif_exp, 0.01)) * fl_scale + fl_bias, 0.0, 1.0);
             diffuse_component = mix(diffuse_component, base_rgb * si_tint * sif_max, albedo.a * fl_sif);
             diffuse_component = max(vec3(0.0), diffuse_component);
-        } else if (has_selfillum_mask && mat.fx_slots.x != 0u) {
-            vec3 glow = clamp(
-                texture(sampler2D(u_char_textures[nonuniformEXT(mat.fx_slots.x)], u_world_sampler), uv1).rgb,
-                0.0,
-                1.0
-            );
-            diffuse_component = mix(diffuse_component, base_rgb * si_tint * 1.65, glow);
+        } else if (has_selfillum_mask) {
+            uint sim_id = u_materials[mat_id].fx_slots.x;
+            if (sim_id != 0u) {
+                vec3 glow = clamp(
+                    texture(sampler2D(u_char_textures[nonuniformEXT(sim_id)], u_world_sampler), uv1).rgb,
+                    0.0,
+                    1.0
+                );
+                diffuse_component = mix(diffuse_component, base_rgb * si_tint * 1.65, glow);
+            } else {
+                float glow = clamp(albedo.a, 0.0, 1.0);
+                diffuse_component = mix(diffuse_component, base_rgb * si_tint * 1.65, glow);
+            }
         } else {
             float glow = clamp(albedo.a, 0.0, 1.0);
             diffuse_component = mix(diffuse_component, base_rgb * si_tint * 1.65, glow);
@@ -835,13 +862,16 @@ void main() {
 
     // 7a. Exact Valve `$detailblendmode 5` (`TCOMBINE_RGB_ADDITIVE_SELFILLUM`, `common_ps_fxc.h:730-731`):
     //     Makes Ubered mercenary eyes (`eyeball_invun.vmt`) glow iconic bright golden-yellow!
-    if (has_detail_add_si && mat.fx_slots.x != 0u) {
-        float detail_scale = max(float(mat.tex_slots.w >> 24u) / 16.0, 0.25);
-        vec3 detail_col = texture(
-            sampler2D(u_char_textures[nonuniformEXT(mat.fx_slots.x)], u_world_sampler),
-            v_uv * detail_scale
-        ).rgb;
-        diffuse_component += detail_col * mat.fx_color.w;
+    if (has_detail_add_si) {
+        uint det_id = u_materials[mat_id].fx_slots.x;
+        if (det_id != 0u) {
+            float detail_scale = max(float(tex_slots.w >> 24u) / 16.0, 0.25);
+            vec3 detail_col = texture(
+                sampler2D(u_char_textures[nonuniformEXT(det_id)], u_world_sampler),
+                v_uv * detail_scale
+            ).rgb;
+            diffuse_component += detail_col * u_materials[mat_id].fx_color.w;
+        }
     }
 
     // 7b. Exact Valve TF2 burning skin & cosmetic `$detail` overlay (`fireLayeredSlowTiled512.vtf` @ 30 FPS,
@@ -861,7 +891,7 @@ void main() {
         vec2 tex_sz = vec2(textureSize(sampler2D(u_char_textures[burn_tex], u_clamp_sampler), 0));
         vec2 cell_px = tex_sz / vec2(float(cols), float(rows));
         vec2 tile_px = max(cell_px - vec2(4.0), vec2(1.0));
-        float detail_scale = max(float(mat.tex_slots.w >> 24u) / 16.0, 0.25);
+        float detail_scale = max(float(tex_slots.w >> 24u) / 16.0, 0.25);
         vec2 tile_uv = fract(v_uv * detail_scale);
         vec2 atlas_uv = (vec2(float(col), float(row)) * cell_px + vec2(2.0) + tile_uv * tile_px) / tex_sz;
         vec3 detail_col = textureLod(sampler2D(u_char_textures[burn_tex], u_clamp_sampler), atlas_uv, 0.0).rgb;

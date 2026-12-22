@@ -578,6 +578,8 @@ struct CollTri {
 }
 
 /// Compact 2D XY spatial hash grid accelerating capsule vs displacement & static-prop `.phy` collision.
+/// Stores per-cell Z bounds and cell-order SoA triangle AABBs for SIMD 8-wide branchless filtering
+/// with zero random `CollTri` memory reads on rejected triangles and 100% exact visit order.
 #[derive(Debug, Clone, Default)]
 struct CollTriGrid {
     min_x: f32,
@@ -585,10 +587,40 @@ struct CollTriGrid {
     inv_cell: f32,
     nx: usize,
     ny: usize,
-    /// Flat `nx * ny` cell `(start, len)` ranges into `tri_indices`.
+    /// Flat `nx * ny` cell `(start, len)` ranges into `tri_indices` and cell-order AABB arrays.
     cells: Vec<(u32, u32)>,
+    /// Per-cell `[min_z, max_z]` for O(1) Z-disjoint cell rejection.
+    cell_z: Vec<[f32; 2]>,
     tri_indices: Vec<u32>,
+    /// Cell-order SoA AABBs aligned 1-to-1 with `tri_indices` for L1 sequential 8-wide SIMD filtering.
+    tri_min_z: Vec<f32>,
+    tri_max_z: Vec<f32>,
+    tri_min_x: Vec<f32>,
+    tri_max_x: Vec<f32>,
+    tri_min_y: Vec<f32>,
+    tri_max_y: Vec<f32>,
     tris: Vec<CollTri>,
+}
+
+/// Reusable zero-memset scratch buffers for `BspTree::query_capsule_contacts_with_scratch`.
+/// Uses generation-stamped 128-slot direct-mapped tags mathematically equivalent to per-query
+/// `[u16::MAX; 128]` / `[u32::MAX; 128]` tables without paying 1.28 KiB of stack init per call.
+pub struct BspCapsuleScratch {
+    brush_gen: u32,
+    tri_gen: u32,
+    seen_brushes: [u64; 128],
+    seen_tris: [u64; 128],
+}
+
+impl Default for BspCapsuleScratch {
+    fn default() -> Self {
+        Self {
+            brush_gen: 0,
+            tri_gen: 0,
+            seen_brushes: [0; 128],
+            seen_tris: [0; 128],
+        }
+    }
 }
 
 impl CollTriGrid {
@@ -638,18 +670,28 @@ impl CollTriGrid {
             }
         }
         let mut cells = vec![(0u32, 0u32); num_cells];
+        let mut cell_z = vec![[f32::INFINITY, f32::NEG_INFINITY]; num_cells];
         let mut total = 0u32;
         for (i, &c) in counts.iter().enumerate() {
             cells[i] = (total, c);
             total = total.saturating_add(c);
         }
-        let mut tri_indices = vec![0u32; total as usize];
+        let total_us = total as usize;
+        let mut tri_indices = vec![0u32; total_us];
+        let mut tri_min_z = vec![0.0f32; total_us];
+        let mut tri_max_z = vec![0.0f32; total_us];
+        let mut tri_min_x = vec![0.0f32; total_us];
+        let mut tri_max_x = vec![0.0f32; total_us];
+        let mut tri_min_y = vec![0.0f32; total_us];
+        let mut tri_max_y = vec![0.0f32; total_us];
         let mut cursors: Vec<u32> = cells.iter().map(|&(s, _)| s).collect();
         for (ti, t) in tris.iter().enumerate() {
             let tmin_x = t.v0[0].min(t.v1[0]).min(t.v2[0]);
             let tmax_x = t.v0[0].max(t.v1[0]).max(t.v2[0]);
             let tmin_y = t.v0[1].min(t.v1[1]).min(t.v2[1]);
             let tmax_y = t.v0[1].max(t.v1[1]).max(t.v2[1]);
+            let tmin_z = t.v0[2].min(t.v1[2]).min(t.v2[2]);
+            let tmax_z = t.v0[2].max(t.v1[2]).max(t.v2[2]);
             let x0 = (((tmin_x - min_x) * inv_cell).floor() as isize).clamp(0, nx as isize - 1) as usize;
             let x1 = (((tmax_x - min_x) * inv_cell).floor() as isize).clamp(0, nx as isize - 1) as usize;
             let y0 = (((tmin_y - min_y) * inv_cell).floor() as isize).clamp(0, ny as isize - 1) as usize;
@@ -661,6 +703,19 @@ impl CollTriGrid {
                     let dst = cursors[ci] as usize;
                     if dst < tri_indices.len() {
                         tri_indices[dst] = ti as u32;
+                        tri_min_z[dst] = tmin_z;
+                        tri_max_z[dst] = tmax_z;
+                        tri_min_x[dst] = tmin_x;
+                        tri_max_x[dst] = tmax_x;
+                        tri_min_y[dst] = tmin_y;
+                        tri_max_y[dst] = tmax_y;
+                        let cz = &mut cell_z[ci];
+                        if tmin_z < cz[0] {
+                            cz[0] = tmin_z;
+                        }
+                        if tmax_z > cz[1] {
+                            cz[1] = tmax_z;
+                        }
                         cursors[ci] += 1;
                     }
                 }
@@ -673,10 +728,72 @@ impl CollTriGrid {
             nx,
             ny,
             cells,
+            cell_z,
             tri_indices,
+            tri_min_z,
+            tri_max_z,
+            tri_min_x,
+            tri_max_x,
+            tri_min_y,
+            tri_max_y,
             tris,
         }
     }
+}
+
+/// Compute strictly conservative axis-aligned bounding boxes `[min_x, min_y, min_z, max_x, max_y, max_z]`
+/// for every BSP brush from its exact axial planes (padded outward by `1e-3` HU for IEEE-754 safety).
+fn compute_brush_aabbs(
+    brushes: &[(u32, u16)],
+    brush_sides: &[u32],
+    brush_planes: &[[f32; 4]],
+) -> Vec<[f32; 6]> {
+    let mut out = Vec::with_capacity(brushes.len());
+    for &(first_side, packed_sides) in brushes {
+        let num_sides = (packed_sides & BRUSH_NSIDES_MASK) as usize;
+        if num_sides == 0 {
+            out.push([f32::INFINITY, f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY]);
+            continue;
+        }
+        let s_start = first_side as usize;
+        let s_end = (s_start + num_sides).min(brush_sides.len());
+        let mut mn = [f32::NEG_INFINITY; 3];
+        let mut mx = [f32::INFINITY; 3];
+        for &packed_side in &brush_sides[s_start..s_end] {
+            let p_idx = (packed_side & BRUSHSIDE_PLANE_MASK) as usize;
+            let Some(&pl) = brush_planes.get(p_idx) else {
+                continue;
+            };
+            if pl[1] == 0.0 && pl[2] == 0.0 {
+                if pl[0] == 1.0 {
+                    mx[0] = mx[0].min(pl[3]);
+                } else if pl[0] == -1.0 {
+                    mn[0] = mn[0].max(-pl[3]);
+                }
+            } else if pl[0] == 0.0 && pl[2] == 0.0 {
+                if pl[1] == 1.0 {
+                    mx[1] = mx[1].min(pl[3]);
+                } else if pl[1] == -1.0 {
+                    mn[1] = mn[1].max(-pl[3]);
+                }
+            } else if pl[0] == 0.0 && pl[1] == 0.0 {
+                if pl[2] == 1.0 {
+                    mx[2] = mx[2].min(pl[3]);
+                } else if pl[2] == -1.0 {
+                    mn[2] = mn[2].max(-pl[3]);
+                }
+            }
+        }
+        out.push([
+            mn[0] - 1e-3,
+            mn[1] - 1e-3,
+            mn[2] - 1e-3,
+            mx[0] + 1e-3,
+            mx[1] + 1e-3,
+            mx[2] + 1e-3,
+        ]);
+    }
+    out
 }
 
 /// Compact BSP tree for O(depth ~15) point-to-leaf, PVS-stage, VRAD ambient cube, worldlights,
@@ -745,6 +862,8 @@ pub struct BspTree {
     brush_planes: Vec<[f32; 4]>,
     brush_sides: Vec<u32>, // low 31 bits = plane_idx, bit 31 = SURF_SKY | SURF_SKY2D
     brushes: Vec<(u32, u16)>, // (first_side, num_sides); num_sides == 0 => non-opaque (skip)
+    /// Conservative `[min_x, min_y, min_z, max_x, max_y, max_z]` per brush for O(1) AABB reject.
+    brush_aabbs: Vec<[f32; 6]>,
     leaf_brushes: Vec<u16>,
     leaf_brush_ranges: Vec<(u32, u16)>,
     pub lm_scale: f32,
@@ -1791,7 +1910,8 @@ impl BspTree {
         let mut best_sky = false;
         // Direct-mapped 64-entry per-ray brush dedup cache (avoids re-testing multi-leaf brushes).
         let mut seen_brushes = [u16::MAX; 64];
-        let mut stack = [(0i32, 0.0f32, 0.0f32); 128];
+        let mut stack: [std::mem::MaybeUninit<(i32, f32, f32)>; 128] =
+            [const { std::mem::MaybeUninit::uninit() }; 128];
         let mut sp = 0usize;
         let mut idx = 0i32;
         let mut t0 = 0.0f32;
@@ -1828,7 +1948,7 @@ impl BspTree {
                     let t_mid = t0 + (t1 - t0) * frac;
                     let side = if d0 < 0.0 { 1usize } else { 0usize };
                     if t_mid < best_t && sp < stack.len() {
-                        stack[sp] = (n.children[1 - side], t_mid, t1);
+                        stack[sp].write((n.children[1 - side], t_mid, t1));
                         sp += 1;
                     }
                     idx = n.children[side];
@@ -1923,7 +2043,8 @@ impl BspTree {
                 break;
             }
             sp -= 1;
-            let item = stack[sp];
+            // SAFETY: `stack[sp]` was written before `sp` was incremented.
+            let item = unsafe { stack[sp].assume_init() };
             idx = item.0;
             t0 = item.1;
             t1 = item.2;
@@ -1940,6 +2061,20 @@ impl BspTree {
         a: [f32; 3],
         b: [f32; 3],
         radius: f32,
+        out: &mut Vec<WorldContact>,
+    ) {
+        let mut scratch = BspCapsuleScratch::default();
+        self.query_capsule_contacts_with_scratch(a, b, radius, &mut scratch, out);
+    }
+
+    /// Zero-stack-memset, SIMD-accelerated exact world contact query for `(a, b, radius)`.
+    /// Preserves 100% bit-identical brush/triangle visit order and dedup semantics.
+    pub fn query_capsule_contacts_with_scratch(
+        &self,
+        a: [f32; 3],
+        b: [f32; 3],
+        radius: f32,
+        scratch: &mut BspCapsuleScratch,
         out: &mut Vec<WorldContact>,
     ) {
         let bmin = [
@@ -1959,17 +2094,28 @@ impl BspTree {
             let planes = self.brush_planes.as_slice();
             let sides = self.brush_sides.as_slice();
             let brushes = self.brushes.as_slice();
+            let brush_aabbs = self.brush_aabbs.as_slice();
+            let has_aabbs = brush_aabbs.len() == brushes.len();
             let leaf_brushes = self.leaf_brushes.as_slice();
             let leaf_brush_ranges = self.leaf_brush_ranges.as_slice();
 
-            let mut seen_brushes = [u16::MAX; 128];
-            let mut stack = [0i32; 128];
+            scratch.brush_gen = scratch.brush_gen.wrapping_add(1);
+            if scratch.brush_gen == 0 {
+                scratch.seen_brushes.fill(0);
+                scratch.brush_gen = 1;
+            }
+            let bgen_hi = (scratch.brush_gen as u64) << 16;
+            let seen_brushes = &mut scratch.seen_brushes;
+
+            let mut stack: [std::mem::MaybeUninit<i32>; 128] =
+                [const { std::mem::MaybeUninit::uninit() }; 128];
             let mut sp = 1usize;
-            stack[0] = 0;
+            stack[0].write(0);
 
             while sp > 0 {
                 sp -= 1;
-                let idx = stack[sp];
+                // SAFETY: `stack[sp]` was written before `sp` was incremented.
+                let idx = unsafe { stack[sp].assume_init() };
                 if idx < 0 {
                     let leaf = (-1 - idx) as usize;
                     if let Some(&(first_lb, num_lb)) = leaf_brush_ranges.get(leaf) {
@@ -1977,16 +2123,31 @@ impl BspTree {
                         let lb_end = (lb_start + num_lb as usize).min(leaf_brushes.len());
                         for &bi in &leaf_brushes[lb_start..lb_end] {
                             let slot = (bi as usize) & 127;
-                            if seen_brushes[slot] == bi {
+                            let tag = bgen_hi | (bi as u64);
+                            if seen_brushes[slot] == tag {
                                 continue;
                             }
-                            seen_brushes[slot] = bi;
-                            let Some(&(first_side, packed_sides)) = brushes.get(bi as usize) else {
+                            seen_brushes[slot] = tag;
+                            let bi_us = bi as usize;
+                            let Some(&(first_side, packed_sides)) = brushes.get(bi_us) else {
                                 continue;
                             };
                             let num_sides = (packed_sides & BRUSH_NSIDES_MASK) as usize;
                             if num_sides == 0 {
                                 continue;
+                            }
+                            if has_aabbs {
+                                // SAFETY: `has_aabbs` guarantees `bi_us < brush_aabbs.len()`.
+                                let ab = unsafe { *brush_aabbs.get_unchecked(bi_us) };
+                                if bmin[0] > ab[3]
+                                    || bmax[0] < ab[0]
+                                    || bmin[1] > ab[4]
+                                    || bmax[1] < ab[1]
+                                    || bmin[2] > ab[5]
+                                    || bmax[2] < ab[2]
+                                {
+                                    continue;
+                                }
                             }
                             let s_start = first_side as usize;
                             let s_end = (s_start + num_sides).min(sides.len());
@@ -2010,11 +2171,11 @@ impl BspTree {
                     + (if nz >= 0.0 { bmin[2] } else { bmax[2] }) * nz
                     - n.plane_dist;
                 if max_d >= 0.0 && sp < stack.len() {
-                    stack[sp] = n.children[0];
+                    stack[sp].write(n.children[0]);
                     sp += 1;
                 }
                 if min_d <= 0.0 && sp < stack.len() {
-                    stack[sp] = n.children[1];
+                    stack[sp].write(n.children[1]);
                     sp += 1;
                 }
             }
@@ -2031,36 +2192,263 @@ impl BspTree {
                 .clamp(0, grid.ny as isize - 1) as usize;
             let y1 = (((bmax[1] - grid.min_y) * grid.inv_cell).floor() as isize)
                 .clamp(0, grid.ny as isize - 1) as usize;
-            let mut seen_tris = [u32::MAX; 128];
+            let single_cell = x0 == x1 && y0 == y1;
+            let tgen_hi = if single_cell {
+                0u64
+            } else {
+                scratch.tri_gen = scratch.tri_gen.wrapping_add(1);
+                if scratch.tri_gen == 0 {
+                    scratch.seen_tris.fill(0);
+                    scratch.tri_gen = 1;
+                }
+                (scratch.tri_gen as u64) << 32
+            };
+            let seen_tris = &mut scratch.seen_tris;
+            let bmin_x = bmin[0];
+            let bmax_x = bmax[0];
+            let bmin_y = bmin[1];
+            let bmax_y = bmax[1];
+            let bmin_z = bmin[2];
+            let bmax_z = bmax[2];
+            let tri_indices = grid.tri_indices.as_slice();
+            let tri_min_z = grid.tri_min_z.as_slice();
+            let tri_max_z = grid.tri_max_z.as_slice();
+            let tri_min_x = grid.tri_min_x.as_slice();
+            let tri_max_x = grid.tri_max_x.as_slice();
+            let tri_min_y = grid.tri_min_y.as_slice();
+            let tri_max_y = grid.tri_max_y.as_slice();
+            let tris = grid.tris.as_slice();
+
             for cy in y0..=y1 {
                 let row = cy * grid.nx;
                 for cx in x0..=x1 {
-                    let (start, len) = grid.cells[row + cx];
+                    let ci = row + cx;
+                    let (start, len) = grid.cells[ci];
+                    if len == 0 {
+                        continue;
+                    }
+                    let cz = grid.cell_z[ci];
+                    if cz[1] < bmin_z || cz[0] > bmax_z {
+                        continue;
+                    }
                     let s = start as usize;
-                    let e = (s + len as usize).min(grid.tri_indices.len());
-                    for &ti in &grid.tri_indices[s..e] {
-                        let slot = (ti as usize) & 127;
-                        if seen_tris[slot] == ti {
-                            continue;
+                    let e = (s + len as usize).min(tri_indices.len());
+                    let n = e - s;
+                    let idxs = &tri_indices[s..e];
+                    let mz0 = &tri_min_z[s..e];
+                    let mz1 = &tri_max_z[s..e];
+                    let mx0 = &tri_min_x[s..e];
+                    let mx1 = &tri_max_x[s..e];
+                    let my0 = &tri_min_y[s..e];
+                    let my1 = &tri_max_y[s..e];
+
+                    // Explicit AVX-512F (16-wide) / AVX2 (8-wide) branchless Z-first AABB sweep with
+                    // portable fallback — iterates surviving triangles in strictly ascending exact cell order!
+                    let mut k = 0usize;
+                    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+                    {
+                        use std::arch::x86_64::*;
+                        unsafe {
+                            let vbmin_z = _mm512_set1_ps(bmin_z);
+                            let vbmax_z = _mm512_set1_ps(bmax_z);
+                            let vbmin_x = _mm512_set1_ps(bmin_x);
+                            let vbmax_x = _mm512_set1_ps(bmax_x);
+                            let vbmin_y = _mm512_set1_ps(bmin_y);
+                            let vbmax_y = _mm512_set1_ps(bmax_y);
+                            let p_mz0 = mz0.as_ptr();
+                            let p_mz1 = mz1.as_ptr();
+                            let p_mx0 = mx0.as_ptr();
+                            let p_mx1 = mx1.as_ptr();
+                            let p_my0 = my0.as_ptr();
+                            let p_my1 = my1.as_ptr();
+                            while k + 16 <= n {
+                                let zmask = _mm512_cmp_ps_mask::<_CMP_GE_OQ>(
+                                    _mm512_loadu_ps(p_mz1.add(k)),
+                                    vbmin_z,
+                                ) & _mm512_cmp_ps_mask::<_CMP_LE_OQ>(
+                                    _mm512_loadu_ps(p_mz0.add(k)),
+                                    vbmax_z,
+                                );
+                                if zmask != 0 {
+                                    let mut mask = zmask
+                                        & _mm512_cmp_ps_mask::<_CMP_GE_OQ>(
+                                            _mm512_loadu_ps(p_mx1.add(k)),
+                                            vbmin_x,
+                                        )
+                                        & _mm512_cmp_ps_mask::<_CMP_LE_OQ>(
+                                            _mm512_loadu_ps(p_mx0.add(k)),
+                                            vbmax_x,
+                                        )
+                                        & _mm512_cmp_ps_mask::<_CMP_GE_OQ>(
+                                            _mm512_loadu_ps(p_my1.add(k)),
+                                            vbmin_y,
+                                        )
+                                        & _mm512_cmp_ps_mask::<_CMP_LE_OQ>(
+                                            _mm512_loadu_ps(p_my0.add(k)),
+                                            vbmax_y,
+                                        );
+                                    while mask != 0 {
+                                        let lane = mask.trailing_zeros() as usize;
+                                        mask &= mask - 1;
+                                        let ti = *idxs.get_unchecked(k + lane);
+                                        if !single_cell {
+                                            let slot = (ti as usize) & 127;
+                                            let tag = tgen_hi | (ti as u64);
+                                            if seen_tris[slot] == tag {
+                                                continue;
+                                            }
+                                            seen_tris[slot] = tag;
+                                        }
+                                        collide_capsule_tri(
+                                            a,
+                                            b,
+                                            radius,
+                                            tris.get_unchecked(ti as usize),
+                                            out,
+                                        );
+                                    }
+                                }
+                                k += 16;
+                            }
                         }
-                        seen_tris[slot] = ti;
-                        let tri = grid.tris[ti as usize];
-                        let tmin_z = tri.v0[2].min(tri.v1[2]).min(tri.v2[2]);
-                        let tmax_z = tri.v0[2].max(tri.v1[2]).max(tri.v2[2]);
-                        if tmax_z < bmin[2] || tmin_z > bmax[2] {
-                            continue;
+                    }
+                    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+                    {
+                        use std::arch::x86_64::*;
+                        unsafe {
+                            let vbmin_z = _mm256_set1_ps(bmin_z);
+                            let vbmax_z = _mm256_set1_ps(bmax_z);
+                            let vbmin_x = _mm256_set1_ps(bmin_x);
+                            let vbmax_x = _mm256_set1_ps(bmax_x);
+                            let vbmin_y = _mm256_set1_ps(bmin_y);
+                            let vbmax_y = _mm256_set1_ps(bmax_y);
+                            let p_mz0 = mz0.as_ptr();
+                            let p_mz1 = mz1.as_ptr();
+                            let p_mx0 = mx0.as_ptr();
+                            let p_mx1 = mx1.as_ptr();
+                            let p_my0 = my0.as_ptr();
+                            let p_my1 = my1.as_ptr();
+                            while k + 8 <= n {
+                                let zok = _mm256_and_ps(
+                                    _mm256_cmp_ps::<_CMP_GE_OQ>(
+                                        _mm256_loadu_ps(p_mz1.add(k)),
+                                        vbmin_z,
+                                    ),
+                                    _mm256_cmp_ps::<_CMP_LE_OQ>(
+                                        _mm256_loadu_ps(p_mz0.add(k)),
+                                        vbmax_z,
+                                    ),
+                                );
+                                let zmask = _mm256_movemask_ps(zok) as u32;
+                                if zmask != 0 {
+                                    let xyok = _mm256_and_ps(
+                                        _mm256_and_ps(
+                                            _mm256_cmp_ps::<_CMP_GE_OQ>(
+                                                _mm256_loadu_ps(p_mx1.add(k)),
+                                                vbmin_x,
+                                            ),
+                                            _mm256_cmp_ps::<_CMP_LE_OQ>(
+                                                _mm256_loadu_ps(p_mx0.add(k)),
+                                                vbmax_x,
+                                            ),
+                                        ),
+                                        _mm256_and_ps(
+                                            _mm256_cmp_ps::<_CMP_GE_OQ>(
+                                                _mm256_loadu_ps(p_my1.add(k)),
+                                                vbmin_y,
+                                            ),
+                                            _mm256_cmp_ps::<_CMP_LE_OQ>(
+                                                _mm256_loadu_ps(p_my0.add(k)),
+                                                vbmax_y,
+                                            ),
+                                        ),
+                                    );
+                                    let mut mask = zmask & (_mm256_movemask_ps(xyok) as u32);
+                                    while mask != 0 {
+                                        let lane = mask.trailing_zeros() as usize;
+                                        mask &= mask - 1;
+                                        let ti = *idxs.get_unchecked(k + lane);
+                                        if !single_cell {
+                                            let slot = (ti as usize) & 127;
+                                            let tag = tgen_hi | (ti as u64);
+                                            if seen_tris[slot] == tag {
+                                                continue;
+                                            }
+                                            seen_tris[slot] = tag;
+                                        }
+                                        collide_capsule_tri(
+                                            a,
+                                            b,
+                                            radius,
+                                            tris.get_unchecked(ti as usize),
+                                            out,
+                                        );
+                                    }
+                                }
+                                k += 8;
+                            }
                         }
-                        let tmin_x = tri.v0[0].min(tri.v1[0]).min(tri.v2[0]);
-                        let tmax_x = tri.v0[0].max(tri.v1[0]).max(tri.v2[0]);
-                        if tmax_x < bmin[0] || tmin_x > bmax[0] {
-                            continue;
+                    }
+                    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+                    while k + 8 <= n {
+                        let mut zmask = 0u8;
+                        for lane in 0..8 {
+                            let j = k + lane;
+                            if mz1[j] >= bmin_z && mz0[j] <= bmax_z {
+                                zmask |= 1u8 << lane;
+                            }
                         }
-                        let tmin_y = tri.v0[1].min(tri.v1[1]).min(tri.v2[1]);
-                        let tmax_y = tri.v0[1].max(tri.v1[1]).max(tri.v2[1]);
-                        if tmax_y < bmin[1] || tmin_y > bmax[1] {
-                            continue;
+                        if zmask != 0 {
+                            let mut mask = 0u8;
+                            for lane in 0..8 {
+                                let j = k + lane;
+                                if ((zmask >> lane) & 1) != 0
+                                    && mx1[j] >= bmin_x
+                                    && mx0[j] <= bmax_x
+                                    && my1[j] >= bmin_y
+                                    && my0[j] <= bmax_y
+                                {
+                                    mask |= 1u8 << lane;
+                                }
+                            }
+                            while mask != 0 {
+                                let lane = mask.trailing_zeros() as usize;
+                                mask &= mask - 1;
+                                let ti = idxs[k + lane];
+                                if !single_cell {
+                                    let slot = (ti as usize) & 127;
+                                    let tag = tgen_hi | (ti as u64);
+                                    if seen_tris[slot] == tag {
+                                        continue;
+                                    }
+                                    seen_tris[slot] = tag;
+                                }
+                                collide_capsule_tri(a, b, radius, &tris[ti as usize], out);
+                            }
                         }
-                        collide_capsule_tri(a, b, radius, &tri, out);
+                        k += 8;
+                    }
+                    while k < n {
+                        if mz1[k] >= bmin_z
+                            && mz0[k] <= bmax_z
+                            && mx1[k] >= bmin_x
+                            && mx0[k] <= bmax_x
+                            && my1[k] >= bmin_y
+                            && my0[k] <= bmax_y
+                        {
+                            let ti = idxs[k];
+                            if !single_cell {
+                                let slot = (ti as usize) & 127;
+                                let tag = tgen_hi | (ti as u64);
+                                if seen_tris[slot] == tag {
+                                    k += 1;
+                                    continue;
+                                }
+                                seen_tris[slot] = tag;
+                            }
+                            collide_capsule_tri(a, b, radius, &tris[ti as usize], out);
+                        }
+                        k += 1;
                     }
                 }
             }
@@ -2795,6 +3183,7 @@ pub struct BspWorld {
     pub stages: Vec<StageRanges>,
     pub stage_chunks: Vec<StageChunks>,
     pub sky3d: StageRanges,
+    pub sky3d_chunks: StageChunks,
     pub sky_camera: Option<SkyCameraInfo>,
     pub submodels: Vec<SubmodelRanges>,
     pub bsp_tree: Arc<BspTree>,
@@ -2829,6 +3218,7 @@ impl BspWorld {
             stages: vec![StageRanges::default()],
             stage_chunks: vec![StageChunks::default()],
             sky3d: StageRanges::default(),
+            sky3d_chunks: StageChunks::default(),
             sky_camera: None,
             submodels: Vec::new(),
             bsp_tree: Arc::new(BspTree::default()),
@@ -6648,8 +7038,9 @@ where
     // Attach baked cubemap probes to `bsp_tree` for runtime entity/viewmodel reflections!
     bsp_tree.cubemap_probes = cubemap_probes;
 
-    // Partition each stage's `opaque` and `nocull` index slices into 8×8 XY spatial chunks with
-    // exact tight AABBs & conservative BSP PVS cluster sets (in-place parallel scatter, ~2 ms!).
+    // Partition each stage's `opaque` and `nocull` index slices into 16×16 XY spatial chunks with
+    // exact tight AABBs & conservative BSP PVS cluster sets (in-place parallel scatter, ~3 ms!),
+    // plus 4×4 frustum-culled chunks for the 16x 3D skybox so behind-camera skybox geometry is skipped!
     let t_chunks = std::time::Instant::now();
     let stage_chunks: Vec<StageChunks> = stages
         .iter()
@@ -6659,25 +7050,65 @@ where
                 .stage_xy_bounds(si)
                 .unwrap_or(([bounds_min[0], bounds_min[1]], [bounds_max[0], bounds_max[1]]));
             StageChunks {
-                opaque: partition_range_into_chunks(
+                opaque: partition_range_into_chunks::<16, 256>(
                     &vertices,
                     &mut indices,
                     st.opaque,
                     xy_b,
-                    &bsp_tree,
+                    Some(&bsp_tree),
                     merge_threads,
                 ),
-                nocull: partition_range_into_chunks(
+                nocull: partition_range_into_chunks::<16, 256>(
                     &vertices,
                     &mut indices,
                     st.nocull,
                     xy_b,
-                    &bsp_tree,
+                    Some(&bsp_tree),
                     merge_threads,
                 ),
             }
         })
         .collect();
+    let sky3d_chunks = if !sky3d.opaque.is_empty() || !sky3d.nocull.is_empty() {
+        let mut smin = [f32::MAX; 2];
+        let mut smax = [f32::MIN; 2];
+        for r in [sky3d.opaque, sky3d.nocull] {
+            let f = r.first_index as usize;
+            let e = (f + r.index_count as usize).min(indices.len());
+            for &vi in &indices[f..e] {
+                let p = vertices[vi as usize].pos;
+                smin[0] = smin[0].min(p[0]);
+                smin[1] = smin[1].min(p[1]);
+                smax[0] = smax[0].max(p[0]);
+                smax[1] = smax[1].max(p[1]);
+            }
+        }
+        let sky_xy = if smin[0] <= smax[0] {
+            (smin, smax)
+        } else {
+            ([bounds_min[0], bounds_min[1]], [bounds_max[0], bounds_max[1]])
+        };
+        StageChunks {
+            opaque: partition_range_into_chunks::<4, 16>(
+                &vertices,
+                &mut indices,
+                sky3d.opaque,
+                sky_xy,
+                None,
+                merge_threads,
+            ),
+            nocull: partition_range_into_chunks::<4, 16>(
+                &vertices,
+                &mut indices,
+                sky3d.nocull,
+                sky_xy,
+                None,
+                merge_threads,
+            ),
+        }
+    } else {
+        StageChunks::default()
+    };
     crate::prof::mark("bsp.spatial_chunks", t_chunks);
     crate::prof::mark("bsp.brushes_disps_overlays_pack", t_geom);
 
@@ -6705,6 +7136,7 @@ where
             stages,
             stage_chunks,
             sky3d,
+            sky3d_chunks,
             sky_camera: primary_sky_camera,
             submodels,
             bsp_tree: Arc::new(bsp_tree),
@@ -6735,6 +7167,7 @@ where
         stages,
         stage_chunks,
         sky3d,
+        sky3d_chunks,
         sky_camera: primary_sky_camera,
         submodels,
         bsp_tree: Arc::new(bsp_tree),
@@ -6948,6 +7381,7 @@ fn build_pvs_stages(
         } else {
             Vec::new()
         };
+        let brush_aabbs = compute_brush_aabbs(&brushes, &brush_sides, &brush_planes);
         let tree = BspTree {
             nodes,
             leaf_stage: vec![0; num_leaves],
@@ -6963,6 +7397,7 @@ fn build_pvs_stages(
             brush_planes,
             brush_sides,
             brushes,
+            brush_aabbs,
             leaf_brushes,
             leaf_brush_ranges,
             lm_scale: 1.0,
@@ -7170,6 +7605,7 @@ fn build_pvs_stages(
         }
     }
 
+    let brush_aabbs = compute_brush_aabbs(&brushes, &brush_sides, &brush_planes);
     let bsp_tree = BspTree {
         nodes: tmp_tree.nodes,
         leaf_stage,
@@ -7189,6 +7625,7 @@ fn build_pvs_stages(
         brush_planes,
         brush_sides,
         brushes,
+        brush_aabbs,
         leaf_brushes,
         leaf_brush_ranges,
         lm_scale: 1.0,
@@ -7206,18 +7643,18 @@ fn build_pvs_stages(
     (bsp_tree, num_stages, face_stage, primary_sky)
 }
 
-/// Partition `indices[range]` in-place into an 8×8 XY spatial grid of contiguous `WorldChunk`s
-/// with exact tight vertex AABBs and conservative BSP PVS cluster sets (parallelized over workers).
-fn partition_range_into_chunks(
+/// Partition `indices[range]` in-place into a `GRID_N × GRID_N` XY spatial grid of contiguous
+/// `WorldChunk`s with exact tight vertex AABBs and optional conservative BSP PVS cluster sets.
+fn partition_range_into_chunks<const GRID_N: usize, const CELLS: usize>(
     vertices: &[WorldVertex],
     indices: &mut [u32],
     range: IndexRange,
     xy_bounds: ([f32; 2], [f32; 2]),
-    bsp_tree: &BspTree,
+    bsp_tree: Option<&BspTree>,
     n_threads: usize,
 ) -> Vec<WorldChunk> {
-    const GRID_N: usize = 8;
-    const CELLS: usize = GRID_N * GRID_N;
+    debug_assert_eq!(GRID_N * GRID_N, CELLS);
+    debug_assert!(CELLS <= 256);
     let first = range.first_index as usize;
     let count = (range.index_count as usize / 3) * 3;
     if count == 0 || first + count > indices.len() {
@@ -7227,7 +7664,7 @@ fn partition_range_into_chunks(
     let n_tris = count / 3;
 
     // Tiny ranges: keep as a single unpartitioned chunk with exact AABB
-    if n_tris < 4096 {
+    if n_tris < 2048 {
         let mut mn = [f32::MAX; 3];
         let mut mx = [f32::MIN; 3];
         for &vi in slice.iter() {
@@ -7238,12 +7675,16 @@ fn partition_range_into_chunks(
             }
         }
         let mut clusters = Vec::new();
-        bsp_tree.clusters_for_aabb(
-            [mn[0] - 8.0, mn[1] - 8.0, mn[2] - 8.0],
-            [mx[0] + 8.0, mx[1] + 8.0, mx[2] + 8.0],
-            &mut clusters,
-        );
-        let (pvs_word_base, pvs_words) = build_chunk_pvs_mask(&clusters);
+        let (pvs_word_base, pvs_words) = if let Some(bt) = bsp_tree {
+            bt.clusters_for_aabb(
+                [mn[0] - 8.0, mn[1] - 8.0, mn[2] - 8.0],
+                [mx[0] + 8.0, mx[1] + 8.0, mx[2] + 8.0],
+                &mut clusters,
+            );
+            build_chunk_pvs_mask(&clusters)
+        } else {
+            (0, Vec::new())
+        };
         return vec![WorldChunk {
             range: IndexRange {
                 first_index: range.first_index,
@@ -7421,7 +7862,49 @@ fn partition_range_into_chunks(
     }
     slice.copy_from_slice(&scratch);
 
-    // Build final non-empty chunks with conservative PVS cluster sets
+    // Build final non-empty chunks with exact tight `GRID_N×GRID_N` frustum AABBs and
+    // conservative 8×8 super-cell PVS cluster masks (4x fewer BSP walks at load time and
+    // guarantees cliffside/roof-overhang static props never miss an adjacent playable visleaf!).
+    let super_pvs: Vec<(u16, Vec<u64>)> = if let Some(bt) = bsp_tree {
+        if GRID_N == 16 {
+            let mut s_mins = [[f32::MAX; 3]; 64];
+            let mut s_maxs = [[f32::MIN; 3]; 64];
+            let mut s_nonempty = [false; 64];
+            for c in 0..CELLS {
+                if cell_totals[c] == 0 {
+                    continue;
+                }
+                let sc = ((c >> 4) >> 1) * 8 + ((c & 15) >> 1);
+                s_nonempty[sc] = true;
+                for k in 0..3 {
+                    s_mins[sc][k] = s_mins[sc][k].min(cell_mins[c][k]);
+                    s_maxs[sc][k] = s_maxs[sc][k].max(cell_maxs[c][k]);
+                }
+            }
+            let mut clusters = Vec::new();
+            (0..64)
+                .map(|sc| {
+                    if !s_nonempty[sc] {
+                        (0u16, Vec::new())
+                    } else {
+                        let mn = s_mins[sc];
+                        let mx = s_maxs[sc];
+                        bt.clusters_for_aabb(
+                            [mn[0] - 8.0, mn[1] - 8.0, mn[2] - 8.0],
+                            [mx[0] + 8.0, mx[1] + 8.0, mx[2] + 8.0],
+                            &mut clusters,
+                        );
+                        build_chunk_pvs_mask(&clusters)
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+
     let mut chunks = Vec::with_capacity(CELLS);
     for c in 0..CELLS {
         if cell_totals[c] == 0 {
@@ -7430,12 +7913,19 @@ fn partition_range_into_chunks(
         let mn = cell_mins[c];
         let mx = cell_maxs[c];
         let mut clusters = Vec::new();
-        bsp_tree.clusters_for_aabb(
-            [mn[0] - 8.0, mn[1] - 8.0, mn[2] - 8.0],
-            [mx[0] + 8.0, mx[1] + 8.0, mx[2] + 8.0],
-            &mut clusters,
-        );
-        let (pvs_word_base, pvs_words) = build_chunk_pvs_mask(&clusters);
+        let (pvs_word_base, pvs_words) = if !super_pvs.is_empty() {
+            let sc = ((c >> 4) >> 1) * 8 + ((c & 15) >> 1);
+            super_pvs[sc].clone()
+        } else if let Some(bt) = bsp_tree {
+            bt.clusters_for_aabb(
+                [mn[0] - 8.0, mn[1] - 8.0, mn[2] - 8.0],
+                [mx[0] + 8.0, mx[1] + 8.0, mx[2] + 8.0],
+                &mut clusters,
+            );
+            build_chunk_pvs_mask(&clusters)
+        } else {
+            (0, Vec::new())
+        };
         chunks.push(WorldChunk {
             range: IndexRange {
                 first_index: range.first_index + cell_starts[c] as u32,

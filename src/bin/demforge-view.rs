@@ -24,7 +24,10 @@ use demforge::hud_assets::{PreloadedHudAssets, Tf2HudAssets};
 use demforge::math::{
     cross3, len3, source_angles_forward, source_angles_right, source_fov_43_to_fov_y, Mat4,
 };
-use demforge::models::{srgb_to_linear_ch, ClassModelPack, ModelBlendPass, ModelSlices};
+use demforge::models::{
+    srgb_to_linear_ch, ClassModelPack, ModelBlendPass, ModelSlices, DYN_PROP_FLAG_CART,
+    DYN_PROP_FLAG_GROUND_SHADOW,
+};
 use demforge::pcf::{
     ControlPoint0, EffectKey, EmittedSpriteQuad, FlameHistorySample, HitboxWorldPose,
     ModelHitboxSet, ParticleBank, ParticleWorldManager,
@@ -42,7 +45,7 @@ use demforge::vgui2::{HudProfile, HudRenderInput, Tf2VguiHud, VguiFs};
 use demforge::vpk::ZipPak;
 use demforge::vtf::DecodedVtf;
 use demforge::vk_renderer::{
-    DynamicLight, EguiDrawData, EntityInstance, FxVertex, GlowDraw, HudVertex, ModelDraw,
+    DynamicLight, EguiDrawData, EntityInstance, Frustum, FxVertex, GlowDraw, HudVertex, ModelDraw,
     PlayerShadowCaster, PortraitPass, Sky3dView, SkyCamBasis, SubmodelDraw, VkRenderer,
     MAX_BONE_MATRICES, MAX_DYNAMIC_LIGHTS,
 };
@@ -735,6 +738,7 @@ struct ViewerApp {
     ragdoll_cache: FxHashMap<usize, CachedBakedRagdoll>,
     ragdoll_cache_gen: u64,
     seed_prop_anim_frame_cache: Vec<(usize, u32)>,
+    dyn_prop_anim_frame_cache: Vec<((usize, u16, i32, u32, u32, bool, [u32; 4]), u32)>,
     path_lower_scratch: String,
 
     // Sub-tick cached egui tessellation (rebuilt immediately on any input, tick change, active
@@ -810,6 +814,9 @@ struct CachedBakedRagdoll {
     hidden_bg_mask: u32,
     light_cache: EntityLightCache,
     gib_light_caches: Vec<EntityLightCache>,
+    /// Cached `(root_world, local_globals, gpu_skin_mats)` once `baked.is_settled(age_s)` so
+    /// resting corpses render in O(1) memcpy for the remaining ~12 s of their lifetime!
+    settled_pose: Option<([f32; 3], Vec<[[f32; 4]; 3]>, Vec<[[f32; 4]; 3]>)>,
     last_used_gen: u64,
 }
 
@@ -1128,6 +1135,7 @@ fn bake_ragdoll_from_timeline(
             hidden_bg_mask,
             light_cache: EntityLightCache::default(),
             gib_light_caches: vec![EntityLightCache::default(); n_gibs],
+            settled_pose: None,
             last_used_gen: cache_gen,
         };
     }
@@ -1197,6 +1205,7 @@ fn bake_ragdoll_from_timeline(
         hidden_bg_mask,
         light_cache: EntityLightCache::default(),
         gib_light_caches: vec![EntityLightCache::default(); n_gibs],
+        settled_pose: None,
         last_used_gen: cache_gen,
     }
 }
@@ -1466,6 +1475,7 @@ impl ViewerApp {
             ragdoll_cache: FxHashMap::default(),
             ragdoll_cache_gen: 0,
             seed_prop_anim_frame_cache: Vec::with_capacity(32),
+            dyn_prop_anim_frame_cache: Vec::with_capacity(32),
             path_lower_scratch: String::with_capacity(128),
             cached_egui_prims: Vec::new(),
             cached_egui_screen: [1600.0, 920.0],
@@ -2740,6 +2750,7 @@ impl ViewerApp {
         if render_scene {
             let bsp_tree = renderer.bsp_tree();
             let bsp_env = *renderer.bsp_env();
+            let frame_frustum = Frustum::from_view_proj(view_proj);
 
             // O(log N) lookup of recent TF2 jump/firing/reload animation events across all players
             // (deterministic during normal playback, slow-mo, pause, reverse, and timeline scrubbing!)
@@ -2863,6 +2874,42 @@ impl ViewerApp {
                 }
             }
 
+            // Precompute exact bitmask of players whose weapon `"muzzle"` attachment may be
+            // queried by combat FX this frame (Medigun beams, recent bullet tracers, muzzle flashes)
+            // so off-screen players outside the frustum never drop beam/tracer/flash attachment poses.
+            let mut muzzle_need_mask: u128 = healing_mask;
+            if self.gui.show_combat_fx {
+                if let Some(tl) = &self.timeline {
+                    let tick_dt_f = tl.tick_interval.max(0.001) as f64;
+                    if !tl.tracers.is_empty() {
+                        let min_bt = cur_tick_i - (0.06 / tick_dt_f).ceil() as i32 - 1;
+                        let max_bt = self.cur_tick.ceil() as i32;
+                        let s = tl.tracers.partition_point(|e| e.tick < min_bt);
+                        for ev in &tl.tracers[s..] {
+                            if ev.tick > max_bt {
+                                break;
+                            }
+                            if (ev.entity_id as usize) < 128 {
+                                muzzle_need_mask |= 1u128 << ev.entity_id;
+                            }
+                        }
+                    }
+                    if !tl.muzzle_flashes.is_empty() {
+                        let min_mf = cur_tick_i - (1.5 / tick_dt_f).ceil() as i32;
+                        let max_mf = self.cur_tick.ceil() as i32;
+                        let s = tl.muzzle_flashes.partition_point(|e| e.tick < min_mf);
+                        for ev in &tl.muzzle_flashes[s..] {
+                            if ev.tick > max_mf {
+                                break;
+                            }
+                            if (ev.entity_id as usize) < 128 {
+                                muzzle_need_mask |= 1u128 << ev.entity_id;
+                            }
+                        }
+                    }
+                }
+            }
+
             // Compute Valve TF2 `CGlowObjectManager` / `CTFHudSpectatorExtras` X-Ray state
             let pov_snap_for_glow = self.sampled.players.iter().find(|p| p.is_pov()).copied();
             let pov_alive_for_glow = pov_snap_for_glow.is_some_and(|p| p.is_alive());
@@ -2965,32 +3012,53 @@ impl ViewerApp {
                 } else {
                     0.0
                 };
-                let t_pl = if prof_frame { Some(Instant::now()) } else { None };
+                let p_bound_c = [p.origin[0], p.origin[1], p.origin[2] + 44.0];
                 let eid_slot = (p.entity_id as usize).min(127);
-                let (amb_top, amb_bot, sun_vis, p_cubemap_id) = sample_cached_lighting(
-                    &mut self.player_light_cache[eid_slot],
-                    self.light_cache_gen,
-                    [p.origin[0], p.origin[1], p.origin[2] + 44.0],
-                    2.25,
-                    bsp_tree,
-                    &bsp_env,
-                );
-                if let Some(t) = t_pl {
-                    players_light_ns += t.elapsed().as_nanos() as u64;
-                    players_lit += 1;
-                }
+                let p_tick = if p.is_pov() {
+                    self.cur_tick
+                } else {
+                    player_tick_by_eid[eid_slot]
+                };
+                let p_tick_i = p_tick.floor() as i32;
+                let hide_cloak_fire = p.is_feign_death() && is_cloaked;
+                let p_vis = frame_frustum.sphere_visible(p_bound_c, 130.0);
+                let p_shadow_vis = self.gui.show_player_shadows
+                    && eff_invis < 0.5
+                    && !bsp_env.shadows_disabled
+                    && frame_frustum.sphere_visible(p_bound_c, 280.0);
+                let p_needs_burn =
+                    p.is_burning() && !hide_cloak_fire && self.gui.show_combat_fx;
+                let p_needs_muzzle =
+                    cid == 5 || (muzzle_need_mask & (1u128 << eid_slot)) != 0;
+                let player_needs_pose = p_vis
+                    || p_shadow_vis
+                    || p_needs_burn
+                    || p_needs_muzzle
+                    || self.gui.show_sightlines;
+
+                let (amb_top, amb_bot, sun_vis, p_cubemap_id) = if player_needs_pose {
+                    let t_pl = if prof_frame { Some(Instant::now()) } else { None };
+                    let lit = sample_cached_lighting(
+                        &mut self.player_light_cache[eid_slot],
+                        self.light_cache_gen,
+                        p_bound_c,
+                        2.25,
+                        bsp_tree,
+                        &bsp_env,
+                    );
+                    if let Some(t) = t_pl {
+                        players_light_ns += t.elapsed().as_nanos() as u64;
+                        players_lit += 1;
+                    }
+                    lit
+                } else {
+                    ([0.0; 3], [0.0; 3], 0.0, 0)
+                };
                 let t_pa = if prof_frame { Some(Instant::now()) } else { None };
 
                 // Note: live TF2 does NOT allocate dynamic lights for Ubered or burning players,
                 // and Dead Ringer (`TF_COND_FEIGN_DEATH`) extinguishes/suppresses fire while cloaked!
-                let p_tick = if p.is_pov() {
-                    self.cur_tick
-                } else {
-                    player_tick_by_eid[(p.entity_id as usize).min(127)]
-                };
-                let p_tick_i = p_tick.floor() as i32;
-                let hide_cloak_fire = p.is_feign_death() && is_cloaked;
-                let burn_level = if p.is_burning() && !is_invuln && !hide_cloak_fire && self.gui.show_combat_fx {
+                let burn_level = if p_needs_burn && !is_invuln {
                     self.timeline
                         .as_ref()
                         .map(|tl| tl.burn_level_at(p.entity_id, p_tick))
@@ -3231,6 +3299,12 @@ impl ViewerApp {
                                 anim.stance_cps(stance),
                                 gestures,
                             );
+                            if !player_needs_pose {
+                                if let Some(t) = t_pa {
+                                    players_anim_ns += t.elapsed().as_nanos() as u64;
+                                }
+                                continue;
+                            }
                             // World transform rotates legs by Valve `feet_yaw`, while the 3x4 aimmatrix
                             // handles `±45°` upper-body yaw twist and full up/down pitch aiming!
                             let world_p_3x4 =
@@ -3813,16 +3887,54 @@ impl ViewerApp {
                                     } else {
                                         rg.head_scale
                                     };
-                                    let (root_world, bone_offset) = baked.sample_skeleton(
-                                        rig,
-                                        anim,
-                                        age_s,
-                                        head_scale,
-                                        rg.hand_scale,
-                                        MAX_BONE_MATRICES,
-                                        &mut self.player_globals,
-                                        &mut self.bone_mats,
-                                    );
+                                    let (root_world, bone_offset) = if baked.is_settled(age_s) {
+                                        if let Some((sr, ref sg, ref sm)) = cached.settled_pose {
+                                            if self.bone_mats.len() + sm.len() <= MAX_BONE_MATRICES {
+                                                let boff = self.bone_mats.len() as u32;
+                                                self.bone_mats.extend_from_slice(sm);
+                                                if self.gui.show_wearables && !cached.wearables.is_empty() {
+                                                    self.player_globals.clear();
+                                                    self.player_globals.extend_from_slice(sg);
+                                                }
+                                                (sr, boff)
+                                            } else {
+                                                (sr, u32::MAX)
+                                            }
+                                        } else {
+                                            let base_len = self.bone_mats.len();
+                                            let (rw, boff) = baked.sample_skeleton(
+                                                rig,
+                                                anim,
+                                                age_s,
+                                                head_scale,
+                                                rg.hand_scale,
+                                                MAX_BONE_MATRICES,
+                                                &mut self.player_globals,
+                                                &mut self.bone_mats,
+                                            );
+                                            if boff != u32::MAX {
+                                                let sm = self.bone_mats[base_len..].to_vec();
+                                                let sg = if !cached.wearables.is_empty() {
+                                                    self.player_globals.clone()
+                                                } else {
+                                                    Vec::new()
+                                                };
+                                                cached.settled_pose = Some((rw, sg, sm));
+                                            }
+                                            (rw, boff)
+                                        }
+                                    } else {
+                                        baked.sample_skeleton(
+                                            rig,
+                                            anim,
+                                            age_s,
+                                            head_scale,
+                                            rg.hand_scale,
+                                            MAX_BONE_MATRICES,
+                                            &mut self.player_globals,
+                                            &mut self.bone_mats,
+                                        )
+                                    };
                                     if bone_offset != u32::MAX {
                                         rendered_any = true;
                                         let world_rg_3x4 = [
@@ -4869,6 +4981,7 @@ impl ViewerApp {
             if let Some(tl) = &self.timeline {
                 let t_dp_all = if prof_frame { Some(Instant::now()) } else { None };
                 let mut active_submodel_mask = [0u64; 8];
+                self.dyn_prop_anim_frame_cache.clear();
                 for dp in &self.sampled.dynamic_props {
                     let Some(mpath) =
                         resolve_model_path(&tl.model_precache, &tl.dynamic_models, dp.model_index)
@@ -4927,6 +5040,13 @@ impl ViewerApp {
                             .or_else(|| self.model_pack.precache_props.get(&(dp.model_index, 0)));
                         if let Some(de) = entry {
                             if de.has_any_geometry() {
+                                let dp_bound_r = de.bound_radius * dp.scale.max(1.0);
+                                if dp_bound_r > 0.0
+                                    && !frame_frustum
+                                        .sphere_visible(dp.origin, dp_bound_r.max(32.0))
+                                {
+                                    continue;
+                                }
                                 let t_dpl = if prof_frame { Some(Instant::now()) } else { None };
                                 let dpeid =
                                     (dp.entity_id as usize).min(self.prop_light_cache.len() - 1);
@@ -4950,7 +5070,56 @@ impl ViewerApp {
                                     dp.origin, dp.angles, dp.scale,
                                 ));
                                 let bone_offset = if let Some(ref prop_anim) = de.prop_anim {
-                                    if self.bone_mats.len() + prop_anim.mesh_bones.len()
+                                    let cache_key = if dp.overlays.is_empty() {
+                                        Some((
+                                            std::sync::Arc::as_ptr(prop_anim) as usize,
+                                            dp.sequence,
+                                            dp.seq_start_tick,
+                                            dp.playback_rate.to_bits(),
+                                            dp.cycle.to_bits(),
+                                            dp.client_side_anim,
+                                            [
+                                                dp.pose_params[0].to_bits(),
+                                                dp.pose_params[1].to_bits(),
+                                                dp.pose_params[2].to_bits(),
+                                                dp.pose_params[3].to_bits(),
+                                            ],
+                                        ))
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(ck) = cache_key {
+                                        if let Some(&(_, cached_boff)) = self
+                                            .dyn_prop_anim_frame_cache
+                                            .iter()
+                                            .find(|&&(k, _)| k == ck)
+                                        {
+                                            cached_boff
+                                        } else if self.bone_mats.len() + prop_anim.mesh_bones.len()
+                                            <= MAX_BONE_MATRICES
+                                        {
+                                            let entity_time_secs = (self.sampled.entity_tick_f
+                                                * tl.tick_interval as f64)
+                                                as f32;
+                                            let boff = prop_anim.evaluate(
+                                                dp.sequence,
+                                                dp.seq_start_tick,
+                                                dp.playback_rate,
+                                                dp.cycle,
+                                                dp.client_side_anim,
+                                                &dp.pose_params,
+                                                &dp.overlays,
+                                                self.sampled.entity_tick_f,
+                                                tl.tick_interval as f64,
+                                                entity_time_secs,
+                                                &mut self.bone_mats,
+                                            );
+                                            self.dyn_prop_anim_frame_cache.push((ck, boff));
+                                            boff
+                                        } else {
+                                            u32::MAX
+                                        }
+                                    } else if self.bone_mats.len() + prop_anim.mesh_bones.len()
                                         <= MAX_BONE_MATRICES
                                     {
                                         let entity_time_secs =
@@ -4975,7 +5144,6 @@ impl ViewerApp {
                                 } else {
                                     u32::MAX
                                 };
-                                let dp_bound_r = de.bound_radius * dp.scale.max(1.0);
                                 let dp_first_draw = self.model_draws.len();
                                 let mut emit_slices = |slices: ModelSlices| {
                                     slices.for_each_non_empty(|slice, blend| {
@@ -5018,9 +5186,7 @@ impl ViewerApp {
                                     let is_payload_cart = esc.is_some_and(|e| {
                                         e.active
                                             && ((e.glow_ent != 0 && dp.entity_id == e.glow_ent)
-                                                || mpath.contains("bomb_cart")
-                                                || mpath.contains("lil_chewchew")
-                                                || mpath.contains("cart_bomb"))
+                                                || (de.prop_flags & DYN_PROP_FLAG_CART) != 0)
                                     });
                                     let dp_glow_col = if is_payload_cart {
                                         let ct = esc
@@ -5086,11 +5252,7 @@ impl ViewerApp {
                                         }
                                     }
                                 }
-                                if mpath.contains("sentry")
-                                    || mpath.contains("dispenser")
-                                    || mpath.contains("cart")
-                                    || mpath.contains("bomb_cart")
-                                {
+                                if (de.prop_flags & DYN_PROP_FLAG_GROUND_SHADOW) != 0 {
                                     push_ground_shadow(dp.origin, 26.0, 0.38, &mut self.fx_verts);
                                 }
                             }
@@ -5215,6 +5377,12 @@ impl ViewerApp {
                         if !de.has_any_geometry() {
                             continue;
                         }
+                        let sp_bound_r = de.bound_radius * seed.scale.max(1.0);
+                        if sp_bound_r > 0.0
+                            && !frame_frustum.sphere_visible(seed.origin, sp_bound_r)
+                        {
+                            continue;
+                        }
                         let t_dpl = if prof_frame { Some(Instant::now()) } else { None };
                         let light_pos = bsp_tree
                             .resolve_prop_lighting_origin(seed.origin)
@@ -5268,7 +5436,6 @@ impl ViewerApp {
                         } else {
                             u32::MAX
                         };
-                        let sp_bound_r = de.bound_radius;
                         let mut emit_slices = |slices: ModelSlices| {
                             slices.for_each_non_empty(|slice, blend| {
                                 self.model_draws.push(ModelDraw {
@@ -5276,7 +5443,7 @@ impl ViewerApp {
                                     blend,
                                     model_mat: m4,
                                     bound_center: seed.origin,
-                                    bound_radius: sp_bound_r,
+                                    bound_radius: de.bound_radius,
                                     tint: [1.0, 1.0, 1.0],
                                     uber_glow: 0.0,
                                     burn_level: 0.0,

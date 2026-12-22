@@ -14,7 +14,7 @@
 //!   pause, slow-motion, and reverse playback.
 
 use crate::anim::{mul_mat3x4, ClassAnimSet};
-use crate::bsp::{BspTree, WorldContact};
+use crate::bsp::{BspCapsuleScratch, BspTree, WorldContact};
 
 /// Maximum physics solids supported per ragdoll rig (Medic has 24, all other TF2 classes 15–18).
 pub const MAX_RAGDOLL_BODIES: usize = 32;
@@ -1604,11 +1604,12 @@ pub fn bake_ragdoll(
     //    stair, or floor resolve initial overlap cleanly without an artificial depenetration kick!
     let mut world_contacts: Vec<WorldContact> = Vec::with_capacity(32);
     let mut active_contacts: Vec<ActiveContact> = Vec::with_capacity(64);
+    let mut bsp_scratch = BspCapsuleScratch::default();
     for _ in 0..3 {
         let mut any_hit = false;
         for i in 0..n {
             world_contacts.clear();
-            gather_body_world_contacts(&rig.solids[i], &bodies[i], bsp, &mut world_contacts);
+            gather_body_world_contacts(&rig.solids[i], &bodies[i], bsp, &mut bsp_scratch, &mut world_contacts);
             for wc in &world_contacts {
                 if wc.depth > 0.01 {
                     any_hit = true;
@@ -1666,6 +1667,23 @@ pub fn bake_ragdoll(
     let mu_static = 0.80f32;
     let mu_dyn = 0.65f32;
 
+    // Precompute constant per-solid & per-joint exponential damping factors once (eliminates ~85K `exp()` calls!)
+    let mut lin_damp_tbl = [1.0f32; MAX_RAGDOLL_BODIES];
+    let mut rot_damp_tbl = [1.0f32; MAX_RAGDOLL_BODIES];
+    for i in 0..n {
+        let s = &rig.solids[i];
+        lin_damp_tbl[i] = (-(s.damping + 0.15) * h).exp();
+        rot_damp_tbl[i] = (-(s.rotdamping * 0.25 + 0.85) * h).exp();
+    }
+    let mut joint_damp_frac = [0.0f32; MAX_RAGDOLL_BODIES];
+    for (ci, c) in rig.constraints.iter().enumerate() {
+        if ci < joint_damp_frac.len() {
+            let damp_rate = (3.5 + rig.solids[c.child_solid].rotdamping * 0.4 + c.joint_friction * 0.25)
+                .min(28.0);
+            joint_damp_frac[ci] = 1.0 - (-damp_rate * h).exp();
+        }
+    }
+
     let mut sleep_secs = 0.0f32;
     let mut sim_t = 0.0f32;
 
@@ -1685,10 +1703,8 @@ pub fn bake_ragdoll(
                 b.prev_q = b.q;
                 b.v[2] += GRAVITY_Z * h;
                 // Exponential air/rotational damping matching `.phy` `damping` / `rotdamping`
-                let lin_damp = (-(s.damping + 0.15) * h).exp();
-                let rot_damp = (-(s.rotdamping * 0.25 + 0.85) * h).exp();
-                b.v = mul3(b.v, lin_damp);
-                b.w = mul3(b.w, rot_damp);
+                b.v = mul3(b.v, lin_damp_tbl[i]);
+                b.w = mul3(b.w, rot_damp_tbl[i]);
                 b.x = add3(b.x, mul3(b.v, h));
                 b.q = q_apply_world_delta(b.q, mul3(b.w, h));
 
@@ -1709,7 +1725,7 @@ pub fn bake_ragdoll(
             active_contacts.clear();
             for i in 0..n {
                 world_contacts.clear();
-                gather_body_world_contacts(&rig.solids[i], &bodies[i], bsp, &mut world_contacts);
+                gather_body_world_contacts(&rig.solids[i], &bodies[i], bsp, &mut bsp_scratch, &mut world_contacts);
                 for wc in &world_contacts {
                     if wc.depth <= 1e-4 {
                         continue;
@@ -1855,15 +1871,19 @@ pub fn bake_ragdoll(
             }
 
             // (g) Inter-body joint angular damping (gives heavy, authentic Source limb feel)
-            for c in &rig.constraints {
+            for (ci, c) in rig.constraints.iter().enumerate() {
                 let p = c.parent_solid;
                 let ch = c.child_solid;
                 let w_rel = sub3(bodies[ch].w, bodies[p].w);
                 let rel_len = len3(w_rel);
                 if rel_len > 1e-4 {
-                    let damp_rate = (3.5 + rig.solids[ch].rotdamping * 0.4 + c.joint_friction * 0.25)
-                        .min(28.0);
-                    let frac = 1.0 - (-damp_rate * h).exp();
+                    let frac = if ci < joint_damp_frac.len() {
+                        joint_damp_frac[ci]
+                    } else {
+                        let damp_rate = (3.5 + rig.solids[ch].rotdamping * 0.4 + c.joint_friction * 0.25)
+                            .min(28.0);
+                        1.0 - (-damp_rate * h).exp()
+                    };
                     let u = mul3(w_rel, 1.0 / rel_len);
                     let wp = dot3(u, bodies[p].inv_inertia_mul(u));
                     let wc = dot3(u, bodies[ch].inv_inertia_mul(u));
@@ -1931,13 +1951,14 @@ fn gather_body_world_contacts(
     solid: &RagdollSolidDef,
     body: &BodyState,
     bsp: &BspTree,
+    scratch: &mut BspCapsuleScratch,
     out: &mut Vec<WorldContact>,
 ) {
     for ci in 0..(solid.capsule_count as usize) {
         let cap = solid.capsules[ci];
         let a_w = add3(body.x, q_rot(body.q, cap.a_com));
         let b_w = add3(body.x, q_rot(body.q, cap.b_com));
-        bsp.query_capsule_contacts(a_w, b_w, cap.radius, out);
+        bsp.query_capsule_contacts_with_scratch(a_w, b_w, cap.radius, scratch, out);
     }
 }
 
@@ -2243,29 +2264,22 @@ impl BakedRagdoll {
 
         // Fill all MDL bones in topological order (`parent < b`) relative to `root_world`
         out_local_globals.clear();
-        out_local_globals.resize(
-            nb,
-            [
-                [1.0, 0.0, 0.0, 0.0],
-                [0.0, 1.0, 0.0, 0.0],
-                [0.0, 0.0, 1.0, 0.0],
-            ],
-        );
+        out_local_globals.reserve(nb);
         for b in 0..nb {
             let si = rig.bone_to_solid[b];
-            if si >= 0 && (si as usize) < n {
+            let g = if si >= 0 && (si as usize) < n {
                 let su = si as usize;
                 let rel_p = sub3(bone_pos[su], root_world);
-                out_local_globals[b] = quat_pos_to_3x4(bone_q[su], rel_p);
+                quat_pos_to_3x4(bone_q[su], rel_p)
             } else {
                 let par = anim.bone_parents[b];
                 if par >= 0 && (par as usize) < b {
-                    out_local_globals[b] =
-                        mul_mat3x4(out_local_globals[par as usize], rig.bind_local[b]);
+                    mul_mat3x4(out_local_globals[par as usize], rig.bind_local[b])
                 } else {
-                    out_local_globals[b] = rig.bind_local[b];
+                    rig.bind_local[b]
                 }
-            }
+            };
+            out_local_globals.push(g);
         }
 
         // Optional TF2 `m_flHeadScale` / `m_flHandScale` (e.g., Halloween spells / MvM)
@@ -2296,6 +2310,12 @@ impl BakedRagdoll {
             out_gpu_mats.push(mul_mat3x4(out_local_globals[b], p2b[b]));
         }
         (root_world, bone_offset)
+    }
+
+    /// True once `age_s` has reached or passed the final settled keyframe.
+    #[inline]
+    pub fn is_settled(&self, age_s: f32) -> bool {
+        self.times.last().is_some_and(|&last_t| age_s >= last_t)
     }
 
     /// World-space pelvis position at `age_s` (for fast culling & lighting probe without full skinning).
@@ -2620,13 +2640,14 @@ pub fn bake_gib_cluster(
 
     // Zero-velocity spawn depenetration (2 passes) so gibs near floors/walls start cleanly outside solid
     let mut world_contacts: Vec<WorldContact> = Vec::with_capacity(16);
+    let mut bsp_scratch = BspCapsuleScratch::default();
     for i in 0..n {
         let cap = pieces[i].capsule;
         for _ in 0..2 {
             world_contacts.clear();
             let a_w = add3(bodies[i].x, q_rot(bodies[i].q, cap.a_com));
             let b_w = add3(bodies[i].x, q_rot(bodies[i].q, cap.b_com));
-            bsp.query_capsule_contacts(a_w, b_w, cap.radius, &mut world_contacts);
+            bsp.query_capsule_contacts_with_scratch(a_w, b_w, cap.radius, &mut bsp_scratch, &mut world_contacts);
             if world_contacts.is_empty() {
                 break;
             }
@@ -2658,6 +2679,19 @@ pub fn bake_gib_cluster(
     let mu_dyn = 0.55f32;
     let mut active_contacts: Vec<ActiveContact> = Vec::with_capacity(16);
 
+    let mut lin_damp_tbl = [1.0f32; MAX_GIB_PIECES];
+    let mut rot_damp_tbl = [1.0f32; MAX_GIB_PIECES];
+    for i in 0..n {
+        let p = &pieces[i];
+        let rot_damp_rate = if p.is_head_decap {
+            (p.rotdamping * 1.5 + 3.0).min(18.0)
+        } else {
+            (p.rotdamping * 0.25 + 0.55).min(8.0)
+        };
+        lin_damp_tbl[i] = (-(p.damping + 0.12) * h).exp();
+        rot_damp_tbl[i] = (-rot_damp_rate * h).exp();
+    }
+
     for tick in 1..=max_ticks {
         let mut all_asleep = true;
         for i in 0..n {
@@ -2667,19 +2701,14 @@ pub fn bake_gib_cluster(
             all_asleep = false;
             let p = &pieces[i];
             let cap = p.capsule;
-            let rot_damp_rate = if p.is_head_decap {
-                (p.rotdamping * 1.5 + 3.0).min(18.0)
-            } else {
-                (p.rotdamping * 0.25 + 0.55).min(8.0)
-            };
+            let lin_damp = lin_damp_tbl[i];
+            let rot_damp = rot_damp_tbl[i];
 
             for _sub in 0..GIB_SUBSTEPS {
                 let b = &mut bodies[i];
                 b.prev_x = b.x;
                 b.prev_q = b.q;
                 b.v[2] += GRAVITY_Z * h;
-                let lin_damp = (-(p.damping + 0.12) * h).exp();
-                let rot_damp = (-rot_damp_rate * h).exp();
                 b.v = mul3(b.v, lin_damp);
                 b.w = mul3(b.w, rot_damp);
                 b.x = add3(b.x, mul3(b.v, h));
@@ -2699,7 +2728,7 @@ pub fn bake_gib_cluster(
                 world_contacts.clear();
                 let a_w = add3(b.x, q_rot(b.q, cap.a_com));
                 let b_w = add3(b.x, q_rot(b.q, cap.b_com));
-                bsp.query_capsule_contacts(a_w, b_w, cap.radius, &mut world_contacts);
+                bsp.query_capsule_contacts_with_scratch(a_w, b_w, cap.radius, &mut bsp_scratch, &mut world_contacts);
 
                 active_contacts.clear();
                 for wc in &world_contacts {

@@ -348,9 +348,14 @@ pub struct DynamicModelEntry {
     pub prop_anim: Option<Arc<PropAnimSet>>,
     pub is_y_aligned_proj: bool,
     pub has_geometry: bool,
+    /// Precomputed static model path flags: bit0 = payload cart model, bit1 = ground contact shadow.
+    pub prop_flags: u8,
     /// Conservative local-space bounding sphere radius around entity origin (includes anim travel).
     pub bound_radius: f32,
 }
+
+pub const DYN_PROP_FLAG_CART: u8 = 1;
+pub const DYN_PROP_FLAG_GROUND_SHADOW: u8 = 2;
 
 impl DynamicModelEntry {
     #[inline]
@@ -2915,6 +2920,22 @@ fn finish_demo_models_stage_bc(
                                     }
                                     (max_r2.sqrt() * 1.18 + max_anim_disp + 20.0).max(32.0)
                                 };
+                                let prop_flags = (if path_lower.contains("bomb_cart")
+                                    || path_lower.contains("lil_chewchew")
+                                    || path_lower.contains("cart_bomb")
+                                {
+                                    DYN_PROP_FLAG_CART
+                                } else {
+                                    0
+                                }) | (if path_lower.contains("sentry")
+                                    || path_lower.contains("dispenser")
+                                    || path_lower.contains("cart")
+                                    || path_lower.contains("bomb_cart")
+                                {
+                                    DYN_PROP_FLAG_GROUND_SHADOW
+                                } else {
+                                    0
+                                });
                                 let entry = DynamicModelEntry {
                                     slices,
                                     bodyparts,
@@ -2925,6 +2946,7 @@ fn finish_demo_models_stage_bc(
                                         false
                                     },
                                     has_geometry,
+                                    prop_flags,
                                     bound_radius,
                                 };
                                 if entry.has_any_geometry() {

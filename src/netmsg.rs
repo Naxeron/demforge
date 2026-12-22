@@ -167,11 +167,143 @@ pub fn log2_plus_1(n: u32) -> usize {
     }
 }
 
-/// Parse the next net message from a `dem_signon` or `dem_packet` bitstream.
-/// Returns `Ok(None)` when fewer than `NET_MESSAGE_BITS` trailing padding bits remain.
-pub fn read_net_message<'a>(
+#[cold]
+#[inline(never)]
+fn read_set_convar(r: &mut BitReader<'_>, parse_strings: bool) -> Result<Vec<(String, String)>, DemoError> {
+    let count = r.read_u8()? as usize;
+    let mut vars = Vec::with_capacity(if parse_strings { count } else { 0 });
+    let mut k_buf = String::with_capacity(32);
+    for _ in 0..count {
+        r.read_cstring_into(&mut k_buf)?;
+        if parse_strings
+            || k_buf == "mp_timelimit"
+            || k_buf == "mp_tournament"
+            || k_buf == "mp_winlimit"
+            || k_buf == "tf_attack_defend_map"
+        {
+            let v = r.read_cstring()?;
+            vars.push((k_buf.clone(), v));
+        } else {
+            r.skip_cstring()?;
+        }
+    }
+    Ok(vars)
+}
+
+#[cold]
+#[inline(never)]
+fn read_server_info(r: &mut BitReader<'_>) -> Result<Box<ServerInfo>, DemoError> {
+    let protocol = r.read_u16()?;
+    let server_count = r.read_i32(32)?;
+    let is_hltv = r.read_bit()?;
+    let is_dedicated = r.read_bit()?;
+    let client_crc = r.read_i32(32)?;
+    let max_classes = r.read_u16()?;
+    let mut map_md5 = [0u8; 16];
+    if protocol >= 18 {
+        r.read_bytes_into(&mut map_md5)?;
+    } else {
+        r.read_bytes_into(&mut map_md5[..4])?;
+    }
+    let player_slot = r.read_u8()?;
+    let max_clients = r.read_u8()?;
+    let tick_interval = r.read_f32()?;
+    let os = r.read_u8()?;
+    let game_dir = r.read_cstring()?;
+    let map_name = r.read_cstring()?;
+    let sky_name = r.read_cstring()?;
+    let host_name = r.read_cstring()?;
+    let is_replay = if protocol >= 16 { r.read_bit()? } else { false };
+    Ok(Box::new(ServerInfo {
+        protocol,
+        server_count,
+        is_hltv,
+        is_dedicated,
+        client_crc,
+        max_classes,
+        map_md5,
+        player_slot,
+        max_clients,
+        tick_interval,
+        os,
+        game_dir,
+        map_name,
+        sky_name,
+        host_name,
+        is_replay,
+    }))
+}
+
+#[cold]
+#[inline(never)]
+fn read_create_string_table<'a>(r: &mut BitReader<'a>) -> Result<NetMessage<'a>, DemoError> {
+    let name = r.read_cstring()?;
+    let max_entries = r.read_u16()?;
+    let entry_bits = log2_plus_1(max_entries as u32);
+    let num_entries = r.read_u32(entry_bits)?;
+    let length_bits = r.read_varint32()? as usize;
+    let user_data_fixed_size = r.read_bit()?;
+    let (user_data_size, user_data_size_bits) = if user_data_fixed_size {
+        (r.read_u32(12)? as u16, r.read_u32(4)? as u8)
+    } else {
+        (0, 0)
+    };
+    let is_compressed = r.read_bit()?;
+    let data = r.sub_reader(length_bits)?;
+    Ok(NetMessage::CreateStringTable {
+        name,
+        max_entries,
+        num_entries,
+        user_data_fixed_size,
+        user_data_size,
+        user_data_size_bits,
+        is_compressed,
+        data,
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn read_class_info(r: &mut BitReader<'_>) -> Result<(u16, bool), DemoError> {
+    let num_classes = r.read_u16()?;
+    let create_on_client = r.read_bit()?;
+    if !create_on_client {
+        let class_bits = log2_plus_1(num_classes as u32);
+        for _ in 0..num_classes {
+            let _class_id = r.read_u32(class_bits)?;
+            r.skip_cstring()?;
+            r.skip_cstring()?;
+        }
+    }
+    Ok((num_classes, create_on_client))
+}
+
+#[cold]
+#[inline(never)]
+fn read_bsp_decal<'a>(r: &mut BitReader<'a>) -> Result<NetMessage<'a>, DemoError> {
+    let pos = r.read_bit_vec3_coord()?;
+    let decal_texture_index = r.read_u32(9)? as u16;
+    let (entity_index, model_index) = if r.read_bit()? {
+        (
+            Some(r.read_u32(MAX_EDICT_BITS)? as u16),
+            Some(r.read_u32(13)? as u16),
+        )
+    } else {
+        (None, None)
+    };
+    let low_priority = r.read_bit()?;
+    Ok(NetMessage::BspDecal {
+        pos,
+        decal_texture_index,
+        entity_index,
+        model_index,
+        low_priority,
+    })
+}
+
+#[inline(always)]
+fn read_net_message_impl<'a, const PARSE_STRINGS: bool>(
     r: &mut BitReader<'a>,
-    parse_strings: bool,
 ) -> Result<Option<NetMessage<'a>>, DemoError> {
     if r.bits_left() < NET_MESSAGE_BITS {
         return Ok(None);
@@ -180,7 +312,7 @@ pub fn read_net_message<'a>(
     let msg = match msg_id {
         0 => NetMessage::Nop,
         1 => {
-            let text = if parse_strings {
+            let text = if PARSE_STRINGS {
                 r.read_cstring()?
             } else {
                 r.skip_cstring()?;
@@ -190,7 +322,7 @@ pub fn read_net_message<'a>(
         }
         2 => {
             let transfer_id = r.read_u32(32)?;
-            let filename = if parse_strings {
+            let filename = if PARSE_STRINGS {
                 r.read_cstring()?
             } else {
                 r.skip_cstring()?;
@@ -214,7 +346,7 @@ pub fn read_net_message<'a>(
             }
         }
         4 => {
-            let cmd = if parse_strings {
+            let cmd = if PARSE_STRINGS {
                 r.read_cstring()?
             } else {
                 r.skip_cstring()?;
@@ -222,32 +354,14 @@ pub fn read_net_message<'a>(
             };
             NetMessage::StringCmd(cmd)
         }
-        5 => {
-            let count = r.read_u8()? as usize;
-            let mut vars = Vec::with_capacity(if parse_strings { count } else { 0 });
-            for _ in 0..count {
-                let k = r.read_cstring()?;
-                if parse_strings
-                    || k == "mp_timelimit"
-                    || k == "mp_tournament"
-                    || k == "mp_winlimit"
-                    || k == "tf_attack_defend_map"
-                {
-                    let v = r.read_cstring()?;
-                    vars.push((k, v));
-                } else {
-                    r.skip_cstring()?;
-                }
-            }
-            NetMessage::SetConVar(vars)
-        }
+        5 => NetMessage::SetConVar(read_set_convar(r, PARSE_STRINGS)?),
         6 => {
             let state = r.read_u8()?;
             let spawn_count = r.read_i32(32)?;
             NetMessage::SignonState { state, spawn_count }
         }
         7 => {
-            let text = if parse_strings {
+            let text = if PARSE_STRINGS {
                 r.read_cstring()?
             } else {
                 r.skip_cstring()?;
@@ -255,47 +369,7 @@ pub fn read_net_message<'a>(
             };
             NetMessage::Print(text)
         }
-        8 => {
-            let protocol = r.read_u16()?;
-            let server_count = r.read_i32(32)?;
-            let is_hltv = r.read_bit()?;
-            let is_dedicated = r.read_bit()?;
-            let client_crc = r.read_i32(32)?;
-            let max_classes = r.read_u16()?;
-            let mut map_md5 = [0u8; 16];
-            if protocol >= 18 {
-                r.read_bytes_into(&mut map_md5)?;
-            } else {
-                r.read_bytes_into(&mut map_md5[..4])?;
-            }
-            let player_slot = r.read_u8()?;
-            let max_clients = r.read_u8()?;
-            let tick_interval = r.read_f32()?;
-            let os = r.read_u8()?;
-            let game_dir = r.read_cstring()?;
-            let map_name = r.read_cstring()?;
-            let sky_name = r.read_cstring()?;
-            let host_name = r.read_cstring()?;
-            let is_replay = if protocol >= 16 { r.read_bit()? } else { false };
-            NetMessage::ServerInfo(Box::new(ServerInfo {
-                protocol,
-                server_count,
-                is_hltv,
-                is_dedicated,
-                client_crc,
-                max_classes,
-                map_md5,
-                player_slot,
-                max_clients,
-                tick_interval,
-                os,
-                game_dir,
-                map_name,
-                sky_name,
-                host_name,
-                is_replay,
-            }))
-        }
+        8 => NetMessage::ServerInfo(read_server_info(r)?),
         9 => {
             let needs_decoder = r.read_bit()?;
             let len_bits = r.read_u16()? as usize;
@@ -306,47 +380,14 @@ pub fn read_net_message<'a>(
             }
         }
         10 => {
-            let num_classes = r.read_u16()?;
-            let create_on_client = r.read_bit()?;
-            if !create_on_client {
-                let class_bits = log2_plus_1(num_classes as u32);
-                for _ in 0..num_classes {
-                    let _class_id = r.read_u32(class_bits)?;
-                    r.skip_cstring()?;
-                    r.skip_cstring()?;
-                }
-            }
+            let (num_classes, create_on_client) = read_class_info(r)?;
             NetMessage::ClassInfo {
                 num_classes,
                 create_on_client,
             }
         }
         11 => NetMessage::SetPause(r.read_bit()?),
-        12 => {
-            let name = r.read_cstring()?;
-            let max_entries = r.read_u16()?;
-            let entry_bits = log2_plus_1(max_entries as u32);
-            let num_entries = r.read_u32(entry_bits)?;
-            let length_bits = r.read_varint32()? as usize;
-            let user_data_fixed_size = r.read_bit()?;
-            let (user_data_size, user_data_size_bits) = if user_data_fixed_size {
-                (r.read_u32(12)? as u16, r.read_u32(4)? as u8)
-            } else {
-                (0, 0)
-            };
-            let is_compressed = r.read_bit()?;
-            let data = r.sub_reader(length_bits)?;
-            NetMessage::CreateStringTable {
-                name,
-                max_entries,
-                num_entries,
-                user_data_fixed_size,
-                user_data_size,
-                user_data_size_bits,
-                is_compressed,
-                data,
-            }
-        }
+        12 => read_create_string_table(r)?,
         13 => {
             let table_id = r.read_u32(5)? as u8;
             let changed_entries = if r.read_bit()? { r.read_u16()? } else { 1 };
@@ -359,7 +400,12 @@ pub fn read_net_message<'a>(
             }
         }
         14 => {
-            let codec = r.read_cstring()?;
+            let codec = if PARSE_STRINGS {
+                r.read_cstring()?
+            } else {
+                r.skip_cstring()?;
+                String::new()
+            };
             let quality = r.read_u8()?;
             let sample_rate = if quality == 255 {
                 Some(r.read_u16()? as u32)
@@ -408,26 +454,7 @@ pub fn read_net_message<'a>(
         20 => NetMessage::CrosshairAngle {
             angles: [r.read_u16()?, r.read_u16()?, r.read_u16()?],
         },
-        21 => {
-            let pos = r.read_bit_vec3_coord()?;
-            let decal_texture_index = r.read_u32(9)? as u16;
-            let (entity_index, model_index) = if r.read_bit()? {
-                (
-                    Some(r.read_u32(MAX_EDICT_BITS)? as u16),
-                    Some(r.read_u32(13)? as u16),
-                )
-            } else {
-                (None, None)
-            };
-            let low_priority = r.read_bit()?;
-            NetMessage::BspDecal {
-                pos,
-                decal_texture_index,
-                entity_index,
-                model_index,
-                low_priority,
-            }
-        }
+        21 => read_bsp_decal(r)?,
         23 => {
             let msg_type = r.read_u8()?;
             let length_bits = r.read_u32(11)? as usize;
@@ -492,7 +519,7 @@ pub fn read_net_message<'a>(
         }
         31 => {
             let cookie = r.read_i32(32)?;
-            let cvar_name = if parse_strings {
+            let cvar_name = if PARSE_STRINGS {
                 r.read_cstring()?
             } else {
                 r.skip_cstring()?;
@@ -524,12 +551,24 @@ pub fn read_net_message<'a>(
     Ok(Some(msg))
 }
 
-/// Skip the next net message in ultra-fast mode (avoiding string allocations on
-/// irrelevant messages while still returning `GameEvent`, `GameEventList`,
-/// `CreateStringTable`, `UpdateStringTable`, `ServerInfo`, and optionally `PacketEntities`).
-#[inline]
+/// Parse the next net message from a `dem_signon` or `dem_packet` bitstream.
+/// Returns `Ok(None)` when fewer than `NET_MESSAGE_BITS` trailing padding bits remain.
+pub fn read_net_message<'a>(
+    r: &mut BitReader<'a>,
+    parse_strings: bool,
+) -> Result<Option<NetMessage<'a>>, DemoError> {
+    if parse_strings {
+        read_net_message_impl::<true>(r)
+    } else {
+        read_net_message_impl::<false>(r)
+    }
+}
+
+/// Skip the next net message in ultra-fast mode (inlined so LLVM eliminates unused enum payloads
+/// and turns ignored sub-readers directly into `skip_bits`!).
+#[inline(always)]
 pub fn read_net_message_fast<'a>(r: &mut BitReader<'a>) -> Result<Option<NetMessage<'a>>, DemoError> {
-    read_net_message(r, false)
+    read_net_message_impl::<false>(r)
 }
 
 #[allow(dead_code)]

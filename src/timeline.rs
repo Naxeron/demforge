@@ -12,7 +12,8 @@ use crate::entity::{
 use crate::gameevent::{
     parse_building_healed, parse_capture_blocked, parse_cp_touch, parse_flag_event, parse_npc_hurt,
     parse_object_destroyed, parse_player_death, parse_player_healed, parse_player_hurt,
-    parse_point_captured, parse_round_start_full_reset, GameEventSchema, KnownEventKind,
+    parse_point_captured, parse_round_start_full_reset, EventValue, GameEventSchema,
+    KnownEventKind, EVENT_MASK_TIMELINE,
 };
 use crate::netmsg::{read_net_message_fast, NetMessage};
 use crate::stringtable::StringTableStore;
@@ -994,6 +995,7 @@ impl DemoTimeline {
         let mut pov_cp_touch: Vec<(i32, i8)> = Vec::with_capacity(64);
         let mut anim_events: Vec<PlayerAnimEvent> = Vec::with_capacity(2048);
         let mut te_scratch: Vec<DecodedTempEvent> = Vec::with_capacity(16);
+        let mut ev_vals: Vec<EventValue> = Vec::with_capacity(24);
         // Per-entity dedup tick for AttackPrimary/Secondary so CTEPlayerAnimEvent + CTEFireBullets
         // firing on the exact same tick for the same shot never emit duplicate events.
         let mut last_atk1_tick = [i32::MIN / 2; 128];
@@ -1470,7 +1472,12 @@ impl DemoTimeline {
                                 }
                             }
                             NetMessage::GameEvent { mut data } => {
-                                if let Some((desc, vals)) = schema.decode_event(&mut data, false)? {
+                                if let Some(desc) = schema.decode_event_into(
+                                    &mut data,
+                                    EVENT_MASK_TIMELINE,
+                                    &mut ev_vals,
+                                )? {
+                                    let vals = ev_vals.as_slice();
                                     match desc.kind {
                                         KnownEventKind::PlayerHurt => {
                                             let ev = parse_player_hurt(tick, desc, &vals);

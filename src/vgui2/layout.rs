@@ -487,6 +487,9 @@ pub struct VPanelNode {
     pub wide: i32,
     pub tall: i32,
     pub solved: bool,
+    last_self_solve: (i32, i32, i32, i32, i32, i32),
+    last_children_solve: (i32, i32, i32, i32, i32, i32),
+    last_bounds_override: Option<[i32; 4]>,
     pub children: Vec<VPanelNode>,
     zpos_order: Vec<usize>,
 }
@@ -662,6 +665,9 @@ impl VPanelNode {
             wide: 0,
             tall: 0,
             solved: false,
+            last_self_solve: (i32::MIN, i32::MIN, -1, -1, -1, -1),
+            last_children_solve: (i32::MIN, i32::MIN, -1, -1, -1, -1),
+            last_bounds_override: None,
             children,
             zpos_order,
         }
@@ -834,73 +840,82 @@ impl VPanelNode {
         localize: &LocalizeTable,
         vars: &HashMap<String, String>,
     ) {
-        let (align_w, align_h) = if self.proportional_to_parent {
-            (parent_w, parent_h)
-        } else {
-            (screen_w, screen_h)
-        };
+        let self_key = (parent_abs_x, parent_abs_y, parent_w, parent_h, screen_w, screen_h);
+        if !(self.solved
+            && !self.auto_wide_to_contents
+            && self.bounds_override == self.last_bounds_override
+            && self.last_self_solve == self_key)
+        {
+            let (align_w, align_h) = if self.proportional_to_parent {
+                (parent_w, parent_h)
+            } else {
+                (screen_w, screen_h)
+            };
 
-        if let Some([ox, oy, ow, oh]) = self.bounds_override {
-            self.rel_x = ox;
-            self.rel_y = oy;
-            self.wide = ow;
-            self.tall = oh;
-        } else {
-            self.wide = compute_wide(
-                Some(&self.wide_str),
-                Some(&self.tall_str),
-                self.wide,
-                align_w,
-                align_h,
-                screen_h,
-                self.proportional,
-                false,
-            );
-            self.tall = compute_tall(
-                Some(&self.tall_str),
-                Some(&self.wide_str),
-                self.tall,
-                align_w,
-                align_h,
-                screen_h,
-                self.proportional,
-                false,
-            );
-            if self.auto_wide_to_contents && self.control_kind == ControlKind::Label {
-                let resolved_cow = localize.resolve_text(&self.label_text, vars);
-                let upper_owned;
-                let resolved: &str = if self.all_caps {
-                    upper_owned = resolved_cow.to_uppercase();
-                    &upper_owned
-                } else {
-                    resolved_cow.as_ref()
-                };
-                let fspec = scheme.resolve_font(&self.font_name, screen_h, true);
-                let (tw, _) = surface.fonts.measure_text(&fspec, resolved);
-                let inset = VguiScheme::proportional_scale(screen_h, self.text_inset_x);
-                self.wide = tw.ceil() as i32 + inset * 2;
+            if let Some([ox, oy, ow, oh]) = self.bounds_override {
+                self.rel_x = ox;
+                self.rel_y = oy;
+                self.wide = ow;
+                self.tall = oh;
+            } else {
+                self.wide = compute_wide(
+                    Some(&self.wide_str),
+                    Some(&self.tall_str),
+                    self.wide,
+                    align_w,
+                    align_h,
+                    screen_h,
+                    self.proportional,
+                    false,
+                );
+                self.tall = compute_tall(
+                    Some(&self.tall_str),
+                    Some(&self.wide_str),
+                    self.tall,
+                    align_w,
+                    align_h,
+                    screen_h,
+                    self.proportional,
+                    false,
+                );
+                if self.auto_wide_to_contents && self.control_kind == ControlKind::Label {
+                    let resolved_cow = localize.resolve_text(&self.label_text, vars);
+                    let upper_owned;
+                    let resolved: &str = if self.all_caps {
+                        upper_owned = resolved_cow.to_uppercase();
+                        &upper_owned
+                    } else {
+                        resolved_cow.as_ref()
+                    };
+                    let fspec = scheme.resolve_font(&self.font_name, screen_h, true);
+                    let (tw, _) = surface.fonts.measure_text(&fspec, resolved);
+                    let inset = VguiScheme::proportional_scale(screen_h, self.text_inset_x);
+                    self.wide = tw.ceil() as i32 + inset * 2;
+                }
+                self.rel_x = compute_pos(
+                    Some(&self.xpos_str),
+                    0,
+                    self.wide,
+                    align_w,
+                    screen_h,
+                    self.proportional,
+                );
+                self.rel_y = compute_pos(
+                    Some(&self.ypos_str),
+                    0,
+                    self.tall,
+                    align_h,
+                    screen_h,
+                    self.proportional,
+                );
             }
-            self.rel_x = compute_pos(
-                Some(&self.xpos_str),
-                0,
-                self.wide,
-                align_w,
-                screen_h,
-                self.proportional,
-            );
-            self.rel_y = compute_pos(
-                Some(&self.ypos_str),
-                0,
-                self.tall,
-                align_h,
-                screen_h,
-                self.proportional,
-            );
-        }
 
-        self.abs_x = parent_abs_x + self.rel_x;
-        self.abs_y = parent_abs_y + self.rel_y;
-        self.solved = true;
+            self.abs_x = parent_abs_x + self.rel_x;
+            self.abs_y = parent_abs_y + self.rel_y;
+            self.solved = true;
+            self.last_self_solve = self_key;
+            self.last_bounds_override = self.bounds_override;
+        }
 
         self.solve_children(screen_w, screen_h, scheme, surface, localize, vars);
     }
@@ -923,92 +938,107 @@ impl VPanelNode {
             return;
         }
 
-        // Phase 1: compute every child's unpinned `(rel_x, rel_y, wide, tall)`.
-        for child in &mut self.children {
-            child.solved = false;
-            let (align_w, align_h) = if child.proportional_to_parent {
-                (p_w, p_h)
-            } else {
-                (screen_w, screen_h)
-            };
-            if let Some([ox, oy, ow, oh]) = child.bounds_override {
-                child.rel_x = ox;
-                child.rel_y = oy;
-                child.wide = ow;
-                child.tall = oh;
-            } else {
-                child.wide = compute_wide(
-                    Some(&child.wide_str),
-                    Some(&child.tall_str),
-                    child.wide,
-                    align_w,
-                    align_h,
-                    screen_h,
-                    child.proportional,
-                    false,
-                );
-                child.tall = compute_tall(
-                    Some(&child.tall_str),
-                    Some(&child.wide_str),
-                    child.tall,
-                    align_w,
-                    align_h,
-                    screen_h,
-                    child.proportional,
-                    false,
-                );
-                if child.auto_wide_to_contents && child.control_kind == ControlKind::Label {
-                    let resolved_cow = localize.resolve_text(&child.label_text, vars);
-                    let upper_owned;
-                    let resolved: &str = if child.all_caps {
-                        upper_owned = resolved_cow.to_uppercase();
-                        &upper_owned
-                    } else {
-                        resolved_cow.as_ref()
-                    };
-                    let fspec = scheme.resolve_font(&child.font_name, screen_h, true);
-                    let (tw, _) = surface.fonts.measure_text(&fspec, resolved);
-                    let inset = VguiScheme::proportional_scale(screen_h, child.text_inset_x);
-                    child.wide = tw.ceil() as i32 + inset * 2;
-                }
-                child.rel_x = compute_pos(
-                    Some(&child.xpos_str),
-                    0,
-                    child.wide,
-                    align_w,
-                    screen_h,
-                    child.proportional,
-                );
-                child.rel_y = compute_pos(
-                    Some(&child.ypos_str),
-                    0,
-                    child.tall,
-                    align_h,
-                    screen_h,
-                    child.proportional,
-                );
-            }
-        }
+        let children_key = (p_abs_x, p_abs_y, p_w, p_h, screen_w, screen_h);
+        let children_cached = self.last_children_solve == children_key
+            && self.zpos_order.len() == n
+            && self.children.iter().all(|c| {
+                c.solved
+                    && !c.auto_wide_to_contents
+                    && c.bounds_override == c.last_bounds_override
+            });
 
-        // Phase 2: resolve sibling pinning (`pin_to_sibling`) with cycle guard (`VPanel.cpp:190-225`).
-        if n <= 64 {
-            let mut visiting = [false; 64];
-            for i in 0..n {
-                solve_child_pin(&mut self.children, i, p_abs_x, p_abs_y, &mut visiting[..n]);
+        if !children_cached {
+            // Phase 1: compute every child's unpinned `(rel_x, rel_y, wide, tall)`.
+            for child in &mut self.children {
+                child.solved = false;
+                let (align_w, align_h) = if child.proportional_to_parent {
+                    (p_w, p_h)
+                } else {
+                    (screen_w, screen_h)
+                };
+                if let Some([ox, oy, ow, oh]) = child.bounds_override {
+                    child.rel_x = ox;
+                    child.rel_y = oy;
+                    child.wide = ow;
+                    child.tall = oh;
+                } else {
+                    child.wide = compute_wide(
+                        Some(&child.wide_str),
+                        Some(&child.tall_str),
+                        child.wide,
+                        align_w,
+                        align_h,
+                        screen_h,
+                        child.proportional,
+                        false,
+                    );
+                    child.tall = compute_tall(
+                        Some(&child.tall_str),
+                        Some(&child.wide_str),
+                        child.tall,
+                        align_w,
+                        align_h,
+                        screen_h,
+                        child.proportional,
+                        false,
+                    );
+                    if child.auto_wide_to_contents && child.control_kind == ControlKind::Label {
+                        let resolved_cow = localize.resolve_text(&child.label_text, vars);
+                        let upper_owned;
+                        let resolved: &str = if child.all_caps {
+                            upper_owned = resolved_cow.to_uppercase();
+                            &upper_owned
+                        } else {
+                            resolved_cow.as_ref()
+                        };
+                        let fspec = scheme.resolve_font(&child.font_name, screen_h, true);
+                        let (tw, _) = surface.fonts.measure_text(&fspec, resolved);
+                        let inset = VguiScheme::proportional_scale(screen_h, child.text_inset_x);
+                        child.wide = tw.ceil() as i32 + inset * 2;
+                    }
+                    child.rel_x = compute_pos(
+                        Some(&child.xpos_str),
+                        0,
+                        child.wide,
+                        align_w,
+                        screen_h,
+                        child.proportional,
+                    );
+                    child.rel_y = compute_pos(
+                        Some(&child.ypos_str),
+                        0,
+                        child.tall,
+                        align_h,
+                        screen_h,
+                        child.proportional,
+                    );
+                }
+                child.last_bounds_override = child.bounds_override;
             }
-        } else {
-            let mut visiting = vec![false; n];
-            for i in 0..n {
-                solve_child_pin(&mut self.children, i, p_abs_x, p_abs_y, &mut visiting);
+
+            // Phase 2: resolve sibling pinning (`pin_to_sibling`) with cycle guard (`VPanel.cpp:190-225`).
+            if n <= 64 {
+                let mut visiting = [false; 64];
+                for i in 0..n {
+                    solve_child_pin(&mut self.children, i, p_abs_x, p_abs_y, &mut visiting[..n]);
+                }
+            } else {
+                let mut visiting = vec![false; n];
+                for i in 0..n {
+                    solve_child_pin(&mut self.children, i, p_abs_x, p_abs_y, &mut visiting);
+                }
             }
-        }
-        if self.zpos_order.len() != n {
-            self.rebuild_zpos_order();
+            if self.zpos_order.len() != n {
+                self.rebuild_zpos_order();
+            }
+            self.last_children_solve = children_key;
         }
 
         // Phase 3: recurse into grandchildren!
         for child in &mut self.children {
-            child.solve_children(screen_w, screen_h, scheme, surface, localize, vars);
+            if !child.children.is_empty() {
+                child.solve_children(screen_w, screen_h, scheme, surface, localize, vars);
+            }
         }
     }
 

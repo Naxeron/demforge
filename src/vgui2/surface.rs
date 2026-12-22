@@ -263,11 +263,24 @@ impl VguiSurface {
         self.tex_key_scratch.clear();
         self.tex_key_scratch.push(if prepend_vgui { 'v' } else { 'r' });
         self.tex_key_scratch.push(':');
-        for ch in trimmed.chars() {
-            if ch == '\\' {
-                self.tex_key_scratch.push('/');
-            } else {
-                self.tex_key_scratch.push(ch.to_ascii_lowercase());
+        let bytes = trimmed.as_bytes();
+        if bytes.iter().all(|&b| b < 128 && b != b'\\' && !b.is_ascii_uppercase()) {
+            self.tex_key_scratch.push_str(trimmed);
+        } else if trimmed.is_ascii() {
+            // Fast ASCII byte normalization (avoids UTF-8 char decoding!)
+            // SAFETY: all bytes are ASCII (`< 128`), and replacing `\\` / uppercasing ASCII preserves UTF-8.
+            let buf = unsafe { self.tex_key_scratch.as_mut_vec() };
+            buf.reserve(bytes.len());
+            for &b in bytes {
+                buf.push(if b == b'\\' { b'/' } else { b.to_ascii_lowercase() });
+            }
+        } else {
+            for ch in trimmed.chars() {
+                if ch == '\\' {
+                    self.tex_key_scratch.push('/');
+                } else {
+                    self.tex_key_scratch.push(ch.to_ascii_lowercase());
+                }
             }
         }
         if let Some(&cached) = self.tex_cache.get(self.tex_key_scratch.as_str()) {

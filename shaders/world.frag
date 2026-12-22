@@ -1,5 +1,6 @@
 #version 460
 #extension GL_EXT_nonuniform_qualifier : require
+#extension GL_KHR_shader_subgroup_vote : require
 
 layout(set = 0, binding = 0) uniform sampler u_world_sampler;
 layout(set = 0, binding = 1) uniform sampler2DArray u_lightmap;
@@ -199,25 +200,38 @@ vec3 perturb_normal_from_uv(vec3 N, vec3 world_pos, vec2 uv, vec3 ts_n, float st
     return normalize(T * (ts_n.x * strength) + B * (ts_n.y * strength) + N * max(ts_n.z, 0.15));
 }
 
-vec3 eval_dlights(vec3 world_pos, vec3 n) {
+uint collect_active_dlights(vec3 world_pos) {
     uint count = min(u_scene.dlight_info.x, 16u);
-    if (count == 0u) {
-        return vec3(0.0);
-    }
-    vec3 acc = vec3(0.0);
+    uint mask = 0u;
     for (uint i = 0u; i < count; ++i) {
         vec3 to_l = u_scene.dlight_pos_rad[i].xyz - world_pos;
         float inv_r = u_scene.dlight_pos_rad[i].w;
         float d2 = dot(to_l, to_l);
         if (d2 * (inv_r * inv_r) < 1.0) {
-            float inv_d = inversesqrt(max(d2, 1e-6));
-            float dist = d2 * inv_d;
-            float atten = 1.0 - dist * inv_r;
-            atten = atten * atten;
-            vec3 ldir = to_l * inv_d;
-            float ndl = clamp(dot(n, ldir) * 0.65 + 0.35, 0.12, 1.0);
-            acc += u_scene.dlight_col[i].rgb * (atten * ndl);
+            mask |= (1u << i);
         }
+    }
+    return mask;
+}
+
+vec3 eval_dlights_masked(vec3 world_pos, vec3 n, uint mask) {
+    if (mask == 0u) {
+        return vec3(0.0);
+    }
+    vec3 acc = vec3(0.0);
+    while (mask != 0u) {
+        uint i = findLSB(mask);
+        mask &= mask - 1u;
+        vec3 to_l = u_scene.dlight_pos_rad[i].xyz - world_pos;
+        float inv_r = u_scene.dlight_pos_rad[i].w;
+        float d2 = dot(to_l, to_l);
+        float inv_d = inversesqrt(max(d2, 1e-6));
+        float dist = d2 * inv_d;
+        float atten = 1.0 - dist * inv_r;
+        atten = atten * atten;
+        vec3 ldir = to_l * inv_d;
+        float ndl = clamp(dot(n, ldir) * 0.65 + 0.35, 0.12, 1.0);
+        acc += u_scene.dlight_col[i].rgb * (atten * ndl);
     }
     return acc;
 }
@@ -254,26 +268,30 @@ vec3 eval_player_shadows(vec3 wp, vec3 geo_n) {
     while (mask != 0u) {
         uint si = findLSB(mask);
         mask &= mask - 1u;
-        GpuPlayerShadow s = u_shadows.shadows[si];
-        if (wp.z < s.params.z || wp.z > s.params.w) {
+        vec4 sp = u_shadows.shadows[si].params;
+        if (wp.z < sp.z || wp.z > sp.w) {
             continue;
         }
-        float u = dot(s.row_u.xyz, wp) + s.row_u.w;
-        float v = dot(s.row_v.xyz, wp) + s.row_v.w;
+        vec4 row_u = u_shadows.shadows[si].row_u;
+        vec4 row_v = u_shadows.shadows[si].row_v;
+        float u = dot(row_u.xyz, wp) + row_u.w;
+        float v = dot(row_v.xyz, wp) + row_v.w;
         if (u <= 0.01 || u >= 0.99 || v <= 0.01 || v >= 0.99) {
             continue;
         }
-        float z_ndc = dot(s.row_z.xyz, wp) + s.row_z.w;
+        vec4 row_z = u_shadows.shadows[si].row_z;
+        float z_ndc = dot(row_z.xyz, wp) + row_z.w;
         if (z_ndc <= 0.0 || z_ndc >= 1.0) {
             continue;
         }
-        float falloff = 1.0 - clamp((z_ndc - s.tile_falloff.z) * s.tile_falloff.w, 0.0, 1.0);
+        vec4 tf = u_shadows.shadows[si].tile_falloff;
+        float falloff = 1.0 - clamp((z_ndc - tf.z) * tf.w, 0.0, 1.0);
         if (falloff <= 0.002) {
             continue;
         }
-        float ref_z = z_ndc - s.params.x * slope_bias;
+        float ref_z = z_ndc - sp.x * slope_bias;
         float r = mix(1.75, 0.85, falloff) * inv_tile;
-        vec2 t0 = s.tile_falloff.xy;
+        vec2 t0 = tf.xy;
         vec2 auv = t0 + vec2(u, v) * tile_scale;
         vec2 ao1 = vec2(0.95, 0.35) * (r * tile_scale);
         vec2 ao2 = vec2(-0.35, 0.95) * (r * tile_scale);
@@ -286,7 +304,7 @@ vec3 eval_player_shadows(vec3 wp, vec3 geo_n) {
         lit +=      texture(u_shadow_atlas, vec3(clamp(auv + ao2, lo, hi), ref_z));
         lit +=      texture(u_shadow_atlas, vec3(clamp(auv - ao2, lo, hi), ref_z));
 
-        float cov = (1.0 - lit * 0.2) * falloff * s.params.y;
+        float cov = (1.0 - lit * 0.2) * falloff * sp.y;
         max_cov = max(max_cov, cov);
         if (max_cov >= 0.995) {
             break;
@@ -436,31 +454,38 @@ void main() {
     const vec3 BUMP_B2 = vec3(-0.40824829, -0.70710678, 0.57735027);
 
     // Real VMT $bumpmap / $ssbump tangent-space sample & world-space normal perturbation.
-    // Matte brushes/displacements without Phong/envmap/dlights only need tangent-space
+    // Matte brushes/displacements without Phong/envmap/local dlights only need tangent-space
     // `ts_n_valve` / `bsample` for 3-basis lightmapping and skip `perturb_normal_from_uv` (~35 ALU + 4 dFdx/y)!
+    // Using wave-uniform `subgroupAny(dl_mask != 0u)` preserves exact 2x2 quad derivatives at light boundaries.
+    uint dl_mask = (!is_unlit && u_scene.dlight_info.x != 0u)
+        ? collect_active_dlights(v_world_pos)
+        : 0u;
+    bool wave_has_dlight = (u_scene.dlight_info.x != 0u) && subgroupAny(dl_mask != 0u);
     vec3 n = geo_n;
     float spec_mask = has_phong ? 0.45 : (has_envmap ? 0.35 : 0.0);
     vec4 bsample = vec4(0.5, 0.5, 1.0, 1.0);
     vec3 ts_n_valve = vec3(0.0, 0.0, 1.0);
     if (bump_id != 0u && !is_water && !is_unlit) {
         bsample = texture(sampler2D(u_textures[nonuniformEXT(bump_id)], u_world_sampler), uv);
-        bool need_world_n = is_prop || is_overlay || has_phong || has_envmap || (u_scene.dlight_info.x != 0u);
+        bool need_world_n = is_prop || is_overlay || has_phong || has_envmap || wave_has_dlight;
+        vec3 ts_n_pert;
+        float pert_str;
         if (is_ssbump) {
-            if (need_world_n) {
-                // Exact Valve `lightmappedgeneric_ps2_3_x.h:447`: reconstruct reflection normal from ssbump
-                vec3 ts_n = normalize(bsample.r * BUMP_B0 + bsample.g * BUMP_B1 + bsample.b * BUMP_B2 + vec3(0.0, 0.0, 0.001));
-                n = perturb_normal_from_uv(geo_n, v_world_pos, uv, ts_n, 0.68);
-            }
+            pert_str = 0.68;
+            ts_n_pert = need_world_n
+                ? normalize(bsample.r * BUMP_B0 + bsample.g * BUMP_B1 + bsample.b * BUMP_B2 + vec3(0.0, 0.0, 0.001))
+                : vec3(0.0, 0.0, 1.0);
         } else {
             // Exact Valve `lightmappedgeneric_ps2_3_x.h:218`: `vNormal = bsample.xyz * 2 - 1`
             ts_n_valve = normalize(vec3(bsample.x * 2.0 - 1.0, bsample.y * 2.0 - 1.0, max(bsample.z * 2.0 - 1.0, 0.08)));
-            if (need_world_n) {
-                vec3 ts_n_gl = vec3(ts_n_valve.x, -ts_n_valve.y, ts_n_valve.z);
-                n = perturb_normal_from_uv(geo_n, v_world_pos, uv, ts_n_gl, 0.72);
-            }
+            ts_n_pert = vec3(ts_n_valve.x, -ts_n_valve.y, ts_n_valve.z);
+            pert_str = 0.72;
             if (has_phong || has_envmap) {
                 spec_mask = clamp(bsample.a, 0.08, 1.0);
             }
+        }
+        if (need_world_n) {
+            n = perturb_normal_from_uv(geo_n, v_world_pos, uv, ts_n_pert, pert_str);
         }
     }
 
@@ -472,7 +497,7 @@ void main() {
     float mat_alpha = (albedo2_id == 0u) ? v_blend : 1.0;
     float out_alpha = 1.0;
     vec3 lit;
-    vec3 dlight = is_unlit ? vec3(0.0) : eval_dlights(v_world_pos, n);
+    vec3 dlight = is_unlit ? vec3(0.0) : eval_dlights_masked(v_world_pos, n, dl_mask);
 
     if (is_water) {
 #if !defined(OPAQUE_ONLY) && !defined(WORLD_NOCULL)
@@ -532,34 +557,75 @@ void main() {
             }
         }
 #endif
-    } else if (is_prop || is_overlay) {
-        // Static prop or map overlay: `v_color` carries true linear HDR VRAD `.vhv` / ambient cube * VMT tint!
-        float hl = dot(n, sun_dir) * 0.5 + 0.5;
-        float bump_contrast = (bump_id != 0u) ? (0.86 + 0.28 * hl) : (0.94 + 0.12 * hl);
+    } else {
+        // Unified lit path for static props, overlays, brushes, & displacements:
+        // single inlined `eval_player_shadows`, single `Phong + sample_local_env + sample_skybox`,
+        // and single `$selfillum` block (cuts shader code size & I-cache footprint in half!).
         vec3 shadow_mul = eval_player_shadows(v_world_pos, geo_n);
-        vec3 prop_light = v_color * bump_contrast * shadow_mul + dlight;
-        lit = albedo.rgb * prop_light;
+        vec3 gate_src;
+        if (is_prop || is_overlay) {
+            // Static prop or map overlay: `v_color` carries true linear HDR VRAD `.vhv` / ambient cube * VMT tint!
+            float hl = dot(n, sun_dir) * 0.5 + 0.5;
+            float bump_contrast = (bump_id != 0u) ? (0.86 + 0.28 * hl) : (0.94 + 0.12 * hl);
+            vec3 prop_light = v_color * bump_contrast * shadow_mul + dlight;
+            lit = albedo.rgb * prop_light;
+            gate_src = v_color;
+        } else {
+            // Brush & displacement surfaces: EXACT Valve 4-layer linear HDR VRAD lightmap
+            // (`lightmappedgeneric_ps2_3_x.h:440-472`, `SURF_BUMPLIGHT` layers 1..3)!
+            vec3 lm;
+            if (bump_id != 0u) {
+                vec3 lm1 = texture(u_lightmap, vec3(v_lm_uv, 1.0)).rgb;
+                vec3 lm2 = texture(u_lightmap, vec3(v_lm_uv, 2.0)).rgb;
+                vec3 lm3 = texture(u_lightmap, vec3(v_lm_uv, 3.0)).rgb;
+                if (is_ssbump) {
+                    lm = bsample.r * lm1 + bsample.g * lm2 + bsample.b * lm3;
+                } else {
+                    vec3 dp = clamp(vec3(
+                        dot(ts_n_valve, BUMP_B0),
+                        dot(ts_n_valve, BUMP_B1),
+                        dot(ts_n_valve, BUMP_B2)
+                    ), 0.0, 1.0);
+                    dp *= dp;
+                    float dp_sum = max(dp.x + dp.y + dp.z, 1e-4);
+                    lm = (dp.x * lm1 + dp.y * lm2 + dp.z * lm3) / dp_sum;
+                }
+            } else {
+                lm = texture(u_lightmap, vec3(v_lm_uv, 0.0)).rgb;
+            }
+            vec3 light = max(lm, vec3(0.002)) * shadow_mul + dlight;
+            lit = albedo.rgb * v_color * light;
+            gate_src = lm;
+        }
 
-        // Crisp Phong / baked local `env_cubemap` reflections on metallic or glossy TF2 props
+        // Crisp Phong / baked local `env_cubemap` reflections (unified single call site!)
         if ((has_phong || has_envmap) && !is_overlay) {
             vec3 half_v = normalize(sun_dir + view_dir);
             float f1 = 1.0 - max(dot(n, view_dir), 0.0);
             float f2 = f1 * f1;
             float fresnel = f2 * f2;
             float ndl_pos = max(dot(n, sun_dir), 0.0);
-            float spec = pow(max(dot(n, half_v), 0.0), has_phong ? 24.0 : 32.0) * ndl_pos;
-            float lum_gate = clamp(dot(v_color, vec3(0.3, 0.6, 0.1)), 0.05, 1.6);
-            lit += sun_col * (spec * spec_mask * 0.42 * lum_gate) * shadow_mul;
+            float spec_exp = is_prop ? (has_phong ? 24.0 : 32.0) : 28.0;
+            float spec = pow(max(dot(n, half_v), 0.0), spec_exp) * ndl_pos;
+            float lum_gate = clamp(dot(gate_src, vec3(0.3, 0.6, 0.1)), 0.05, 1.6);
+            float spec_w = is_prop ? (spec_mask * 0.42) : (max(spec_mask, 0.18) * 0.35);
+            lit += sun_col * (spec * spec_w * lum_gate) * shadow_mul;
             if (has_envmap) {
-                vec3 env_refl = sample_local_env(v_world_pos, reflect(-view_dir, n), 1.0);
-                lit += env_refl * (spec_mask * (0.05 + 0.24 * fresnel) * clamp(lum_gate, 0.25, 1.2));
+                float env_lod = is_prop ? 1.0 : (is_translucent ? 0.5 : 1.2);
+                vec3 env_refl = sample_local_env(v_world_pos, reflect(-view_dir, n), env_lod);
+                if (is_prop) {
+                    lit += env_refl * (spec_mask * (0.05 + 0.24 * fresnel) * clamp(lum_gate, 0.25, 1.2));
+                } else {
+                    float env_w = is_translucent ? (0.18 + 0.42 * fresnel) : (0.04 + 0.18 * fresnel);
+                    lit += env_refl * (max(spec_mask, 0.22) * env_w * clamp(lum_gate, 0.25, 1.25));
+                }
             }
         }
 
         if (is_selfillum) {
-            // Exact Valve `$selfillum`: use dedicated `$selfillummask` VTF when present
-            // (e.g. `security_fence_light01_on.vmt`), otherwise `$basetexture` alpha!
-            if (selfillum_mask_id != 0u) {
+            // Exact Valve `$selfillum`: use dedicated `$selfillummask` VTF on props when present,
+            // otherwise `$basetexture` alpha!
+            if (is_prop && selfillum_mask_id != 0u) {
                 vec3 mask = clamp(
                     texture(sampler2D(u_textures[nonuniformEXT(selfillum_mask_id)], u_world_sampler), uv).rgb,
                     0.0,
@@ -575,68 +641,14 @@ void main() {
             lit += detail_si_emit;
         }
 #if !defined(OPAQUE_ONLY) && !defined(WORLD_NOCULL)
-        if (is_translucent || is_overlay) {
-            out_alpha = clamp(albedo.a * mat_alpha, 0.0, 1.0);
-            if (out_alpha < 0.02) {
-                discard;
+        if (is_prop || is_overlay) {
+            if (is_translucent || is_overlay) {
+                out_alpha = clamp(albedo.a * mat_alpha, 0.0, 1.0);
+                if (out_alpha < 0.02) {
+                    discard;
+                }
             }
-        }
-#endif
-    } else {
-        // Brush & displacement surfaces: EXACT Valve 4-layer linear HDR VRAD lightmap
-        // (`lightmappedgeneric_ps2_3_x.h:440-472`, `SURF_BUMPLIGHT` layers 1..3)!
-        vec3 lm;
-        if (bump_id != 0u && is_ssbump) {
-            vec3 lm1 = texture(u_lightmap, vec3(v_lm_uv, 1.0)).rgb;
-            vec3 lm2 = texture(u_lightmap, vec3(v_lm_uv, 2.0)).rgb;
-            vec3 lm3 = texture(u_lightmap, vec3(v_lm_uv, 3.0)).rgb;
-            lm = bsample.r * lm1 + bsample.g * lm2 + bsample.b * lm3;
-        } else if (bump_id != 0u) {
-            vec3 lm1 = texture(u_lightmap, vec3(v_lm_uv, 1.0)).rgb;
-            vec3 lm2 = texture(u_lightmap, vec3(v_lm_uv, 2.0)).rgb;
-            vec3 lm3 = texture(u_lightmap, vec3(v_lm_uv, 3.0)).rgb;
-            vec3 dp = clamp(vec3(
-                dot(ts_n_valve, BUMP_B0),
-                dot(ts_n_valve, BUMP_B1),
-                dot(ts_n_valve, BUMP_B2)
-            ), 0.0, 1.0);
-            dp *= dp;
-            float dp_sum = max(dp.x + dp.y + dp.z, 1e-4);
-            lm = (dp.x * lm1 + dp.y * lm2 + dp.z * lm3) / dp_sum;
-        } else {
-            lm = texture(u_lightmap, vec3(v_lm_uv, 0.0)).rgb;
-        }
-        vec3 shadow_mul = eval_player_shadows(v_world_pos, geo_n);
-        vec3 light = max(lm, vec3(0.002)) * shadow_mul + dlight;
-        lit = albedo.rgb * v_color * light;
-
-        // Baked local `env_cubemap` + Phong sheen on metal walls, glass windows, & wet stone
-        if (has_phong || has_envmap) {
-            vec3 half_v = normalize(sun_dir + view_dir);
-            float lm_gate = clamp(dot(lm, vec3(0.3, 0.6, 0.1)), 0.05, 1.6);
-            float f1 = 1.0 - max(dot(n, view_dir), 0.0);
-            float f2 = f1 * f1;
-            float fresnel = f2 * f2;
-            float ndl_pos = max(dot(n, sun_dir), 0.0);
-            float spec = pow(max(dot(n, half_v), 0.0), 28.0) * ndl_pos;
-            lit += sun_col * (spec * max(spec_mask, 0.18) * 0.35 * lm_gate) * shadow_mul;
-            if (has_envmap) {
-                vec3 env_refl = sample_local_env(v_world_pos, reflect(-view_dir, n), is_translucent ? 0.5 : 1.2);
-                float env_w = is_translucent ? (0.18 + 0.42 * fresnel) : (0.04 + 0.18 * fresnel);
-                lit += env_refl * (max(spec_mask, 0.22) * env_w * clamp(lm_gate, 0.25, 1.25));
-            }
-        }
-
-        if (is_selfillum) {
-            // Exact Valve `$selfillum`: alpha 0.0 = unlit dark body, 1.0 = glowing emissive mask
-            float glow = clamp(albedo.a, 0.0, 1.0);
-            lit = mix(lit, albedo.rgb * 1.65, glow);
-        }
-        if (detail_add_si) {
-            lit += detail_si_emit;
-        }
-#if !defined(OPAQUE_ONLY) && !defined(WORLD_NOCULL)
-        if (is_translucent) {
+        } else if (is_translucent) {
             out_alpha = (albedo_id == 0u) ? mat_alpha : clamp(albedo.a * mat_alpha, 0.0, 1.0);
             if (out_alpha < 0.02) {
                 discard;

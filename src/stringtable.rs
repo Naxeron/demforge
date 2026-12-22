@@ -4,7 +4,7 @@
 
 use crate::bitreader::{BitReader, PaddedBuf};
 use crate::demo::DemoError;
-use std::collections::HashMap;
+use crate::fxhash::FxHashMap;
 
 /// Base offset inside unified `u16` model indices for Valve's networked `DynamicModels`
 /// string table (`m_nModelIndex <= -2` and even: `netidx = (-2 - raw) >> 1`).
@@ -80,9 +80,61 @@ pub struct PlayerInfo {
     pub is_hltv: bool,
 }
 
+const TRACK_USERINFO: u8 = 1 << 0;
+const TRACK_BASELINE: u8 = 1 << 1;
+const TRACK_MODELS: u8 = 1 << 2;
+const TRACK_DYNAMIC_MODELS: u8 = 1 << 3;
+const TRACK_PARTICLES: u8 = 1 << 4;
+const TRACK_MATERIALS: u8 = 1 << 5;
+const TRACK_ALL: u8 = TRACK_USERINFO
+    | TRACK_BASELINE
+    | TRACK_MODELS
+    | TRACK_DYNAMIC_MODELS
+    | TRACK_PARTICLES
+    | TRACK_MATERIALS;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum TableKind {
+    Other = 0,
+    UserInfo = 1,
+    InstanceBaseline = 2,
+    ModelPrecache = 3,
+    DynamicModels = 4,
+    ParticleEffectNames = 5,
+    Materials = 6,
+}
+
+impl TableKind {
+    #[inline]
+    fn from_name(name: &str, track_mask: u8) -> Self {
+        if name == "userinfo" {
+            if (track_mask & TRACK_USERINFO) != 0 { Self::UserInfo } else { Self::Other }
+        } else if name == "instancebaseline" {
+            if (track_mask & TRACK_BASELINE) != 0 { Self::InstanceBaseline } else { Self::Other }
+        } else if name == "modelprecache" {
+            if (track_mask & TRACK_MODELS) != 0 { Self::ModelPrecache } else { Self::Other }
+        } else if name.eq_ignore_ascii_case("DynamicModels") {
+            if (track_mask & TRACK_DYNAMIC_MODELS) != 0 { Self::DynamicModels } else { Self::Other }
+        } else if name == "ParticleEffectNames" {
+            if (track_mask & TRACK_PARTICLES) != 0 { Self::ParticleEffectNames } else { Self::Other }
+        } else if name == "Materials" {
+            if (track_mask & TRACK_MATERIALS) != 0 { Self::Materials } else { Self::Other }
+        } else {
+            Self::Other
+        }
+    }
+
+    #[inline(always)]
+    fn needs_userdata(self) -> bool {
+        matches!(self, Self::UserInfo | Self::InstanceBaseline)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct StringTable {
     pub name: String,
+    kind: TableKind,
     pub max_entries: u16,
     pub user_data_fixed_size: bool,
     pub user_data_size: u16,
@@ -90,13 +142,14 @@ pub struct StringTable {
     pub entries: Vec<(String, Vec<u8>)>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct StringTableStore {
+    track_mask: u8,
     pub tables: Vec<StringTable>,
     /// `userinfo` indexed by server `user_id` -> `PlayerInfo`.
-    pub players_by_userid: HashMap<u16, PlayerInfo>,
+    pub players_by_userid: FxHashMap<u16, PlayerInfo>,
     /// `userinfo` indexed by 1-based entity index (`1..=101`) -> `PlayerInfo`.
-    pub players_by_entity: HashMap<u16, PlayerInfo>,
+    pub players_by_entity: FxHashMap<u16, PlayerInfo>,
     /// `instancebaseline` raw packed entity bitstreams indexed directly by `class_id`.
     pub instance_baselines: Vec<Option<PaddedBuf>>,
     /// `modelprecache` model paths indexed by `m_nModelIndex` (`.mdl` or `*N` BSP submodels).
@@ -121,14 +174,48 @@ pub struct StringTableStore {
     pub materials: Vec<String>,
 }
 
+impl Default for StringTableStore {
+    fn default() -> Self {
+        Self::with_track_mask(TRACK_ALL)
+    }
+}
+
 impl StringTableStore {
     #[inline]
-    pub fn set_instance_baseline(&mut self, class_id: u16, buf: PaddedBuf) {
-        let idx = class_id as usize;
-        if idx >= self.instance_baselines.len() {
-            self.instance_baselines.resize_with(idx + 1, || None);
+    fn with_track_mask(track_mask: u8) -> Self {
+        Self {
+            track_mask,
+            tables: Vec::with_capacity(24),
+            players_by_userid: FxHashMap::default(),
+            players_by_entity: FxHashMap::default(),
+            instance_baselines: Vec::new(),
+            model_precache: Vec::new(),
+            model_is_flamethrower: Vec::new(),
+            model_is_phlogistinator: Vec::new(),
+            dynamic_models: Vec::new(),
+            dynamic_model_is_flamethrower: Vec::new(),
+            dynamic_model_is_phlogistinator: Vec::new(),
+            dynamic_models_rev: 0,
+            particle_effect_names: Vec::new(),
+            materials: Vec::new(),
         }
-        self.instance_baselines[idx] = Some(buf);
+    }
+
+    /// Minimal string table store for `--fast` event-only scanning (tracks `userinfo` only).
+    #[inline]
+    pub fn for_fast_events() -> Self {
+        Self::with_track_mask(TRACK_USERINFO)
+    }
+
+    /// Lean string table store for `--full` CLI highlight analysis (`userinfo` + `instancebaseline`).
+    #[inline]
+    pub fn for_analyzer() -> Self {
+        Self::with_track_mask(TRACK_USERINFO | TRACK_BASELINE)
+    }
+
+    #[inline]
+    pub fn set_instance_baseline(&mut self, class_id: u16, buf: PaddedBuf) {
+        set_baseline_vec(&mut self.instance_baselines, class_id, buf);
     }
 
     #[inline]
@@ -174,108 +261,119 @@ impl StringTableStore {
     /// snapshot of all active string tables at demo start).
     pub fn parse_demo_stringtables(&mut self, r: &mut BitReader<'_>) -> Result<(), DemoError> {
         let num_tables = r.read_u8()? as usize;
+        let mut name_buf = String::with_capacity(32);
+        let mut key_buf = String::with_capacity(64);
+        let mut data_buf: Vec<u8> = Vec::new();
         for _ in 0..num_tables {
-            let name = r.read_cstring()?;
-            let is_userinfo = name == "userinfo";
-            let is_baseline = name == "instancebaseline";
-            let is_models = name == "modelprecache";
-            let is_dynamic_models = name.eq_ignore_ascii_case("DynamicModels");
-            let is_particles = name == "ParticleEffectNames";
-            let is_materials = name == "Materials";
-            let keep = is_userinfo
-                || is_baseline
-                || is_models
-                || is_dynamic_models
-                || is_particles
-                || is_materials;
+            r.read_cstring_into(&mut name_buf)?;
+            let kind = TableKind::from_name(&name_buf, self.track_mask);
+            let keep = kind != TableKind::Other;
             let existing_tid = if keep {
                 self.tables
                     .iter()
-                    .position(|t| t.name.eq_ignore_ascii_case(&name))
+                    .position(|t| t.name.eq_ignore_ascii_case(&name_buf))
             } else {
                 None
             };
             let num_entries = r.read_u16()? as usize;
-            let mut entries = if keep {
-                Vec::with_capacity(num_entries)
-            } else {
-                Vec::new()
-            };
+            let needs_data = kind.needs_userdata();
             for slot in 0..num_entries {
-                let key = if keep {
-                    r.read_cstring()?
+                if keep {
+                    r.read_cstring_into(&mut key_buf)?;
                 } else {
                     r.skip_cstring()?;
-                    String::new()
-                };
+                }
                 let has_data = r.read_bit()?;
-                let data = if has_data {
+                data_buf.clear();
+                if has_data {
                     let len = r.read_u16()? as usize;
-                    if is_userinfo || is_baseline {
-                        let mut buf = vec![0u8; len];
-                        r.read_bytes_into(&mut buf)?;
-                        buf
+                    if needs_data {
+                        data_buf.resize(len, 0);
+                        r.read_bytes_into(&mut data_buf)?;
                     } else {
                         r.skip_bits(len * 8)?;
-                        Vec::new()
                     }
-                } else {
-                    Vec::new()
-                };
+                }
                 if let Some(tid) = existing_tid {
-                    if !key.is_empty() {
+                    if !key_buf.is_empty() {
                         let tbl = &mut self.tables[tid];
                         if slot >= tbl.entries.len() {
                             tbl.entries.resize(slot + 1, (String::new(), Vec::new()));
                         }
-                        tbl.entries[slot].0 = key.clone();
-                        if !data.is_empty() {
-                            tbl.entries[slot].1 = data.clone();
+                        tbl.entries[slot].0.clear();
+                        tbl.entries[slot].0.push_str(&key_buf);
+                        if !data_buf.is_empty() {
+                            tbl.entries[slot].1.clear();
+                            tbl.entries[slot].1.extend_from_slice(&data_buf);
                         }
                     }
                 }
-                if is_userinfo && !data.is_empty() {
-                    self.ingest_userinfo(slot, &data);
-                } else if is_baseline && !data.is_empty() {
-                    if let Ok(class_id) = key.parse::<u16>() {
-                        self.set_instance_baseline(class_id, PaddedBuf::from_vec(data.clone()));
+                match kind {
+                    TableKind::UserInfo => {
+                        if !data_buf.is_empty() {
+                            ingest_userinfo_maps(
+                                &mut self.players_by_userid,
+                                &mut self.players_by_entity,
+                                slot,
+                                &data_buf,
+                            );
+                        }
                     }
-                } else if is_models {
-                    if slot >= self.model_precache.len() {
-                        self.model_precache.resize(slot + 1, String::new());
-                        self.model_is_flamethrower.resize(slot + 1, false);
-                        self.model_is_phlogistinator.resize(slot + 1, false);
+                    TableKind::InstanceBaseline => {
+                        if !data_buf.is_empty() {
+                            if let Ok(class_id) = key_buf.parse::<u16>() {
+                                set_baseline_vec(
+                                    &mut self.instance_baselines,
+                                    class_id,
+                                    PaddedBuf::from_slice(&data_buf),
+                                );
+                            }
+                        }
                     }
-                    self.model_is_flamethrower[slot] = is_flamethrower_model_path(&key);
-                    self.model_is_phlogistinator[slot] = is_phlogistinator_model_path(&key);
-                    self.model_precache[slot] = key.clone();
-                } else if is_dynamic_models && !key.is_empty() {
-                    let norm = normalize_dynamic_model_path(&key);
-                    if slot >= self.dynamic_models.len() {
-                        self.dynamic_models.resize(slot + 1, String::new());
-                        self.dynamic_model_is_flamethrower.resize(slot + 1, false);
-                        self.dynamic_model_is_phlogistinator.resize(slot + 1, false);
+                    TableKind::ModelPrecache => {
+                        if slot >= self.model_precache.len() {
+                            self.model_precache.resize(slot + 1, String::new());
+                            self.model_is_flamethrower.resize(slot + 1, false);
+                            self.model_is_phlogistinator.resize(slot + 1, false);
+                        }
+                        let (is_ft, is_ph) = classify_flamethrower_path(&key_buf);
+                        self.model_is_flamethrower[slot] = is_ft;
+                        self.model_is_phlogistinator[slot] = is_ph;
+                        self.model_precache[slot].clear();
+                        self.model_precache[slot].push_str(&key_buf);
                     }
-                    self.dynamic_model_is_flamethrower[slot] = is_flamethrower_model_path(&norm);
-                    self.dynamic_model_is_phlogistinator[slot] =
-                        is_phlogistinator_model_path(&norm);
-                    if self.dynamic_models[slot] != norm {
-                        self.dynamic_models[slot] = norm;
-                        self.dynamic_models_rev = self.dynamic_models_rev.wrapping_add(1);
+                    TableKind::DynamicModels => {
+                        if !key_buf.is_empty() {
+                            let norm = normalize_dynamic_model_path(&key_buf);
+                            if slot >= self.dynamic_models.len() {
+                                self.dynamic_models.resize(slot + 1, String::new());
+                                self.dynamic_model_is_flamethrower.resize(slot + 1, false);
+                                self.dynamic_model_is_phlogistinator.resize(slot + 1, false);
+                            }
+                            let (is_ft, is_ph) = classify_flamethrower_path(&norm);
+                            self.dynamic_model_is_flamethrower[slot] = is_ft;
+                            self.dynamic_model_is_phlogistinator[slot] = is_ph;
+                            if self.dynamic_models[slot] != norm {
+                                self.dynamic_models[slot] = norm;
+                                self.dynamic_models_rev = self.dynamic_models_rev.wrapping_add(1);
+                            }
+                        }
                     }
-                } else if is_particles {
-                    if slot >= self.particle_effect_names.len() {
-                        self.particle_effect_names.resize(slot + 1, String::new());
+                    TableKind::ParticleEffectNames => {
+                        if slot >= self.particle_effect_names.len() {
+                            self.particle_effect_names.resize(slot + 1, String::new());
+                        }
+                        self.particle_effect_names[slot].clear();
+                        self.particle_effect_names[slot].push_str(&key_buf);
                     }
-                    self.particle_effect_names[slot] = key.clone();
-                } else if is_materials {
-                    if slot >= self.materials.len() {
-                        self.materials.resize(slot + 1, String::new());
+                    TableKind::Materials => {
+                        if slot >= self.materials.len() {
+                            self.materials.resize(slot + 1, String::new());
+                        }
+                        self.materials[slot].clear();
+                        self.materials[slot].push_str(&key_buf);
                     }
-                    self.materials[slot] = key.clone();
-                }
-                if keep {
-                    entries.push((key, data));
+                    TableKind::Other => {}
                 }
             }
             // Optional client-side entries (rare in TF2 demos, still present in format)
@@ -289,11 +387,6 @@ impl StringTableStore {
                         r.skip_bits(len * 8)?;
                     }
                 }
-            }
-            // Note: `dem_stringtables` does not assign `svc_CreateStringTable` IDs;
-            // we only record metadata if not already created via `svc_CreateStringTable`.
-            if !entries.is_empty() && !self.tables.iter().any(|t| t.name == name) {
-                let _ = entries;
             }
         }
         Ok(())
@@ -312,15 +405,11 @@ impl StringTableStore {
         is_compressed: bool,
         mut data: BitReader<'_>,
     ) -> Result<(), DemoError> {
-        let track = name == "userinfo"
-            || name == "instancebaseline"
-            || name == "modelprecache"
-            || name.eq_ignore_ascii_case("DynamicModels")
-            || name == "ParticleEffectNames"
-            || name == "Materials";
+        let kind = TableKind::from_name(&name, self.track_mask);
         let table_id = self.tables.len();
         self.tables.push(StringTable {
             name,
+            kind,
             max_entries,
             user_data_fixed_size,
             user_data_size,
@@ -328,7 +417,7 @@ impl StringTableStore {
             entries: Vec::new(),
         });
 
-        if !track || num_entries == 0 || data.bits_left() == 0 {
+        if kind == TableKind::Other || num_entries == 0 || data.bits_left() == 0 {
             return Ok(());
         }
 
@@ -352,13 +441,7 @@ impl StringTableStore {
         let Some(table) = self.tables.get(table_id as usize) else {
             return Ok(());
         };
-        if table.name != "userinfo"
-            && table.name != "instancebaseline"
-            && table.name != "modelprecache"
-            && !table.name.eq_ignore_ascii_case("DynamicModels")
-            && table.name != "ParticleEffectNames"
-            && table.name != "Materials"
-        {
+        if table.kind == TableKind::Other {
             return Ok(());
         }
         let mut peek = data;
@@ -380,37 +463,27 @@ impl StringTableStore {
         num_entries: usize,
         r: &mut BitReader<'_>,
     ) -> Result<(), DemoError> {
-        let (
-            max_entries,
-            fixed,
-            fixed_size_bits,
-            is_userinfo,
-            is_baseline,
-            is_models,
-            is_dynamic_models,
-            is_particles,
-            is_materials,
-        ) = {
+        let (max_entries, fixed, fixed_size_bits, kind) = {
             let t = &self.tables[table_id];
             (
                 t.max_entries,
                 t.user_data_fixed_size,
                 t.user_data_size_bits as usize,
-                t.name == "userinfo",
-                t.name == "instancebaseline",
-                t.name == "modelprecache",
-                t.name.eq_ignore_ascii_case("DynamicModels"),
-                t.name == "ParticleEffectNames",
-                t.name == "Materials",
+                t.kind,
             )
         };
+        let needs_data = kind.needs_userdata();
         let entry_bits = if max_entries <= 1 {
             1
         } else {
             (max_entries as u32).ilog2() as usize
         };
 
-        let mut history: Vec<String> = Vec::with_capacity(32);
+        let mut history: [String; 32] = std::array::from_fn(|_| String::new());
+        let mut hist_head = 0usize;
+        let mut hist_len = 0usize;
+        let mut key_buf = String::with_capacity(64);
+        let mut suffix_buf = String::with_capacity(64);
         let mut last_index: i32 = -1;
 
         for _ in 0..num_entries {
@@ -424,118 +497,183 @@ impl StringTableStore {
             };
             last_index = index;
 
-            let key = if r.read_bit()? {
-                let s = if r.read_bit()? {
+            let has_key = r.read_bit()?;
+            if has_key {
+                if r.read_bit()? {
                     let hist_idx = r.read_u32(5)? as usize;
                     let bytes_to_copy = r.read_u32(5)? as usize;
-                    let suffix = r.read_cstring()?;
-                    if let Some(prev) = history.get(hist_idx) {
-                        let prefix: String =
-                            prev.bytes().take(bytes_to_copy).map(|b| b as char).collect();
-                        format!("{prefix}{suffix}")
-                    } else {
-                        suffix
+                    r.read_cstring_into(&mut suffix_buf)?;
+                    key_buf.clear();
+                    if hist_idx < hist_len {
+                        let prev = &history[(hist_head + hist_idx) & 31];
+                        if prev.is_ascii() {
+                            key_buf.push_str(&prev[..bytes_to_copy.min(prev.len())]);
+                        } else {
+                            for b in prev.bytes().take(bytes_to_copy) {
+                                key_buf.push(b as char);
+                            }
+                        }
                     }
+                    key_buf.push_str(&suffix_buf);
                 } else {
-                    r.read_cstring()?
-                };
-                Some(s)
-            } else {
-                None
-            };
-
-            let data = if r.read_bit()? {
-                if fixed {
-                    let byte_len = fixed_size_bits.div_ceil(8);
-                    let mut buf = vec![0u8; byte_len];
-                    let full_bytes = fixed_size_bits / 8;
-                    if full_bytes > 0 {
-                        r.read_bytes_into(&mut buf[..full_bytes])?;
-                    }
-                    let rem = fixed_size_bits % 8;
-                    if rem > 0 {
-                        buf[full_bytes] = r.read_u32(rem)? as u8;
-                    }
-                    Some(buf)
-                } else {
-                    let byte_len = r.read_u32(14)? as usize;
-                    let mut buf = vec![0u8; byte_len];
-                    r.read_bytes_into(&mut buf)?;
-                    Some(buf)
+                    r.read_cstring_into(&mut key_buf)?;
                 }
-            } else {
-                None
-            };
+            }
 
             let idx = index as usize;
             let table = &mut self.tables[table_id];
             if idx >= table.entries.len() {
                 table.entries.resize(idx + 1, (String::new(), Vec::new()));
             }
-            if let Some(k) = key {
-                table.entries[idx].0 = k;
+            if has_key {
+                table.entries[idx].0.clear();
+                table.entries[idx].0.push_str(&key_buf);
             }
-            if let Some(d) = data {
-                table.entries[idx].1 = d;
+
+            if r.read_bit()? {
+                if fixed {
+                    if needs_data {
+                        let byte_len = fixed_size_bits.div_ceil(8);
+                        let buf = &mut table.entries[idx].1;
+                        buf.resize(byte_len, 0);
+                        let full_bytes = fixed_size_bits / 8;
+                        if full_bytes > 0 {
+                            r.read_bytes_into(&mut buf[..full_bytes])?;
+                        }
+                        let rem = fixed_size_bits % 8;
+                        if rem > 0 {
+                            buf[full_bytes] = r.read_u32(rem)? as u8;
+                        }
+                    } else {
+                        r.skip_bits(fixed_size_bits)?;
+                    }
+                } else {
+                    let byte_len = r.read_u32(14)? as usize;
+                    if needs_data {
+                        let buf = &mut table.entries[idx].1;
+                        buf.resize(byte_len, 0);
+                        r.read_bytes_into(buf)?;
+                    } else {
+                        r.skip_bits(byte_len * 8)?;
+                    }
+                }
             }
-            let entry_key = table.entries[idx].0.clone();
-            let entry_data = table.entries[idx].1.clone();
+
+            let entry_key = table.entries[idx].0.as_str();
             // Exact Valve `CNetworkStringTable::ParseUpdate` (`networkstringtable.cpp:693-719`):
             // EVERY updated entry pushes its resolved string into the 32-entry substring history,
             // including user-data-only updates where `key` was omitted on the wire!
-            if history.len() >= 32 {
-                history.remove(0);
-            }
-            history.push(entry_key.clone());
+            let hist_slot = if hist_len < 32 {
+                let s = (hist_head + hist_len) & 31;
+                hist_len += 1;
+                s
+            } else {
+                let s = hist_head;
+                hist_head = (hist_head + 1) & 31;
+                s
+            };
+            history[hist_slot].clear();
+            history[hist_slot].push_str(entry_key);
 
-            if is_userinfo && !entry_data.is_empty() {
-                self.ingest_userinfo(idx, &entry_data);
-            } else if is_baseline && !entry_data.is_empty() {
-                if let Ok(class_id) = entry_key.parse::<u16>() {
-                    self.set_instance_baseline(class_id, PaddedBuf::from_vec(entry_data));
+            let entry_key = self.tables[table_id].entries[idx].0.as_str();
+            let entry_data = self.tables[table_id].entries[idx].1.as_slice();
+            match kind {
+                TableKind::UserInfo => {
+                    if !entry_data.is_empty() {
+                        ingest_userinfo_maps(
+                            &mut self.players_by_userid,
+                            &mut self.players_by_entity,
+                            idx,
+                            entry_data,
+                        );
+                    }
                 }
-            } else if is_models && !entry_key.is_empty() {
-                if idx >= self.model_precache.len() {
-                    self.model_precache.resize(idx + 1, String::new());
-                    self.model_is_flamethrower.resize(idx + 1, false);
-                    self.model_is_phlogistinator.resize(idx + 1, false);
+                TableKind::InstanceBaseline => {
+                    if !entry_data.is_empty() {
+                        if let Ok(class_id) = entry_key.parse::<u16>() {
+                            set_baseline_vec(
+                                &mut self.instance_baselines,
+                                class_id,
+                                PaddedBuf::from_slice(entry_data),
+                            );
+                        }
+                    }
                 }
-                self.model_is_flamethrower[idx] = is_flamethrower_model_path(&entry_key);
-                self.model_is_phlogistinator[idx] = is_phlogistinator_model_path(&entry_key);
-                self.model_precache[idx] = entry_key;
-            } else if is_dynamic_models && !entry_key.is_empty() {
-                let norm = normalize_dynamic_model_path(&entry_key);
-                if idx >= self.dynamic_models.len() {
-                    self.dynamic_models.resize(idx + 1, String::new());
-                    self.dynamic_model_is_flamethrower.resize(idx + 1, false);
-                    self.dynamic_model_is_phlogistinator.resize(idx + 1, false);
+                TableKind::ModelPrecache => {
+                    if !entry_key.is_empty() {
+                        if idx >= self.model_precache.len() {
+                            self.model_precache.resize(idx + 1, String::new());
+                            self.model_is_flamethrower.resize(idx + 1, false);
+                            self.model_is_phlogistinator.resize(idx + 1, false);
+                        }
+                        let (is_ft, is_ph) = classify_flamethrower_path(entry_key);
+                        self.model_is_flamethrower[idx] = is_ft;
+                        self.model_is_phlogistinator[idx] = is_ph;
+                        self.model_precache[idx].clear();
+                        self.model_precache[idx].push_str(entry_key);
+                    }
                 }
-                self.dynamic_model_is_flamethrower[idx] = is_flamethrower_model_path(&norm);
-                self.dynamic_model_is_phlogistinator[idx] = is_phlogistinator_model_path(&norm);
-                if self.dynamic_models[idx] != norm {
-                    self.dynamic_models[idx] = norm;
-                    self.dynamic_models_rev = self.dynamic_models_rev.wrapping_add(1);
+                TableKind::DynamicModels => {
+                    if !entry_key.is_empty() {
+                        let norm = normalize_dynamic_model_path(entry_key);
+                        if idx >= self.dynamic_models.len() {
+                            self.dynamic_models.resize(idx + 1, String::new());
+                            self.dynamic_model_is_flamethrower.resize(idx + 1, false);
+                            self.dynamic_model_is_phlogistinator.resize(idx + 1, false);
+                        }
+                        let (is_ft, is_ph) = classify_flamethrower_path(&norm);
+                        self.dynamic_model_is_flamethrower[idx] = is_ft;
+                        self.dynamic_model_is_phlogistinator[idx] = is_ph;
+                        if self.dynamic_models[idx] != norm {
+                            self.dynamic_models[idx] = norm;
+                            self.dynamic_models_rev = self.dynamic_models_rev.wrapping_add(1);
+                        }
+                    }
                 }
-            } else if is_particles && !entry_key.is_empty() {
-                if idx >= self.particle_effect_names.len() {
-                    self.particle_effect_names.resize(idx + 1, String::new());
+                TableKind::ParticleEffectNames => {
+                    if !entry_key.is_empty() {
+                        if idx >= self.particle_effect_names.len() {
+                            self.particle_effect_names.resize(idx + 1, String::new());
+                        }
+                        self.particle_effect_names[idx].clear();
+                        self.particle_effect_names[idx].push_str(entry_key);
+                    }
                 }
-                self.particle_effect_names[idx] = entry_key;
-            } else if is_materials && !entry_key.is_empty() {
-                if idx >= self.materials.len() {
-                    self.materials.resize(idx + 1, String::new());
+                TableKind::Materials => {
+                    if !entry_key.is_empty() {
+                        if idx >= self.materials.len() {
+                            self.materials.resize(idx + 1, String::new());
+                        }
+                        self.materials[idx].clear();
+                        self.materials[idx].push_str(entry_key);
+                    }
                 }
-                self.materials[idx] = entry_key;
+                TableKind::Other => {}
             }
         }
         Ok(())
     }
+}
 
-    fn ingest_userinfo(&mut self, slot: usize, data: &[u8]) {
-        if let Some(info) = parse_player_info(slot, data) {
-            self.players_by_userid.insert(info.user_id, info.clone());
-            self.players_by_entity.insert(info.entity_id, info);
-        }
+#[inline]
+fn set_baseline_vec(baselines: &mut Vec<Option<PaddedBuf>>, class_id: u16, buf: PaddedBuf) {
+    let idx = class_id as usize;
+    if idx >= baselines.len() {
+        baselines.resize_with(idx + 1, || None);
+    }
+    baselines[idx] = Some(buf);
+}
+
+#[inline]
+fn ingest_userinfo_maps(
+    by_uid: &mut FxHashMap<u16, PlayerInfo>,
+    by_ent: &mut FxHashMap<u16, PlayerInfo>,
+    slot: usize,
+    data: &[u8],
+) {
+    if let Some(info) = parse_player_info(slot, data) {
+        by_uid.insert(info.user_id, info.clone());
+        by_ent.insert(info.entity_id, info);
     }
 }
 
@@ -548,25 +686,43 @@ fn contains_ascii_ci(haystack: &str, needle_lower: &[u8]) -> bool {
     }
     let first = needle_lower[0];
     for i in 0..=hb.len() - n {
-        if hb[i].to_ascii_lowercase() == first
-            && hb[i + 1..i + n]
-                .iter()
-                .zip(&needle_lower[1..])
-                .all(|(&a, &b)| a.to_ascii_lowercase() == b)
-        {
+        if (hb[i] | 0x20) == first && hb[i..i + n].eq_ignore_ascii_case(needle_lower) {
             return true;
         }
     }
     false
 }
 
+/// Single-pass classifier returning `(is_flamethrower, is_phlogistinator)` instead of 6 scans.
 #[inline]
-fn is_flamethrower_model_path(path: &str) -> bool {
-    contains_ascii_ci(path, b"flamethrower")
-        || contains_ascii_ci(path, b"degreaser")
-        || contains_ascii_ci(path, b"backburner")
-        || contains_ascii_ci(path, b"phlogistinator")
-        || contains_ascii_ci(path, b"rainblower")
+fn classify_flamethrower_path(path: &str) -> (bool, bool) {
+    let hb = path.as_bytes();
+    let len = hb.len();
+    if len < 9 {
+        return (false, false);
+    }
+    for i in 0..=len - 9 {
+        let rem = len - i;
+        match hb[i] | 0x20 {
+            b'p' if rem >= 14 && hb[i..i + 14].eq_ignore_ascii_case(b"phlogistinator") => {
+                return (true, true);
+            }
+            b'f' if rem >= 12 && hb[i..i + 12].eq_ignore_ascii_case(b"flamethrower") => {
+                return (true, contains_ascii_ci(&path[i + 1..], b"phlogistinator"));
+            }
+            b'd' if rem >= 9 && hb[i..i + 9].eq_ignore_ascii_case(b"degreaser") => {
+                return (true, contains_ascii_ci(&path[i + 1..], b"phlogistinator"));
+            }
+            b'b' if rem >= 10 && hb[i..i + 10].eq_ignore_ascii_case(b"backburner") => {
+                return (true, contains_ascii_ci(&path[i + 1..], b"phlogistinator"));
+            }
+            b'r' if rem >= 10 && hb[i..i + 10].eq_ignore_ascii_case(b"rainblower") => {
+                return (true, contains_ascii_ci(&path[i + 1..], b"phlogistinator"));
+            }
+            _ => {}
+        }
+    }
+    (false, false)
 }
 
 #[inline]
