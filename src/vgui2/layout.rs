@@ -417,6 +417,7 @@ fn compute_pos_inner(
 #[derive(Debug, Clone)]
 pub struct VPanelNode {
     pub field_name: String,
+    pub field_name_lower: String,
     pub control_kind: ControlKind,
     // Raw `.res` layout strings (re-evaluated on viewport resize!)
     pub xpos_str: String,
@@ -487,6 +488,7 @@ pub struct VPanelNode {
     pub tall: i32,
     pub solved: bool,
     pub children: Vec<VPanelNode>,
+    zpos_order: Vec<usize>,
 }
 
 impl VPanelNode {
@@ -582,8 +584,17 @@ impl VPanelNode {
             }
         }
 
+        let zpos_order = if children.is_empty() {
+            Vec::new()
+        } else {
+            let zvals: Vec<i32> = children.iter().map(|c| c.zpos).collect();
+            compute_vgui_zpos_order(&zvals)
+        };
+        let field_name_lower = field_name.to_ascii_lowercase();
+
         Self {
             field_name,
+            field_name_lower,
             control_kind,
             xpos_str: kv.get_str("xpos").unwrap_or("0").to_owned(),
             ypos_str: kv.get_str("ypos").unwrap_or("0").to_owned(),
@@ -652,6 +663,25 @@ impl VPanelNode {
             tall: 0,
             solved: false,
             children,
+            zpos_order,
+        }
+    }
+
+    #[inline]
+    pub fn rebuild_zpos_order(&mut self) {
+        if self.children.is_empty() {
+            self.zpos_order.clear();
+        } else {
+            let mut zvals = [0i32; 64];
+            if self.children.len() <= zvals.len() {
+                for (i, c) in self.children.iter().enumerate() {
+                    zvals[i] = c.zpos;
+                }
+                self.zpos_order = compute_vgui_zpos_order(&zvals[..self.children.len()]);
+            } else {
+                let zv: Vec<i32> = self.children.iter().map(|c| c.zpos).collect();
+                self.zpos_order = compute_vgui_zpos_order(&zv);
+            }
         }
     }
 
@@ -762,6 +792,7 @@ impl VPanelNode {
         } else {
             self.children.push(child);
         }
+        self.rebuild_zpos_order();
     }
 
     pub fn find_child(&self, name: &str) -> Option<&VPanelNode> {
@@ -836,12 +867,16 @@ impl VPanelNode {
                 false,
             );
             if self.auto_wide_to_contents && self.control_kind == ControlKind::Label {
-                let mut resolved = localize.resolve_text(&self.label_text, vars);
-                if self.all_caps {
-                    resolved = resolved.to_uppercase();
-                }
+                let resolved_cow = localize.resolve_text(&self.label_text, vars);
+                let upper_owned;
+                let resolved: &str = if self.all_caps {
+                    upper_owned = resolved_cow.to_uppercase();
+                    &upper_owned
+                } else {
+                    resolved_cow.as_ref()
+                };
                 let fspec = scheme.resolve_font(&self.font_name, screen_h, true);
-                let (tw, _) = surface.fonts.measure_text(&fspec, &resolved);
+                let (tw, _) = surface.fonts.measure_text(&fspec, resolved);
                 let inset = VguiScheme::proportional_scale(screen_h, self.text_inset_x);
                 self.wide = tw.ceil() as i32 + inset * 2;
             }
@@ -923,12 +958,16 @@ impl VPanelNode {
                     false,
                 );
                 if child.auto_wide_to_contents && child.control_kind == ControlKind::Label {
-                    let mut resolved = localize.resolve_text(&child.label_text, vars);
-                    if child.all_caps {
-                        resolved = resolved.to_uppercase();
-                    }
+                    let resolved_cow = localize.resolve_text(&child.label_text, vars);
+                    let upper_owned;
+                    let resolved: &str = if child.all_caps {
+                        upper_owned = resolved_cow.to_uppercase();
+                        &upper_owned
+                    } else {
+                        resolved_cow.as_ref()
+                    };
                     let fspec = scheme.resolve_font(&child.font_name, screen_h, true);
-                    let (tw, _) = surface.fonts.measure_text(&fspec, &resolved);
+                    let (tw, _) = surface.fonts.measure_text(&fspec, resolved);
                     let inset = VguiScheme::proportional_scale(screen_h, child.text_inset_x);
                     child.wide = tw.ceil() as i32 + inset * 2;
                 }
@@ -952,9 +991,19 @@ impl VPanelNode {
         }
 
         // Phase 2: resolve sibling pinning (`pin_to_sibling`) with cycle guard (`VPanel.cpp:190-225`).
-        let mut visiting = vec![false; n];
-        for i in 0..n {
-            solve_child_pin(&mut self.children, i, p_abs_x, p_abs_y, &mut visiting);
+        if n <= 64 {
+            let mut visiting = [false; 64];
+            for i in 0..n {
+                solve_child_pin(&mut self.children, i, p_abs_x, p_abs_y, &mut visiting[..n]);
+            }
+        } else {
+            let mut visiting = vec![false; n];
+            for i in 0..n {
+                solve_child_pin(&mut self.children, i, p_abs_x, p_abs_y, &mut visiting);
+            }
+        }
+        if self.zpos_order.len() != n {
+            self.rebuild_zpos_order();
         }
 
         // Phase 3: recurse into grandchildren!
@@ -976,7 +1025,11 @@ impl VPanelNode {
         parent_alpha: u8,
         clip_to_self: bool,
     ) {
-        let ov = anim_overrides.get(&self.field_name.to_ascii_lowercase());
+        let ov = if anim_overrides.is_empty() {
+            None
+        } else {
+            anim_overrides.get(&self.field_name_lower)
+        };
         let visible = ov.and_then(|o| o.visible).unwrap_or(self.visible);
         if !visible {
             return;
@@ -1276,83 +1329,115 @@ impl VPanelNode {
                 }
             }
             ControlKind::Label | ControlKind::Button => {
-                let mut text = localize.resolve_text(&self.label_text, vars);
-                if self.all_caps {
-                    text = text.to_uppercase();
-                }
-                if !text.is_empty() && fg.a > 0 {
-                    let font_key = ov
-                        .and_then(|o| o.font.as_deref())
-                        .unwrap_or(&self.font_name);
-                    let fspec = scheme.resolve_font(font_key, screen_h, true);
-                    let ix = VguiScheme::proportional_scale(screen_h, self.text_inset_x) as f32;
-                    let iy = VguiScheme::proportional_scale(screen_h, self.text_inset_y) as f32;
-                    let max_w = (self.wide as f32 - ix * 2.0).max(8.0);
+                if !self.label_text.is_empty() && fg.a > 0 {
+                    let text_cow = localize.resolve_text(&self.label_text, vars);
+                    let upper_owned;
+                    let text: &str = if self.all_caps {
+                        upper_owned = text_cow.to_uppercase();
+                        &upper_owned
+                    } else {
+                        text_cow.as_ref()
+                    };
+                    if !text.is_empty() {
+                        let font_key = ov
+                            .and_then(|o| o.font.as_deref())
+                            .unwrap_or(&self.font_name);
+                        let fspec = scheme.resolve_font(font_key, screen_h, true);
+                        let ix = VguiScheme::proportional_scale(screen_h, self.text_inset_x) as f32;
+                        let iy = VguiScheme::proportional_scale(screen_h, self.text_inset_y) as f32;
+                        let line_h = fspec.tall_px.max(6) as f32;
+                        let horiz_center = self.center_wrap
+                            || matches!(
+                                self.text_align,
+                                TextAlign::North | TextAlign::Center | TextAlign::South
+                            );
+                        let horiz_right = !self.center_wrap
+                            && matches!(
+                                self.text_align,
+                                TextAlign::NorthEast | TextAlign::East | TextAlign::SouthEast
+                            );
 
-                    // Split explicit `\n` lines (e.g. `#Team_Capture_OwnPoint` = `"Defend\nthis point."`)
-                    // and word-wrap when `wrap` / `centerwrap` is enabled!
-                    let mut lines: Vec<String> = Vec::new();
-                    for raw_line in text.split('\n') {
-                        let clean = raw_line.trim_end_matches('\r');
-                        if self.wrap || self.center_wrap {
-                            let mut cur = String::new();
-                            for word in clean.split_whitespace() {
-                                let cand = if cur.is_empty() {
-                                    word.to_owned()
-                                } else {
-                                    format!("{cur} {word}")
+                        if !self.wrap && !self.center_wrap && !text.contains('\n') {
+                            // Zero-allocation single-line fast path (~99% of TF2 HUD labels!)
+                            let line = text.trim_end_matches('\r');
+                            if !line.is_empty() {
+                                let start_y = match self.text_align {
+                                    TextAlign::NorthWest | TextAlign::North | TextAlign::NorthEast => {
+                                        self.abs_y as f32 + iy
+                                    }
+                                    TextAlign::West | TextAlign::Center | TextAlign::East => {
+                                        self.abs_y as f32 + (self.tall as f32 - line_h) * 0.5 + iy
+                                    }
+                                    TextAlign::SouthWest | TextAlign::South | TextAlign::SouthEast => {
+                                        self.abs_y as f32 + self.tall as f32 - line_h - iy
+                                    }
                                 };
-                                let (cw, _) = surface.fonts.measure_text(&fspec, &cand);
-                                if !cur.is_empty() && cw > max_w {
-                                    lines.push(cur);
-                                    cur = word.to_owned();
+                                let tx = if horiz_center {
+                                    let (lw, _) = surface.fonts.measure_text(&fspec, line);
+                                    self.abs_x as f32 + (self.wide as f32 - lw) * 0.5 + ix
+                                } else if horiz_right {
+                                    let (lw, _) = surface.fonts.measure_text(&fspec, line);
+                                    self.abs_x as f32 + self.wide as f32 - lw - ix
                                 } else {
-                                    cur = cand;
+                                    self.abs_x as f32 + ix
+                                };
+                                surface.draw_text(&fspec, tx, start_y, line, fg);
+                            }
+                        } else {
+                            let max_w = (self.wide as f32 - ix * 2.0).max(8.0);
+                            let mut lines: Vec<String> = Vec::new();
+                            for raw_line in text.split('\n') {
+                                let clean = raw_line.trim_end_matches('\r');
+                                if self.wrap || self.center_wrap {
+                                    let mut cur = String::new();
+                                    for word in clean.split_whitespace() {
+                                        let cand = if cur.is_empty() {
+                                            word.to_owned()
+                                        } else {
+                                            format!("{cur} {word}")
+                                        };
+                                        let (cw, _) = surface.fonts.measure_text(&fspec, &cand);
+                                        if !cur.is_empty() && cw > max_w {
+                                            lines.push(cur);
+                                            cur = word.to_owned();
+                                        } else {
+                                            cur = cand;
+                                        }
+                                    }
+                                    lines.push(cur);
+                                } else {
+                                    lines.push(clean.to_owned());
                                 }
                             }
-                            lines.push(cur);
-                        } else {
-                            lines.push(clean.to_owned());
+                            let total_h = line_h * lines.len().max(1) as f32;
+                            let start_y = match self.text_align {
+                                TextAlign::NorthWest | TextAlign::North | TextAlign::NorthEast => {
+                                    self.abs_y as f32 + iy
+                                }
+                                TextAlign::West | TextAlign::Center | TextAlign::East => {
+                                    self.abs_y as f32 + (self.tall as f32 - total_h) * 0.5 + iy
+                                }
+                                TextAlign::SouthWest | TextAlign::South | TextAlign::SouthEast => {
+                                    self.abs_y as f32 + self.tall as f32 - total_h - iy
+                                }
+                            };
+                            for (li, line) in lines.iter().enumerate() {
+                                if line.is_empty() {
+                                    continue;
+                                }
+                                let tx = if horiz_center {
+                                    let (lw, _) = surface.fonts.measure_text(&fspec, line);
+                                    self.abs_x as f32 + (self.wide as f32 - lw) * 0.5 + ix
+                                } else if horiz_right {
+                                    let (lw, _) = surface.fonts.measure_text(&fspec, line);
+                                    self.abs_x as f32 + self.wide as f32 - lw - ix
+                                } else {
+                                    self.abs_x as f32 + ix
+                                };
+                                let ty = start_y + li as f32 * line_h;
+                                surface.draw_text(&fspec, tx, ty, line, fg);
+                            }
                         }
-                    }
-
-                    let line_h = surface.fonts.measure_text(&fspec, "Ay").1.max(1.0);
-                    let total_h = line_h * lines.len().max(1) as f32;
-                    let start_y = match self.text_align {
-                        TextAlign::NorthWest | TextAlign::North | TextAlign::NorthEast => {
-                            self.abs_y as f32 + iy
-                        }
-                        TextAlign::West | TextAlign::Center | TextAlign::East => {
-                            self.abs_y as f32 + (self.tall as f32 - total_h) * 0.5 + iy
-                        }
-                        TextAlign::SouthWest | TextAlign::South | TextAlign::SouthEast => {
-                            self.abs_y as f32 + self.tall as f32 - total_h - iy
-                        }
-                    };
-                    let horiz_center = self.center_wrap
-                        || matches!(
-                            self.text_align,
-                            TextAlign::North | TextAlign::Center | TextAlign::South
-                        );
-                    let horiz_right = !self.center_wrap
-                        && matches!(
-                            self.text_align,
-                            TextAlign::NorthEast | TextAlign::East | TextAlign::SouthEast
-                        );
-                    for (li, line) in lines.iter().enumerate() {
-                        if line.is_empty() {
-                            continue;
-                        }
-                        let (lw, _) = surface.fonts.measure_text(&fspec, line);
-                        let tx = if horiz_center {
-                            self.abs_x as f32 + (self.wide as f32 - lw) * 0.5 + ix
-                        } else if horiz_right {
-                            self.abs_x as f32 + self.wide as f32 - lw - ix
-                        } else {
-                            self.abs_x as f32 + ix
-                        };
-                        let ty = start_y + li as f32 * line_h;
-                        surface.draw_text(&fspec, tx, ty, line, fg);
                     }
                 }
             }
@@ -1376,21 +1461,37 @@ impl VPanelNode {
             ControlKind::Panel | ControlKind::EditablePanel => {}
         }
 
-        // 4. Paint children in Valve's exact `VPanel::SetZPos()` order (`VPanel.cpp:540-585`)
+        // 4. Paint children in Valve's exact `VPanel::SetZPos()` order (`VPanel.cpp:540-585`),
+        //    reusing precomputed `zpos_order` (zero per-frame allocations or O(N^2) sorts!).
         if !self.children.is_empty() {
-            let zvals: Vec<i32> = self.children.iter().map(|c| c.zpos).collect();
-            let order = compute_vgui_zpos_order(&zvals);
-            for idx in order {
-                self.children[idx].paint_tree(
-                    fs,
-                    scheme,
-                    localize,
-                    vars,
-                    anim_overrides,
-                    surface,
-                    eff_alpha,
-                    true,
-                );
+            if self.zpos_order.len() == self.children.len() {
+                for &idx in &self.zpos_order {
+                    self.children[idx].paint_tree(
+                        fs,
+                        scheme,
+                        localize,
+                        vars,
+                        anim_overrides,
+                        surface,
+                        eff_alpha,
+                        true,
+                    );
+                }
+            } else {
+                let zvals: Vec<i32> = self.children.iter().map(|c| c.zpos).collect();
+                let order = compute_vgui_zpos_order(&zvals);
+                for idx in order {
+                    self.children[idx].paint_tree(
+                        fs,
+                        scheme,
+                        localize,
+                        vars,
+                        anim_overrides,
+                        surface,
+                        eff_alpha,
+                        true,
+                    );
+                }
             }
         }
 

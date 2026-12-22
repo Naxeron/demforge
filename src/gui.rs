@@ -2048,21 +2048,30 @@ fn draw_nle_timeline(
         .into_iter()
         .find(|&s| s >= raw_step)
         .unwrap_or(600.0);
+    // Batch crisp pixel-aligned timeline ticks, vertical gridlines, E1 kill notches, and E1
+    // highlight bars into one raw `egui::epaint::Mesh` to bypass `stroke_and_fill_path` tessellation!
+    let mut tl_mesh = egui::epaint::Mesh::default();
+    let push_quad = |mesh: &mut egui::epaint::Mesh, x0: f32, y0: f32, x1: f32, y1: f32, col: Color32| {
+        let b = mesh.vertices.len() as u32;
+        let uv = egui::epaint::WHITE_UV;
+        mesh.vertices.push(egui::epaint::Vertex { pos: Pos2::new(x0, y0), uv, color: col });
+        mesh.vertices.push(egui::epaint::Vertex { pos: Pos2::new(x1, y0), uv, color: col });
+        mesh.vertices.push(egui::epaint::Vertex { pos: Pos2::new(x1, y1), uv, color: col });
+        mesh.vertices.push(egui::epaint::Vertex { pos: Pos2::new(x0, y1), uv, color: col });
+        mesh.indices.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
+    };
+
     let start_sec = ((vis_start_t - min_t) * tick_dt / step_secs).floor() * step_secs;
     let end_sec = (vis_end_t - min_t) * tick_dt;
+    let tick_col = Color32::from_rgb(84, 98, 122);
+    let grid_col = Color32::from_rgba_unmultiplied(45, 56, 74, 55);
     let mut s = start_sec.max(0.0);
     while s <= end_sec + 0.001 {
         let t = min_t + s / tick_dt;
         let x = tick_to_x(t);
         if x >= track_rect.left() - 2.0 && x <= track_rect.right() + 2.0 {
-            painter.line_segment(
-                [Pos2::new(x, y_ruler + ruler_h - 6.0), Pos2::new(x, y_v1)],
-                Stroke::new(1.0, Color32::from_rgb(84, 98, 122)),
-            );
-            painter.line_segment(
-                [Pos2::new(x, y_v1), Pos2::new(x, full_rect.bottom())],
-                Stroke::new(1.0, Color32::from_rgba_unmultiplied(45, 56, 74, 55)),
-            );
+            push_quad(&mut tl_mesh, x - 0.5, y_ruler + ruler_h - 6.0, x + 0.5, y_v1, tick_col);
+            push_quad(&mut tl_mesh, x - 0.5, y_v1, x + 0.5, full_rect.bottom(), grid_col);
             painter.text(
                 Pos2::new(x + 3.0, y_ruler + 7.0),
                 egui::Align2::LEFT_CENTER,
@@ -2080,10 +2089,10 @@ fn draw_nle_timeline(
         Pos2::new(tick_to_x(max_t).min(track_rect.right()), y_s1 - 3.0),
     );
     if v1_rect.width() > 1.0 {
-        painter.rect_filled(v1_rect, CornerRadius::same(3), Color32::from_rgb(31, 52, 82));
-        painter.rect_stroke(
+        painter.rect(
             v1_rect,
             CornerRadius::same(3),
+            Color32::from_rgb(31, 52, 82),
             Stroke::new(1.0, Color32::from_rgb(62, 102, 158)),
             StrokeKind::Inside,
         );
@@ -2116,22 +2125,13 @@ fn draw_nle_timeline(
                 CornerRadius::same(2),
                 Color32::from_rgba_unmultiplied(76, 214, 142, 42),
             );
-            painter.line_segment(
-                [Pos2::new(x0, y_v1), Pos2::new(x0, y_e1)],
-                Stroke::new(2.0, ACCENT_EMERALD),
-            );
-            painter.line_segment(
-                [Pos2::new(x1, y_v1), Pos2::new(x1, y_e1)],
-                Stroke::new(2.0, ACCENT_EMERALD),
-            );
+            push_quad(&mut tl_mesh, x0 - 1.0, y_v1, x0 + 1.0, y_e1, ACCENT_EMERALD);
+            push_quad(&mut tl_mesh, x1 - 1.0, y_v1, x1 + 1.0, y_e1, ACCENT_EMERALD);
         }
     } else if let Some(tin) = gui.mark_in {
         let x = tick_to_x(tin as f64);
         if x >= track_rect.left() && x <= track_rect.right() {
-            painter.line_segment(
-                [Pos2::new(x, y_v1), Pos2::new(x, y_e1)],
-                Stroke::new(2.0, ACCENT_EMERALD),
-            );
+            push_quad(&mut tl_mesh, x - 1.0, y_v1, x + 1.0, y_e1, ACCENT_EMERALD);
         }
     }
 
@@ -2147,14 +2147,15 @@ fn draw_nle_timeline(
             Pos2::new(x0, y_s1 + 4.0),
             Pos2::new(x1.max(x0 + 3.0), y_e1 - 4.0),
         );
-        painter.rect_filled(
+        let rad = if cr.width() < 6.0 {
+            CornerRadius::ZERO
+        } else {
+            CornerRadius::same(3)
+        };
+        painter.rect(
             cr,
-            CornerRadius::same(3),
+            rad,
             Color32::from_rgba_unmultiplied(242, 160, 40, 75),
-        );
-        painter.rect_stroke(
-            cr,
-            CornerRadius::same(3),
             Stroke::new(1.0, Color32::from_rgba_unmultiplied(242, 160, 40, 165)),
             StrokeKind::Inside,
         );
@@ -2188,18 +2189,18 @@ fn draw_nle_timeline(
             Pos2::new(x0, y_s1 + 2.0),
             Pos2::new(x1.max(x0 + 5.0), y_e1 - 2.0),
         );
-        painter.rect_filled(
+        painter.rect(
             cr,
-            CornerRadius::same(3),
+            if cr.width() < 6.0 {
+                CornerRadius::ZERO
+            } else {
+                CornerRadius::same(3)
+            },
             if is_sel {
                 Color32::from_rgb(46, 152, 102)
             } else {
                 Color32::from_rgb(32, 112, 76)
             },
-        );
-        painter.rect_stroke(
-            cr,
-            CornerRadius::same(3),
             Stroke::new(if is_sel { 1.5 } else { 1.0 }, ACCENT_EMERALD),
             StrokeKind::Inside,
         );
@@ -2223,7 +2224,7 @@ fn draw_nle_timeline(
     }
 
     // Track E1: Kills (red notches, binary-searched & deduplicated by pixel X column!)
-    // + Highlight Pins (color-coded sharp bars)
+    // + Highlight Pins (color-coded sharp bars) — emitted directly into `tl_mesh`!
     let kill_start_t = vis_start_t.floor() as i32;
     let kill_end_t = vis_end_t.ceil() as i32;
     let k_idx0 = tl.kills.partition_point(|k| k.tick < kill_start_t);
@@ -2240,14 +2241,7 @@ fn draw_nle_timeline(
         }
         last_k_px = k_px;
         let x0 = k_px as f32;
-        painter.rect_filled(
-            Rect::from_min_max(
-                Pos2::new(x0, y_e1 + 7.0),
-                Pos2::new(x0 + 1.0, full_rect.bottom() - 4.0),
-            ),
-            CornerRadius::ZERO,
-            kill_col,
-        );
+        push_quad(&mut tl_mesh, x0, y_e1 + 7.0, x0 + 1.0, full_rect.bottom() - 4.0, kill_col);
     }
     for hl in &tl.highlights {
         let ht = hl.peak_tick as f64;
@@ -2256,14 +2250,10 @@ fn draw_nle_timeline(
         }
         let hx = tick_to_x(ht);
         let col = highlight_color(hl.kind);
-        painter.rect_filled(
-            Rect::from_min_max(
-                Pos2::new(hx - 2.5, y_e1 + 3.0),
-                Pos2::new(hx + 2.5, full_rect.bottom() - 3.0),
-            ),
-            CornerRadius::ZERO,
-            col,
-        );
+        push_quad(&mut tl_mesh, hx - 2.5, y_e1 + 3.0, hx + 2.5, full_rect.bottom() - 3.0, col);
+    }
+    if !tl_mesh.indices.is_empty() {
+        painter.add(egui::Shape::mesh(tl_mesh));
     }
 
     // Full-height Playhead + Orange Cap in Ruler

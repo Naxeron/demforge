@@ -2123,7 +2123,7 @@ impl Tf2VguiHud {
             .get(ph.disguise_target as usize)
             .map(|s| s.as_str())
             .filter(|s| !s.is_empty())
-            .map(sanitize_display_name)
+            .map(|s| sanitize_display_name(s).into_owned())
             .unwrap_or_else(|| class_display_name(d_cls).to_owned());
         let d_hp = if ph.disguise_health > 0 {
             ph.disguise_health
@@ -2491,7 +2491,7 @@ impl Tf2VguiHud {
             VguiColor::rgba(216, 68, 58, 255)
         };
         let bg_bar_col = VguiColor::rgba(118, 118, 118, 235);
-        let (_, name_h) = self.surface.fonts.measure_text(&name_font, "Ay");
+        let name_h = name_font.tall_px.max(6) as f32;
         let bar_w = VguiScheme::proportional_scale(vh, 23).max(24) as f32;
         let bar_h = VguiScheme::proportional_scale(vh, 2).max(2) as f32;
         let bar_off_y = VguiScheme::proportional_scale(vh, 3).max(2) as f32;
@@ -3282,7 +3282,7 @@ impl Tf2VguiHud {
             vw,
             vh,
             tp,
-            sanitize_display_name(name),
+            sanitize_display_name(name).into_owned(),
             data_str,
             max_hp,
             ks,
@@ -3325,7 +3325,7 @@ impl Tf2VguiHud {
         let prefix = if healer_prefix.starts_with('#') || healer_prefix.is_empty() {
             "Healer: "
         } else {
-            healer_prefix.as_str()
+            healer_prefix.as_ref()
         };
         let wpn_name = medigun_display_name(input.sampled.pov_hud.healer_medigun_def);
         let pct = input.sampled.pov_hud.healer_uber_pct.max(tp.uber_pct);
@@ -3378,11 +3378,13 @@ impl Tf2VguiHud {
                 if mh.round_state == 5 {
                     respawn_text = self
                         .localize
-                        .resolve_text("#game_respawntime_next_round", &empty_vars);
+                        .resolve_text("#game_respawntime_next_round", &empty_vars)
+                        .into_owned();
                 } else if mh.round_state == 6 {
                     respawn_text = self
                         .localize
-                        .resolve_text("#game_respawntime_stalemate", &empty_vars);
+                        .resolve_text("#game_respawntime_stalemate", &empty_vars)
+                        .into_owned();
                 } else if let Some(&next_t) = mh.pr_respawn_time.get(pov.entity_id as usize) {
                     if next_t > 0.0 {
                         // Exact Valve `CTFSpectatorGUI::UpdateReinforcements`: truncates `(int)(flNextRespawn - curtime)`
@@ -3390,11 +3392,13 @@ impl Tf2VguiHud {
                         if wait <= 0 {
                             respawn_text = self
                                 .localize
-                                .resolve_text("#game_respawntime_now", &empty_vars);
+                                .resolve_text("#game_respawntime_now", &empty_vars)
+                                .into_owned();
                         } else if wait == 1 {
                             respawn_text = self
                                 .localize
-                                .resolve_text("#game_respawntime_in_sec", &empty_vars);
+                                .resolve_text("#game_respawntime_in_sec", &empty_vars)
+                                .into_owned();
                         } else {
                             let tmpl = self
                                 .localize
@@ -3427,27 +3431,32 @@ impl Tf2VguiHud {
         if let Some(cl) = self.spectator_root.find_child_mut("ClassOrTeamLabel") {
             cl.label_text = self
                 .localize
-                .resolve_text("#TF_Spectator_ChangeClass", &spec_vars);
+                .resolve_text("#TF_Spectator_ChangeClass", &spec_vars)
+                .into_owned();
         }
         if let Some(fk) = self.spectator_root.find_child_mut("CycleTargetFwdKeyLabel") {
             fk.label_text = self
                 .localize
-                .resolve_text("#TF_Spectator_CycleTargetFwdKey", &spec_vars);
+                .resolve_text("#TF_Spectator_CycleTargetFwdKey", &spec_vars)
+                .into_owned();
         }
         if let Some(fl) = self.spectator_root.find_child_mut("CycleTargetFwdLabel") {
             fl.label_text = self
                 .localize
-                .resolve_text("#TF_Spectator_CycleTargetFwd", &spec_vars);
+                .resolve_text("#TF_Spectator_CycleTargetFwd", &spec_vars)
+                .into_owned();
         }
         if let Some(rk) = self.spectator_root.find_child_mut("CycleTargetRevKeyLabel") {
             rk.label_text = self
                 .localize
-                .resolve_text("#TF_Spectator_CycleTargetRevKey", &spec_vars);
+                .resolve_text("#TF_Spectator_CycleTargetRevKey", &spec_vars)
+                .into_owned();
         }
         if let Some(rl) = self.spectator_root.find_child_mut("CycleTargetRevLabel") {
             rl.label_text = self
                 .localize
-                .resolve_text("#TF_Spectator_CycleTargetRev", &spec_vars);
+                .resolve_text("#TF_Spectator_CycleTargetRev", &spec_vars)
+                .into_owned();
         }
 
         self.spectator_root.solve_tree(
@@ -3525,7 +3534,7 @@ impl Tf2VguiHud {
             vw,
             vh,
             tp,
-            sanitize_display_name(raw_name),
+            sanitize_display_name(raw_name).into_owned(),
             data_str,
             max_hp,
             ks,
@@ -3918,8 +3927,10 @@ impl Tf2VguiHud {
         mh: &MatchHudState,
         cur_time: f64,
     ) {
-        let mut blu: Vec<(u8, u8, bool, f32)> = Vec::with_capacity(16);
-        let mut red: Vec<(u8, u8, bool, f32)> = Vec::with_capacity(16);
+        let mut blu_arr = [(0u8, 0u8, false, 0.0f32); 34];
+        let mut red_arr = [(0u8, 0u8, false, 0.0f32); 34];
+        let mut blu_len = 0usize;
+        let mut red_len = 0usize;
         let pov_eid = pov.map(|p| p.entity_id).unwrap_or(0);
         let pov_team = pov.map(|p| p.team).unwrap_or(0);
 
@@ -3936,19 +3947,30 @@ impl Tf2VguiHud {
             let resp = mh.pr_respawn_time[slot as usize];
             let entry = (slot, cls, alive, resp);
             if team == 3 {
-                blu.push(entry);
+                blu_arr[blu_len] = entry;
+                blu_len += 1;
             } else {
-                red.push(entry);
+                red_arr[red_len] = entry;
+                red_len += 1;
             }
         }
-        if blu.is_empty() && red.is_empty() {
+        if blu_len == 0 && red_len == 0 {
             return;
         }
+        let blu = &mut blu_arr[..blu_len];
+        let red = &mut red_arr[..red_len];
         // Valve puts the local player in the innermost slot (index 0)
-        for list in [&mut blu, &mut red] {
+        for list in [&mut *blu, &mut *red] {
             if let Some(pos) = list.iter().position(|&(s, _, _, _)| s == pov_eid) {
-                let item = list.remove(pos);
-                list.insert(0, item);
+                list[..=pos].rotate_right(1);
+            }
+        }
+        // Pre-index live player health by entity slot in O(P) instead of O(P^2) linear scan
+        let mut live_hp_by_slot = [i16::MIN; 34];
+        for p in &sampled.players {
+            let s = p.entity_id as usize;
+            if s < 34 {
+                live_hp_by_slot[s] = p.health;
             }
         }
 
@@ -3962,8 +3984,61 @@ impl Tf2VguiHud {
         let death_h = sc(cfg.death_panel_tall).max(14);
         let resp_font = self.scheme.resolve_font(&cfg.respawn_font, vh, true);
 
-        // Exact Valve `g_pszItemClassImagesRed` / `g_pszItemClassImagesBlue` portrait basenames
-        // (`materials/vgui/class_portraits/<name>[_blue][_grey]_alpha.vmt`, `tf_teamstatus.cpp:176-200`)!
+        // Zero-allocation static lookup for Valve `class_portraits/<class>[_blue][_grey]_alpha`
+        const PORTRAIT_PATHS: [[&str; 10]; 4] = [
+            // 0: RED alive
+            [
+                "class_portraits/silhouette_alpha",
+                "class_portraits/scout_alpha",
+                "class_portraits/sniper_alpha",
+                "class_portraits/soldier_alpha",
+                "class_portraits/demoman_alpha",
+                "class_portraits/medic_alpha",
+                "class_portraits/heavy_alpha",
+                "class_portraits/pyro_alpha",
+                "class_portraits/spy_alpha",
+                "class_portraits/engineer_alpha",
+            ],
+            // 1: RED dead
+            [
+                "class_portraits/silhouette_alpha",
+                "class_portraits/scout_grey_alpha",
+                "class_portraits/sniper_grey_alpha",
+                "class_portraits/soldier_grey_alpha",
+                "class_portraits/demoman_grey_alpha",
+                "class_portraits/medic_grey_alpha",
+                "class_portraits/heavy_grey_alpha",
+                "class_portraits/pyro_grey_alpha",
+                "class_portraits/spy_grey_alpha",
+                "class_portraits/engineer_grey_alpha",
+            ],
+            // 2: BLU alive
+            [
+                "class_portraits/silhouette_alpha",
+                "class_portraits/scout_blue_alpha",
+                "class_portraits/sniper_blue_alpha",
+                "class_portraits/soldier_blue_alpha",
+                "class_portraits/demoman_blue_alpha",
+                "class_portraits/medic_blue_alpha",
+                "class_portraits/heavy_blue_alpha",
+                "class_portraits/pyro_blue_alpha",
+                "class_portraits/spy_blue_alpha",
+                "class_portraits/engineer_blue_alpha",
+            ],
+            // 3: BLU dead
+            [
+                "class_portraits/silhouette_alpha",
+                "class_portraits/scout_blue_grey_alpha",
+                "class_portraits/sniper_blue_grey_alpha",
+                "class_portraits/soldier_blue_grey_alpha",
+                "class_portraits/demoman_blue_grey_alpha",
+                "class_portraits/medic_blue_grey_alpha",
+                "class_portraits/heavy_blue_grey_alpha",
+                "class_portraits/pyro_blue_grey_alpha",
+                "class_portraits/spy_blue_grey_alpha",
+                "class_portraits/engineer_blue_grey_alpha",
+            ],
+        ];
         const CLASS_SLUG: [&str; 10] = [
             "",
             "scout",
@@ -4109,42 +4184,38 @@ impl Tf2VguiHud {
                 // 3. Exact Valve merc head portrait (`class_portraits/<class>[_blue][_grey]_alpha`
                 //    or `class_portraits/silhouette_alpha` for alive enemies!), horizontally center-clipped
                 //    to `slot_w` just like VGUI2's parent panel scissor!
-                let portrait_path: Option<String> = if !same_team_as_pov && alive {
-                    Some("class_portraits/silhouette_alpha".to_owned())
+                let _ = CLASS_SLUG;
+                let ppath: &str = if !same_team_as_pov && alive {
+                    "class_portraits/silhouette_alpha"
                 } else if (1..=9).contains(&cls) {
-                    let slug = CLASS_SLUG[cls as usize];
-                    let team_suf = if team_id == 3 { "_blue" } else { "" };
-                    let dead_suf = if alive { "" } else { "_grey" };
-                    Some(format!("class_portraits/{slug}{team_suf}{dead_suf}_alpha"))
+                    let row = (if team_id == 3 { 2 } else { 0 }) + (if alive { 0 } else { 1 });
+                    PORTRAIT_PATHS[row][cls as usize]
                 } else {
-                    Some("class_portraits/silhouette_alpha".to_owned())
+                    "class_portraits/silhouette_alpha"
                 };
-                if let Some(ref ppath) = portrait_path {
-                    if let Some(meta) = self.surface.load_vgui_texture(&self.fs, ppath, true) {
-                        self.surface.push_clip(x, slot_y, slot_w, portrait_h);
-                        let px = (x as f32 + (slot_w as f32 - portrait_w as f32) * 0.5).round();
-                        self.surface.draw_textured_rect(
-                            px,
-                            slot_y as f32,
-                            portrait_w as f32,
-                            portrait_h as f32,
-                            [0.0, 0.0, 1.0, 1.0],
-                            meta.tex_id,
-                            VguiColor::WHITE,
-                            VguiBlendMode::Alpha,
-                        );
-                        self.surface.pop_clip();
-                    }
+                if let Some(meta) = self.surface.load_vgui_texture(&self.fs, ppath, true) {
+                    self.surface.push_clip(x, slot_y, slot_w, portrait_h);
+                    let px = (x as f32 + (slot_w as f32 - portrait_w as f32) * 0.5).round();
+                    self.surface.draw_textured_rect(
+                        px,
+                        slot_y as f32,
+                        portrait_w as f32,
+                        portrait_h as f32,
+                        [0.0, 0.0, 1.0, 1.0],
+                        meta.tex_id,
+                        VguiColor::WHITE,
+                        VguiBlendMode::Alpha,
+                    );
+                    self.surface.pop_clip();
                 }
 
                 // 4. Health & Overheal bar (`ypos = 19, tall = 2`) ONLY for alive teammates (`tf_teamstatus.cpp:208`)!
                 if alive && same_team_as_pov {
-                    let live_hp = sampled
-                        .players
-                        .iter()
-                        .find(|p| p.entity_id == slot)
-                        .map(|p| p.health)
-                        .unwrap_or_else(|| mh.pr_health[slot as usize]);
+                    let live_hp = if live_hp_by_slot[slot as usize] != i16::MIN {
+                        live_hp_by_slot[slot as usize]
+                    } else {
+                        mh.pr_health[slot as usize]
+                    };
                     let max_hp = if mh.pr_max_health[slot as usize] > 0 {
                         mh.pr_max_health[slot as usize]
                     } else {
@@ -5176,8 +5247,8 @@ impl Tf2VguiHud {
                 }
                 HudFeedKind::PointCaptured | HudFeedKind::CaptureBlocked | HudFeedKind::FlagEvent => {
                     let empty_vars = HashMap::new();
-                    let cp_localized =
-                        sanitize_display_name(&self.localize.resolve_text(&ev.victim_name, &empty_vars));
+                    let cp_res = self.localize.resolve_text(&ev.victim_name, &empty_vars);
+                    let cp_localized = sanitize_display_name(cp_res.as_ref());
                     let (icon_key, action_txt) = match ev.kind {
                         HudFeedKind::PointCaptured => (
                             if ev.killer_team == 2 {
@@ -5287,17 +5358,17 @@ impl Tf2VguiHud {
 
             let (left_primary, left_assister, right_primary, right_suffix, right_team) = if is_obj {
                 (
-                    atk_raw.as_str(),
-                    ast_raw.as_str(),
+                    atk_raw.as_ref(),
+                    ast_raw.as_ref(),
                     obj_vic_label.as_str(),
                     "",
                     ev.victim_team,
                 )
             } else if is_assisted_suicide {
                 (
-                    ast_raw.as_str(),
+                    ast_raw.as_ref(),
                     "",
-                    vic_raw.as_str(),
+                    vic_raw.as_ref(),
                     " finished off",
                     ev.victim_team,
                 )
@@ -5305,7 +5376,7 @@ impl Tf2VguiHud {
                 (
                     "",
                     "",
-                    vic_raw.as_str(),
+                    vic_raw.as_ref(),
                     " fell to a clumsy, painful death",
                     ev.victim_team,
                 )
@@ -5313,17 +5384,17 @@ impl Tf2VguiHud {
                 (
                     "",
                     "",
-                    vic_raw.as_str(),
+                    vic_raw.as_ref(),
                     " bid farewell, cruel world!",
                     ev.victim_team,
                 )
             } else if is_world_or_suicide {
-                ("", "", vic_raw.as_str(), "", ev.victim_team)
+                ("", "", vic_raw.as_ref(), "", ev.victim_team)
             } else {
                 (
-                    atk_raw.as_str(),
-                    ast_raw.as_str(),
-                    vic_raw.as_str(),
+                    atk_raw.as_ref(),
+                    ast_raw.as_ref(),
+                    vic_raw.as_ref(),
                     "",
                     ev.victim_team,
                 )
@@ -5681,7 +5752,7 @@ impl Tf2VguiHud {
             ]
         };
 
-        let (_, th) = self.surface.fonts.measure_text(&fspec, "A");
+        let th = fspec.tall_px.max(6) as f32;
         let icon_opt = self.lookup_kill_icon("leaderboard_streak", false, th * 1.05);
         let mut total_w = icon_opt.map(|(_, _, iw, _)| iw + 3.0).unwrap_or(0.0);
         let widths: Vec<f32> = spans
@@ -5821,10 +5892,21 @@ impl Tf2VguiHud {
         pov_highlight: bool,
         desired_h: f32,
     ) -> Option<(u32, [f32; 4], f32, f32)> {
-        let key = weapon.trim().to_ascii_lowercase();
+        let trimmed = weapon.trim();
+        let mut stack_buf = [0u8; 64];
+        let heap_key;
+        let key: &str = if trimmed.len() <= stack_buf.len() && trimmed.is_ascii() {
+            for (dst, &b) in stack_buf[..trimmed.len()].iter_mut().zip(trimmed.as_bytes()) {
+                *dst = b.to_ascii_lowercase();
+            }
+            unsafe { std::str::from_utf8_unchecked(&stack_buf[..trimmed.len()]) }
+        } else {
+            heap_key = trimmed.to_ascii_lowercase();
+            heap_key.as_str()
+        };
         let entry = self
             .mod_textures
-            .get(&key)
+            .get(key)
             .or_else(|| {
                 key.strip_prefix("tf_weapon_")
                     .and_then(|s| self.mod_textures.get(s))
@@ -5834,34 +5916,29 @@ impl Tf2VguiHud {
                     .and_then(|s| self.mod_textures.get(s))
             })
             .or_else(|| {
-                if matches!(key.as_str(), "world" | "worldspawn" | "trigger_hurt") {
+                if matches!(key, "world" | "worldspawn" | "trigger_hurt") {
                     self.mod_textures.get("skull_tf")
                 } else {
                     None
                 }
-            })?
-            .clone();
+            })?;
 
         let mat = if pov_highlight && !entry.dnegfile.is_empty() {
-            &entry.dnegfile
+            entry.dnegfile.as_str()
         } else if !entry.dfile.is_empty() {
-            &entry.dfile
+            entry.dfile.as_str()
         } else {
-            &entry.file
+            entry.file.as_str()
         };
+        let (ex, ey, ew, eh) = (entry.x, entry.y, entry.w, entry.h);
         let meta = self.surface.load_vgui_texture(&self.fs, mat, false)?;
-        if meta.width == 0 || meta.height == 0 || entry.h <= 0.0 || entry.w <= 0.0 {
+        if meta.width == 0 || meta.height == 0 || eh <= 0.0 || ew <= 0.0 {
             return None;
         }
         let aw = meta.width as f32;
         let ah = meta.height as f32;
-        let uv = [
-            entry.x / aw,
-            entry.y / ah,
-            (entry.x + entry.w) / aw,
-            (entry.y + entry.h) / ah,
-        ];
-        let disp_w = (entry.w / entry.h) * desired_h;
+        let uv = [ex / aw, ey / ah, (ex + ew) / aw, (ey + eh) / ah];
+        let disp_w = (ew / eh) * desired_h;
         Some((meta.tex_id, uv, disp_w, desired_h))
     }
 }
@@ -5924,10 +6001,27 @@ fn class_primary_weapon_name(class_id: u8) -> &'static str {
     }
 }
 
-fn sanitize_display_name(s: &str) -> String {
-    s.chars()
-        .filter(|&c| !matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'))
-        .collect()
+fn sanitize_display_name(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.is_ascii()
+        || !s.chars().any(|c| {
+            matches!(
+                c,
+                '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+            )
+        })
+    {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    std::borrow::Cow::Owned(
+        s.chars()
+            .filter(|&c| {
+                !matches!(
+                    c,
+                    '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+                )
+            })
+            .collect(),
+    )
 }
 
 fn collect_base_colors(panel: &VPanelNode) -> HashMap<String, (VguiColor, VguiColor)> {
@@ -6089,11 +6183,10 @@ fn load_mod_textures(fs: &VguiFs) -> HashMap<String, ModTexEntry> {
             insert_from_td(td, &mut map);
         }
     }
-    // Always backfill missing stock entries from Vanilla `scripts/mod_textures.txt` so custom HUDs
-    // that only override a few killicons still resolve every stock `CIconPanel` & killicon!
+    // Always backfill missing stock entries from Vanilla `scripts/mod_textures.txt` without
+    // re-walking loose `tf/` directories!
     if map.len() < 200 {
-        let stock_fs = VguiFs::open(fs.tf_dir(), HudProfile::Vanilla);
-        if let Some(loaded) = stock_fs.read_file("scripts/mod_textures.txt") {
+        if let Some(loaded) = fs.read_file_base_vpk("scripts/mod_textures.txt") {
             let txt = decode_source_text(&loaded.bytes);
             if let Some(root) = crate::vgui2::kv::parse_kv_str(&txt) {
                 if let Some(td) = root.find("TextureData") {

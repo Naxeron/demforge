@@ -12,7 +12,9 @@ use crate::bsp::BspTree;
 use crate::fxhash::FxHashMap;
 use crate::math::{cross3, dot3, len3, source_angles_forward};
 use crate::vpk::AssetStore;
-use crate::vtf::{decode_vtf, decode_vtf_animated_atlas, parse_vtf_sheet, DecodedVtf, VtfSheet};
+use crate::vtf::{
+    decode_vtf, parse_vtf_sheet, shared_fire_layered_atlas, DecodedVtf, VtfSheet,
+};
 use std::borrow::Cow;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
@@ -1054,14 +1056,12 @@ impl ParticleBank {
         let assets = AssetStore::open_tf2(tf_dir, None);
 
         let mut textures = vec![DecodedVtf::solid_rgba8(1, 1, vec![255, 255, 255, 255], true)];
-        // Load animated 121-frame `effects/tiledfire/fireLayeredSlowTiled512.vtf` atlas for POV `effects/imcookin`!
-        let (burn_tiled_tex_id, burn_tiled_meta) = assets
-            .read_file("materials/effects/tiledfire/firelayeredslowtiled512.vtf")
-            .and_then(|raw| decode_vtf_animated_atlas(&raw, true, 2))
-            .map(|atlas| {
+        // Load animated 121-frame `effects/tiledfire/fireLayeredSlowTiled512.vtf` atlas for POV `effects/imcookin`
+        // via shared cache (decoded once across `BaseModelCache` and `ParticleBank`!).
+        let (burn_tiled_tex_id, burn_tiled_meta) = shared_fire_layered_atlas(tf_dir, &assets)
+            .map(|(vtf, meta)| {
                 let id = textures.len() as u32;
-                textures.push(atlas.vtf);
-                let meta = ((atlas.cols & 0xFFFF) << 16) | (atlas.frame_count & 0xFFFF);
+                textures.push((*vtf).clone());
                 (id, meta)
             })
             .unwrap_or((0, 0));
@@ -7127,9 +7127,10 @@ fn smoothstep01(t: f32) -> f32 {
 
 /// Exact Source Engine `SinEst01SIMD` (`public/mathlib/ssemath.h:3023-3048`):
 /// parabolic sine approximation with period **2.0** (`s(0)=0, s(0.5)=+1, s(1)=0, s(1.5)=-1`).
-#[inline]
+#[inline(always)]
 fn sin_est_01(val: f32) -> f32 {
-    let r = val.abs().rem_euclid(2.0);
+    let a = val.abs();
+    let r = a - (a * 0.5).floor() * 2.0;
     let odd = r >= 1.0;
     let v = if odd { r - 1.0 } else { r };
     let s = v * (4.0 - 4.0 * v);
@@ -7614,6 +7615,7 @@ struct Particle {
     creation_time: f32,
     age: f32,
     lifetime: f32,
+    inv_lifetime: f32,
     init_radius: f32,
     radius: f32,
     init_color: [f32; 3], // sRGB [0..1]
@@ -7624,7 +7626,11 @@ struct Particle {
     alpha2: f32,
     rotation_rad: f32,
     rot_speed_rad: f32,
+    cached_rot_rad: f32,
+    cached_sin_rot: f32,
+    cached_cos_rot: f32,
     flip_u: bool,
+    first_step: bool,
     seq: u32,
     trail_length: f32,
     seed: u32,
@@ -7645,6 +7651,8 @@ struct SubSystemInstance {
     emitted_instant: bool,
     emit_accum: f32,
     rng: Rng,
+    last_floor_key: ([f32; 3], u32, f32),
+    last_floor_z: f32,
     particles: Vec<Particle>,
 }
 
@@ -7665,6 +7673,8 @@ impl SubSystemInstance {
             emitted_instant: false,
             emit_accum: 0.0,
             rng: Rng::new(seed),
+            last_floor_key: ([f32::NAN; 3], 0, f32::NAN),
+            last_floor_z: 0.0,
             particles: Vec::with_capacity(cap.min(128)),
         }
     }
@@ -7852,22 +7862,32 @@ impl SubSystemInstance {
                 OpDef::FloorTraceClamp { cp_offset_z } => {
                     if oi < op_f32.len() {
                         let grounded = hitboxes.and_then(|h| h.grounded_floor_z);
-                        let mut floor_z = grounded.unwrap_or(cp0.pos[2]);
-                        if let Some(tree) = bsp_tree {
-                            let ray_start = [cp0.pos[0], cp0.pos[1], cp0.pos[2] + cp_offset_z];
-                            let ray_end = [cp0.pos[0], cp0.pos[1], cp0.pos[2] - 512.0];
-                            if let Some((frac, _)) = tree.trace_brush_ray(ray_start, ray_end) {
-                                if frac > 0.0 && frac < 1.0 {
-                                    let hz = ray_start[2] + (ray_end[2] - ray_start[2]) * frac;
-                                    floor_z = match grounded {
-                                        Some(gz) if hz <= gz + 4.0 => hz.max(gz),
-                                        Some(gz) => gz,
-                                        None => hz,
-                                    };
+                        let g_bits = grounded.map_or(u32::MAX, f32::to_bits);
+                        let floor_key = (cp0.pos, g_bits, cp_offset_z);
+                        let z = if self.last_floor_key == floor_key {
+                            self.last_floor_z
+                        } else {
+                            let mut floor_z = grounded.unwrap_or(cp0.pos[2]);
+                            if let Some(tree) = bsp_tree {
+                                let ray_start = [cp0.pos[0], cp0.pos[1], cp0.pos[2] + cp_offset_z];
+                                let ray_end = [cp0.pos[0], cp0.pos[1], cp0.pos[2] - 512.0];
+                                if let Some((frac, _)) = tree.trace_brush_ray(ray_start, ray_end) {
+                                    if frac > 0.0 && frac < 1.0 {
+                                        let hz = ray_start[2] + (ray_end[2] - ray_start[2]) * frac;
+                                        floor_z = match grounded {
+                                            Some(gz) if hz <= gz + 4.0 => hz.max(gz),
+                                            Some(gz) => gz,
+                                            None => hz,
+                                        };
+                                    }
                                 }
                             }
-                        }
-                        op_f32[oi] = floor_z + 1.5;
+                            let res = floor_z + 1.5;
+                            self.last_floor_key = floor_key;
+                            self.last_floor_z = res;
+                            res
+                        };
+                        op_f32[oi] = z;
                     }
                 }
                 OpDef::TwistAroundAxis {
@@ -7925,7 +7945,8 @@ impl SubSystemInstance {
         }
 
         const MAX_HB_CACHE: usize = 32;
-        let mut hb_delta_mats = [[[0.0f32; 4]; 3]; MAX_HB_CACHE];
+        let mut hb_delta_mats: [std::mem::MaybeUninit<[[f32; 4]; 3]>; MAX_HB_CACHE] =
+            [const { std::mem::MaybeUninit::uninit() }; MAX_HB_CACHE];
         let mut hb_delta_count = 0usize;
         let mut hb_any_moved = false;
         if has_lock_to_bone {
@@ -7945,46 +7966,70 @@ impl SubSystemInstance {
                             }
                         }
                     }
-                    hb_delta_mats[hbi] = dm;
+                    hb_delta_mats[hbi].write(dm);
                 }
             }
         }
 
-        let dt2 = eff_dt * eff_dt;
-        let mut i = 0;
+        // Pass 1: Compact expired particles once, updating `age` & `first_step`
+        let cur_time = self.cur_time;
+        let mut i = 0usize;
         while i < self.particles.len() {
             let p = &mut self.particles[i];
-            let is_first_step = p.age < 0.0;
-            p.age = (self.cur_time - p.creation_time).max(0.0);
-            let life = p.lifetime.max(1e-4);
-            let t = p.age / life;
-            let mut dead = false;
-
-            // Default fade-out/lifespan expiry
-            if p.age >= life {
-                dead = true;
+            p.first_step = p.age < 0.0;
+            let age = (cur_time - p.creation_time).max(0.0);
+            if age >= p.lifetime.max(1e-4) {
+                self.particles.swap_remove(i);
+            } else {
+                p.age = age;
+                i += 1;
             }
+        }
+        if self.particles.is_empty() {
+            self.prev_dt = eff_dt;
+            return;
+        }
 
-            if !dead {
-                for (oi, op) in def.ops.iter().enumerate() {
-                    match *op {
-                        OpDef::MovementBasic { gravity, drag } => {
-                            // Exact Source damped Verlet integration (`builtin_particle_ops.cpp:115`)
-                            // + per-particle force accumulators (`C_OP_TwistAroundAxis`) + post-step
-                            // constraints (`C_OP_ConstrainDistanceToPath`, without modifying `prev_pos`!).
-                            let ratio = if oi < op_f32.len() {
-                                op_f32[oi]
-                            } else {
-                                eff_dt_over_prev * (1.0 - drag.clamp(0.0, 0.99)).powf(eff_dt_x30)
-                            };
+        // Pass 2: Operator-outer x Particle-inner (eliminates N_p * N_ops 21-way enum dispatch,
+        // hoists per-op invariants, and unlocks AVX2 auto-vectorization over contiguous particles!)
+        let dt2 = eff_dt * eff_dt;
+        let particles = &mut self.particles[..];
+        for (oi, op) in def.ops.iter().enumerate() {
+            match *op {
+                OpDef::MovementBasic { gravity, drag } => {
+                    let ratio = if oi < op_f32.len() {
+                        op_f32[oi]
+                    } else {
+                        eff_dt_over_prev * (1.0 - drag.clamp(0.0, 0.99)).powf(eff_dt_x30)
+                    };
+                    let base_acc = [
+                        gravity[0] * scale,
+                        gravity[1] * scale,
+                        gravity[2] * scale,
+                    ];
+                    let base_acc_dt2 = [
+                        base_acc[0] * dt2,
+                        base_acc[1] * dt2,
+                        base_acc[2] * dt2,
+                    ];
+                    if n_twist_forces == 0 && !def.has_collision && n_path_constraints == 0 {
+                        // Ultra-tight vectorizable Verlet fast path (90% of all systems!)
+                        for p in particles.iter_mut() {
                             let old_pos = p.pos;
-                            let mut acc = [
-                                gravity[0] * scale,
-                                gravity[1] * scale,
-                                gravity[2] * scale,
+                            p.pos = [
+                                old_pos[0] + (old_pos[0] - p.prev_pos[0]) * ratio + base_acc_dt2[0],
+                                old_pos[1] + (old_pos[1] - p.prev_pos[1]) * ratio + base_acc_dt2[1],
+                                old_pos[2] + (old_pos[2] - p.prev_pos[2]) * ratio + base_acc_dt2[2],
                             ];
+                            p.prev_pos = old_pos;
+                        }
+                    } else {
+                        let coll_tree = if def.has_collision { bsp_tree } else { None };
+                        let bounce = def.collision_bounce.clamp(0.0, 0.85);
+                        for p in particles.iter_mut() {
+                            let old_pos = p.pos;
+                            let mut acc = base_acc;
                             for &(amount, axis_ws) in &twist_forces[..n_twist_forces] {
-                                // Exact `C_OP_TwistAroundAxis::AddForces` (`builtin_particle_forces.cpp:126-141`)
                                 let mut ofs = [
                                     old_pos[0] - cp0.pos[0],
                                     old_pos[1] - cp0.pos[1],
@@ -8005,67 +8050,65 @@ impl SubSystemInstance {
                                         let pinv = 1.0 / pl2.sqrt();
                                         ofs = [ofs[0] * pinv, ofs[1] * pinv, ofs[2] * pinv];
                                         let tang = cross3(ofs, axis_ws);
-                                        acc[0] += tang[0] * amount * scale;
-                                        acc[1] += tang[1] * amount * scale;
-                                        acc[2] += tang[2] * amount * scale;
+                                        let am_s = amount * scale;
+                                        acc[0] += tang[0] * am_s;
+                                        acc[1] += tang[1] * am_s;
+                                        acc[2] += tang[2] * am_s;
                                     }
                                 }
                             }
-                            let mut next = [0.0f32; 3];
-                            for k in 0..3 {
-                                let disp = (old_pos[k] - p.prev_pos[k]) * ratio;
-                                next[k] = old_pos[k] + disp + acc[k] * dt2;
-                            }
-                            if def.has_collision {
-                                if let Some(tree) = bsp_tree {
-                                    if let Some((frac, normal)) = tree.trace_brush_ray(old_pos, next) {
-                                        let v = [
-                                            next[0] - old_pos[0],
-                                            next[1] - old_pos[1],
-                                            next[2] - old_pos[2],
+                            let mut next = [
+                                old_pos[0] + (old_pos[0] - p.prev_pos[0]) * ratio + acc[0] * dt2,
+                                old_pos[1] + (old_pos[1] - p.prev_pos[1]) * ratio + acc[1] * dt2,
+                                old_pos[2] + (old_pos[2] - p.prev_pos[2]) * ratio + acc[2] * dt2,
+                            ];
+                            if let Some(tree) = coll_tree {
+                                if let Some((frac, normal)) = tree.trace_brush_ray(old_pos, next) {
+                                    let v = [
+                                        next[0] - old_pos[0],
+                                        next[1] - old_pos[1],
+                                        next[2] - old_pos[2],
+                                    ];
+                                    if frac > 0.0 && len3(normal) > 1e-4 {
+                                        let hit = [
+                                            old_pos[0] + v[0] * frac + normal[0],
+                                            old_pos[1] + v[1] * frac + normal[1],
+                                            old_pos[2] + v[2] * frac + normal[2],
                                         ];
-                                        let b = def.collision_bounce.clamp(0.0, 0.85);
-                                        if frac > 0.0 && len3(normal) > 1e-4 {
-                                            let hit = [
-                                                old_pos[0] + v[0] * frac + normal[0] * 1.0,
-                                                old_pos[1] + v[1] * frac + normal[1] * 1.0,
-                                                old_pos[2] + v[2] * frac + normal[2] * 1.0,
-                                            ];
-                                            let vn = dot3(v, normal);
-                                            let refl = [
-                                                v[0] - (1.0 + b) * vn * normal[0],
-                                                v[1] - (1.0 + b) * vn * normal[1],
-                                                v[2] - (1.0 + b) * vn * normal[2],
-                                            ];
-                                            let rem = (1.0 - frac).max(0.0);
-                                            next = [
-                                                hit[0] + refl[0] * rem,
-                                                hit[1] + refl[1] * rem,
-                                                hit[2] + refl[2] * rem,
-                                            ];
-                                            p.prev_pos = [
-                                                next[0] - refl[0],
-                                                next[1] - refl[1],
-                                                next[2] - refl[2],
-                                            ];
-                                            p.pos = next;
-                                            continue;
-                                        } else {
-                                            for k in 0..3 {
-                                                next[k] = old_pos[k] - v[k] * b;
-                                            }
-                                        }
+                                        let vn = dot3(v, normal);
+                                        let refl = [
+                                            v[0] - (1.0 + bounce) * vn * normal[0],
+                                            v[1] - (1.0 + bounce) * vn * normal[1],
+                                            v[2] - (1.0 + bounce) * vn * normal[2],
+                                        ];
+                                        let rem = (1.0 - frac).max(0.0);
+                                        next = [
+                                            hit[0] + refl[0] * rem,
+                                            hit[1] + refl[1] * rem,
+                                            hit[2] + refl[2] * rem,
+                                        ];
+                                        p.prev_pos = [
+                                            next[0] - refl[0],
+                                            next[1] - refl[1],
+                                            next[2] - refl[2],
+                                        ];
+                                        p.pos = next;
+                                        continue;
+                                    } else {
+                                        next = [
+                                            old_pos[0] - v[0] * bounce,
+                                            old_pos[1] - v[1] * bounce,
+                                            old_pos[2] - v[2] * bounce,
+                                        ];
                                     }
                                 }
                             }
                             p.prev_pos = old_pos;
                             p.pos = next;
-                            // Exact `C_OP_ConstrainDistanceToPath::EnforceConstraint`
-                            // (`builtin_constraints.cpp:176-309`): clamps `p.pos` only!
                             for &(s_pt, m_pt, e_pt, min_d, max_d0, max_dm, max_d1, travel) in
                                 &path_constraints[..n_path_constraints]
                             {
-                                let pt = ((self.cur_time - p.creation_time) / travel).clamp(0.0, 1.0);
+                                let pt = ((cur_time - p.creation_time) / travel).clamp(0.0, 1.0);
                                 let center = eval_quad_bezier(s_pt, m_pt, e_pt, pt);
                                 let r_mid = if max_dm >= 0.0 { max_dm } else { max_d0 };
                                 let r_end = if max_d1 >= 0.0 { max_d1 } else { r_mid };
@@ -8103,523 +8146,575 @@ impl SubSystemInstance {
                                 }
                             }
                         }
-                        OpDef::RadiusScale {
-                            start_time,
-                            end_time,
-                            start_scale,
-                            end_scale,
-                            bias,
-                            ease_in_out,
-                        } => {
-                            let span = (end_time - start_time).max(1e-4);
-                            let mut u = ((t - start_time) / span).clamp(0.0, 1.0);
-                            if ease_in_out {
-                                u = smoothstep01(u);
-                            }
-                            let exp = if oi < op_f32.len() {
-                                op_f32[oi]
-                            } else {
-                                bias_exponent(bias)
-                            };
+                    }
+                }
+                OpDef::RadiusScale {
+                    start_time,
+                    end_time,
+                    start_scale,
+                    end_scale,
+                    bias,
+                    ease_in_out,
+                } => {
+                    let inv_span = 1.0 / (end_time - start_time).max(1e-4);
+                    let exp = if oi < op_f32.len() {
+                        op_f32[oi]
+                    } else {
+                        bias_exponent(bias)
+                    };
+                    let d_scale = end_scale - start_scale;
+                    let unit_exp = (exp - 1.0).abs() < 1e-4;
+                    for p in particles.iter_mut() {
+                        let t = p.age * p.inv_lifetime;
+                        let mut u = ((t - start_time) * inv_span).clamp(0.0, 1.0);
+                        if ease_in_out {
+                            u = smoothstep01(u);
+                        }
+                        if !unit_exp {
                             u = source_bias_exp(u, exp);
-                            p.radius = p.init_radius * (start_scale + (end_scale - start_scale) * u);
                         }
-                        OpDef::ColorFade {
-                            target,
-                            start_time,
-                            end_time,
-                            ease_in_out,
-                        } => {
-                            let span = (end_time - start_time).max(1e-4);
-                            let mut u = ((t - start_time) / span).clamp(0.0, 1.0);
-                            if ease_in_out {
-                                u = smoothstep01(u);
-                            }
-                            let tgt = color_override.unwrap_or(target);
-                            for k in 0..3 {
-                                p.color[k] = p.init_color[k] + (tgt[k] - p.init_color[k]) * u;
-                            }
+                        p.radius = p.init_radius * (start_scale + d_scale * u);
+                    }
+                }
+                OpDef::ColorFade {
+                    target,
+                    start_time,
+                    end_time,
+                    ease_in_out,
+                } => {
+                    let inv_span = 1.0 / (end_time - start_time).max(1e-4);
+                    let tgt = color_override.unwrap_or(target);
+                    for p in particles.iter_mut() {
+                        let t = p.age * p.inv_lifetime;
+                        let mut u = ((t - start_time) * inv_span).clamp(0.0, 1.0);
+                        if ease_in_out {
+                            u = smoothstep01(u);
                         }
-                        OpDef::AlphaFadeAndDecay {
-                            start_alpha,
-                            end_alpha,
-                            start_fade_in,
-                            end_fade_in,
-                            start_fade_out,
-                            end_fade_out,
-                        } => {
-                            // Exact Valve `C_OP_FadeAndKill::Operate` (`builtin_particle_ops.cpp:364-384`):
-                            // uses `SimpleSpline` (`smoothstep01`) easing for both fade-in and fade-out!
-                            let mult = if t < end_fade_in && end_fade_in > start_fade_in {
-                                let span = (end_fade_in - start_fade_in).max(1e-4);
-                                let u = smoothstep01(((t - start_fade_in) / span).clamp(0.0, 1.0));
-                                start_alpha + (1.0 - start_alpha) * u
-                            } else if t >= start_fade_out && end_fade_out > start_fade_out {
-                                let span = (end_fade_out - start_fade_out).max(1e-4);
-                                let u = smoothstep01(((t - start_fade_out) / span).clamp(0.0, 1.0));
-                                1.0 + (end_alpha - 1.0) * u
-                            } else {
-                                1.0
-                            };
-                            p.alpha = (p.init_alpha * mult).clamp(0.0, 1.0);
-                        }
-                        OpDef::AlphaFadeInRandom {
-                            time_min,
-                            time_max,
-                            proportional,
-                        } => {
-                            let h = ((p.seed.wrapping_mul(2654435761)) & 0xFFFF) as f32 / 65535.0;
-                            let ft = (time_min + (time_max - time_min) * h).max(1e-4);
-                            let x = if proportional { t } else { p.age };
-                            if x < ft {
-                                p.alpha = p.init_alpha * (x / ft).clamp(0.0, 1.0);
-                            }
-                        }
-                        OpDef::AlphaFadeOutRandom {
-                            time_min,
-                            time_max,
-                            proportional,
-                            ease_in_out,
-                        } => {
-                            let h = ((p.seed.wrapping_mul(2246822519)) & 0xFFFF) as f32 / 65535.0;
-                            let ft = (time_min + (time_max - time_min) * h).max(1e-4);
-                            let x = if proportional { t } else { p.age };
-                            let start = if proportional { 1.0 - ft } else { life - ft };
-                            if x > start {
-                                let mut u = ((x - start) / ft).clamp(0.0, 1.0);
-                                if ease_in_out {
-                                    u = smoothstep01(u);
-                                }
-                                p.alpha = p.init_alpha * (1.0 - u);
-                            }
-                        }
-                        OpDef::LifespanDecay => {}
-                        OpDef::RotationSpinRoll {
-                            spin_deg_min,
-                            spin_deg,
-                        } => {
-                            let rate = if p.rot_speed_rad.abs() > 1e-5 {
-                                p.rot_speed_rad
-                            } else {
-                                let deg = if spin_deg.abs() > 1e-4 {
-                                    spin_deg
-                                } else {
-                                    spin_deg_min
-                                };
-                                deg.to_radians()
-                            };
-                            p.rotation_rad += rate * eff_dt;
-                        }
-                        OpDef::RotationBasic => {
-                            p.rotation_rad += p.rot_speed_rad * eff_dt;
-                        }
-                        OpDef::RemapDotProductToScalar { .. } => {
-                            // Evaluated against live camera orientation in `gather_and_sort_keys`
-                            // so orbiting Free-Cam while paused still tilts 3D Phlogistinator rings!
-                        }
-                        OpDef::OscillateScalar {
-                            field,
-                            rate_min,
-                            rate_max,
-                            freq_min,
-                            freq_max,
-                            proportional,
-                            start_end_proportional,
-                            start_time_min,
-                            start_time_max,
-                            end_time_min,
-                            end_time_max,
-                            osc_mult,
-                            osc_add,
-                        } => {
-                            // Exact Source `C_OP_OscillateScalar::Operate` (`builtin_particle_ops.cpp:685-773`)
-                            let h_st = ((p.seed.wrapping_mul(1103515245)) & 0xFFFF) as f32 / 65535.0;
-                            let h_et = ((p.seed.wrapping_mul(214013)) & 0xFFFF) as f32 / 65535.0;
-                            let st = start_time_min + (start_time_max - start_time_min) * h_st;
-                            let et = end_time_min + (end_time_max - end_time_min) * h_et;
-                            let op_t = if start_end_proportional { t } else { p.age };
-                            if op_t >= st && op_t < et {
-                                let h1 = (p.seed & 0xFFFF) as f32 / 65535.0;
-                                let h2 = ((p.seed >> 16) & 0xFFFF) as f32 / 65535.0;
-                                let r = rate_min + (rate_max - rate_min) * h1;
-                                let f = freq_min + (freq_max - freq_min) * h2;
-                                let phase = if proportional {
-                                    osc_mult * t * f + osc_add
-                                } else {
-                                    (osc_mult * self.cur_time + osc_add) * f
-                                };
-                                let osc = sin_est_01(phase) * r * eff_dt;
-                                match field {
-                                    3 => p.radius += osc * scale,
-                                    4 => p.rotation_rad += osc,
-                                    7 => p.alpha = (p.alpha + osc).clamp(0.0, 1.0),
-                                    _ => {}
-                                }
-                            }
-                        }
-                        OpDef::OscillateVector {
-                            rate_min,
-                            rate_max,
-                            freq_min,
-                            freq_max,
-                        } => {
-                            for k in 0..3 {
-                                let h = (p.seed.wrapping_add((k as u32 + 1).wrapping_mul(0x9E3779B9))
-                                    & 0xFFFF) as f32
-                                    / 65535.0;
-                                let r = rate_min[k] + (rate_max[k] - rate_min[k]) * h;
-                                let f = freq_min[k] + (freq_max[k] - freq_min[k]) * h;
-                                let delta =
-                                    (p.age * f * std::f32::consts::TAU).sin() * r * eff_dt * 12.0;
-                                p.pos[k] += delta;
-                            }
-                        }
-                        OpDef::MovementLockToCp { lock_rotation, .. } => {
-                            let has_rot = lock_rotation && cp0_has_rot;
-                            if !is_first_step && (cp_delta != [0.0; 3] || has_rot) {
-                                let lock = if t < p.lock_start {
-                                    1.0
-                                } else if t < p.lock_end {
-                                    let span = (p.lock_end - p.lock_start).max(1e-4);
-                                    1.0 - ((t - p.lock_start) / span).clamp(0.0, 1.0)
-                                } else {
-                                    0.0
-                                };
-                                if lock > 0.0 {
-                                    if has_rot {
-                                        let apply_rigid = |pt: [f32; 3]| -> [f32; 3] {
-                                            let rel = [
-                                                pt[0] - cp0.prev_pos[0],
-                                                pt[1] - cp0.prev_pos[1],
-                                                pt[2] - cp0.prev_pos[2],
-                                            ];
-                                            let lx = dot3(rel, cp0.prev_fwd);
-                                            let ly = -dot3(rel, cp0.prev_right);
-                                            let lz = dot3(rel, cp0.prev_up);
-                                            let nr = cp0.transform_local([lx, ly, lz]);
-                                            let tgt = [
-                                                cp0.pos[0] + nr[0],
-                                                cp0.pos[1] + nr[1],
-                                                cp0.pos[2] + nr[2],
-                                            ];
-                                            [
-                                                pt[0] + (tgt[0] - pt[0]) * lock,
-                                                pt[1] + (tgt[1] - pt[1]) * lock,
-                                                pt[2] + (tgt[2] - pt[2]) * lock,
-                                            ]
-                                        };
-                                        p.pos = apply_rigid(p.pos);
-                                        p.prev_pos = apply_rigid(p.prev_pos);
-                                    } else {
-                                        for k in 0..3 {
-                                            p.pos[k] += cp_delta[k] * lock;
-                                            p.prev_pos[k] += cp_delta[k] * lock;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        OpDef::MovementLockToCp1 { lock_rotation, .. } => {
-                            let has_rot = lock_rotation && cp1_has_rot;
-                            if !is_first_step && (cp1_delta != [0.0; 3] || has_rot) {
-                                let lock = if t < p.lock_start {
-                                    1.0
-                                } else if t < p.lock_end {
-                                    let span = (p.lock_end - p.lock_start).max(1e-4);
-                                    1.0 - ((t - p.lock_start) / span).clamp(0.0, 1.0)
-                                } else {
-                                    0.0
-                                };
-                                if lock > 0.0 {
-                                    for k in 0..3 {
-                                        p.pos[k] += cp1_delta[k] * lock;
-                                        p.prev_pos[k] += cp1_delta[k] * lock;
-                                    }
-                                }
-                            }
-                        }
-                        OpDef::TwistAroundAxis { .. }
-                        | OpDef::ConstrainDistanceToPath { .. } => {}
-                        OpDef::RemapScalar {
-                            in_field,
-                            in_min,
-                            in_max,
-                            out_field,
-                            out_min,
-                            out_max,
-                        } => {
-                            let in_v = match in_field {
-                                1 => p.lifetime,
-                                3 => p.radius,
-                                4 => p.rotation_rad,
-                                7 => p.alpha,
-                                8 => p.creation_time,
-                                10 => p.trail_length,
-                                _ => p.radius,
-                            };
-                            let span = in_max - in_min;
-                            let u = if span.abs() > 1e-6 {
-                                ((in_v - in_min) / span).clamp(0.0, 1.0)
-                            } else {
-                                0.0
-                            };
-                            let out_v = out_min + (out_max - out_min) * u;
-                            match out_field {
-                                3 => p.radius = out_v.max(0.05),
-                                4 => p.rotation_rad = out_v,
-                                7 => p.alpha = out_v.clamp(0.0, 1.0),
-                                10 => p.trail_length = out_v.max(0.005),
-                                _ => {}
-                            }
-                        }
-                        OpDef::MovementFollowCp {
-                            catch_up_speed,
-                            lerp_radius_speed,
-                        } => {
-                            if let Some(sim) = flame_sim {
-                                if let Some(pt) = sim.cp_slot(p.target_cp) {
-                                    if pt.slot_gen == p.target_cp_gen {
-                                        let old_pos = p.pos;
-                                        let step_frac = if is_first_step {
-                                            (p.age / eff_dt).clamp(0.0, 1.0)
-                                        } else {
-                                            1.0
-                                        };
-                                        // Inherit exact live flame-point displacement (drag + buoyancy + wall slide)
-                                        let mut next = [
-                                            old_pos[0] + (pt.pos[0] - pt.prev_pos[0]) * step_frac,
-                                            old_pos[1] + (pt.pos[1] - pt.prev_pos[1]) * step_frac,
-                                            old_pos[2] + (pt.pos[2] - pt.prev_pos[2]) * step_frac,
-                                        ];
-                                        if catch_up_speed > 1e-4 {
-                                            // Close nozzle-spawn offset toward `pt.pos` at `catch_up_speed` HU/s
-                                            // (`new_flame_core` = 100 HU/s -> bridges the 0..49 HU gap between
-                                            // consecutive 50Hz flame points into a continuous fluid jet!)
-                                            let to_cp = [
-                                                pt.pos[0] - next[0],
-                                                pt.pos[1] - next[1],
-                                                pt.pos[2] - next[2],
-                                            ];
-                                            let dist = len3(to_cp);
-                                            if dist > 1e-4 {
-                                                let step_d = (catch_up_speed * eff_dt).min(dist);
-                                                let s = step_d / dist;
-                                                next[0] += to_cp[0] * s;
-                                                next[1] += to_cp[1] * s;
-                                                next[2] += to_cp[2] * s;
-                                            }
-                                        }
-                                        if pt.hit_wall > 0 {
-                                            if let Some(tree) = bsp_tree {
-                                                if let Some((frac, normal)) =
-                                                    tree.trace_brush_ray(old_pos, next)
-                                                {
-                                                    if frac > 0.0 && len3(normal) > 1e-4 {
-                                                        next = [
-                                                            old_pos[0]
-                                                                + (next[0] - old_pos[0]) * frac
-                                                                + normal[0] * 4.0,
-                                                            old_pos[1]
-                                                                + (next[1] - old_pos[1]) * frac
-                                                                + normal[1] * 4.0,
-                                                            old_pos[2]
-                                                                + (next[2] - old_pos[2]) * frac
-                                                                + normal[2] * 4.0,
-                                                        ];
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        p.prev_pos = old_pos;
-                                        p.pos = next;
-                                        if lerp_radius_speed > 1e-4 {
-                                            let target_r = pt.radius * scale;
-                                            let dr = target_r - p.radius;
-                                            let step_r = (lerp_radius_speed * eff_dt).min(dr.abs());
-                                            p.radius += dr.signum() * step_r;
-                                        }
-                                    } else {
-                                        // CP ring slot wrapped around; coast softly upward while fading out
-                                        let old_pos = p.pos;
-                                        p.pos[2] += JI_FLAME_UP_SPEED * eff_dt;
-                                        p.prev_pos = old_pos;
-                                    }
-                                }
-                            }
-                        }
-                        OpDef::RemapDistanceToCpScalar {
-                            cp,
-                            dist_min,
-                            dist_max,
-                            out_field,
-                            out_min,
-                            out_max,
-                            scale_initial,
-                            active_range,
-                        } => {
-                            let ref_pos = if cp == 0 {
-                                cp0.pos
-                            } else if let Some(pt) = flame_sim.and_then(|s| s.cp_slot(cp)) {
-                                pt.pos
-                            } else {
-                                cp0.pos
-                            };
-                            let dist = len3([
-                                p.pos[0] - ref_pos[0],
-                                p.pos[1] - ref_pos[1],
-                                p.pos[2] - ref_pos[2],
-                            ]);
-                            if active_range && (dist < dist_min || dist > dist_max) {
-                                continue;
-                            }
-                            let span = (dist_max - dist_min).max(1e-4);
-                            let u = ((dist - dist_min) / span).clamp(0.0, 1.0);
-                            let val = out_min + (out_max - out_min) * u;
-                            match out_field {
-                                3 => {
-                                    // PARTICLE_ATTRIBUTE_RADIUS (`builtin_particle_ops.cpp:3102`)
-                                    p.radius = if scale_initial { p.init_radius * val } else { val };
-                                }
-                                7 => {
-                                    // PARTICLE_ATTRIBUTE_ALPHA
-                                    let clamped = val.clamp(0.0, 1.0);
-                                    p.alpha = if scale_initial {
-                                        (p.init_alpha * clamped).clamp(0.0, 1.0)
-                                    } else {
-                                        clamped
-                                    };
-                                }
-                                16 => {
-                                    // PARTICLE_ATTRIBUTE_ALPHA2 (`particle_sort.cpp:95` multiplies `alpha * alpha2`)
-                                    let clamped = val.clamp(0.0, 1.0);
-                                    p.alpha2 = if scale_initial {
-                                        (p.alpha2 * clamped).clamp(0.0, 1.0)
-                                    } else {
-                                        clamped
-                                    };
-                                }
-                                _ => {}
-                            }
-                        }
-                        OpDef::RemapDistanceToCpVector {
-                            cp,
-                            dist_min,
-                            dist_max,
-                            out_field,
-                            out_min,
-                            out_max,
-                            active_range,
-                        } => {
-                            let ref_pos = if cp == 0 {
-                                cp0.pos
-                            } else if let Some(pt) = flame_sim.and_then(|s| s.cp_slot(cp)) {
-                                pt.pos
-                            } else {
-                                cp0.pos
-                            };
-                            let dist = len3([
-                                p.pos[0] - ref_pos[0],
-                                p.pos[1] - ref_pos[1],
-                                p.pos[2] - ref_pos[2],
-                            ]);
-                            if active_range && (dist < dist_min || dist > dist_max) {
-                                continue;
-                            }
-                            let span = (dist_max - dist_min).max(1e-4);
-                            let u = ((dist - dist_min) / span).clamp(0.0, 1.0);
-                            if out_field == 6 {
-                                // PARTICLE_ATTRIBUTE_TINT_RGB (`[0.2, 0.2, 1.0]` blue -> `[1, 1, 1]` hot fire!)
-                                p.color = [
-                                    (out_min[0] + (out_max[0] - out_min[0]) * u).clamp(0.0, 1.0),
-                                    (out_min[1] + (out_max[1] - out_min[1]) * u).clamp(0.0, 1.0),
-                                    (out_min[2] + (out_max[2] - out_min[2]) * u).clamp(0.0, 1.0),
-                                ];
-                            }
-                        }
-                        OpDef::MovementLockToBone {
-                            fade_start,
-                            fade_end,
-                        } => {
-                            // Exact Valve `C_OP_LockToBone::Operate` (`builtin_particle_ops.cpp:3436-3499`):
-                            // `flAge` is absolute seconds (`m_flCurTime - creationTime`), and
-                            // `fade_end <= 0.0` means infinite 100% lock (`flAgeThreshold = 1e20`, `flIScale = 0`)!
-                            let age_threshold = if fade_end <= 0.0 { 1.0e20 } else { fade_end };
-                            if !is_first_step && hb_any_moved && p.age < age_threshold && p.hitbox_idx >= 0 {
-                                if let Some(hb_set) = hitboxes {
-                                    let idx = p.hitbox_idx as usize;
-                                    let mut delta = if idx < hb_delta_count {
-                                        let hb = &hb_set.boxes[idx];
-                                        let lx = hb.bbmin[0] + (hb.bbmax[0] - hb.bbmin[0]) * p.hitbox_uvw[0];
-                                        let ly = hb.bbmin[1] + (hb.bbmax[1] - hb.bbmin[1]) * p.hitbox_uvw[1];
-                                        let lz = hb.bbmin[2] + (hb.bbmax[2] - hb.bbmin[2]) * p.hitbox_uvw[2];
-                                        let dm = &hb_delta_mats[idx];
-                                        [
-                                            dm[0][0] * lx + dm[0][1] * ly + dm[0][2] * lz + dm[0][3],
-                                            dm[1][0] * lx + dm[1][1] * ly + dm[1][2] * lz + dm[1][3],
-                                            dm[2][0] * lx + dm[2][1] * ly + dm[2][2] * lz + dm[2][3],
-                                        ]
-                                    } else if let (Some(cur_hb), Some(prev_hb)) =
-                                        (hb_set.boxes.get(idx), hb_set.prev_boxes.get(idx))
-                                    {
-                                        let cur_w = cur_hb.eval_uvw(p.hitbox_uvw);
-                                        let prev_w = prev_hb.eval_uvw(p.hitbox_uvw);
-                                        [
-                                            cur_w[0] - prev_w[0],
-                                            cur_w[1] - prev_w[1],
-                                            cur_w[2] - prev_w[2],
-                                        ]
-                                    } else {
-                                        [0.0; 3]
-                                    };
-                                    if p.age > fade_start && fade_end > fade_start {
-                                        let iscale = 1.0 / (fade_end - fade_start);
-                                        let w = (1.0 - (p.age - fade_start) * iscale)
-                                            .clamp(0.0, 1.0);
-                                        delta[0] *= w;
-                                        delta[1] *= w;
-                                        delta[2] *= w;
-                                    }
-                                    for k in 0..3 {
-                                        p.pos[k] += delta[k];
-                                        p.prev_pos[k] += delta[k];
-                                    }
-                                }
-                            }
-                        }
-                        OpDef::FloorTraceClamp { cp_offset_z } => {
-                            // Floor height already traced once per step at CP0 in `op_f32[oi]`.
-                            let z = if oi < op_f32.len() {
-                                op_f32[oi]
-                            } else {
-                                let grounded = hitboxes.and_then(|h| h.grounded_floor_z);
-                                let mut floor_z = grounded.unwrap_or(cp0.pos[2]);
-                                if let Some(tree) = bsp_tree {
-                                    let ray_start = [cp0.pos[0], cp0.pos[1], cp0.pos[2] + cp_offset_z];
-                                    let ray_end = [cp0.pos[0], cp0.pos[1], cp0.pos[2] - 512.0];
-                                    if let Some((frac, _)) = tree.trace_brush_ray(ray_start, ray_end) {
-                                        if frac > 0.0 && frac < 1.0 {
-                                            let hz = ray_start[2] + (ray_end[2] - ray_start[2]) * frac;
-                                            floor_z = match grounded {
-                                                Some(gz) if hz <= gz + 4.0 => hz.max(gz),
-                                                Some(gz) => gz,
-                                                None => hz,
-                                            };
-                                        }
-                                    }
-                                }
-                                floor_z + 1.5
-                            };
-                            p.pos[2] = z;
-                            p.prev_pos[2] = z;
+                        p.color[0] = p.init_color[0] + (tgt[0] - p.init_color[0]) * u;
+                        p.color[1] = p.init_color[1] + (tgt[1] - p.init_color[1]) * u;
+                        p.color[2] = p.init_color[2] + (tgt[2] - p.init_color[2]) * u;
+                    }
+                }
+                OpDef::AlphaFadeAndDecay {
+                    start_alpha,
+                    end_alpha,
+                    start_fade_in,
+                    end_fade_in,
+                    start_fade_out,
+                    end_fade_out,
+                } => {
+                    let has_in = end_fade_in > start_fade_in;
+                    let inv_in = 1.0 / (end_fade_in - start_fade_in).max(1e-4);
+                    let has_out = end_fade_out > start_fade_out;
+                    let inv_out = 1.0 / (end_fade_out - start_fade_out).max(1e-4);
+                    for p in particles.iter_mut() {
+                        let t = p.age * p.inv_lifetime;
+                        let mult = if has_in && t < end_fade_in {
+                            let u = smoothstep01(((t - start_fade_in) * inv_in).clamp(0.0, 1.0));
+                            start_alpha + (1.0 - start_alpha) * u
+                        } else if has_out && t >= start_fade_out {
+                            let u = smoothstep01(((t - start_fade_out) * inv_out).clamp(0.0, 1.0));
+                            1.0 + (end_alpha - 1.0) * u
+                        } else {
+                            1.0
+                        };
+                        p.alpha = (p.init_alpha * mult).clamp(0.0, 1.0);
+                    }
+                }
+                OpDef::AlphaFadeInRandom {
+                    time_min,
+                    time_max,
+                    proportional,
+                } => {
+                    let dt_range = time_max - time_min;
+                    for p in particles.iter_mut() {
+                        let h = ((p.seed.wrapping_mul(2654435761)) & 0xFFFF) as f32 * (1.0 / 65535.0);
+                        let ft = (time_min + dt_range * h).max(1e-4);
+                        let x = if proportional { p.age * p.inv_lifetime } else { p.age };
+                        if x < ft {
+                            p.alpha = p.init_alpha * (x / ft).clamp(0.0, 1.0);
                         }
                     }
                 }
-            }
-
-            if dead {
-                self.particles.swap_remove(i);
-            } else {
-                i += 1;
+                OpDef::AlphaFadeOutRandom {
+                    time_min,
+                    time_max,
+                    proportional,
+                    ease_in_out,
+                } => {
+                    let dt_range = time_max - time_min;
+                    for p in particles.iter_mut() {
+                        let h = ((p.seed.wrapping_mul(2246822519)) & 0xFFFF) as f32 * (1.0 / 65535.0);
+                        let ft = (time_min + dt_range * h).max(1e-4);
+                        let x = if proportional { p.age * p.inv_lifetime } else { p.age };
+                        let start = if proportional { 1.0 - ft } else { p.lifetime.max(1e-4) - ft };
+                        if x > start {
+                            let mut u = ((x - start) / ft).clamp(0.0, 1.0);
+                            if ease_in_out {
+                                u = smoothstep01(u);
+                            }
+                            p.alpha = p.init_alpha * (1.0 - u);
+                        }
+                    }
+                }
+                OpDef::LifespanDecay
+                | OpDef::RemapDotProductToScalar { .. }
+                | OpDef::TwistAroundAxis { .. }
+                | OpDef::ConstrainDistanceToPath { .. } => {}
+                OpDef::RotationSpinRoll {
+                    spin_deg_min,
+                    spin_deg,
+                } => {
+                    let fallback_rate = (if spin_deg.abs() > 1e-4 {
+                        spin_deg
+                    } else {
+                        spin_deg_min
+                    })
+                    .to_radians();
+                    for p in particles.iter_mut() {
+                        let rate = if p.rot_speed_rad.abs() > 1e-5 {
+                            p.rot_speed_rad
+                        } else {
+                            fallback_rate
+                        };
+                        p.rotation_rad += rate * eff_dt;
+                    }
+                }
+                OpDef::RotationBasic => {
+                    for p in particles.iter_mut() {
+                        p.rotation_rad += p.rot_speed_rad * eff_dt;
+                    }
+                }
+                OpDef::OscillateScalar {
+                    field,
+                    rate_min,
+                    rate_max,
+                    freq_min,
+                    freq_max,
+                    proportional,
+                    start_end_proportional,
+                    start_time_min,
+                    start_time_max,
+                    end_time_min,
+                    end_time_max,
+                    osc_mult,
+                    osc_add,
+                } => {
+                    let st_d = start_time_max - start_time_min;
+                    let et_d = end_time_max - end_time_min;
+                    let r_d = rate_max - rate_min;
+                    let f_d = freq_max - freq_min;
+                    let base_phase = osc_mult * cur_time + osc_add;
+                    for p in particles.iter_mut() {
+                        let t = p.age * p.inv_lifetime;
+                        let h_st = ((p.seed.wrapping_mul(1103515245)) & 0xFFFF) as f32 * (1.0 / 65535.0);
+                        let h_et = ((p.seed.wrapping_mul(214013)) & 0xFFFF) as f32 * (1.0 / 65535.0);
+                        let st = start_time_min + st_d * h_st;
+                        let et = end_time_min + et_d * h_et;
+                        let op_t = if start_end_proportional { t } else { p.age };
+                        if op_t >= st && op_t < et {
+                            let h1 = (p.seed & 0xFFFF) as f32 * (1.0 / 65535.0);
+                            let h2 = ((p.seed >> 16) & 0xFFFF) as f32 * (1.0 / 65535.0);
+                            let r = rate_min + r_d * h1;
+                            let f = freq_min + f_d * h2;
+                            let phase = if proportional {
+                                osc_mult * t * f + osc_add
+                            } else {
+                                base_phase * f
+                            };
+                            let osc = sin_est_01(phase) * r * eff_dt;
+                            match field {
+                                3 => p.radius += osc * scale,
+                                4 => p.rotation_rad += osc,
+                                7 => p.alpha = (p.alpha + osc).clamp(0.0, 1.0),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                OpDef::OscillateVector {
+                    rate_min,
+                    rate_max,
+                    freq_min,
+                    freq_max,
+                } => {
+                    let dt12 = eff_dt * 12.0;
+                    for p in particles.iter_mut() {
+                        for k in 0..3 {
+                            let h = (p.seed.wrapping_add((k as u32 + 1).wrapping_mul(0x9E3779B9))
+                                & 0xFFFF) as f32
+                                * (1.0 / 65535.0);
+                            let r = rate_min[k] + (rate_max[k] - rate_min[k]) * h;
+                            let f = freq_min[k] + (freq_max[k] - freq_min[k]) * h;
+                            p.pos[k] += (p.age * f * std::f32::consts::TAU).sin() * r * dt12;
+                        }
+                    }
+                }
+                OpDef::MovementLockToCp { lock_rotation, .. } => {
+                    let has_rot = lock_rotation && cp0_has_rot;
+                    if cp_delta != [0.0; 3] || has_rot {
+                        for p in particles.iter_mut() {
+                            if p.first_step {
+                                continue;
+                            }
+                            let t = p.age * p.inv_lifetime;
+                            let lock = if t < p.lock_start {
+                                1.0
+                            } else if t < p.lock_end {
+                                let span = (p.lock_end - p.lock_start).max(1e-4);
+                                1.0 - ((t - p.lock_start) / span).clamp(0.0, 1.0)
+                            } else {
+                                continue;
+                            };
+                            if has_rot {
+                                let apply_rigid = |pt: [f32; 3]| -> [f32; 3] {
+                                    let rel = [
+                                        pt[0] - cp0.prev_pos[0],
+                                        pt[1] - cp0.prev_pos[1],
+                                        pt[2] - cp0.prev_pos[2],
+                                    ];
+                                    let lx = dot3(rel, cp0.prev_fwd);
+                                    let ly = -dot3(rel, cp0.prev_right);
+                                    let lz = dot3(rel, cp0.prev_up);
+                                    let nr = cp0.transform_local([lx, ly, lz]);
+                                    let tgt = [
+                                        cp0.pos[0] + nr[0],
+                                        cp0.pos[1] + nr[1],
+                                        cp0.pos[2] + nr[2],
+                                    ];
+                                    [
+                                        pt[0] + (tgt[0] - pt[0]) * lock,
+                                        pt[1] + (tgt[1] - pt[1]) * lock,
+                                        pt[2] + (tgt[2] - pt[2]) * lock,
+                                    ]
+                                };
+                                p.pos = apply_rigid(p.pos);
+                                p.prev_pos = apply_rigid(p.prev_pos);
+                            } else {
+                                let dx = cp_delta[0] * lock;
+                                let dy = cp_delta[1] * lock;
+                                let dz = cp_delta[2] * lock;
+                                p.pos[0] += dx;
+                                p.pos[1] += dy;
+                                p.pos[2] += dz;
+                                p.prev_pos[0] += dx;
+                                p.prev_pos[1] += dy;
+                                p.prev_pos[2] += dz;
+                            }
+                        }
+                    }
+                }
+                OpDef::MovementLockToCp1 { lock_rotation, .. } => {
+                    let has_rot = lock_rotation && cp1_has_rot;
+                    if cp1_delta != [0.0; 3] || has_rot {
+                        for p in particles.iter_mut() {
+                            if p.first_step {
+                                continue;
+                            }
+                            let t = p.age * p.inv_lifetime;
+                            let lock = if t < p.lock_start {
+                                1.0
+                            } else if t < p.lock_end {
+                                let span = (p.lock_end - p.lock_start).max(1e-4);
+                                1.0 - ((t - p.lock_start) / span).clamp(0.0, 1.0)
+                            } else {
+                                continue;
+                            };
+                            let dx = cp1_delta[0] * lock;
+                            let dy = cp1_delta[1] * lock;
+                            let dz = cp1_delta[2] * lock;
+                            p.pos[0] += dx;
+                            p.pos[1] += dy;
+                            p.pos[2] += dz;
+                            p.prev_pos[0] += dx;
+                            p.prev_pos[1] += dy;
+                            p.prev_pos[2] += dz;
+                        }
+                    }
+                }
+                OpDef::RemapScalar {
+                    in_field,
+                    in_min,
+                    in_max,
+                    out_field,
+                    out_min,
+                    out_max,
+                } => {
+                    let span = in_max - in_min;
+                    let inv_span = if span.abs() > 1e-6 { 1.0 / span } else { 0.0 };
+                    let out_d = out_max - out_min;
+                    for p in particles.iter_mut() {
+                        let in_v = match in_field {
+                            1 => p.lifetime,
+                            3 => p.radius,
+                            4 => p.rotation_rad,
+                            7 => p.alpha,
+                            8 => p.creation_time,
+                            10 => p.trail_length,
+                            _ => p.radius,
+                        };
+                        let u = if inv_span != 0.0 {
+                            ((in_v - in_min) * inv_span).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let out_v = out_min + out_d * u;
+                        match out_field {
+                            3 => p.radius = out_v.max(0.05),
+                            4 => p.rotation_rad = out_v,
+                            7 => p.alpha = out_v.clamp(0.0, 1.0),
+                            10 => p.trail_length = out_v.max(0.005),
+                            _ => {}
+                        }
+                    }
+                }
+                OpDef::MovementFollowCp {
+                    catch_up_speed,
+                    lerp_radius_speed,
+                } => {
+                    if let Some(sim) = flame_sim {
+                        let catch_step = catch_up_speed * eff_dt;
+                        let rad_step = lerp_radius_speed * eff_dt;
+                        let inv_eff_dt = 1.0 / eff_dt.max(1e-6);
+                        for p in particles.iter_mut() {
+                            if let Some(pt) = sim.cp_slot(p.target_cp) {
+                                if pt.slot_gen == p.target_cp_gen {
+                                    let old_pos = p.pos;
+                                    let step_frac = if p.first_step {
+                                        (p.age * inv_eff_dt).clamp(0.0, 1.0)
+                                    } else {
+                                        1.0
+                                    };
+                                    let mut next = [
+                                        old_pos[0] + (pt.pos[0] - pt.prev_pos[0]) * step_frac,
+                                        old_pos[1] + (pt.pos[1] - pt.prev_pos[1]) * step_frac,
+                                        old_pos[2] + (pt.pos[2] - pt.prev_pos[2]) * step_frac,
+                                    ];
+                                    if catch_up_speed > 1e-4 {
+                                        let to_cp = [
+                                            pt.pos[0] - next[0],
+                                            pt.pos[1] - next[1],
+                                            pt.pos[2] - next[2],
+                                        ];
+                                        let dist = len3(to_cp);
+                                        if dist > 1e-4 {
+                                            let s = catch_step.min(dist) / dist;
+                                            next[0] += to_cp[0] * s;
+                                            next[1] += to_cp[1] * s;
+                                            next[2] += to_cp[2] * s;
+                                        }
+                                    }
+                                    if pt.hit_wall > 0 {
+                                        if let Some(tree) = bsp_tree {
+                                            if let Some((frac, normal)) =
+                                                tree.trace_brush_ray(old_pos, next)
+                                            {
+                                                if frac > 0.0 && len3(normal) > 1e-4 {
+                                                    next = [
+                                                        old_pos[0]
+                                                            + (next[0] - old_pos[0]) * frac
+                                                            + normal[0] * 4.0,
+                                                        old_pos[1]
+                                                            + (next[1] - old_pos[1]) * frac
+                                                            + normal[1] * 4.0,
+                                                        old_pos[2]
+                                                            + (next[2] - old_pos[2]) * frac
+                                                            + normal[2] * 4.0,
+                                                    ];
+                                                }
+                                            }
+                                        }
+                                    }
+                                    p.prev_pos = old_pos;
+                                    p.pos = next;
+                                    if lerp_radius_speed > 1e-4 {
+                                        let target_r = pt.radius * scale;
+                                        let dr = target_r - p.radius;
+                                        let step_r = rad_step.min(dr.abs());
+                                        p.radius += dr.signum() * step_r;
+                                    }
+                                } else {
+                                    let old_pos = p.pos;
+                                    p.pos[2] += JI_FLAME_UP_SPEED * eff_dt;
+                                    p.prev_pos = old_pos;
+                                }
+                            }
+                        }
+                    }
+                }
+                OpDef::RemapDistanceToCpScalar {
+                    cp,
+                    dist_min,
+                    dist_max,
+                    out_field,
+                    out_min,
+                    out_max,
+                    scale_initial,
+                    active_range,
+                } => {
+                    let ref_pos = if cp == 0 {
+                        cp0.pos
+                    } else if let Some(pt) = flame_sim.and_then(|s| s.cp_slot(cp)) {
+                        pt.pos
+                    } else {
+                        cp0.pos
+                    };
+                    let inv_span = 1.0 / (dist_max - dist_min).max(1e-4);
+                    let out_d = out_max - out_min;
+                    for p in particles.iter_mut() {
+                        let dist = len3([
+                            p.pos[0] - ref_pos[0],
+                            p.pos[1] - ref_pos[1],
+                            p.pos[2] - ref_pos[2],
+                        ]);
+                        if active_range && (dist < dist_min || dist > dist_max) {
+                            continue;
+                        }
+                        let u = ((dist - dist_min) * inv_span).clamp(0.0, 1.0);
+                        let val = out_min + out_d * u;
+                        match out_field {
+                            3 => p.radius = if scale_initial { p.init_radius * val } else { val },
+                            7 => {
+                                let clamped = val.clamp(0.0, 1.0);
+                                p.alpha = if scale_initial {
+                                    (p.init_alpha * clamped).clamp(0.0, 1.0)
+                                } else {
+                                    clamped
+                                };
+                            }
+                            16 => {
+                                let clamped = val.clamp(0.0, 1.0);
+                                p.alpha2 = if scale_initial {
+                                    (p.alpha2 * clamped).clamp(0.0, 1.0)
+                                } else {
+                                    clamped
+                                };
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                OpDef::RemapDistanceToCpVector {
+                    cp,
+                    dist_min,
+                    dist_max,
+                    out_field,
+                    out_min,
+                    out_max,
+                    active_range,
+                } => {
+                    if out_field == 6 {
+                        let ref_pos = if cp == 0 {
+                            cp0.pos
+                        } else if let Some(pt) = flame_sim.and_then(|s| s.cp_slot(cp)) {
+                            pt.pos
+                        } else {
+                            cp0.pos
+                        };
+                        let inv_span = 1.0 / (dist_max - dist_min).max(1e-4);
+                        let d0 = out_max[0] - out_min[0];
+                        let d1 = out_max[1] - out_min[1];
+                        let d2 = out_max[2] - out_min[2];
+                        for p in particles.iter_mut() {
+                            let dist = len3([
+                                p.pos[0] - ref_pos[0],
+                                p.pos[1] - ref_pos[1],
+                                p.pos[2] - ref_pos[2],
+                            ]);
+                            if active_range && (dist < dist_min || dist > dist_max) {
+                                continue;
+                            }
+                            let u = ((dist - dist_min) * inv_span).clamp(0.0, 1.0);
+                            p.color = [
+                                (out_min[0] + d0 * u).clamp(0.0, 1.0),
+                                (out_min[1] + d1 * u).clamp(0.0, 1.0),
+                                (out_min[2] + d2 * u).clamp(0.0, 1.0),
+                            ];
+                        }
+                    }
+                }
+                OpDef::MovementLockToBone {
+                    fade_start,
+                    fade_end,
+                } => {
+                    if hb_any_moved {
+                        if let Some(hb_set) = hitboxes {
+                            let age_threshold = if fade_end <= 0.0 { 1.0e20 } else { fade_end };
+                            let has_fade = fade_end > fade_start;
+                            let iscale = if has_fade { 1.0 / (fade_end - fade_start) } else { 0.0 };
+                            for p in particles.iter_mut() {
+                                if p.first_step || p.age >= age_threshold || p.hitbox_idx < 0 {
+                                    continue;
+                                }
+                                let idx = p.hitbox_idx as usize;
+                                let mut delta = if idx < hb_delta_count {
+                                    let hb = &hb_set.boxes[idx];
+                                    let lx = hb.bbmin[0] + (hb.bbmax[0] - hb.bbmin[0]) * p.hitbox_uvw[0];
+                                    let ly = hb.bbmin[1] + (hb.bbmax[1] - hb.bbmin[1]) * p.hitbox_uvw[1];
+                                    let lz = hb.bbmin[2] + (hb.bbmax[2] - hb.bbmin[2]) * p.hitbox_uvw[2];
+                                    // SAFETY: `0..hb_delta_count` were initialized above when `has_lock_to_bone`.
+                                    let dm = unsafe { hb_delta_mats[idx].assume_init_ref() };
+                                    [
+                                        dm[0][0] * lx + dm[0][1] * ly + dm[0][2] * lz + dm[0][3],
+                                        dm[1][0] * lx + dm[1][1] * ly + dm[1][2] * lz + dm[1][3],
+                                        dm[2][0] * lx + dm[2][1] * ly + dm[2][2] * lz + dm[2][3],
+                                    ]
+                                } else if let (Some(cur_hb), Some(prev_hb)) =
+                                    (hb_set.boxes.get(idx), hb_set.prev_boxes.get(idx))
+                                {
+                                    let cur_w = cur_hb.eval_uvw(p.hitbox_uvw);
+                                    let prev_w = prev_hb.eval_uvw(p.hitbox_uvw);
+                                    [
+                                        cur_w[0] - prev_w[0],
+                                        cur_w[1] - prev_w[1],
+                                        cur_w[2] - prev_w[2],
+                                    ]
+                                } else {
+                                    continue;
+                                };
+                                if has_fade && p.age > fade_start {
+                                    let w = (1.0 - (p.age - fade_start) * iscale).clamp(0.0, 1.0);
+                                    delta[0] *= w;
+                                    delta[1] *= w;
+                                    delta[2] *= w;
+                                }
+                                p.pos[0] += delta[0];
+                                p.pos[1] += delta[1];
+                                p.pos[2] += delta[2];
+                                p.prev_pos[0] += delta[0];
+                                p.prev_pos[1] += delta[1];
+                                p.prev_pos[2] += delta[2];
+                            }
+                        }
+                    }
+                }
+                OpDef::FloorTraceClamp { cp_offset_z } => {
+                    let z = if oi < op_f32.len() {
+                        op_f32[oi]
+                    } else {
+                        let grounded = hitboxes.and_then(|h| h.grounded_floor_z);
+                        let mut floor_z = grounded.unwrap_or(cp0.pos[2]);
+                        if let Some(tree) = bsp_tree {
+                            let ray_start = [cp0.pos[0], cp0.pos[1], cp0.pos[2] + cp_offset_z];
+                            let ray_end = [cp0.pos[0], cp0.pos[1], cp0.pos[2] - 512.0];
+                            if let Some((frac, _)) = tree.trace_brush_ray(ray_start, ray_end) {
+                                if frac > 0.0 && frac < 1.0 {
+                                    let hz = ray_start[2] + (ray_end[2] - ray_start[2]) * frac;
+                                    floor_z = match grounded {
+                                        Some(gz) if hz <= gz + 4.0 => hz.max(gz),
+                                        Some(gz) => gz,
+                                        None => hz,
+                                    };
+                                }
+                            }
+                        }
+                        floor_z + 1.5
+                    };
+                    for p in particles.iter_mut() {
+                        p.pos[2] = z;
+                        p.prev_pos[2] = z;
+                    }
+                }
             }
         }
 
@@ -8648,6 +8743,7 @@ impl SubSystemInstance {
             creation_time: spawn_time,
             age: -1.0,
             lifetime: 1.0,
+            inv_lifetime: 1.0,
             init_radius: def.default_radius * scale,
             radius: def.default_radius * scale,
             init_color: def.default_color,
@@ -8657,7 +8753,11 @@ impl SubSystemInstance {
             alpha2: 1.0,
             rotation_rad: 0.0,
             rot_speed_rad: 0.0,
+            cached_rot_rad: 0.0,
+            cached_sin_rot: 0.0,
+            cached_cos_rot: 1.0,
             flip_u: false,
+            first_step: true,
             seq: 0,
             trail_length: 0.1,
             seed: self.rng.next_u32(),
@@ -9300,7 +9400,8 @@ impl SubSystemInstance {
             }
         }
 
-        // Verlet prev_pos encodes initial velocity (`prev_pos = pos - vel * dt`)
+        // Precompute `inv_lifetime` once at spawn & Verlet `prev_pos` (`pos - vel * dt`)
+        p.inv_lifetime = 1.0 / p.lifetime.max(1e-4);
         for k in 0..3 {
             p.prev_pos[k] = p.pos[k] - vel[k] * dt;
         }
@@ -9500,13 +9601,13 @@ pub enum EffectKey {
     TeleporterDir(u16, u8, u8, u8),
 }
 
-/// Emitted particle quad ready to sort back-to-front and convert into 6 `FxVertex` vertices.
+/// Compact emitted particle quad (116 B, down from 152 B) ready to convert into 6 `FxVertex` vertices.
+/// `uv0_rect` / `uv1_rect` store `[u_left, v_top, u_right, v_bottom]` (already accounting for `flip_u`).
 #[derive(Clone, Copy)]
 pub struct EmittedSpriteQuad {
-    pub dist_sq: f32,
     pub corners: [[f32; 3]; 4],
-    pub uv0: [[f32; 2]; 4],
-    pub uv1: [[f32; 2]; 4],
+    pub uv0_rect: [f32; 4],
+    pub uv1_rect: [f32; 4],
     pub color: [f32; 4],  // linear RGB + alpha
     pub params: [f32; 4], // frame_blend, overbright, addself, is_additive
     pub tex_id: u32,
@@ -9521,6 +9622,7 @@ pub struct ParticleWorldManager {
     quad_scratch: Vec<EmittedSpriteQuad>,
     quad_sorted: Vec<EmittedSpriteQuad>,
     sort_keys: Vec<u64>,
+    sort_scratch: Vec<u64>,
 }
 
 impl Default for ParticleWorldManager {
@@ -9538,6 +9640,7 @@ impl ParticleWorldManager {
             quad_scratch: Vec::with_capacity(2048),
             quad_sorted: Vec::with_capacity(2048),
             sort_keys: Vec::with_capacity(2048),
+            sort_scratch: Vec::with_capacity(2048),
         }
     }
 
@@ -10062,8 +10165,9 @@ impl ParticleWorldManager {
         });
     }
 
-    /// Internal helper: collect visible `SpriteCard` quads into `quad_scratch` and sort compact
-    /// 8-byte `( !dist_sq_bits << 32 | idx )` keys strictly back-to-front in L1 cache.
+    /// Internal helper: collect visible `SpriteCard` quads into `quad_scratch` (with 4-plane
+    /// conservative frustum culling, cached `sin_cos`, and single-card fast path) and sort compact
+    /// 8-byte `( !dist_sq_bits << 32 | idx )` keys strictly back-to-front via O(N) 3-pass LSD radix sort!
     fn gather_and_sort_keys(
         &mut self,
         bank: &ParticleBank,
@@ -10071,13 +10175,23 @@ impl ParticleWorldManager {
         cam_fwd: Option<[f32; 3]>,
         cam_right: [f32; 3],
         cam_up: [f32; 3],
+        frustum_tan: Option<(f32, f32)>,
     ) {
         self.quad_scratch.clear();
         self.sort_keys.clear();
         let srgb_lut = srgb_lut_22();
+        let frustum = cam_fwd.zip(frustum_tan).map(|(fwd, (tx, ty))| {
+            let tx = tx * 1.08;
+            let ty = ty * 1.08;
+            let sx = 1.65 * (1.0 + tx * tx).sqrt();
+            let sy = 1.65 * (1.0 + ty * ty).sqrt();
+            (fwd, tx, ty, sx, sy)
+        });
+        let view_fwd = cam_fwd.unwrap_or_else(|| cross3(cam_up, cam_right));
 
-        for eff in self.effects.values() {
-            for sub in &eff.subs {
+        for eff in self.effects.values_mut() {
+            let cp0_fwd = eff.cp0.fwd;
+            for sub in &mut eff.subs {
                 if sub.particles.is_empty() {
                     continue;
                 }
@@ -10088,9 +10202,11 @@ impl ParticleWorldManager {
                 }
                 let prev_dt = sub.prev_dt.max(1e-6);
                 let is_additive_f = if mat.additive { 1.0 } else { 0.0 };
-                // Evaluate optional `Remap Dot Product to Scalar` (`output field = 12` = `YAW`)
-                // once per subsystem against live viewer forward (Phlogistinator 3D energy rings!).
-                let view_fwd = cam_fwd.unwrap_or_else(|| cross3(cam_up, cam_right));
+                let is_single_card = mat.sheet.is_single_card();
+                let needs_dist = mat.min_size > 0.0
+                    || mat.max_size > 0.0
+                    || mat.end_fade_size > mat.start_fade_size;
+
                 let mut sub_yaw_rad = 0.0f32;
                 for op in &def.ops {
                     if let OpDef::RemapDotProductToScalar {
@@ -10101,14 +10217,13 @@ impl ParticleWorldManager {
                         out_max,
                     } = *op
                     {
-                        let d = dot3(eff.cp0.fwd, view_fwd);
+                        let d = dot3(cp0_fwd, view_fwd);
                         let span = (in_max - in_min).max(1e-5);
                         let u = ((d - in_min) / span).clamp(0.0, 1.0);
                         sub_yaw_rad = out_min + (out_max - out_min) * u;
                     }
                 }
                 let screen_bx = if sub_yaw_rad.abs() > 1e-4 {
-                    // Exact `spritecard_vsxx.fxc:236-241` view-space yaw tilt around `cam_up`!
                     let (sy, cy) = sub_yaw_rad.sin_cos();
                     [
                         cam_right[0] * cy - view_fwd[0] * sy,
@@ -10132,7 +10247,7 @@ impl ParticleWorldManager {
                             } else {
                                 orientation_type
                             };
-                            for p in &sub.particles {
+                            for p in &mut sub.particles {
                                 let eff_alpha = p.alpha * p.alpha2;
                                 if eff_alpha <= 0.004 || p.radius <= 0.05 {
                                     continue;
@@ -10144,68 +10259,75 @@ impl ParticleWorldManager {
                                 if !dist_sq.is_finite() {
                                     continue;
                                 }
-                                // Early behind-camera cull when no `min_size` inflation can pull it forward
+                                let mut fwd_dot = 0.0f32;
                                 if let Some(fwd) = cam_fwd {
-                                    let fwd_dot = dx * fwd[0] + dy * fwd[1] + dz * fwd[2];
+                                    fwd_dot = dx * fwd[0] + dy * fwd[1] + dz * fwd[2];
                                     if mat.min_size == 0.0 && fwd_dot < -p.radius * 1.42 {
                                         continue;
                                     }
                                 }
-                                let dist = dist_sq.sqrt().max(1.0);
 
-                                // Exact Valve `spritecard_vsxx.fxc:199-229` screen-size fade & clamp!
                                 let mut rad = p.radius;
-                                if mat.min_size > 0.0 {
-                                    rad = rad.max(mat.min_size * dist);
-                                }
                                 let mut size_fade = 1.0f32;
-                                if mat.end_fade_size > mat.start_fade_size
-                                    && rad > mat.start_fade_size * dist
-                                {
-                                    let denom = ((mat.end_fade_size - mat.start_fade_size) * dist)
-                                        .max(1e-4);
-                                    size_fade =
-                                        (1.0 - (rad - mat.start_fade_size * dist) / denom)
-                                            .clamp(0.0, 1.0);
-                                    if size_fade <= 0.004 {
-                                        continue;
-                                    }
-                                }
-                                if mat.max_size > 0.0 {
-                                    rad = rad.min(mat.max_size * dist);
-                                }
-                                // Exact `spritecard_vsxx.fxc:270-274`: `ORIENTATION == 2` (world XY plane)
-                                // uses unclamped `RADIUS` while keeping `size_fade` on `tint`!
-                                if orient == 2 {
-                                    rad = p.radius;
-                                }
-                                if let Some(fwd) = cam_fwd {
+                                if needs_dist {
+                                    let dist = dist_sq.sqrt().max(1.0);
                                     if mat.min_size > 0.0 {
-                                        let fwd_dot = dx * fwd[0] + dy * fwd[1] + dz * fwd[2];
-                                        if fwd_dot < -rad * 1.42 {
+                                        rad = rad.max(mat.min_size * dist);
+                                    }
+                                    if mat.end_fade_size > mat.start_fade_size
+                                        && rad > mat.start_fade_size * dist
+                                    {
+                                        let denom = ((mat.end_fade_size - mat.start_fade_size)
+                                            * dist)
+                                            .max(1e-4);
+                                        size_fade =
+                                            (1.0 - (rad - mat.start_fade_size * dist) / denom)
+                                                .clamp(0.0, 1.0);
+                                        if size_fade <= 0.004 {
                                             continue;
                                         }
                                     }
+                                    if mat.max_size > 0.0 {
+                                        rad = rad.min(mat.max_size * dist);
+                                    }
+                                    if orient == 2 {
+                                        rad = p.radius;
+                                    }
+                                    if cam_fwd.is_some() && mat.min_size > 0.0 && fwd_dot < -rad * 1.42
+                                    {
+                                        continue;
+                                    }
                                 }
 
-                                // Single sheet sequence lookup + O(1) uniform-duration sampling
-                                let (r0, r1, raw_blend) = if let Some(seq) =
-                                    mat.sheet.get_seq(p.seq as usize)
-                                {
+                                // 4-plane conservative frustum cull (left/right/top/bottom)
+                                if let Some((_, tx, ty, sx, sy)) = frustum {
+                                    let zpos = fwd_dot.max(0.0);
+                                    let r_dot = dx * cam_right[0] + dy * cam_right[1] + dz * cam_right[2];
+                                    if r_dot.abs() > zpos * tx + rad * sx {
+                                        continue;
+                                    }
+                                    let u_dot = dx * cam_up[0] + dy * cam_up[1] + dz * cam_up[2];
+                                    if u_dot.abs() > zpos * ty + rad * sy {
+                                        continue;
+                                    }
+                                }
+
+                                let (r0, r1, frame_blend) = if is_single_card {
+                                    ([0.0, 0.0, 1.0, 1.0], [0.0, 0.0, 1.0, 1.0], 0.0)
+                                } else if let Some(seq) = mat.sheet.get_seq(p.seq as usize) {
                                     let phase = if fit_lifetime {
-                                        (p.age / p.lifetime.max(1e-4)).clamp(0.0, 0.9999)
+                                        (p.age * p.inv_lifetime).clamp(0.0, 0.9999)
                                     } else if use_fps {
                                         (p.age * anim_rate) / seq.total_time.max(1.0)
                                     } else {
                                         p.age * anim_rate
                                     };
-                                    VtfSheet::sample_seq(seq, phase)
+                                    let (a, b, raw_blend) = VtfSheet::sample_seq(seq, phase);
+                                    (a, b, if mat.blend_frames { raw_blend } else { 0.0 })
                                 } else {
                                     ([0.0, 0.0, 1.0, 1.0], [0.0, 0.0, 1.0, 1.0], 0.0)
                                 };
-                                let frame_blend = if mat.blend_frames { raw_blend } else { 0.0 };
 
-                                // Compute oriented quad basis with per-particle roll `rotation_rad`
                                 let (bx, by) = match orient {
                                     2 => ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
                                     1 => {
@@ -10224,7 +10346,14 @@ impl ParticleWorldManager {
                                         [by[0] * rad, by[1] * rad, by[2] * rad],
                                     )
                                 } else {
-                                    let (sr, cr) = p.rotation_rad.sin_cos();
+                                    if p.rotation_rad != p.cached_rot_rad {
+                                        let (s, c) = p.rotation_rad.sin_cos();
+                                        p.cached_rot_rad = p.rotation_rad;
+                                        p.cached_sin_rot = s;
+                                        p.cached_cos_rot = c;
+                                    }
+                                    let sr = p.cached_sin_rot;
+                                    let cr = p.cached_cos_rot;
                                     (
                                         [
                                             (bx[0] * cr - by[0] * sr) * rad,
@@ -10245,16 +10374,12 @@ impl ParticleWorldManager {
                                     [p.pos[0] + rx[0] + uy[0], p.pos[1] + rx[1] + uy[1], p.pos[2] + rx[2] + uy[2]],
                                     [p.pos[0] - rx[0] + uy[0], p.pos[1] - rx[1] + uy[1], p.pos[2] - rx[2] + uy[2]],
                                 ];
-
-                                let make_uv = |r: [f32; 4]| -> [[f32; 2]; 4] {
-                                    let (u0, u1) = if p.flip_u { (r[2], r[0]) } else { (r[0], r[2]) };
-                                    // Bottom-left -> bottom-right -> top-right -> top-left (V=0 is top!)
-                                    [[u0, r[3]], [u1, r[3]], [u1, r[1]], [u0, r[1]]]
+                                let (uv0_rect, uv1_rect) = if p.flip_u {
+                                    ([r0[2], r0[1], r0[0], r0[3]], [r1[2], r1[1], r1[0], r1[3]])
+                                } else {
+                                    (r0, r1)
                                 };
 
-                                // Match Source DX9 shaders exactly:
-                                // `spritecard_vsxx.fxc:182` linearizes sRGB tint (`GammaToLinear`),
-                                // whereas `unlitgeneric_vs20.fxc:84` passes vertex color linearly as-is!
                                 let col = if mat.is_unlit_generic {
                                     [
                                         p.color[0].clamp(0.0, 1.0),
@@ -10273,10 +10398,9 @@ impl ParticleWorldManager {
 
                                 let q_idx = self.quad_scratch.len() as u32;
                                 self.quad_scratch.push(EmittedSpriteQuad {
-                                    dist_sq,
                                     corners,
-                                    uv0: make_uv(r0),
-                                    uv1: make_uv(r1),
+                                    uv0_rect,
+                                    uv1_rect,
                                     color: col,
                                     params: [
                                         frame_blend,
@@ -10295,13 +10419,12 @@ impl ParticleWorldManager {
                             max_length,
                             length_fade_in,
                         } => {
-                            // Exact Source `render_sprite_trail` (`builtin_particle_render_ops.cpp:1350-1623`)
+                            let inv_prev_dt = 1.0 / prev_dt;
                             for p in &sub.particles {
                                 let eff_alpha = p.alpha * p.alpha2;
                                 if eff_alpha <= 0.004 || p.radius <= 0.05 {
                                     continue;
                                 }
-                                // Tail direction = prev_pos - pos (opposite velocity)
                                 let tx = p.prev_pos[0] - p.pos[0];
                                 let ty = p.prev_pos[1] - p.pos[1];
                                 let tz = p.prev_pos[2] - p.pos[2];
@@ -10314,7 +10437,7 @@ impl ParticleWorldManager {
                                 } else {
                                     1.0
                                 };
-                                let speed = step_len / prev_dt;
+                                let speed = step_len * inv_prev_dt;
                                 let trail_len = (fade_in * speed * p.trail_length)
                                     .clamp(min_length, max_length);
                                 if trail_len < 0.25 {
@@ -10329,40 +10452,44 @@ impl ParticleWorldManager {
                                     head[2] + dir[2] * trail_len,
                                 ];
                                 let hw = (p.radius * 0.5).min(trail_len * 0.5).max(0.5);
+                                let hx = head[0] - cam_pos[0];
+                                let hy = head[1] - cam_pos[1];
+                                let hz = head[2] - cam_pos[2];
+                                let t_dx = tail[0] - cam_pos[0];
+                                let t_dy = tail[1] - cam_pos[1];
+                                let t_dz = tail[2] - cam_pos[2];
                                 if let Some(fwd) = cam_fwd {
-                                    let hd = (head[0] - cam_pos[0]) * fwd[0]
-                                        + (head[1] - cam_pos[1]) * fwd[1]
-                                        + (head[2] - cam_pos[2]) * fwd[2];
-                                    let td = (tail[0] - cam_pos[0]) * fwd[0]
-                                        + (tail[1] - cam_pos[1]) * fwd[1]
-                                        + (tail[2] - cam_pos[2]) * fwd[2];
+                                    let hd = hx * fwd[0] + hy * fwd[1] + hz * fwd[2];
+                                    let td = t_dx * fwd[0] + t_dy * fwd[1] + t_dz * fwd[2];
                                     if hd < -hw && td < -hw {
                                         continue;
                                     }
+                                    if let Some((_, tan_x, tan_y, sec_x, sec_y)) = frustum {
+                                        let hr = hx * cam_right[0] + hy * cam_right[1] + hz * cam_right[2];
+                                        let tr = t_dx * cam_right[0] + t_dy * cam_right[1] + t_dz * cam_right[2];
+                                        let h_lim = hd.max(0.0) * tan_x + hw * sec_x;
+                                        let t_lim = td.max(0.0) * tan_x + hw * sec_x;
+                                        if (hr > h_lim && tr > t_lim) || (hr < -h_lim && tr < -t_lim) {
+                                            continue;
+                                        }
+                                        let hu = hx * cam_up[0] + hy * cam_up[1] + hz * cam_up[2];
+                                        let tu = t_dx * cam_up[0] + t_dy * cam_up[1] + t_dz * cam_up[2];
+                                        let hu_lim = hd.max(0.0) * tan_y + hw * sec_y;
+                                        let tu_lim = td.max(0.0) * tan_y + hw * sec_y;
+                                        if (hu > hu_lim && tu > tu_lim) || (hu < -hu_lim && tu < -tu_lim) {
+                                            continue;
+                                        }
+                                    }
                                 }
 
-                                let mid = [
-                                    (head[0] + tail[0]) * 0.5,
-                                    (head[1] + tail[1]) * 0.5,
-                                    (head[2] + tail[2]) * 0.5,
-                                ];
-                                let to_cam_mid = [
-                                    cam_pos[0] - mid[0],
-                                    cam_pos[1] - mid[1],
-                                    cam_pos[2] - mid[2],
-                                ];
-                                let dist_sq = dot3(to_cam_mid, to_cam_mid);
+                                let mx = (hx + t_dx) * 0.5;
+                                let my = (hy + t_dy) * 0.5;
+                                let mz = (hz + t_dz) * 0.5;
+                                let dist_sq = mx * mx + my * my + mz * mz;
                                 if !dist_sq.is_finite() {
                                     continue;
                                 }
-                                // Exact Valve `builtin_particle_render_ops.cpp:1506-1507`:
-                                // `vDirToBeam = head - cam_pos`, `vTangentY = cross(vDirToBeam, tail - head)`
-                                let dir_to_beam = [
-                                    head[0] - cam_pos[0],
-                                    head[1] - cam_pos[1],
-                                    head[2] - cam_pos[2],
-                                ];
-                                let mut side = cross3(dir_to_beam, dir);
+                                let mut side = cross3([hx, hy, hz], dir);
                                 let sl = len3(side);
                                 if sl < 1e-4 {
                                     side = cam_right;
@@ -10370,19 +10497,17 @@ impl ParticleWorldManager {
                                     let inv_sl = 1.0 / sl;
                                     side = [side[0] * inv_sl, side[1] * inv_sl, side[2] * inv_sl];
                                 }
-                                // Exact Source `builtin_particle_render_ops.cpp:1512-1536`:
-                                // half-width = `rad * 0.5` (clamped by half trail length),
-                                // head gets `Bottom_V0` (`r0[3]`), tail gets `Top_V0` (`r0[1]`).
                                 let corners = [
                                     [head[0] - side[0] * hw, head[1] - side[1] * hw, head[2] - side[2] * hw],
                                     [head[0] + side[0] * hw, head[1] + side[1] * hw, head[2] + side[2] * hw],
                                     [tail[0] + side[0] * hw, tail[1] + side[1] * hw, tail[2] + side[2] * hw],
                                     [tail[0] - side[0] * hw, tail[1] - side[1] * hw, tail[2] - side[2] * hw],
                                 ];
-                                let (r0, _, _) = mat.sheet.sample(p.seq as usize, 0.0);
-                                let uv = [[r0[0], r0[3]], [r0[2], r0[3]], [r0[2], r0[1]], [r0[0], r0[1]]];
-                                // `render_sprite_trail` uses `UnlitGeneric` (`unlitgeneric_vs20.fxc:84`),
-                                // which does NOT gamma-convert vertex colors!
+                                let r0 = if is_single_card {
+                                    [0.0, 0.0, 1.0, 1.0]
+                                } else {
+                                    mat.sheet.sample(p.seq as usize, 0.0).0
+                                };
                                 let col = if mat.is_unlit_generic {
                                     [
                                         p.color[0].clamp(0.0, 1.0),
@@ -10400,10 +10525,9 @@ impl ParticleWorldManager {
                                 };
                                 let q_idx = self.quad_scratch.len() as u32;
                                 self.quad_scratch.push(EmittedSpriteQuad {
-                                    dist_sq,
                                     corners,
-                                    uv0: uv,
-                                    uv1: uv,
+                                    uv0_rect: r0,
+                                    uv1_rect: r0,
                                     color: col,
                                     params: [
                                         0.0,
@@ -10422,8 +10546,13 @@ impl ParticleWorldManager {
             }
         }
 
-        // Strict back-to-front painter's sort via compact 8-byte integer keys (L1-resident!)
-        self.sort_keys.sort_unstable();
+        // Strict back-to-front painter's sort: O(N) 3-pass (11-11-10 bit) LSD radix sort on upper 32 bits!
+        let n = self.sort_keys.len();
+        if n < 64 {
+            self.sort_keys.sort_unstable();
+        } else {
+            radix_sort_upper32_u64(&mut self.sort_keys, &mut self.sort_scratch);
+        }
     }
 
     /// Visit all visible active particle quads in strict back-to-front order (zero quad copy!).
@@ -10435,13 +10564,36 @@ impl ParticleWorldManager {
         cam_fwd: Option<[f32; 3]>,
         cam_right: [f32; 3],
         cam_up: [f32; 3],
+        f: F,
+    ) -> usize {
+        self.for_each_sorted_quad_frustum(bank, cam_pos, cam_fwd, cam_right, cam_up, None, f)
+    }
+
+    /// Same as `for_each_sorted_quad`, with optional `(tan_half_fov_x, tan_half_fov_y)` for
+    /// conservative 4-plane frustum culling before sheet lookup, quad build, and sorting.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn for_each_sorted_quad_frustum<F: FnMut(&EmittedSpriteQuad)>(
+        &mut self,
+        bank: &ParticleBank,
+        cam_pos: [f32; 3],
+        cam_fwd: Option<[f32; 3]>,
+        cam_right: [f32; 3],
+        cam_up: [f32; 3],
+        frustum_tan: Option<(f32, f32)>,
         mut f: F,
     ) -> usize {
-        self.gather_and_sort_keys(bank, cam_pos, cam_fwd, cam_right, cam_up);
+        self.gather_and_sort_keys(bank, cam_pos, cam_fwd, cam_right, cam_up, frustum_tan);
         for &key in &self.sort_keys {
             let idx = (key & 0xFFFF_FFFF) as usize;
             f(&self.quad_scratch[idx]);
         }
+        self.sort_keys.len()
+    }
+
+    /// Number of visible quads from the most recent sort pass.
+    #[inline]
+    pub fn last_sorted_count(&self) -> usize {
         self.sort_keys.len()
     }
 
@@ -10454,7 +10606,7 @@ impl ParticleWorldManager {
         cam_right: [f32; 3],
         cam_up: [f32; 3],
     ) -> &[EmittedSpriteQuad] {
-        self.gather_and_sort_keys(bank, cam_pos, None, cam_right, cam_up);
+        self.gather_and_sort_keys(bank, cam_pos, None, cam_right, cam_up, None);
         self.quad_sorted.clear();
         self.quad_sorted.reserve(self.sort_keys.len());
         for &key in &self.sort_keys {
@@ -10462,6 +10614,90 @@ impl ParticleWorldManager {
             self.quad_sorted.push(self.quad_scratch[idx]);
         }
         &self.quad_sorted
+    }
+}
+
+/// 3-pass stable LSD radix sort (11 + 11 + 10 = 32 bits) on the upper 32 bits of `u64` keys.
+/// Single histogram pass computes all 3 histograms simultaneously; preserves ascending `q_idx`
+/// order in the lower 32 bits on exact distance ties!
+fn radix_sort_upper32_u64(keys: &mut Vec<u64>, scratch: &mut Vec<u64>) {
+    let n = keys.len();
+    let mut h0 = [0u32; 2048];
+    let mut h1 = [0u32; 2048];
+    let mut h2 = [0u32; 1024];
+    for &k in keys.iter() {
+        let u = (k >> 32) as usize;
+        h0[u & 0x7FF] += 1;
+        h1[(u >> 11) & 0x7FF] += 1;
+        h2[u >> 22] += 1;
+    }
+    let prefix = |h: &mut [u32]| -> bool {
+        let mut sum = 0u32;
+        let mut all_same = false;
+        for c in h.iter_mut() {
+            let v = *c;
+            if v as usize == n {
+                all_same = true;
+            }
+            *c = sum;
+            sum += v;
+        }
+        all_same
+    };
+    let skip0 = prefix(&mut h0);
+    let skip1 = prefix(&mut h1);
+    let skip2 = prefix(&mut h2);
+
+    scratch.resize(n, 0);
+    let mut src_is_keys = true;
+
+    if !skip0 {
+        for &k in keys.iter() {
+            let b = ((k >> 32) as usize) & 0x7FF;
+            let dst = h0[b] as usize;
+            h0[b] = (dst + 1) as u32;
+            scratch[dst] = k;
+        }
+        src_is_keys = false;
+    }
+    if !skip1 {
+        if src_is_keys {
+            for &k in keys.iter() {
+                let b = ((k >> 43) as usize) & 0x7FF;
+                let dst = h1[b] as usize;
+                h1[b] = (dst + 1) as u32;
+                scratch[dst] = k;
+            }
+        } else {
+            for &k in scratch.iter() {
+                let b = ((k >> 43) as usize) & 0x7FF;
+                let dst = h1[b] as usize;
+                h1[b] = (dst + 1) as u32;
+                keys[dst] = k;
+            }
+        }
+        src_is_keys = !src_is_keys;
+    }
+    if !skip2 {
+        if src_is_keys {
+            for &k in keys.iter() {
+                let b = (k >> 54) as usize;
+                let dst = h2[b] as usize;
+                h2[b] = (dst + 1) as u32;
+                scratch[dst] = k;
+            }
+        } else {
+            for &k in scratch.iter() {
+                let b = (k >> 54) as usize;
+                let dst = h2[b] as usize;
+                h2[b] = (dst + 1) as u32;
+                keys[dst] = k;
+            }
+        }
+        src_is_keys = !src_is_keys;
+    }
+    if !src_is_keys {
+        std::mem::swap(keys, scratch);
     }
 }
 

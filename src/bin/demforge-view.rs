@@ -1,6 +1,6 @@
 use demforge::analyzer::{analyze_file, AnalyzerConfig, HighlightKind, ScanMode};
 use demforge::anim::{
-    bonemerge_onto_skeleton, bonemerge_onto_skeleton_with_att, eval_bonemerged_attachment,
+    bonemerge_onto_skeleton_mapped, bonemerge_onto_skeleton_with_att, eval_bonemerged_attachment,
     mat3x4_to_col_major_mat4, mul_mat3x4, ActionGestureKind, AirMode, BoneMergeResult,
     JumpGestureKind, PlayerAnimState, PlayerGestureInput, WeaponStance,
 };
@@ -15,6 +15,7 @@ use demforge::bsp::{
 use demforge::datatable::{BulletTracerStyle, MuzzleFlashStyle};
 use demforge::demo::peek_header_file;
 use demforge::export::{render_json, render_sequence_json, render_sequence_vdm, render_vdm};
+use demforge::fxhash::FxHashMap;
 use demforge::gui::{
     build_ui, configure_style, resolve_active_camera, CameraMode, CameraPoseInput, GuiState,
     LeftTab, LoadedMapStats, RightTab, SPEEDS,
@@ -682,7 +683,7 @@ struct ViewerApp {
     glow_draws: Vec<GlowDraw>,
     portrait_anim_state: PlayerAnimState,
     player_shadow_casters: Vec<PlayerShadowCaster>,
-    bone_mats: Vec<[[f32; 4]; 4]>,
+    bone_mats: Vec<[[f32; 4]; 3]>,
     player_globals: Vec<[[f32; 4]; 3]>,
     vm_globals: Vec<[[f32; 4]; 3]>,
     player_anim_states: [PlayerAnimState; 128],
@@ -725,6 +726,13 @@ struct ViewerApp {
     // Cached POV player's live BSP PVS bitset for suppressing phantom disabled seeds inside PVS
     pov_pvs_cluster: i32,
     pov_pvs_bits: Vec<u64>,
+    // Cached static world decal raycasts/lighting/quads & settled ragdoll poses/lighting
+    decal_cache: WorldDecalCache,
+    ragdoll_pose_cache: FxHashMap<usize, Vec<[[f32; 4]; 3]>>,
+    ragdoll_settled_cache: FxHashMap<usize, CachedSettledRagdoll>,
+    ragdoll_fall_light_cache: FxHashMap<usize, EntityLightCache>,
+    seed_prop_anim_frame_cache: Vec<(usize, u32)>,
+    path_lower_scratch: String,
 
     // Sub-tick cached egui tessellation (rebuilt immediately on any input, tick change, active
     // floating 3D damage numbers, state change, or at >=125 Hz for smooth timeline playhead!)
@@ -791,17 +799,78 @@ fn sample_cached_lighting(
     (amb_top, amb_bot, sun_vis, cubemap_id)
 }
 
+#[derive(Clone, Copy)]
+struct CachedSettledRagdoll {
+    rx: f32,
+    ry: f32,
+    settled_z: f32,
+    m4: [[f32; 4]; 4],
+    amb_top: [f32; 3],
+    amb_bot: [f32; 3],
+    sun_vis: f32,
+    cubemap_id: u32,
+}
+
+#[derive(Clone, Copy)]
+struct ResolvedDecalSurface {
+    hit_pos: [f32; 3],
+    hit_n: [f32; 3],
+    is_brush: bool,
+    lit: [f32; 3],
+    u0: [f32; 3],
+    v0: [f32; 3],
+    /// Window-relative `idx` for which `verts` / `supported_ok` were built (u32::MAX = unbuilt).
+    last_idx: u32,
+    supported_ok: bool,
+    radius: f32,
+    verts: [FxVertex; 6],
+}
+
+#[derive(Default)]
+struct WorldDecalCache {
+    scorch: FxHashMap<usize, Option<ResolvedDecalSurface>>,
+    blood: FxHashMap<usize, Option<ResolvedDecalSurface>>,
+}
+
+impl WorldDecalCache {
+    fn clear(&mut self) {
+        self.scorch.clear();
+        self.blood.clear();
+    }
+}
+
+#[inline]
+fn ends_with_ascii_icase(haystack: &str, needle_lower: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle_lower.as_bytes();
+    if hb.len() < nb.len() {
+        return false;
+    }
+    let tail = &hb[hb.len() - nb.len()..];
+    for i in 0..nb.len() {
+        if tail[i].to_ascii_lowercase() != nb[i] {
+            return false;
+        }
+    }
+    true
+}
+
 #[derive(Default)]
 struct BenchFrameProf {
     sample_ns: u64,
     egui_ns: u64,
     players_light_ns: u64,
     players_anim_ns: u64,
+    ragdolls_ns: u64,
     viewmodel_ns: u64,
     projectiles_ns: u64,
     dyn_props_light_ns: u64,
     dyn_props_other_ns: u64,
+    decals_ns: u64,
     combat_fx_ns: u64,
+    map_fx_ns: u64,
+    portrait_ns: u64,
+    vgui_ns: u64,
     draw_ns: u64,
     event_gap_ns: u64,
     players_lit: u64,
@@ -1003,6 +1072,12 @@ impl ViewerApp {
             seed_prop_light_cache: Vec::new(),
             pov_pvs_cluster: -2,
             pov_pvs_bits: Vec::new(),
+            decal_cache: WorldDecalCache::default(),
+            ragdoll_pose_cache: FxHashMap::default(),
+            ragdoll_settled_cache: FxHashMap::default(),
+            ragdoll_fall_light_cache: FxHashMap::default(),
+            seed_prop_anim_frame_cache: Vec::with_capacity(32),
+            path_lower_scratch: String::with_capacity(128),
             cached_egui_prims: Vec::new(),
             cached_egui_screen: [1600.0, 920.0],
             cached_egui_ppp: 1.0,
@@ -1282,10 +1357,14 @@ impl ViewerApp {
                                         }
                                         self.gui.map_stats = stats;
                                         self.light_cache_gen = self.light_cache_gen.wrapping_add(1).max(1);
+                                        self.decal_cache.clear();
+                                        self.ragdoll_settled_cache.clear();
+                                        self.ragdoll_fall_light_cache.clear();
                                     }
                                 }
                                 if let Some(pack) = pack_taken {
                                     self.model_pack = pack;
+                                    self.ragdoll_pose_cache.clear();
                                 }
                             }
                             Err(_) => {
@@ -1299,6 +1378,9 @@ impl ViewerApp {
                                     vgui.set_bsp_pak(None);
                                 }
                                 self.light_cache_gen = self.light_cache_gen.wrapping_add(1).max(1);
+                                self.decal_cache.clear();
+                                self.ragdoll_settled_cache.clear();
+                                self.ragdoll_fall_light_cache.clear();
                                 self.gui.map_stats = LoadedMapStats {
                                     map_name: new_map,
                                     has_bsp: false,
@@ -1319,6 +1401,7 @@ impl ViewerApp {
                                 }
                             }
                             self.model_pack = pack;
+                            self.ragdoll_pose_cache.clear();
                         }
                     }
 
@@ -1337,6 +1420,10 @@ impl ViewerApp {
                     let kill_cnt = tl.kills.len() as u32;
                     let is_stv = tl.is_stv;
                     self.timeline = Some(tl);
+                    self.decal_cache.clear();
+                    self.ragdoll_pose_cache.clear();
+                    self.ragdoll_settled_cache.clear();
+                    self.ragdoll_fall_light_cache.clear();
                     self.rebuild_bsp_seed_tables();
                     self.particle_mgr.clear();
                     self.vm_particle_mgr.clear();
@@ -1404,6 +1491,7 @@ impl ViewerApp {
                     }
                 }
                 self.model_pack = pack;
+                self.ragdoll_pose_cache.clear();
             }
         }
 
@@ -1760,17 +1848,32 @@ impl ViewerApp {
             }
         }
 
-        // Run egui NLE layout pass (reuses cached primitives across sub-tick high-FPS frames
-        // whenever there is no input, no active 3D floating damage numbers, same demo tick, and <8ms elapsed!)
+        // Run egui NLE layout pass (reuses cached primitives across high-FPS frames!).
+        // - In fullscreen `--no-gui` mode with VGUI2 active and no pending input, skip egui completely!
+        // - With Studio GUI visible, rebuild immediately on input/state changes, and cap passive
+        //   playback chrome updates (playhead/timecode/Players tab) to ~30 Hz (~33.3 ms).
         let t_egui = if prof_frame { Some(Instant::now()) } else { None };
-        let need_egui = self.egui_dirty
-            || self.egui_gen == 0
-            || self.gui.has_active_damage_numbers
-            || self.gui.loading_message.is_some()
-            || self.timeline.is_none()
-            || self.screenshot.is_some()
-            || self.sampled.tick != self.egui_last_tick
-            || now.duration_since(self.egui_last_run).as_micros() >= 8_000;
+        let egui_legacy_dmg = !self.gui.vgui_hud_active && self.gui.has_active_damage_numbers;
+        let egui_fullscreen_idle = !self.gui.visible
+            && self.gui.vgui_hud_active
+            && self.egui_gen > 0
+            && !self.egui_dirty
+            && self.gui.loading_message.is_none()
+            && self.timeline.is_some()
+            && self.screenshot.is_none();
+        let need_egui = if egui_fullscreen_idle {
+            false
+        } else {
+            self.egui_dirty
+                || self.egui_gen == 0
+                || egui_legacy_dmg
+                || self.gui.loading_message.is_some()
+                || self.timeline.is_none()
+                || self.screenshot.is_some()
+                || (self.gui.visible
+                    && self.sampled.tick != self.egui_last_tick
+                    && now.duration_since(self.egui_last_run).as_micros() >= 33_333)
+        };
 
         let (egui_textures_delta, actions) = if need_egui {
             self.egui_dirty = false;
@@ -2236,11 +2339,16 @@ impl ViewerApp {
 
         let mut players_light_ns = 0u64;
         let mut players_anim_ns = 0u64;
+        let mut ragdolls_ns = 0u64;
         let mut viewmodel_ns = 0u64;
         let mut projectiles_ns = 0u64;
         let mut dyn_props_light_ns = 0u64;
         let mut dyn_props_other_ns = 0u64;
+        let mut decals_ns = 0u64;
         let mut combat_fx_ns = 0u64;
+        let mut map_fx_ns = 0u64;
+        let mut portrait_ns = 0u64;
+        let mut vgui_ns = 0u64;
         let mut players_lit = 0u64;
         let mut props_lit = 0u64;
 
@@ -2583,6 +2691,8 @@ impl ViewerApp {
                                         slice: sl,
                                         blend: ModelBlendPass::Opaque,
                                         model_mat: m4,
+                                        bound_center: [p.origin[0], p.origin[1], p.origin[2] + 44.0],
+                                        bound_radius: 120.0,
                                         tint: [1.0, 1.0, 1.0],
                                         uber_glow,
                                         burn_level,
@@ -2602,6 +2712,8 @@ impl ViewerApp {
                                 slice: class_slice,
                                 blend: ModelBlendPass::Opaque,
                                 model_mat: m4,
+                                bound_center: [p.origin[0], p.origin[1], p.origin[2] + 44.0],
+                                bound_radius: 120.0,
                                 tint: [1.0, 1.0, 1.0],
                                 uber_glow,
                                 burn_level,
@@ -2787,11 +2899,14 @@ impl ViewerApp {
                                         0.0
                                     };
                                     let mut att_done = false;
-                                    if let Some((bm, att_local)) = bonemerge_onto_skeleton_with_att(
+                                    let pmap = wm.bonemerge_map_for_class(cid, &anim.bone_name_to_idx);
+                                    if let Some((bm, att_local)) = bonemerge_onto_skeleton_mapped(
                                         &self.player_globals,
-                                        &anim.bone_name_to_idx,
+                                        pmap,
                                         fb_hand,
                                         &wm.bones,
+                                        &wm.local_binds,
+                                        wm.barrel_bone_idx,
                                         MAX_BONE_MATRICES,
                                         barrel_angle,
                                         wm.muzzle_attachment.as_ref(),
@@ -2816,6 +2931,8 @@ impl ViewerApp {
                                                     blend
                                                 },
                                                 model_mat: m4,
+                                                bound_center: [p.origin[0], p.origin[1], p.origin[2] + 44.0],
+                                                bound_radius: 120.0,
                                                 tint: [1.0, 1.0, 1.0],
                                                 uber_glow,
                                                 burn_level: 0.0,
@@ -2860,6 +2977,8 @@ impl ViewerApp {
                                                         blend
                                                     },
                                                     model_mat: w_mat,
+                                                    bound_center: [p.origin[0], p.origin[1], p.origin[2] + 44.0],
+                                                    bound_radius: 120.0,
                                                     tint: [1.0, 1.0, 1.0],
                                                     uber_glow,
                                                     burn_level: 0.0,
@@ -2973,12 +3092,18 @@ impl ViewerApp {
                                             )
                                         };
 
-                                    if let Some(bm) = bonemerge_onto_skeleton(
+                                    let wr_pmap =
+                                        wmesh.bonemerge_map_for_class(cid, &anim.bone_name_to_idx);
+                                    if let Some((bm, _)) = bonemerge_onto_skeleton_mapped(
                                         &self.player_globals,
-                                        &anim.bone_name_to_idx,
+                                        wr_pmap,
                                         anim.head_bone_idx,
                                         &wmesh.bones,
+                                        &wmesh.local_binds,
+                                        None,
                                         MAX_BONE_MATRICES,
+                                        0.0,
+                                        None,
                                         &mut self.bone_mats,
                                     ) {
                                         let (m4, boff) = match bm {
@@ -3001,6 +3126,8 @@ impl ViewerApp {
                                                         blend
                                                     },
                                                     model_mat: m4,
+                                                    bound_center: [p.origin[0], p.origin[1], p.origin[2] + 44.0],
+                                                    bound_radius: 120.0,
                                                     tint: wr_tint,
                                                     uber_glow,
                                                     // Exact Valve `CProxyBurnLevel::OnBind` (`c_tf_player.cpp:1848-1865`):
@@ -3165,6 +3292,8 @@ impl ViewerApp {
                             self.glow_draws.push(GlowDraw {
                                 slice: md.slice,
                                 model_mat: md.model_mat,
+                                bound_center: md.bound_center,
+                                bound_radius: md.bound_radius,
                                 bone_offset: md.bone_offset,
                                 color: gcol,
                                 mode: gmode,
@@ -3191,6 +3320,7 @@ impl ViewerApp {
             }
 
             // Grounded fallen mercenary corpses (`CTFRagdoll`, Valve `cl_ragdoll_fade_time = 15s`)
+            let t_rg = if prof_frame { Some(Instant::now()) } else { None };
             if self.gui.show_class_models {
                 if let Some(tl) = &self.timeline {
                     if !tl.ragdolls.is_empty() {
@@ -3200,7 +3330,7 @@ impl ViewerApp {
                         let start_idx = tl.ragdolls[..end_idx].partition_point(|r| r.tick < min_tick);
                         let mut seen_player_mask: u128 = 0;
                         let mut drawn_ragdolls = 0usize;
-                        for rg in tl.ragdolls[start_idx..end_idx].iter().rev() {
+                        for (rel_rev_i, rg) in tl.ragdolls[start_idx..end_idx].iter().rev().enumerate() {
                             if drawn_ragdolls >= 20 {
                                 break;
                             }
@@ -3216,144 +3346,316 @@ impl ViewerApp {
                             if class_slice.index_count == 0 {
                                 continue;
                             }
+                            let global_rg_idx = end_idx - 1 - rel_rev_i;
                             let age_s = ((self.cur_tick - rg.tick as f64)
                                 * tick_interval as f64)
                                 .clamp(0.0, 15.0) as f32;
-                            // Deterministic horizontal impulse slide + BSP wall & floor settle
-                            let imp_x = rg.vel[0] * 0.10 + rg.force[0] * 0.005;
-                            let imp_y = rg.vel[1] * 0.10 + rg.force[1] * 0.005;
-                            let imp_len = (imp_x * imp_x + imp_y * imp_y).sqrt();
-                            let slide_dist = imp_len.clamp(4.0, 22.0);
-                            let (dir_x, dir_y) = if imp_len > 1.0 {
-                                (imp_x / imp_len, imp_y / imp_len)
-                            } else {
-                                let yrad = rg.yaw.to_radians();
-                                (-yrad.cos(), -yrad.sin())
-                            };
+                            let supine = ((rg.tick ^ rg.player_id as i32) & 1) == 0;
                             let fall_t = (age_s / 0.42).clamp(0.0, 1.0);
                             let ease_t = 1.0 - (1.0 - fall_t) * (1.0 - fall_t);
-                            let target_xy = [
-                                rg.origin[0] + dir_x * slide_dist * ease_t,
-                                rg.origin[1] + dir_y * slide_dist * ease_t,
-                            ];
-                            let probe_a = [rg.origin[0], rg.origin[1], rg.origin[2] + 24.0];
-                            let probe_b = [target_xy[0], target_xy[1], rg.origin[2] + 24.0];
-                            let (mut rx, mut ry) = (target_xy[0], target_xy[1]);
-                            if let Some((frac, hn)) = bsp_tree.trace_brush_ray(probe_a, probe_b) {
-                                if frac > 0.01 && frac < 1.0 {
-                                    rx = probe_a[0] + (probe_b[0] - probe_a[0]) * frac + hn[0] * 14.0;
-                                    ry = probe_a[1] + (probe_b[1] - probe_a[1]) * frac + hn[1] * 14.0;
-                                }
-                            }
-                            // Drop cleanly onto BSP floor beneath settled XY. Note that BSP brush
-                            // raycasts pass through terrain displacements (e.g. Barnblitz snow &
-                            // Swiftwater grass), so only snap to a lower brush when the victim was
-                            // airborne or the brush is within 18 HU of the death origin!
-                            let max_drop = if rg.vel[2].abs() > 110.0 { 160.0 } else { 18.0 };
-                            let down_a = [rx, ry, rg.origin[2] + 24.0];
-                            let down_b = [rx, ry, rg.origin[2] - max_drop];
-                            let (floor_z, floor_n) =
-                                if let Some((frac, hn)) = bsp_tree.trace_brush_ray(down_a, down_b) {
-                                    if frac > 0.01 && frac < 0.99 {
-                                        let fz = down_a[2] + (down_b[2] - down_a[2]) * frac;
-                                        let nlen = (hn[0] * hn[0] + hn[1] * hn[1] + hn[2] * hn[2]).sqrt();
-                                        let fnrm = if nlen > 0.5 && hn[2] > 0.35 {
-                                            [hn[0] / nlen, hn[1] / nlen, hn[2] / nlen]
+
+                            // Settled ragdolls (age >= 0.42s, 97% of lifetime) are completely static:
+                            // cache their floor raycasts, slope-aligned matrix, and VRAD lighting!
+                            let (rx, ry, settled_z, m4, amb_top, amb_bot, sun_vis, rg_cubemap) =
+                                if ease_t >= 1.0 {
+                                    let cached = if let Some(&c) =
+                                        self.ragdoll_settled_cache.get(&global_rg_idx)
+                                    {
+                                        c
+                                    } else {
+                                        let imp_x = rg.vel[0] * 0.10 + rg.force[0] * 0.005;
+                                        let imp_y = rg.vel[1] * 0.10 + rg.force[1] * 0.005;
+                                        let imp_len = (imp_x * imp_x + imp_y * imp_y).sqrt();
+                                        let slide_dist = imp_len.clamp(4.0, 22.0);
+                                        let (dir_x, dir_y) = if imp_len > 1.0 {
+                                            (imp_x / imp_len, imp_y / imp_len)
                                         } else {
-                                            [0.0, 0.0, 1.0]
+                                            let yrad = rg.yaw.to_radians();
+                                            (-yrad.cos(), -yrad.sin())
                                         };
-                                        (fz, fnrm)
+                                        let target_xy = [
+                                            rg.origin[0] + dir_x * slide_dist,
+                                            rg.origin[1] + dir_y * slide_dist,
+                                        ];
+                                        let probe_a =
+                                            [rg.origin[0], rg.origin[1], rg.origin[2] + 24.0];
+                                        let probe_b =
+                                            [target_xy[0], target_xy[1], rg.origin[2] + 24.0];
+                                        let (mut rx, mut ry) = (target_xy[0], target_xy[1]);
+                                        if let Some((frac, hn)) =
+                                            bsp_tree.trace_brush_ray(probe_a, probe_b)
+                                        {
+                                            if frac > 0.01 && frac < 1.0 {
+                                                rx = probe_a[0]
+                                                    + (probe_b[0] - probe_a[0]) * frac
+                                                    + hn[0] * 14.0;
+                                                ry = probe_a[1]
+                                                    + (probe_b[1] - probe_a[1]) * frac
+                                                    + hn[1] * 14.0;
+                                            }
+                                        }
+                                        let max_drop =
+                                            if rg.vel[2].abs() > 110.0 { 160.0 } else { 18.0 };
+                                        let down_a = [rx, ry, rg.origin[2] + 24.0];
+                                        let down_b = [rx, ry, rg.origin[2] - max_drop];
+                                        let (floor_z, floor_n) = if let Some((frac, hn)) =
+                                            bsp_tree.trace_brush_ray(down_a, down_b)
+                                        {
+                                            if frac > 0.01 && frac < 0.99 {
+                                                let fz =
+                                                    down_a[2] + (down_b[2] - down_a[2]) * frac;
+                                                let nlen = (hn[0] * hn[0]
+                                                    + hn[1] * hn[1]
+                                                    + hn[2] * hn[2])
+                                                    .sqrt();
+                                                let fnrm = if nlen > 0.5 && hn[2] > 0.35 {
+                                                    [hn[0] / nlen, hn[1] / nlen, hn[2] / nlen]
+                                                } else {
+                                                    [0.0, 0.0, 1.0]
+                                                };
+                                                (fz, fnrm)
+                                            } else {
+                                                (rg.origin[2], [0.0, 0.0, 1.0])
+                                            }
+                                        } else {
+                                            (rg.origin[2], [0.0, 0.0, 1.0])
+                                        };
+                                        let settled_z = floor_z + 7.5;
+                                        let lie_yaw = dir_y.atan2(dir_x);
+                                        let mut fwd = [lie_yaw.cos(), lie_yaw.sin(), 0.0f32];
+                                        let fdot = fwd[0] * floor_n[0]
+                                            + fwd[1] * floor_n[1]
+                                            + fwd[2] * floor_n[2];
+                                        fwd = [
+                                            fwd[0] - floor_n[0] * fdot,
+                                            fwd[1] - floor_n[1] * fdot,
+                                            fwd[2] - floor_n[2] * fdot,
+                                        ];
+                                        let flen = (fwd[0] * fwd[0]
+                                            + fwd[1] * fwd[1]
+                                            + fwd[2] * fwd[2])
+                                            .sqrt()
+                                            .max(1e-4);
+                                        fwd = [fwd[0] / flen, fwd[1] / flen, fwd[2] / flen];
+                                        let left = cross3(floor_n, fwd);
+                                        let tilt_rad =
+                                            (if supine { -86.0f32 } else { 86.0f32 }).to_radians();
+                                        let (st, ct) = tilt_rad.sin_cos();
+                                        let bx = [
+                                            fwd[0] * ct - floor_n[0] * st,
+                                            fwd[1] * ct - floor_n[1] * st,
+                                            fwd[2] * ct - floor_n[2] * st,
+                                        ];
+                                        let bz = [
+                                            fwd[0] * st + floor_n[0] * ct,
+                                            fwd[1] * st + floor_n[1] * ct,
+                                            fwd[2] * st + floor_n[2] * ct,
+                                        ];
+                                        let by = left;
+                                        let px = rx - bz[0] * 32.0;
+                                        let py = ry - bz[1] * 32.0;
+                                        let pz = settled_z - bz[2] * 32.0;
+                                        let m4 = [
+                                            [bx[0], bx[1], bx[2], 0.0],
+                                            [by[0], by[1], by[2], 0.0],
+                                            [bz[0], bz[1], bz[2], 0.0],
+                                            [px, py, pz, 1.0],
+                                        ];
+                                        let (amb_top, amb_bot, sun_vis, key_dir, key_luma) =
+                                            bsp_tree.sample_entity_lighting_with_key(
+                                                [rx, ry, settled_z + 18.0],
+                                                &bsp_env,
+                                            );
+                                        let cubemap_id = pack_cubemap_and_key_light(
+                                            bsp_tree.nearest_cubemap([rx, ry, settled_z + 18.0]),
+                                            key_dir,
+                                            key_luma,
+                                        );
+                                        let entry = CachedSettledRagdoll {
+                                            rx,
+                                            ry,
+                                            settled_z,
+                                            m4,
+                                            amb_top,
+                                            amb_bot,
+                                            sun_vis,
+                                            cubemap_id,
+                                        };
+                                        self.ragdoll_settled_cache.insert(global_rg_idx, entry);
+                                        entry
+                                    };
+                                    let cdx = cached.rx - cam_pos[0];
+                                    let cdy = cached.ry - cam_pos[1];
+                                    let cdz = cached.settled_z - cam_pos[2];
+                                    if cdx * cdx + cdy * cdy + cdz * cdz > 2200.0 * 2200.0 {
+                                        continue;
+                                    }
+                                    (
+                                        cached.rx,
+                                        cached.ry,
+                                        cached.settled_z,
+                                        cached.m4,
+                                        cached.amb_top,
+                                        cached.amb_bot,
+                                        cached.sun_vis,
+                                        cached.cubemap_id,
+                                    )
+                                } else {
+                                    // Deterministic horizontal impulse slide + BSP wall & floor settle
+                                    let imp_x = rg.vel[0] * 0.10 + rg.force[0] * 0.005;
+                                    let imp_y = rg.vel[1] * 0.10 + rg.force[1] * 0.005;
+                                    let imp_len = (imp_x * imp_x + imp_y * imp_y).sqrt();
+                                    let slide_dist = imp_len.clamp(4.0, 22.0);
+                                    let (dir_x, dir_y) = if imp_len > 1.0 {
+                                        (imp_x / imp_len, imp_y / imp_len)
+                                    } else {
+                                        let yrad = rg.yaw.to_radians();
+                                        (-yrad.cos(), -yrad.sin())
+                                    };
+                                    let target_xy = [
+                                        rg.origin[0] + dir_x * slide_dist * ease_t,
+                                        rg.origin[1] + dir_y * slide_dist * ease_t,
+                                    ];
+                                    let probe_a = [rg.origin[0], rg.origin[1], rg.origin[2] + 24.0];
+                                    let probe_b = [target_xy[0], target_xy[1], rg.origin[2] + 24.0];
+                                    let (mut rx, mut ry) = (target_xy[0], target_xy[1]);
+                                    if let Some((frac, hn)) =
+                                        bsp_tree.trace_brush_ray(probe_a, probe_b)
+                                    {
+                                        if frac > 0.01 && frac < 1.0 {
+                                            rx = probe_a[0]
+                                                + (probe_b[0] - probe_a[0]) * frac
+                                                + hn[0] * 14.0;
+                                            ry = probe_a[1]
+                                                + (probe_b[1] - probe_a[1]) * frac
+                                                + hn[1] * 14.0;
+                                        }
+                                    }
+                                    let max_drop =
+                                        if rg.vel[2].abs() > 110.0 { 160.0 } else { 18.0 };
+                                    let down_a = [rx, ry, rg.origin[2] + 24.0];
+                                    let down_b = [rx, ry, rg.origin[2] - max_drop];
+                                    let (floor_z, floor_n) = if let Some((frac, hn)) =
+                                        bsp_tree.trace_brush_ray(down_a, down_b)
+                                    {
+                                        if frac > 0.01 && frac < 0.99 {
+                                            let fz = down_a[2] + (down_b[2] - down_a[2]) * frac;
+                                            let nlen = (hn[0] * hn[0]
+                                                + hn[1] * hn[1]
+                                                + hn[2] * hn[2])
+                                                .sqrt();
+                                            let fnrm = if nlen > 0.5 && hn[2] > 0.35 {
+                                                [hn[0] / nlen, hn[1] / nlen, hn[2] / nlen]
+                                            } else {
+                                                [0.0, 0.0, 1.0]
+                                            };
+                                            (fz, fnrm)
+                                        } else {
+                                            (rg.origin[2], [0.0, 0.0, 1.0])
+                                        }
                                     } else {
                                         (rg.origin[2], [0.0, 0.0, 1.0])
+                                    };
+                                    let settled_z =
+                                        rg.origin[2] + (floor_z + 7.5 - rg.origin[2]) * ease_t;
+                                    let cdx = rx - cam_pos[0];
+                                    let cdy = ry - cam_pos[1];
+                                    let cdz = settled_z - cam_pos[2];
+                                    if cdx * cdx + cdy * cdy + cdz * cdz > 2200.0 * 2200.0 {
+                                        continue;
                                     }
-                                } else {
-                                    (rg.origin[2], [0.0, 0.0, 1.0])
+                                    let lie_yaw = dir_y.atan2(dir_x);
+                                    let mut fwd = [lie_yaw.cos(), lie_yaw.sin(), 0.0f32];
+                                    let fdot = fwd[0] * floor_n[0]
+                                        + fwd[1] * floor_n[1]
+                                        + fwd[2] * floor_n[2];
+                                    fwd = [
+                                        fwd[0] - floor_n[0] * fdot,
+                                        fwd[1] - floor_n[1] * fdot,
+                                        fwd[2] - floor_n[2] * fdot,
+                                    ];
+                                    let flen = (fwd[0] * fwd[0]
+                                        + fwd[1] * fwd[1]
+                                        + fwd[2] * fwd[2])
+                                        .sqrt()
+                                        .max(1e-4);
+                                    fwd = [fwd[0] / flen, fwd[1] / flen, fwd[2] / flen];
+                                    let left = cross3(floor_n, fwd);
+                                    let tilt_rad = (if supine { -86.0f32 } else { 86.0f32 }
+                                        * ease_t)
+                                        .to_radians();
+                                    let (st, ct) = tilt_rad.sin_cos();
+                                    let bx = [
+                                        fwd[0] * ct - floor_n[0] * st,
+                                        fwd[1] * ct - floor_n[1] * st,
+                                        fwd[2] * ct - floor_n[2] * st,
+                                    ];
+                                    let bz = [
+                                        fwd[0] * st + floor_n[0] * ct,
+                                        fwd[1] * st + floor_n[1] * ct,
+                                        fwd[2] * st + floor_n[2] * ct,
+                                    ];
+                                    let by = left;
+                                    let px = rx - bz[0] * (32.0 * ease_t);
+                                    let py = ry - bz[1] * (32.0 * ease_t);
+                                    let pz = settled_z - bz[2] * (32.0 * ease_t);
+                                    let m4 = [
+                                        [bx[0], bx[1], bx[2], 0.0],
+                                        [by[0], by[1], by[2], 0.0],
+                                        [bz[0], bz[1], bz[2], 0.0],
+                                        [px, py, pz, 1.0],
+                                    ];
+                                    let slot = self
+                                        .ragdoll_fall_light_cache
+                                        .entry(global_rg_idx)
+                                        .or_default();
+                                    let (amb_top, amb_bot, sun_vis, rg_cubemap) =
+                                        sample_cached_lighting(
+                                            slot,
+                                            self.light_cache_gen,
+                                            [rx, ry, settled_z + 18.0],
+                                            4.0,
+                                            bsp_tree,
+                                            &bsp_env,
+                                        );
+                                    (rx, ry, settled_z, m4, amb_top, amb_bot, sun_vis, rg_cubemap)
                                 };
-                            let settled_z = rg.origin[2] + (floor_z + 7.5 - rg.origin[2]) * ease_t;
-                            // Skip far offscreen ragdolls beyond 2200 HU
-                            let cdx = rx - cam_pos[0];
-                            let cdy = ry - cam_pos[1];
-                            let cdz = settled_z - cam_pos[2];
-                            if cdx * cdx + cdy * cdy + cdz * cdz > 2200.0 * 2200.0 {
-                                continue;
-                            }
+                            let _ = (rx, ry, settled_z);
 
-                            // Alternate supine (face-up, -86°) vs prone (+86°) deterministically and
-                            // align body plane to the local floor slope normal `floor_n`!
-                            let supine = ((rg.tick ^ rg.player_id as i32) & 1) == 0;
-                            let lie_yaw = dir_y.atan2(dir_x);
-                            let mut fwd = [lie_yaw.cos(), lie_yaw.sin(), 0.0f32];
-                            // Project forward vector onto floor plane
-                            let fdot = fwd[0] * floor_n[0] + fwd[1] * floor_n[1] + fwd[2] * floor_n[2];
-                            fwd = [
-                                fwd[0] - floor_n[0] * fdot,
-                                fwd[1] - floor_n[1] * fdot,
-                                fwd[2] - floor_n[2] * fdot,
-                            ];
-                            let flen = (fwd[0] * fwd[0] + fwd[1] * fwd[1] + fwd[2] * fwd[2])
-                                .sqrt()
-                                .max(1e-4);
-                            fwd = [fwd[0] / flen, fwd[1] / flen, fwd[2] / flen];
-                            let left = cross3(floor_n, fwd);
-                            // Tilt pitch from 0 -> ±86° around local `left` axis
-                            let tilt_rad = (if supine { -86.0f32 } else { 86.0f32 } * ease_t).to_radians();
-                            let (st, ct) = tilt_rad.sin_cos();
-                            let bx = [
-                                fwd[0] * ct - floor_n[0] * st,
-                                fwd[1] * ct - floor_n[1] * st,
-                                fwd[2] * ct - floor_n[2] * st,
-                            ];
-                            let bz = [
-                                fwd[0] * st + floor_n[0] * ct,
-                                fwd[1] * st + floor_n[1] * ct,
-                                fwd[2] * st + floor_n[2] * ct,
-                            ];
-                            let by = left;
-                            // Pivot around torso center (~32 HU up local +Z) so legs & head stay centered on death spot
-                            let px = rx - bz[0] * (32.0 * ease_t);
-                            let py = ry - bz[1] * (32.0 * ease_t);
-                            let pz = settled_z - bz[2] * (32.0 * ease_t);
-                            let m4 = [
-                                [bx[0], bx[1], bx[2], 0.0],
-                                [by[0], by[1], by[2], 0.0],
-                                [bz[0], bz[1], bz[2], 0.0],
-                                [px, py, pz, 1.0],
-                            ];
-
-                            let (amb_top, amb_bot, sun_vis, key_dir, key_luma) =
-                                bsp_tree.sample_entity_lighting_with_key(
-                                    [rx, ry, settled_z + 18.0],
-                                    &bsp_env,
-                                );
-                            let rg_cubemap = pack_cubemap_and_key_light(
-                                bsp_tree.nearest_cubemap([rx, ry, settled_z + 18.0]),
-                                key_dir,
-                                key_luma,
-                            );
+                            // Each ragdoll's airwalk pose depends solely on its static death
+                            // `(rg.tick, cid, supine)` — evaluate once per ragdoll and copy!
                             let bone_offset = if let Some(anim) = &self.model_pack.class_anims[cid] {
-                                if self.bone_mats.len() + anim.mesh_bones.len() <= MAX_BONE_MATRICES {
-                                    let mut rst = PlayerAnimState::default();
-                                    rst.update(
-                                        rg.tick as f64,
-                                        tick_interval,
-                                        rg.origin,
-                                        [0.0; 3],
-                                        rg.yaw,
-                                        cid as u8,
-                                        WeaponStance::Primary,
-                                        AirMode::Airwalk,
-                                        false,
-                                        false,
-                                        anim.stance_cps(WeaponStance::Primary),
-                                        PlayerGestureInput::default(),
-                                    );
-                                    let (boff, _, _) = anim.evaluate_pose(
-                                        &rst,
-                                        0.0,
-                                        if supine { -25.0 } else { 25.0 },
-                                        &mut self.bone_mats,
-                                        &mut self.player_globals,
-                                    );
+                                let cached_pose =
+                                    self.ragdoll_pose_cache.entry(global_rg_idx).or_insert_with(|| {
+                                        let mut tmp_bones =
+                                            Vec::with_capacity(anim.mesh_bones.len());
+                                        let mut rst = PlayerAnimState::default();
+                                        rst.update(
+                                            rg.tick as f64,
+                                            tick_interval,
+                                            rg.origin,
+                                            [0.0; 3],
+                                            rg.yaw,
+                                            cid as u8,
+                                            WeaponStance::Primary,
+                                            AirMode::Airwalk,
+                                            false,
+                                            false,
+                                            anim.stance_cps(WeaponStance::Primary),
+                                            PlayerGestureInput::default(),
+                                        );
+                                        anim.evaluate_pose(
+                                            &rst,
+                                            0.0,
+                                            if supine { -25.0 } else { 25.0 },
+                                            &mut tmp_bones,
+                                            &mut self.player_globals,
+                                        );
+                                        tmp_bones
+                                    });
+                                if self.bone_mats.len() + cached_pose.len() <= MAX_BONE_MATRICES {
+                                    let boff = self.bone_mats.len() as u32;
+                                    self.bone_mats.extend_from_slice(cached_pose);
                                     boff
                                 } else {
                                     u32::MAX
@@ -3387,6 +3689,8 @@ impl ViewerApp {
                                                 slice: sl,
                                                 blend: ModelBlendPass::Opaque,
                                                 model_mat: m4,
+                                                bound_center: [rx, ry, settled_z + 18.0],
+                                                bound_radius: 96.0,
                                                 tint,
                                                 uber_glow: 0.0,
                                                 burn_level: burn_lvl,
@@ -3407,6 +3711,8 @@ impl ViewerApp {
                                     slice: class_slice,
                                     blend: ModelBlendPass::Opaque,
                                     model_mat: m4,
+                                    bound_center: [rx, ry, settled_z + 18.0],
+                                    bound_radius: 96.0,
                                     tint,
                                     uber_glow: 0.0,
                                     burn_level: burn_lvl,
@@ -3424,6 +3730,9 @@ impl ViewerApp {
                         }
                     }
                 }
+            }
+            if let Some(t) = t_rg {
+                ragdolls_ns += t.elapsed().as_nanos() as u64;
             }
 
             let t_vm = if prof_frame { Some(Instant::now()) } else { None };
@@ -3557,6 +3866,8 @@ impl ViewerApp {
                                 slice: arm_slice,
                                 blend: ModelBlendPass::Opaque,
                                 model_mat: world_vm_mat4,
+                                bound_center: [0.0; 3],
+                                bound_radius: 0.0,
                                 tint: [1.0, 1.0, 1.0],
                                 uber_glow: pov_uber_glow,
                                 burn_level: 0.0,
@@ -3659,6 +3970,8 @@ impl ViewerApp {
                                                 blend
                                             },
                                             model_mat: m4,
+                                            bound_center: [0.0; 3],
+                                            bound_radius: 0.0,
                                             tint: [1.0, 1.0, 1.0],
                                             uber_glow: pov_uber_glow,
                                             burn_level: 0.0,
@@ -3952,6 +4265,8 @@ impl ViewerApp {
                             slice,
                             blend,
                             model_mat: m4,
+                            bound_center: pr.origin,
+                            bound_radius: 48.0,
                             tint,
                             uber_glow: pr_uber,
                             burn_level: 0.0,
@@ -4016,7 +4331,7 @@ impl ViewerApp {
                         // even while persisted out of the POV player's PVS!
                         let mut eff_skin = dp.skin as i32;
                         let mut eff_body = dp.body;
-                        if mpath.to_ascii_lowercase().ends_with("cappoint_hologram.mdl") {
+                        if ends_with_ascii_icase(mpath, "cappoint_hologram.mdl") {
                             if let (Some(obj), Some(cp_idx)) =
                                 (self.sampled.objective, bsp_tree.cp_index_at(dp.origin))
                             {
@@ -4036,8 +4351,16 @@ impl ViewerApp {
                             .precache_props
                             .get(&(dp.model_index, eff_skin))
                             .or_else(|| {
-                                let lower = mpath.trim().replace('\\', "/").to_ascii_lowercase();
-                                self.model_pack.get_path_prop(&lower, eff_skin)
+                                self.path_lower_scratch.clear();
+                                for b in mpath.trim().bytes() {
+                                    self.path_lower_scratch.push(if b == b'\\' {
+                                        '/'
+                                    } else {
+                                        (b.to_ascii_lowercase()) as char
+                                    });
+                                }
+                                self.model_pack
+                                    .get_path_prop(self.path_lower_scratch.as_str(), eff_skin)
                             })
                             .or_else(|| self.model_pack.precache_props.get(&(dp.model_index, 0)));
                         if let Some(de) = entry {
@@ -4090,6 +4413,7 @@ impl ViewerApp {
                                 } else {
                                     u32::MAX
                                 };
+                                let dp_bound_r = de.bound_radius * dp.scale.max(1.0);
                                 let dp_first_draw = self.model_draws.len();
                                 let mut emit_slices = |slices: ModelSlices| {
                                     slices.for_each_non_empty(|slice, blend| {
@@ -4097,6 +4421,8 @@ impl ViewerApp {
                                             slice,
                                             blend,
                                             model_mat: m4,
+                                            bound_center: dp.origin,
+                                            bound_radius: dp_bound_r,
                                             tint: [1.0, 1.0, 1.0],
                                             uber_glow: 0.0,
                                             burn_level: 0.0,
@@ -4189,6 +4515,8 @@ impl ViewerApp {
                                             self.glow_draws.push(GlowDraw {
                                                 slice: md.slice,
                                                 model_mat: md.model_mat,
+                                                bound_center: md.bound_center,
+                                                bound_radius: md.bound_radius,
                                                 bone_offset: md.bone_offset,
                                                 color: gcol,
                                                 mode: gmode,
@@ -4265,6 +4593,7 @@ impl ViewerApp {
                     });
                 }
                 if self.gui.show_class_models && !bsp_tree.seed_props.is_empty() {
+                    self.seed_prop_anim_frame_cache.clear();
                     if self.seed_prop_light_cache.len() < bsp_tree.seed_props.len() {
                         self.seed_prop_light_cache
                             .resize(bsp_tree.seed_props.len(), EntityLightCache::default());
@@ -4346,10 +4675,17 @@ impl ViewerApp {
                             seed.scale,
                         ));
                         let bone_offset = if let Some(ref prop_anim) = de.prop_anim {
-                            if self.bone_mats.len() + prop_anim.mesh_bones.len()
+                            let anim_key = std::sync::Arc::as_ptr(prop_anim) as usize;
+                            if let Some(&(_, cached_boff)) = self
+                                .seed_prop_anim_frame_cache
+                                .iter()
+                                .find(|&&(k, _)| k == anim_key)
+                            {
+                                cached_boff
+                            } else if self.bone_mats.len() + prop_anim.mesh_bones.len()
                                 <= MAX_BONE_MATRICES
                             {
-                                prop_anim.evaluate(
+                                let boff = prop_anim.evaluate(
                                     0,
                                     0,
                                     1.0,
@@ -4361,19 +4697,24 @@ impl ViewerApp {
                                     tl.tick_interval as f64,
                                     time_secs,
                                     &mut self.bone_mats,
-                                )
+                                );
+                                self.seed_prop_anim_frame_cache.push((anim_key, boff));
+                                boff
                             } else {
                                 u32::MAX
                             }
                         } else {
                             u32::MAX
                         };
+                        let sp_bound_r = de.bound_radius;
                         let mut emit_slices = |slices: ModelSlices| {
                             slices.for_each_non_empty(|slice, blend| {
                                 self.model_draws.push(ModelDraw {
                                     slice,
                                     blend,
                                     model_mat: m4,
+                                    bound_center: seed.origin,
+                                    bound_radius: sp_bound_r,
                                     tint: [1.0, 1.0, 1.0],
                                     uber_glow: 0.0,
                                     burn_level: 0.0,
@@ -4411,8 +4752,8 @@ impl ViewerApp {
                 // Real-time TF2 Combat FX: projected world blood & scorch decals, Medigun healing
                 // beams, authentic `.pcf` SpriteCard fire, flamethrowers, burning players, wall/midair
                 // explosions, rocket trails, airblasts, overhead crit/minicrit text, tracers, & dynamic lights!
-                let t_fx = if prof_frame { Some(Instant::now()) } else { None };
                 if self.gui.show_combat_fx {
+                    let t_dec = if prof_frame { Some(Instant::now()) } else { None };
                     emit_world_decals(
                         tl,
                         self.cur_tick,
@@ -4421,8 +4762,13 @@ impl ViewerApp {
                         bsp_tree,
                         &bsp_env,
                         self.particle_bank.decal_tex_ids,
+                        &mut self.decal_cache,
                         &mut self.fx_verts,
                     );
+                    if let Some(t) = t_dec {
+                        decals_ns += t.elapsed().as_nanos() as u64;
+                    }
+                    let t_fx = if prof_frame { Some(Instant::now()) } else { None };
                     emit_combat_fx(
                         tl,
                         &self.sampled,
@@ -4438,6 +4784,7 @@ impl ViewerApp {
                         cam_yaw,
                         active_fov,
                         source_fov_43_to_fov_y(self.gui.vm_fov_deg),
+                        aspect,
                         bsp_tree,
                         &self.player_muzzle_cp0,
                         &self.player_burn_hitboxes,
@@ -4450,13 +4797,14 @@ impl ViewerApp {
                         &mut self.vm_fx_verts,
                         &mut self.dlights,
                     );
-                }
-                if let Some(t) = t_fx {
-                    combat_fx_ns += t.elapsed().as_nanos() as u64;
+                    if let Some(t) = t_fx {
+                        combat_fx_ns += t.elapsed().as_nanos() as u64;
+                    }
                 }
             }
 
             // Static BSP `point_spotlight` volumetric light cones & `env_sprite`/`env_lightglow` lamp halos
+            let t_mfx = if prof_frame { Some(Instant::now()) } else { None };
             if !bsp_tree.map_spotlights.is_empty() || !bsp_tree.map_light_glows.is_empty() {
                 emit_map_light_fx(
                     bsp_tree,
@@ -4466,6 +4814,9 @@ impl ViewerApp {
                     cam_up,
                     &mut self.fx_verts,
                 );
+            }
+            if let Some(t) = t_mfx {
+                map_fx_ns += t.elapsed().as_nanos() as u64;
             }
 
             // Keep the 16 closest dynamic point lights to the active camera
@@ -4503,6 +4854,7 @@ impl ViewerApp {
         };
 
         // Build optional live 3D HUD Class Portrait (`cl_hud_playerclass_use_playermodel 1`)
+        let t_port = if prof_frame { Some(Instant::now()) } else { None };
         self.portrait_draws.clear();
         let mut portrait_vp_opt: Option<Mat4> = None;
         if render_scene
@@ -4629,6 +4981,8 @@ impl ViewerApp {
                                             slice: sl,
                                             blend: ModelBlendPass::Opaque,
                                             model_mat: world_p_mat4,
+                                            bound_center: [0.0; 3],
+                                            bound_radius: 0.0,
                                             tint: [1.0, 1.0, 1.0],
                                             uber_glow: 0.0,
                                             burn_level: 0.0,
@@ -4648,6 +5002,8 @@ impl ViewerApp {
                                     slice: class_slice,
                                     blend: ModelBlendPass::Opaque,
                                     model_mat: world_p_mat4,
+                                    bound_center: [0.0; 3],
+                                    bound_radius: 0.0,
                                     tint: [1.0, 1.0, 1.0],
                                     uber_glow: 0.0,
                                     burn_level: 0.0,
@@ -4673,12 +5029,18 @@ impl ViewerApp {
                                             } else {
                                                 anim.weapon_bone_idx.or(anim.weapon_bone_l_idx)
                                             };
-                                            if let Some(bm) = bonemerge_onto_skeleton(
+                                            let pmap = wm
+                                                .bonemerge_map_for_class(cid, &anim.bone_name_to_idx);
+                                            if let Some((bm, _)) = bonemerge_onto_skeleton_mapped(
                                                 &self.player_globals,
-                                                &anim.bone_name_to_idx,
+                                                pmap,
                                                 fb_hand,
                                                 &wm.bones,
+                                                &wm.local_binds,
+                                                None,
                                                 MAX_BONE_MATRICES,
+                                                0.0,
+                                                None,
                                                 &mut self.bone_mats,
                                             ) {
                                                 let (wm_m4, wm_boff) = match bm {
@@ -4700,6 +5062,8 @@ impl ViewerApp {
                                                             blend
                                                         },
                                                         model_mat: wm_m4,
+                                                        bound_center: [0.0; 3],
+                                                        bound_radius: 0.0,
                                                         tint: [1.0, 1.0, 1.0],
                                                         uber_glow: 0.0,
                                                         burn_level: 0.0,
@@ -4765,12 +5129,18 @@ impl ViewerApp {
                                                         ],
                                                     )
                                                 };
-                                            if let Some(bm) = bonemerge_onto_skeleton(
+                                            let wr_pmap = wmesh
+                                                .bonemerge_map_for_class(cid, &anim.bone_name_to_idx);
+                                            if let Some((bm, _)) = bonemerge_onto_skeleton_mapped(
                                                 &self.player_globals,
-                                                &anim.bone_name_to_idx,
+                                                wr_pmap,
                                                 anim.head_bone_idx,
                                                 &wmesh.bones,
+                                                &wmesh.local_binds,
+                                                None,
                                                 MAX_BONE_MATRICES,
+                                                0.0,
+                                                None,
                                                 &mut self.bone_mats,
                                             ) {
                                                 let (m4, boff) = match bm {
@@ -4793,6 +5163,8 @@ impl ViewerApp {
                                                                 blend
                                                             },
                                                             model_mat: m4,
+                                                            bound_center: [0.0; 3],
+                                                            bound_radius: 0.0,
                                                             tint: wr_tint,
                                                             uber_glow: 0.0,
                                                             burn_level: 0.0,
@@ -4855,8 +5227,12 @@ impl ViewerApp {
             view_proj: vp,
             draws: self.portrait_draws.as_slice(),
         });
+        if let Some(t) = t_port {
+            portrait_ns += t.elapsed().as_nanos() as u64;
+        }
 
         // Paint native VGUI2 TF2 HUD directly into Vulkan batch (clipped to 3D viewport!)
+        let t_vgui = if prof_frame { Some(Instant::now()) } else { None };
         let vgui_has_batch = if render_scene {
             if let (Some(tl), Some(vgui)) = (self.timeline.as_ref(), self.vgui_hud.as_mut()) {
                 let (vx, vy, vw_i, vh_i) = if let Some(vp) = viewport_px {
@@ -4896,7 +5272,11 @@ impl ViewerApp {
                 };
                 let (_batch, uploads) =
                     vgui.paint_frame(vx, vy, vw_i, vh_i, fb_w, fb_h, &hud_input);
-                self.gui.has_active_damage_numbers = vgui.has_active_damage_numbers;
+                if !self.gui.vgui_hud_active {
+                    self.gui.has_active_damage_numbers = vgui.has_active_damage_numbers;
+                } else {
+                    self.gui.has_active_damage_numbers = false;
+                }
                 if !uploads.is_empty() {
                     if let Err(e) = renderer.update_vgui_textures(&uploads) {
                         eprintln!("vgui texture upload error: {e}");
@@ -4917,6 +5297,9 @@ impl ViewerApp {
         } else {
             None
         };
+        if let Some(t) = t_vgui {
+            vgui_ns += t.elapsed().as_nanos() as u64;
+        }
 
         let egui_draw = if !self.cached_egui_prims.is_empty() {
             Some(EguiDrawData {
@@ -5024,11 +5407,16 @@ impl ViewerApp {
                     self.bench_prof.egui_ns += egui_ns;
                     self.bench_prof.players_light_ns += players_light_ns;
                     self.bench_prof.players_anim_ns += players_anim_ns;
+                    self.bench_prof.ragdolls_ns += ragdolls_ns;
                     self.bench_prof.viewmodel_ns += viewmodel_ns;
                     self.bench_prof.projectiles_ns += projectiles_ns;
                     self.bench_prof.dyn_props_light_ns += dyn_props_light_ns;
                     self.bench_prof.dyn_props_other_ns += dyn_props_other_ns;
+                    self.bench_prof.decals_ns += decals_ns;
                     self.bench_prof.combat_fx_ns += combat_fx_ns;
+                    self.bench_prof.map_fx_ns += map_fx_ns;
+                    self.bench_prof.portrait_ns += portrait_ns;
+                    self.bench_prof.vgui_ns += vgui_ns;
                     self.bench_prof.draw_ns += draw_ns;
                     self.bench_prof.event_gap_ns += gap_ns;
                     self.bench_prof.players_lit += players_lit;
@@ -5062,18 +5450,23 @@ impl ViewerApp {
                         let n = self.bench_count.max(1) as f64;
                         let bp = &self.bench_prof;
                         eprintln!(
-                            "[FRAME PROF avg us/frame] sample={:.1} egui={:.1} p_light={:.1}({:.1}/f) p_anim={:.1} vm={:.1} proj={:.1} dp_light={:.1}({:.1}/f) dp_other={:.1} fx={:.1} draw={:.1} gap={:.1} | draws={:.0} bones={:.0} fx_v={:.0} egui_p={:.0}",
+                            "[FRAME PROF avg us/frame] sample={:.1} egui={:.1} p_light={:.1}({:.1}/f) p_anim={:.1} rg={:.1} vm={:.1} proj={:.1} dp_light={:.1}({:.1}/f) dp_other={:.1} dec={:.1} fx={:.1} mfx={:.1} port={:.1} vgui={:.1} draw={:.1} gap={:.1} | draws={:.0} bones={:.0} fx_v={:.0} egui_p={:.0}",
                             bp.sample_ns as f64 / n / 1e3,
                             bp.egui_ns as f64 / n / 1e3,
                             bp.players_light_ns as f64 / n / 1e3,
                             bp.players_lit as f64 / n,
                             bp.players_anim_ns as f64 / n / 1e3,
+                            bp.ragdolls_ns as f64 / n / 1e3,
                             bp.viewmodel_ns as f64 / n / 1e3,
                             bp.projectiles_ns as f64 / n / 1e3,
                             bp.dyn_props_light_ns as f64 / n / 1e3,
                             bp.props_lit as f64 / n,
                             bp.dyn_props_other_ns as f64 / n / 1e3,
+                            bp.decals_ns as f64 / n / 1e3,
                             bp.combat_fx_ns as f64 / n / 1e3,
+                            bp.map_fx_ns as f64 / n / 1e3,
+                            bp.portrait_ns as f64 / n / 1e3,
+                            bp.vgui_ns as f64 / n / 1e3,
                             bp.draw_ns as f64 / n / 1e3,
                             bp.event_gap_ns as f64 / n / 1e3,
                             bp.model_draws as f64 / n,
@@ -5215,6 +5608,10 @@ impl ApplicationHandler for ViewerApp {
                     self.gui.vgui_hud_active = true;
                 }
             }
+            // Pre-allocate & single-thread pre-fault the persistent 2x64 MiB StagingRing BEFORE
+            // `upload_fx_textures` / world/model texture chunks so every async DMA copy hits warm PTEs
+            // and `pre_fault` never races with an in-flight staging transfer!
+            let _ = renderer.warm_staging_ring();
             if let Some(prx) = self.particle_rx.take() {
                 if let Ok(bank) = prx.recv() {
                     if let Err(e) = renderer.upload_fx_textures(&bank.textures, bank.legacy_fx_tex_ids) {
@@ -5225,9 +5622,6 @@ impl ApplicationHandler for ViewerApp {
                     self.vm_particle_mgr.clear();
                 }
             }
-            // Pre-allocate & single-thread pre-fault the persistent 2x64 MiB StagingRing while the
-            // main thread is otherwise idle (~t=22..40 ms) waiting for the first texture chunk!
-            let _ = renderer.warm_staging_ring();
 
             let mut world_stats = WorldPrintStats::empty();
             let mut has_bsp = false;
@@ -5771,10 +6165,15 @@ fn main() {
         None
     };
 
-    let hud_rx = opts.tf_dir.clone().map(spawn_hud_preload);
     let vgui_rx = match (opts.tf_dir.clone(), opts.hud_profile.clone()) {
         (Some(tf), Some(prof)) => Some(spawn_vgui_preload(tf, prof, opts.hud_minmode, None)),
         _ => None,
+    };
+    // Skip redundant legacy egui HUD asset preload (7 VTFs + 3 TTFs) when VGUI2 HUD is active!
+    let hud_rx = if vgui_rx.is_some() {
+        None
+    } else {
+        opts.tf_dir.clone().map(spawn_hud_preload)
     };
     let particle_rx = opts.tf_dir.clone().map(spawn_particle_preload);
     let browser_dir = opts
@@ -5855,6 +6254,7 @@ fn emit_combat_fx(
     cam_yaw: f32,
     world_fov_deg: f32,
     vm_fov_deg: f32,
+    aspect: f32,
     bsp_tree: &BspTree,
     player_muzzle_cp0: &[Option<ControlPoint0>; 128],
     player_burn_hitboxes: &[ModelHitboxSet],
@@ -7129,12 +7529,22 @@ fn emit_combat_fx(
         }
     }
 
-    // 7. Finalize PCF particle stepping & emit back-to-front depth-sorted `SpriteCard` quads!
+    // 7. Finalize PCF particle stepping & emit frustum-culled, back-to-front sorted `SpriteCard` quads!
     if has_pcf {
         pmgr.finish_step(pbank, sim_dt, bsp_opt);
-        pmgr.for_each_sorted_quad(pbank, cam_pos, Some(cam_fwd), cam_right, cam_up, |q| {
-            emit_particle_quad(q, out);
-        });
+        let tan_y = (world_fov_deg.clamp(10.0, 150.0) * 0.5).to_radians().tan();
+        let frustum_tan = Some((tan_y * aspect.max(0.5), tan_y));
+        pmgr.for_each_sorted_quad_frustum(
+            pbank,
+            cam_pos,
+            Some(cam_fwd),
+            cam_right,
+            cam_up,
+            frustum_tan,
+            |q| {
+                emit_particle_quad(q, out);
+            },
+        );
     }
 }
 
@@ -7275,12 +7685,14 @@ fn trace_bullet_endpoint(
     ]
 }
 
-#[inline]
+#[inline(always)]
 fn emit_particle_quad(q: &EmittedSpriteQuad, out: &mut Vec<FxVertex>) {
-    let v0 = FxVertex::sprite_card(q.corners[0], q.uv0[0], q.uv1[0], q.color, q.params, q.tex_id);
-    let v1 = FxVertex::sprite_card(q.corners[1], q.uv0[1], q.uv1[1], q.color, q.params, q.tex_id);
-    let v2 = FxVertex::sprite_card(q.corners[2], q.uv0[2], q.uv1[2], q.color, q.params, q.tex_id);
-    let v3 = FxVertex::sprite_card(q.corners[3], q.uv0[3], q.uv1[3], q.color, q.params, q.tex_id);
+    let r0 = q.uv0_rect;
+    let r1 = q.uv1_rect;
+    let v0 = FxVertex::sprite_card(q.corners[0], [r0[0], r0[3]], [r1[0], r1[3]], q.color, q.params, q.tex_id);
+    let v1 = FxVertex::sprite_card(q.corners[1], [r0[2], r0[3]], [r1[2], r1[3]], q.color, q.params, q.tex_id);
+    let v2 = FxVertex::sprite_card(q.corners[2], [r0[2], r0[1]], [r1[2], r1[1]], q.color, q.params, q.tex_id);
+    let v3 = FxVertex::sprite_card(q.corners[3], [r0[0], r0[1]], [r1[0], r1[1]], q.color, q.params, q.tex_id);
     out.extend_from_slice(&[v0, v1, v2, v0, v2, v3]);
 }
 
@@ -7324,6 +7736,8 @@ fn push_ground_shadow(origin: [f32; 3], radius: f32, alpha: f32, out: &mut Vec<F
 
 /// Emit projected world blood splatters (`decals/blood1..4`) from `CTETFBlood` and blast scorch
 /// marks (`decals/scorch1`) from `CTETFExplosion`, ray-cast onto BSP surfaces and lit by VRAD.
+/// Resolved surfaces, VRAD lighting, edge-clipping checks, and quad vertices are cached per event
+/// index so static decals incur zero BSP raycasts or lighting lookups after their first visible frame.
 #[allow(clippy::too_many_arguments)]
 fn emit_world_decals(
     tl: &DemoTimeline,
@@ -7333,6 +7747,7 @@ fn emit_world_decals(
     bsp_tree: &BspTree,
     bsp_env: &BspEnvironment,
     decal_tex_ids: [u32; 5],
+    cache: &mut WorldDecalCache,
     out: &mut Vec<FxVertex>,
 ) {
     let scorch_tex = decal_tex_ids[4];
@@ -7346,37 +7761,7 @@ fn emit_world_decals(
     let window_ticks = (45.0 / tick_dt).round() as i32;
     let min_tick = cur_tick_i - window_ticks;
 
-    let push_decal_quad = |hit_pos: [f32; 3],
-                           hit_n: [f32; 3],
-                           mut radius: f32,
-                           rot_rad: f32,
-                           alpha: f32,
-                           is_blood: bool,
-                           check_edges: bool,
-                           tex_id: u32,
-                           out: &mut Vec<FxVertex>| {
-        if tex_id == 0 || alpha <= 0.01 {
-            return;
-        }
-        // Frustum & distance cull (back-facing or >1800 HU away)
-        let to_cam = [
-            cam_pos[0] - hit_pos[0],
-            cam_pos[1] - hit_pos[1],
-            cam_pos[2] - hit_pos[2],
-        ];
-        let d2 = to_cam[0] * to_cam[0] + to_cam[1] * to_cam[1] + to_cam[2] * to_cam[2];
-        if d2 > 1800.0 * 1800.0 || d2 < 4.0 {
-            return;
-        }
-        if to_cam[0] * hit_n[0] + to_cam[1] * hit_n[1] + to_cam[2] * hit_n[2] < -4.0 {
-            return;
-        }
-        let fwd_dot = (-to_cam[0]) * cam_fwd[0] + (-to_cam[1]) * cam_fwd[1] + (-to_cam[2]) * cam_fwd[2];
-        if fwd_dot < -radius * 1.5 {
-            return;
-        }
-
-        // Orthonormal tangent basis on the hit plane, rotated deterministically
+    let build_surface = |hit_pos: [f32; 3], hit_n: [f32; 3], is_brush: bool| -> ResolvedDecalSurface {
         let ref_v = if hit_n[2].abs() > 0.9 {
             [1.0f32, 0.0, 0.0]
         } else {
@@ -7386,58 +7771,7 @@ fn emit_world_decals(
         let ul = (u0[0] * u0[0] + u0[1] * u0[1] + u0[2] * u0[2]).sqrt().max(1e-5);
         let u0 = [u0[0] / ul, u0[1] / ul, u0[2] / ul];
         let v0 = cross3(hit_n, u0);
-        let (sr, cr) = rot_rad.sin_cos();
-        let u = [
-            u0[0] * cr - v0[0] * sr,
-            u0[1] * cr - v0[1] * sr,
-            u0[2] * cr - v0[2] * sr,
-        ];
-        let v = [
-            u0[0] * sr + v0[0] * cr,
-            u0[1] * sr + v0[1] * cr,
-            u0[2] * sr + v0[2] * cr,
-        ];
 
-        // Edge-clipping guard: verify at least 3 of 4 mid-radius probes still sit on a coplanar
-        // BSP surface so brush decals never float past thin ledges, doorways, or pillar corners!
-        if check_edges {
-            let check_r = radius * 0.72;
-            let dirs = [
-                [u[0] * check_r, u[1] * check_r, u[2] * check_r],
-                [-u[0] * check_r, -u[1] * check_r, -u[2] * check_r],
-                [v[0] * check_r, v[1] * check_r, v[2] * check_r],
-                [-v[0] * check_r, -v[1] * check_r, -v[2] * check_r],
-            ];
-            let mut supported = 0u32;
-            for d in dirs {
-                let pa = [
-                    hit_pos[0] + d[0] + hit_n[0] * 3.0,
-                    hit_pos[1] + d[1] + hit_n[1] * 3.0,
-                    hit_pos[2] + d[2] + hit_n[2] * 3.0,
-                ];
-                let pb = [
-                    hit_pos[0] + d[0] - hit_n[0] * 4.5,
-                    hit_pos[1] + d[1] - hit_n[1] * 4.5,
-                    hit_pos[2] + d[2] - hit_n[2] * 4.5,
-                ];
-                if let Some((frac, pn)) = bsp_tree.trace_brush_ray(pa, pb) {
-                    if frac > 0.05 && frac < 0.98 {
-                        let nd = pn[0] * hit_n[0] + pn[1] * hit_n[1] + pn[2] * hit_n[2];
-                        if nd > 0.85 {
-                            supported += 1;
-                        }
-                    }
-                }
-            }
-            if supported < 3 {
-                radius *= 0.55;
-                if supported < 2 {
-                    return;
-                }
-            }
-        }
-
-        // Sample VRAD leaf ambient + sun lighting at the decal so blood/scorch match map lighting
         let sample_p = [
             hit_pos[0] + hit_n[0] * 6.0,
             hit_pos[1] + hit_n[1] * 6.0,
@@ -7458,31 +7792,147 @@ fn emit_world_decals(
             (amb_bot[2] * (1.0 - hemi) + amb_top[2] * hemi + bsp_env.sun_color[2] * ndotl * sun_vis)
                 .clamp(0.08, 2.2),
         ];
-
-        let cx = hit_pos[0] + hit_n[0] * 0.65;
-        let cy = hit_pos[1] + hit_n[1] * 0.65;
-        let cz = hit_pos[2] + hit_n[2] * 0.65;
-        let rx = [u[0] * radius, u[1] * radius, u[2] * radius];
-        let ry = [v[0] * radius, v[1] * radius, v[2] * radius];
-        let c0 = [cx - rx[0] - ry[0], cy - rx[1] - ry[1], cz - rx[2] - ry[2]];
-        let c1 = [cx + rx[0] - ry[0], cy + rx[1] - ry[1], cz + rx[2] - ry[2]];
-        let c2 = [cx + rx[0] + ry[0], cy + rx[1] + ry[1], cz + rx[2] + ry[2]];
-        let c3 = [cx - rx[0] + ry[0], cy - rx[1] + ry[1], cz - rx[2] + ry[2]];
-        let col = [lit[0], lit[1], lit[2], alpha];
-        let kind = (8u32 << 24) | (tex_id & 0x00FF_FFFF);
-        let mk = |pos: [f32; 3], uv: [f32; 2]| FxVertex {
-            pos,
-            uv,
-            uv1: uv,
-            color: col,
-            params: [if is_blood { 1.0 } else { 0.0 }, 1.0, 0.0, 0.0],
-            kind,
+        let zero_v = FxVertex {
+            pos: [0.0; 3],
+            uv: [0.0; 2],
+            uv1: [0.0; 2],
+            color: [0.0; 4],
+            params: [0.0; 4],
+            kind: 0,
         };
-        let v0 = mk(c0, [0.0, 1.0]);
-        let v1 = mk(c1, [1.0, 1.0]);
-        let v2 = mk(c2, [1.0, 0.0]);
-        let v3 = mk(c3, [0.0, 0.0]);
-        out.extend_from_slice(&[v0, v1, v2, v0, v2, v3]);
+        ResolvedDecalSurface {
+            hit_pos,
+            hit_n,
+            is_brush,
+            lit,
+            u0,
+            v0,
+            last_idx: u32::MAX,
+            supported_ok: false,
+            radius: 0.0,
+            verts: [zero_v; 6],
+        }
+    };
+
+    let emit_cached_surface = |surf: &mut ResolvedDecalSurface,
+                               idx: u32,
+                               base_radius: f32,
+                               rot_rad: f32,
+                               alpha: f32,
+                               is_blood: bool,
+                               check_edges: bool,
+                               tex_id: u32,
+                               out: &mut Vec<FxVertex>| {
+        if tex_id == 0 || alpha <= 0.01 {
+            return;
+        }
+        let hit_pos = surf.hit_pos;
+        let hit_n = surf.hit_n;
+        // Frustum & distance cull (back-facing or >1800 HU away)
+        let to_cam = [
+            cam_pos[0] - hit_pos[0],
+            cam_pos[1] - hit_pos[1],
+            cam_pos[2] - hit_pos[2],
+        ];
+        let d2 = to_cam[0] * to_cam[0] + to_cam[1] * to_cam[1] + to_cam[2] * to_cam[2];
+        if d2 > 1800.0 * 1800.0 || d2 < 4.0 {
+            return;
+        }
+        if to_cam[0] * hit_n[0] + to_cam[1] * hit_n[1] + to_cam[2] * hit_n[2] < -4.0 {
+            return;
+        }
+        let fwd_dot =
+            (-to_cam[0]) * cam_fwd[0] + (-to_cam[1]) * cam_fwd[1] + (-to_cam[2]) * cam_fwd[2];
+        if fwd_dot < -base_radius * 1.5 {
+            return;
+        }
+
+        if surf.last_idx != idx {
+            let (sr, cr) = rot_rad.sin_cos();
+            let u0 = surf.u0;
+            let v0 = surf.v0;
+            let u = [
+                u0[0] * cr - v0[0] * sr,
+                u0[1] * cr - v0[1] * sr,
+                u0[2] * cr - v0[2] * sr,
+            ];
+            let v = [
+                u0[0] * sr + v0[0] * cr,
+                u0[1] * sr + v0[1] * cr,
+                u0[2] * sr + v0[2] * cr,
+            ];
+
+            let mut radius = base_radius;
+            let mut supported_ok = true;
+            if check_edges {
+                let check_r = radius * 0.72;
+                let dirs = [
+                    [u[0] * check_r, u[1] * check_r, u[2] * check_r],
+                    [-u[0] * check_r, -u[1] * check_r, -u[2] * check_r],
+                    [v[0] * check_r, v[1] * check_r, v[2] * check_r],
+                    [-v[0] * check_r, -v[1] * check_r, -v[2] * check_r],
+                ];
+                let mut supported = 0u32;
+                for d in dirs {
+                    let pa = [
+                        hit_pos[0] + d[0] + hit_n[0] * 3.0,
+                        hit_pos[1] + d[1] + hit_n[1] * 3.0,
+                        hit_pos[2] + d[2] + hit_n[2] * 3.0,
+                    ];
+                    let pb = [
+                        hit_pos[0] + d[0] - hit_n[0] * 4.5,
+                        hit_pos[1] + d[1] - hit_n[1] * 4.5,
+                        hit_pos[2] + d[2] - hit_n[2] * 4.5,
+                    ];
+                    if let Some((frac, pn)) = bsp_tree.trace_brush_ray(pa, pb) {
+                        if frac > 0.05 && frac < 0.98 {
+                            let nd = pn[0] * hit_n[0] + pn[1] * hit_n[1] + pn[2] * hit_n[2];
+                            if nd > 0.85 {
+                                supported += 1;
+                            }
+                        }
+                    }
+                }
+                if supported < 3 {
+                    radius *= 0.55;
+                    if supported < 2 {
+                        supported_ok = false;
+                    }
+                }
+            }
+            surf.last_idx = idx;
+            surf.supported_ok = supported_ok;
+            surf.radius = radius;
+            if supported_ok {
+                let cx = hit_pos[0] + hit_n[0] * 0.65;
+                let cy = hit_pos[1] + hit_n[1] * 0.65;
+                let cz = hit_pos[2] + hit_n[2] * 0.65;
+                let rx = [u[0] * radius, u[1] * radius, u[2] * radius];
+                let ry = [v[0] * radius, v[1] * radius, v[2] * radius];
+                let c0 = [cx - rx[0] - ry[0], cy - rx[1] - ry[1], cz - rx[2] - ry[2]];
+                let c1 = [cx + rx[0] - ry[0], cy + rx[1] - ry[1], cz + rx[2] - ry[2]];
+                let c2 = [cx + rx[0] + ry[0], cy + rx[1] + ry[1], cz + rx[2] + ry[2]];
+                let c3 = [cx - rx[0] + ry[0], cy - rx[1] + ry[1], cz - rx[2] + ry[2]];
+                let col = [surf.lit[0], surf.lit[1], surf.lit[2], alpha];
+                let kind = (8u32 << 24) | (tex_id & 0x00FF_FFFF);
+                let mk = |pos: [f32; 3], uv: [f32; 2]| FxVertex {
+                    pos,
+                    uv,
+                    uv1: uv,
+                    color: col,
+                    params: [if is_blood { 1.0 } else { 0.0 }, 1.0, 0.0, 0.0],
+                    kind,
+                };
+                let v0 = mk(c0, [0.0, 1.0]);
+                let v1 = mk(c1, [1.0, 1.0]);
+                let v2 = mk(c2, [1.0, 0.0]);
+                let v3 = mk(c3, [0.0, 0.0]);
+                surf.verts = [v0, v1, v2, v0, v2, v3];
+            }
+        }
+        if surf.supported_ok {
+            out.extend_from_slice(&surf.verts);
+        }
     };
 
     // 1. Blast scorch decals (`decals/scorch1`) from recent explosions
@@ -7491,71 +7941,83 @@ fn emit_world_decals(
         let start_i = tl.explosions[..end_i].partition_point(|e| e.tick < min_tick);
         let slice = &tl.explosions[start_i..end_i];
         let skip = slice.len().saturating_sub(64);
+        let base_global = start_i + skip;
         for (idx, ex) in slice[skip..].iter().enumerate() {
             if matches!(ex.kind, ExplosionKind::Jumper | ExplosionKind::Sapper) {
                 continue;
             }
-            let nlen = (ex.normal[0] * ex.normal[0]
-                + ex.normal[1] * ex.normal[1]
-                + ex.normal[2] * ex.normal[2])
-                .sqrt();
-            let dir = if ex.kind == ExplosionKind::Wall && nlen > 0.5 {
-                [-ex.normal[0] / nlen, -ex.normal[1] / nlen, -ex.normal[2] / nlen]
-            } else {
-                [0.0, 0.0, -1.0]
-            };
-            let p_a = [
-                ex.pos[0] - dir[0] * 6.0,
-                ex.pos[1] - dir[1] * 6.0,
-                ex.pos[2] - dir[2] * 6.0,
-            ];
-            let p_b = [
-                ex.pos[0] + dir[0] * 42.0,
-                ex.pos[1] + dir[1] * 42.0,
-                ex.pos[2] + dir[2] * 42.0,
-            ];
-            let hit_opt = if let Some((frac, hn)) = bsp_tree.trace_brush_ray(p_a, p_b) {
-                if frac > 0.01 && frac < 0.99 {
-                    let hlen = (hn[0] * hn[0] + hn[1] * hn[1] + hn[2] * hn[2]).sqrt();
-                    if hlen > 0.5 {
-                        Some((
-                            [
-                                p_a[0] + (p_b[0] - p_a[0]) * frac,
-                                p_a[1] + (p_b[1] - p_a[1]) * frac,
-                                p_a[2] + (p_b[2] - p_a[2]) * frac,
-                            ],
-                            [hn[0] / hlen, hn[1] / hlen, hn[2] / hlen],
-                            true,
-                        ))
+            let global_i = base_global + idx;
+            if !cache.scorch.contains_key(&global_i) {
+                let dx = ex.pos[0] - cam_pos[0];
+                let dy = ex.pos[1] - cam_pos[1];
+                let dz = ex.pos[2] - cam_pos[2];
+                if dx * dx + dy * dy + dz * dz > 1860.0 * 1860.0 {
+                    continue;
+                }
+            }
+            let entry = cache.scorch.entry(global_i).or_insert_with(|| {
+                let nlen = (ex.normal[0] * ex.normal[0]
+                    + ex.normal[1] * ex.normal[1]
+                    + ex.normal[2] * ex.normal[2])
+                    .sqrt();
+                let dir = if ex.kind == ExplosionKind::Wall && nlen > 0.5 {
+                    [-ex.normal[0] / nlen, -ex.normal[1] / nlen, -ex.normal[2] / nlen]
+                } else {
+                    [0.0, 0.0, -1.0]
+                };
+                let p_a = [
+                    ex.pos[0] - dir[0] * 6.0,
+                    ex.pos[1] - dir[1] * 6.0,
+                    ex.pos[2] - dir[2] * 6.0,
+                ];
+                let p_b = [
+                    ex.pos[0] + dir[0] * 42.0,
+                    ex.pos[1] + dir[1] * 42.0,
+                    ex.pos[2] + dir[2] * 42.0,
+                ];
+                let hit_opt = if let Some((frac, hn)) = bsp_tree.trace_brush_ray(p_a, p_b) {
+                    if frac > 0.01 && frac < 0.99 {
+                        let hlen = (hn[0] * hn[0] + hn[1] * hn[1] + hn[2] * hn[2]).sqrt();
+                        if hlen > 0.5 {
+                            Some((
+                                [
+                                    p_a[0] + (p_b[0] - p_a[0]) * frac,
+                                    p_a[1] + (p_b[1] - p_a[1]) * frac,
+                                    p_a[2] + (p_b[2] - p_a[2]) * frac,
+                                ],
+                                [hn[0] / hlen, hn[1] / hlen, hn[2] / hlen],
+                                true,
+                            ))
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     }
+                } else if ex.kind == ExplosionKind::Wall && nlen > 0.5 {
+                    let hn = [ex.normal[0] / nlen, ex.normal[1] / nlen, ex.normal[2] / nlen];
+                    Some((
+                        [
+                            ex.pos[0] + hn[0] * 2.2,
+                            ex.pos[1] + hn[1] * 2.2,
+                            ex.pos[2] + hn[2] * 2.2,
+                        ],
+                        hn,
+                        false,
+                    ))
                 } else {
                     None
-                }
-            } else if ex.kind == ExplosionKind::Wall && nlen > 0.5 {
-                // Displacement terrain impact (`CTETFExplosion` already carries exact surface pos & normal);
-                // lift +2.2 HU along normal with a slightly tighter radius so curved snow/grass hills don't clip!
-                let hn = [ex.normal[0] / nlen, ex.normal[1] / nlen, ex.normal[2] / nlen];
-                Some((
-                    [
-                        ex.pos[0] + hn[0] * 2.2,
-                        ex.pos[1] + hn[1] * 2.2,
-                        ex.pos[2] + hn[2] * 2.2,
-                    ],
-                    hn,
-                    false,
-                ))
-            } else {
-                None
-            };
-            if let Some((hit_p, hit_n, is_brush)) = hit_opt {
+                };
+                hit_opt.map(|(hit_p, hit_n, is_brush)| build_surface(hit_p, hit_n, is_brush))
+            });
+            if let Some(surf) = entry.as_mut() {
                 let h = ((ex.tick as u32).wrapping_mul(2654435761) ^ (idx as u32)) as f32;
                 let rot = (h * 0.001).rem_euclid(std::f32::consts::TAU);
-                let base_r = if is_brush { 28.0 } else { 22.0 };
-                push_decal_quad(
-                    hit_p,
-                    hit_n,
+                let base_r = if surf.is_brush { 28.0 } else { 22.0 };
+                let is_brush = surf.is_brush;
+                emit_cached_surface(
+                    surf,
+                    idx as u32,
                     base_r * ex.radius_scale.clamp(0.5, 1.3),
                     rot,
                     0.78,
@@ -7574,25 +8036,57 @@ fn emit_world_decals(
         let start_i = tl.blood_events[..end_i].partition_point(|e| e.tick < min_tick);
         let slice = &tl.blood_events[start_i..end_i];
         let skip = slice.len().saturating_sub(96);
+        let base_global = start_i + skip;
         for (idx, be) in slice[skip..].iter().enumerate() {
-            let nlen = (be.normal[0] * be.normal[0]
-                + be.normal[1] * be.normal[1]
-                + be.normal[2] * be.normal[2])
-                .sqrt();
-            let mut best: Option<([f32; 3], [f32; 3], f32)> = None;
-            if nlen > 0.25 {
-                let d = [be.normal[0] / nlen, be.normal[1] / nlen, be.normal[2] / nlen];
-                for sign in [-1.0f32, 1.0f32] {
+            let global_i = base_global + idx;
+            if !cache.blood.contains_key(&global_i) {
+                let dx = be.pos[0] - cam_pos[0];
+                let dy = be.pos[1] - cam_pos[1];
+                let dz = be.pos[2] - cam_pos[2];
+                if dx * dx + dy * dy + dz * dz > 1910.0 * 1910.0 {
+                    continue;
+                }
+            }
+            let entry = cache.blood.entry(global_i).or_insert_with(|| {
+                let nlen = (be.normal[0] * be.normal[0]
+                    + be.normal[1] * be.normal[1]
+                    + be.normal[2] * be.normal[2])
+                    .sqrt();
+                let mut best: Option<([f32; 3], [f32; 3], f32)> = None;
+                if nlen > 0.25 {
+                    let d = [be.normal[0] / nlen, be.normal[1] / nlen, be.normal[2] / nlen];
+                    for sign in [-1.0f32, 1.0f32] {
+                        let pa = be.pos;
+                        let pb = [
+                            be.pos[0] + d[0] * sign * 96.0,
+                            be.pos[1] + d[1] * sign * 96.0,
+                            be.pos[2] + d[2] * sign * 96.0,
+                        ];
+                        if let Some((frac, hn)) = bsp_tree.trace_brush_ray(pa, pb) {
+                            if frac > 0.02 && frac < 0.99 {
+                                let hlen = (hn[0] * hn[0] + hn[1] * hn[1] + hn[2] * hn[2]).sqrt();
+                                if hlen > 0.5 && best.map_or(true, |b| frac < b.2) {
+                                    best = Some((
+                                        [
+                                            pa[0] + (pb[0] - pa[0]) * frac,
+                                            pa[1] + (pb[1] - pa[1]) * frac,
+                                            pa[2] + (pb[2] - pa[2]) * frac,
+                                        ],
+                                        [hn[0] / hlen, hn[1] / hlen, hn[2] / hlen],
+                                        frac,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                if best.is_none() {
                     let pa = be.pos;
-                    let pb = [
-                        be.pos[0] + d[0] * sign * 96.0,
-                        be.pos[1] + d[1] * sign * 96.0,
-                        be.pos[2] + d[2] * sign * 96.0,
-                    ];
+                    let pb = [be.pos[0], be.pos[1], be.pos[2] - 88.0];
                     if let Some((frac, hn)) = bsp_tree.trace_brush_ray(pa, pb) {
                         if frac > 0.02 && frac < 0.99 {
                             let hlen = (hn[0] * hn[0] + hn[1] * hn[1] + hn[2] * hn[2]).sqrt();
-                            if hlen > 0.5 && best.map_or(true, |b| frac < b.2) {
+                            if hlen > 0.5 {
                                 best = Some((
                                     [
                                         pa[0] + (pb[0] - pa[0]) * frac,
@@ -7606,29 +8100,9 @@ fn emit_world_decals(
                         }
                     }
                 }
-            }
-            // Fall back to downward floor blood pool when no wall is within 96 HU
-            if best.is_none() {
-                let pa = be.pos;
-                let pb = [be.pos[0], be.pos[1], be.pos[2] - 88.0];
-                if let Some((frac, hn)) = bsp_tree.trace_brush_ray(pa, pb) {
-                    if frac > 0.02 && frac < 0.99 {
-                        let hlen = (hn[0] * hn[0] + hn[1] * hn[1] + hn[2] * hn[2]).sqrt();
-                        if hlen > 0.5 {
-                            best = Some((
-                                [
-                                    pa[0] + (pb[0] - pa[0]) * frac,
-                                    pa[1] + (pb[1] - pa[1]) * frac,
-                                    pa[2] + (pb[2] - pa[2]) * frac,
-                                ],
-                                [hn[0] / hlen, hn[1] / hlen, hn[2] / hlen],
-                                frac,
-                            ));
-                        }
-                    }
-                }
-            }
-            if let Some((hit_p, hit_n, _)) = best {
+                best.map(|(hit_p, hit_n, _)| build_surface(hit_p, hit_n, true))
+            });
+            if let Some(surf) = entry.as_mut() {
                 let h = (be.tick as u32)
                     .wrapping_mul(2654435761)
                     .wrapping_add((be.entity_id as u32) * 97 + idx as u32);
@@ -7642,7 +8116,7 @@ fn emit_world_decals(
                 }
                 let rot = ((h >> 4) as f32 * 0.017).rem_euclid(std::f32::consts::TAU);
                 let rad = 16.0 + ((h >> 8) & 15) as f32 * 0.55;
-                push_decal_quad(hit_p, hit_n, rad, rot, 0.88, true, true, tex_id, out);
+                emit_cached_surface(surf, idx as u32, rad, rot, 0.88, true, true, tex_id, out);
             }
         }
     }

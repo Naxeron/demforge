@@ -233,9 +233,10 @@ impl VguiFs {
             }
         }
 
-        // Pre-index loose `tf/resource` and `tf/cfg` (case-insensitive on Linux!)
+        // Pre-index loose `tf/resource` and `tf/scripts` (skip `tf/cfg`'s 300+ files — explicit
+        // `#base ../../../cfg/...` includes resolve on demand via `read_disk_bounded`).
         let mut loose_resource_index = HashMap::with_capacity(128);
-        for sub in ["resource", "cfg", "scripts"] {
+        for sub in ["resource", "scripts"] {
             let d = tf_dir.join(sub);
             if d.is_dir() {
                 index_dir_ci(&d, sub, &mut loose_resource_index);
@@ -481,6 +482,34 @@ impl VguiFs {
             }
         }
 
+        None
+    }
+
+    /// Read a stock file directly from `base_vpks` / loose `tf/` without custom HUD overrides
+    /// (avoids re-opening `VguiFs::open(Vanilla)` when backfilling `scripts/mod_textures.txt`).
+    pub fn read_file_base_vpk(&self, path: &str) -> Option<LoadedFile> {
+        let (norm, up) = Self::normalize_virtual_path(path);
+        if norm.is_empty() || up > 0 {
+            return None;
+        }
+        if let Some(p) = self.loose_resource_index.get(&norm) {
+            if let Ok(bytes) = std::fs::read(p) {
+                return Some(LoadedFile {
+                    bytes,
+                    virtual_path: norm,
+                    disk_path: Some(p.clone()),
+                });
+            }
+        }
+        for vpk in &self.base_vpks.vpks {
+            if let Some(bytes) = vpk.read_file(&norm) {
+                return Some(LoadedFile {
+                    bytes,
+                    virtual_path: norm,
+                    disk_path: None,
+                });
+            }
+        }
         None
     }
 

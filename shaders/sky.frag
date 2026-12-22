@@ -28,9 +28,8 @@ layout(location = 0) in vec3 v_dir;
 layout(location = 0) out vec4 out_color;
 
 void main() {
-    vec3 d = normalize(v_dir);
-
     if (u_scene.sun_dir_has_sky.w < 0.5) {
+        vec3 d = normalize(v_dir);
         vec3 horizon = u_scene.fog_color_density.rgb;
         vec3 zenith = max(u_scene.ambient_fog_end.rgb * 0.55, horizon * 0.35);
         float t = clamp(d.z * 0.85 + 0.15, 0.0, 1.0);
@@ -42,6 +41,7 @@ void main() {
         return;
     }
 
+    vec3 d = v_dir;
     vec3 ad = abs(d);
     uint tex_id;
     float v_scale;

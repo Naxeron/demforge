@@ -175,6 +175,10 @@ pub struct WorldChunk {
     pub maxs: [f32; 3],
     /// Non-negative BSP clusters intersecting this chunk's padded AABB; empty => always PVS-visible.
     pub clusters: Vec<u16>,
+    /// Compact 64-bit PVS bitmask spanning `pvs_word_base..(pvs_word_base + pvs_words.len())`.
+    /// Empty => always PVS-visible.
+    pub pvs_word_base: u16,
+    pub pvs_words: Vec<u64>,
 }
 
 /// Per-stage spatial chunks partitioning `StageRanges::opaque` and `StageRanges::nocull`.
@@ -190,6 +194,9 @@ pub struct SubmodelRanges {
     pub opaque: IndexRange,
     pub nocull: IndexRange,
     pub translucent: IndexRange,
+    /// Conservative local-space bounding sphere for per-frame frustum culling.
+    pub bound_center: [f32; 3],
+    pub bound_radius: f32,
 }
 
 /// 16x 3D Skybox camera & fog settings parsed from `sky_camera` in `LUMP_ENTITIES`.
@@ -420,6 +427,69 @@ impl WorldLightGrid {
         let (start, count) = self.cells[cy * self.nx + cx];
         let s = start as usize;
         Some(&self.indices[s..s + count as usize])
+    }
+
+    /// Visit every unique world light index whose conservative influence disk overlaps the XY box
+    /// `[pos.x - radius .. pos.x + radius] x [pos.y - radius .. pos.y + radius]`.
+    /// Returns `false` if the grid is empty (caller should fall back to scanning all lights).
+    #[inline]
+    fn for_each_in_xy_radius<F: FnMut(usize)>(
+        &self,
+        pos: [f32; 3],
+        radius: f32,
+        seen_stamp: &mut Vec<u32>,
+        cur_stamp: &mut u32,
+        num_lights: usize,
+        mut f: F,
+    ) -> bool {
+        if self.cells.is_empty() {
+            return false;
+        }
+        let fx0 = (pos[0] - radius - self.min_x) * self.inv_cell;
+        let fx1 = (pos[0] + radius - self.min_x) * self.inv_cell;
+        let fy0 = (pos[1] - radius - self.min_y) * self.inv_cell;
+        let fy1 = (pos[1] + radius - self.min_y) * self.inv_cell;
+        if fx1 < 0.0 || fy1 < 0.0 || fx0 >= self.nx as f32 || fy0 >= self.ny as f32 {
+            return true;
+        }
+        let x0 = (fx0.floor() as isize).clamp(0, self.nx as isize - 1) as usize;
+        let x1 = (fx1.floor() as isize).clamp(0, self.nx as isize - 1) as usize;
+        let y0 = (fy0.floor() as isize).clamp(0, self.ny as isize - 1) as usize;
+        let y1 = (fy1.floor() as isize).clamp(0, self.ny as isize - 1) as usize;
+        if x0 == x1 && y0 == y1 {
+            let (start, count) = self.cells[y0 * self.nx + x0];
+            let s = start as usize;
+            let e = (s + count as usize).min(self.indices.len());
+            for &li in &self.indices[s..e] {
+                f(li as usize);
+            }
+            return true;
+        }
+        if seen_stamp.len() < num_lights {
+            seen_stamp.resize(num_lights, 0);
+        }
+        *cur_stamp = cur_stamp.wrapping_add(1);
+        if *cur_stamp == 0 {
+            seen_stamp.fill(0);
+            *cur_stamp = 1;
+        }
+        let stamp = *cur_stamp;
+        for cy in y0..=y1 {
+            let row = cy * self.nx;
+            for cx in x0..=x1 {
+                let (start, count) = self.cells[row + cx];
+                let s = start as usize;
+                let e = (s + count as usize).min(self.indices.len());
+                for &li in &self.indices[s..e] {
+                    let idx = li as usize;
+                    if seen_stamp[idx] != stamp {
+                        seen_stamp[idx] = stamp;
+                        f(idx);
+                    }
+                }
+            }
+        }
+        true
     }
 }
 
@@ -961,12 +1031,13 @@ impl BspTree {
         best_st
     }
 
-    /// Exact recursive BSP brush line-of-sight test between `a` and `b`
+    /// Exact iterative BSP brush line-of-sight test between `a` and `b`
     /// (matching Source Engine `MASK_SOLID_BRUSHONLY` used by `CDamageAccountPanel`).
     /// Returns `true` if no solid BSP leaf blocks the segment from `a` to `b`.
     #[inline]
     pub fn trace_brush_los(&self, a: [f32; 3], b: [f32; 3]) -> bool {
-        if self.nodes.is_empty() {
+        let nodes = self.nodes.as_slice();
+        if nodes.is_empty() {
             return true;
         }
         // Inset 1% from both endpoints so entities grazing a wall surface don't false-occlude.
@@ -980,124 +1051,144 @@ impl BspTree {
             b[1] + (a[1] - b[1]) * 0.01,
             b[2] + (a[2] - b[2]) * 0.01,
         ];
-        self.trace_los_node(0, p0, p1, 0)
+        let delta = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+        let leaf_stage = self.leaf_stage.as_slice();
+        let mut stack = [(0i32, 0.0f32, 0.0f32); 128];
+        let mut sp = 0usize;
+        let mut idx = 0i32;
+        let mut t0 = 0.0f32;
+        let mut t1 = 1.0f32;
+        loop {
+            while idx >= 0 {
+                let Some(n) = nodes.get(idx as usize) else {
+                    break;
+                };
+                let da = p0[0] * n.plane_normal[0]
+                    + p0[1] * n.plane_normal[1]
+                    + p0[2] * n.plane_normal[2]
+                    - n.plane_dist;
+                let dd = delta[0] * n.plane_normal[0]
+                    + delta[1] * n.plane_normal[1]
+                    + delta[2] * n.plane_normal[2];
+                let d0 = da + dd * t0;
+                let d1 = da + dd * t1;
+                if d0 >= 0.0 && d1 >= 0.0 {
+                    idx = n.children[0];
+                    continue;
+                }
+                if d0 < 0.0 && d1 < 0.0 {
+                    idx = n.children[1];
+                    continue;
+                }
+                let denom = d0 - d1;
+                let frac = if denom.abs() > 1e-6 {
+                    (d0 / denom).clamp(0.0, 1.0)
+                } else {
+                    0.5
+                };
+                let t_mid = t0 + (t1 - t0) * frac;
+                let side = if d0 < 0.0 { 1usize } else { 0usize };
+                if sp < stack.len() {
+                    stack[sp] = (n.children[1 - side], t_mid, t1);
+                    sp += 1;
+                }
+                idx = n.children[side];
+                t1 = t_mid;
+            }
+            if idx < 0 {
+                let leaf = (-1 - idx) as usize;
+                if leaf_stage.get(leaf).copied().unwrap_or(0) == STAGE_INVALID {
+                    return false;
+                }
+            }
+            if sp == 0 {
+                return true;
+            }
+            sp -= 1;
+            let item = stack[sp];
+            idx = item.0;
+            t0 = item.1;
+            t1 = item.2;
+        }
     }
 
-    fn trace_los_node(&self, idx: i32, p0: [f32; 3], p1: [f32; 3], depth: u32) -> bool {
-        if depth > 128 {
-            return true;
-        }
-        if idx < 0 {
-            let leaf = (-1 - idx) as usize;
-            return self.leaf_stage.get(leaf).copied().unwrap_or(0) != STAGE_INVALID;
-        }
-        let Some(n) = self.nodes.get(idx as usize) else {
-            return true;
-        };
-        let d0 = p0[0] * n.plane_normal[0] + p0[1] * n.plane_normal[1] + p0[2] * n.plane_normal[2]
-            - n.plane_dist;
-        let d1 = p1[0] * n.plane_normal[0] + p1[1] * n.plane_normal[1] + p1[2] * n.plane_normal[2]
-            - n.plane_dist;
-        if d0 >= 0.0 && d1 >= 0.0 {
-            return self.trace_los_node(n.children[0], p0, p1, depth + 1);
-        }
-        if d0 < 0.0 && d1 < 0.0 {
-            return self.trace_los_node(n.children[1], p0, p1, depth + 1);
-        }
-        let denom = d0 - d1;
-        let frac = if denom.abs() > 1e-6 {
-            (d0 / denom).clamp(0.0, 1.0)
-        } else {
-            0.5
-        };
-        let mid = [
-            p0[0] + (p1[0] - p0[0]) * frac,
-            p0[1] + (p1[1] - p0[1]) * frac,
-            p0[2] + (p1[2] - p0[2]) * frac,
-        ];
-        let side = if d0 < 0.0 { 1usize } else { 0usize };
-        self.trace_los_node(n.children[side], p0, mid, depth + 1)
-            && self.trace_los_node(n.children[1 - side], mid, p1, depth + 1)
-    }
-
-    /// Exact recursive BSP brush segment raycast returning `Some((fraction, hit_normal))`
+    /// Exact iterative BSP brush segment raycast returning `Some((fraction, hit_normal))`
     /// for the first solid BSP leaf struck along `a -> b`.
     /// If `a` starts inside solid space, returns `Some((0.0, [0.0, 0.0, 0.0]))`.
     /// Used by Jungle Inferno `CTFFlameManager::OnPointHitWall` so flames slide and curl
     /// smoothly along walls, floors, and doorways, and by particle collision constraints.
     #[inline]
     pub fn trace_brush_ray(&self, a: [f32; 3], b: [f32; 3]) -> Option<(f32, [f32; 3])> {
-        if self.nodes.is_empty() {
+        let nodes = self.nodes.as_slice();
+        if nodes.is_empty() {
             return None;
         }
-        self.trace_ray_node(0, 0.0, 1.0, a, b, [0.0; 3], 0)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn trace_ray_node(
-        &self,
-        idx: i32,
-        t0: f32,
-        t1: f32,
-        p0: [f32; 3],
-        p1: [f32; 3],
-        enter_normal: [f32; 3],
-        depth: u32,
-    ) -> Option<(f32, [f32; 3])> {
-        if depth > 128 {
-            return None;
-        }
-        if idx < 0 {
-            let leaf = (-1 - idx) as usize;
-            if self.leaf_stage.get(leaf).copied().unwrap_or(0) == STAGE_INVALID {
-                return Some((t0, enter_normal));
+        let delta = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let leaf_stage = self.leaf_stage.as_slice();
+        let mut stack = [(0i32, 0.0f32, 0.0f32, [0.0f32; 3]); 128];
+        let mut sp = 0usize;
+        let mut idx = 0i32;
+        let mut t0 = 0.0f32;
+        let mut t1 = 1.0f32;
+        let mut enter_normal = [0.0f32; 3];
+        loop {
+            while idx >= 0 {
+                let Some(n) = nodes.get(idx as usize) else {
+                    break;
+                };
+                let da = a[0] * n.plane_normal[0]
+                    + a[1] * n.plane_normal[1]
+                    + a[2] * n.plane_normal[2]
+                    - n.plane_dist;
+                let dd = delta[0] * n.plane_normal[0]
+                    + delta[1] * n.plane_normal[1]
+                    + delta[2] * n.plane_normal[2];
+                let d0 = da + dd * t0;
+                let d1 = da + dd * t1;
+                if d0 >= 0.0 && d1 >= 0.0 {
+                    idx = n.children[0];
+                    continue;
+                }
+                if d0 < 0.0 && d1 < 0.0 {
+                    idx = n.children[1];
+                    continue;
+                }
+                let denom = d0 - d1;
+                let frac = if denom.abs() > 1e-6 {
+                    (d0 / denom).clamp(0.0, 1.0)
+                } else {
+                    0.5
+                };
+                let t_mid = t0 + (t1 - t0) * frac;
+                let side = if d0 < 0.0 { 1usize } else { 0usize };
+                let cross_normal = if side == 0 {
+                    n.plane_normal
+                } else {
+                    [-n.plane_normal[0], -n.plane_normal[1], -n.plane_normal[2]]
+                };
+                if sp < stack.len() {
+                    stack[sp] = (n.children[1 - side], t_mid, t1, cross_normal);
+                    sp += 1;
+                }
+                idx = n.children[side];
+                t1 = t_mid;
             }
-            return None;
+            if idx < 0 {
+                let leaf = (-1 - idx) as usize;
+                if leaf_stage.get(leaf).copied().unwrap_or(0) == STAGE_INVALID {
+                    return Some((t0, enter_normal));
+                }
+            }
+            if sp == 0 {
+                return None;
+            }
+            sp -= 1;
+            let item = stack[sp];
+            idx = item.0;
+            t0 = item.1;
+            t1 = item.2;
+            enter_normal = item.3;
         }
-        let n = self.nodes.get(idx as usize)?;
-        let d0 = p0[0] * n.plane_normal[0] + p0[1] * n.plane_normal[1] + p0[2] * n.plane_normal[2]
-            - n.plane_dist;
-        let d1 = p1[0] * n.plane_normal[0] + p1[1] * n.plane_normal[1] + p1[2] * n.plane_normal[2]
-            - n.plane_dist;
-        if d0 >= 0.0 && d1 >= 0.0 {
-            return self.trace_ray_node(n.children[0], t0, t1, p0, p1, enter_normal, depth + 1);
-        }
-        if d0 < 0.0 && d1 < 0.0 {
-            return self.trace_ray_node(n.children[1], t0, t1, p0, p1, enter_normal, depth + 1);
-        }
-        let denom = d0 - d1;
-        let frac = if denom.abs() > 1e-6 {
-            (d0 / denom).clamp(0.0, 1.0)
-        } else {
-            0.5
-        };
-        let t_mid = t0 + (t1 - t0) * frac;
-        let mid = [
-            p0[0] + (p1[0] - p0[0]) * frac,
-            p0[1] + (p1[1] - p0[1]) * frac,
-            p0[2] + (p1[2] - p0[2]) * frac,
-        ];
-        let side = if d0 < 0.0 { 1usize } else { 0usize };
-        if let Some(hit) =
-            self.trace_ray_node(n.children[side], t0, t_mid, p0, mid, enter_normal, depth + 1)
-        {
-            return Some(hit);
-        }
-        // Outward normal facing back into the empty near side we just crossed from
-        let cross_normal = if side == 0 {
-            n.plane_normal
-        } else {
-            [-n.plane_normal[0], -n.plane_normal[1], -n.plane_normal[2]]
-        };
-        self.trace_ray_node(
-            n.children[1 - side],
-            t_mid,
-            t1,
-            mid,
-            p1,
-            cross_normal,
-            depth + 1,
-        )
     }
 
     /// Fast 5-step BSP leaf solid-space visibility check between `a` and `b` so indoor/wall-occluded
@@ -1145,26 +1236,41 @@ impl BspTree {
         if d2 > max_r * max_r || d2 < 1e-4 {
             return;
         }
-        let dist = d2.sqrt();
-        let inv_d = 1.0 / dist;
-        let dir = [dx * inv_d, dy * inv_d, dz * inv_d];
-        let falloff = match wl.ltype {
+        let max_c = wl.intensity[0].max(wl.intensity[1]).max(wl.intensity[2]);
+        let (falloff, inv_d_opt) = match wl.ltype {
+            1 => {
+                // emit_point: defer sqrt/inv_d until after peak & LOS pass when lin_attn == 0
+                if wl.lin_attn == 0.0 {
+                    let denom = (wl.const_attn + wl.quad_attn * d2).max(1.0);
+                    (1.0 / denom, None)
+                } else {
+                    let dist = d2.sqrt();
+                    let denom = (wl.const_attn + wl.lin_attn * dist + wl.quad_attn * d2).max(1.0);
+                    (1.0 / denom, Some(1.0 / dist))
+                }
+            }
             0 => {
-                // emit_surface
-                let dot2 = -(dir[0] * wl.normal[0] + dir[1] * wl.normal[1] + dir[2] * wl.normal[2]);
+                // emit_surface: cheap backface reject before sqrt
+                let raw_dot = -(dx * wl.normal[0] + dy * wl.normal[1] + dz * wl.normal[2]);
+                if raw_dot <= 0.0 {
+                    return;
+                }
+                let inv_d = 1.0 / d2.sqrt();
+                let dot2 = raw_dot * inv_d;
                 if dot2 <= 0.01 {
                     return;
                 }
-                dot2 / d2.max(1.0)
-            }
-            1 => {
-                // emit_point
-                let denom = (wl.const_attn + wl.lin_attn * dist + wl.quad_attn * d2).max(1.0);
-                1.0 / denom
+                (dot2 / d2.max(1.0), Some(inv_d))
             }
             2 => {
-                // emit_spotlight
-                let dot2 = -(dir[0] * wl.normal[0] + dir[1] * wl.normal[1] + dir[2] * wl.normal[2]);
+                // emit_spotlight: reject back hemisphere before sqrt when stopdot2 >= 0
+                let raw_dot = -(dx * wl.normal[0] + dy * wl.normal[1] + dz * wl.normal[2]);
+                if wl.stopdot2 >= 0.0 && raw_dot <= 0.0 {
+                    return;
+                }
+                let dist = d2.sqrt();
+                let inv_d = 1.0 / dist;
+                let dot2 = raw_dot * inv_d;
                 if dot2 <= wl.stopdot2 {
                     return;
                 }
@@ -1176,11 +1282,10 @@ impl BspTree {
                         .powf(wl.exponent.max(1.0))
                 };
                 let denom = (wl.const_attn + wl.lin_attn * dist + wl.quad_attn * d2).max(1.0);
-                cone / denom
+                (cone / denom, Some(inv_d))
             }
             _ => return,
         };
-        let max_c = wl.intensity[0].max(wl.intensity[1]).max(wl.intensity[2]);
         let peak = max_c * falloff * lm_scale;
         if peak < 0.015 {
             return;
@@ -1188,6 +1293,8 @@ impl BspTree {
         if !self.has_los(pos, wl.origin) {
             return;
         }
+        let inv_d = inv_d_opt.unwrap_or_else(|| 1.0 / d2.sqrt());
+        let dir = [dx * inv_d, dy * inv_d, dz * inv_d];
         let sc = falloff * lm_scale;
         let rad = [
             (wl.intensity[0] * sc).min(2.5),
@@ -1522,210 +1629,165 @@ impl BspTree {
         Some(AmbientCube { faces: accum })
     }
 
-    /// Exact Valve `CM_TraceToLeaf` / `LightIntensityAndDirectionAtPoint` (`emit_skylight`) raycast
-    /// against `MASK_OPAQUE` BSP brushes (including `func_detail` roofs/overhangs).
+    /// Exact iterative Valve `CM_TraceToLeaf` / `LightIntensityAndDirectionAtPoint` (`emit_skylight`)
+    /// raycast against `MASK_OPAQUE` BSP brushes (including `func_detail` roofs/overhangs).
     /// Returns `true` iff the first opaque brush face hit along `sun_dir` has `SURF_SKY | SURF_SKY2D`.
     pub fn trace_hits_sky(&self, start: [f32; 3], sun_dir: [f32; 3]) -> bool {
-        if self.nodes.is_empty() || self.brushes.is_empty() || self.brush_planes.is_empty() {
+        let nodes = self.nodes.as_slice();
+        if nodes.is_empty() || self.brushes.is_empty() || self.brush_planes.is_empty() {
             return false;
         }
-        let end = [
-            start[0] + sun_dir[0] * 16384.0,
-            start[1] + sun_dir[1] * 16384.0,
-            start[2] + sun_dir[2] * 16384.0,
+        let delta = [
+            sun_dir[0] * 16384.0,
+            sun_dir[1] * 16384.0,
+            sun_dir[2] * 16384.0,
         ];
+        let ray_a = start;
+        let ray_b = [start[0] + delta[0], start[1] + delta[1], start[2] + delta[2]];
+        let planes = self.brush_planes.as_slice();
+        let sides = self.brush_sides.as_slice();
+        let brushes = self.brushes.as_slice();
+        let leaf_brushes = self.leaf_brushes.as_slice();
+        let leaf_brush_ranges = self.leaf_brush_ranges.as_slice();
+
         let mut best_t = 1.0f32;
         let mut best_sky = false;
         // Direct-mapped 64-entry per-ray brush dedup cache (avoids re-testing multi-leaf brushes).
         let mut seen_brushes = [u16::MAX; 64];
-        self.trace_sky_node(
-            0,
-            0.0,
-            1.0,
-            start,
-            end,
-            start,
-            end,
-            &mut best_t,
-            &mut best_sky,
-            &mut seen_brushes,
-            0,
-        );
-        best_sky
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn trace_sky_node(
-        &self,
-        idx: i32,
-        t0: f32,
-        t1: f32,
-        p0: [f32; 3],
-        p1: [f32; 3],
-        ray_a: [f32; 3],
-        ray_b: [f32; 3],
-        best_t: &mut f32,
-        best_sky: &mut bool,
-        seen_brushes: &mut [u16; 64],
-        depth: u32,
-    ) {
-        if t0 >= *best_t || depth > 128 {
-            return;
-        }
-        if idx < 0 {
-            let leaf = (-1 - idx) as usize;
-            let Some(&(first_lb, num_lb)) = self.leaf_brush_ranges.get(leaf) else {
-                return;
-            };
-            let lb_start = first_lb as usize;
-            let lb_end = (lb_start + num_lb as usize).min(self.leaf_brushes.len());
-            let planes = &self.brush_planes;
-            let sides = &self.brush_sides;
-            let brushes = &self.brushes;
-            for &bi in &self.leaf_brushes[lb_start..lb_end] {
-                let slot = (bi as usize) & 63;
-                if seen_brushes[slot] == bi {
-                    continue;
-                }
-                seen_brushes[slot] = bi;
-                let Some(&(first_side, num_sides)) = brushes.get(bi as usize) else {
-                    continue;
-                };
-                if num_sides == 0 {
-                    continue;
-                }
-                let s_start = first_side as usize;
-                let s_end = (s_start + num_sides as usize).min(sides.len());
-                let mut enter_f = -1.0f32;
-                let mut leave_f = 1.0f32;
-                let mut starts_out = false;
-                let mut hit_sky = false;
-                let mut missed = false;
-                for &packed_side in &sides[s_start..s_end] {
-                    let plane_idx = (packed_side & BRUSHSIDE_PLANE_MASK) as usize;
-                    let Some(&pl) = planes.get(plane_idx) else {
-                        continue;
+        let mut stack = [(0i32, 0.0f32, 0.0f32); 128];
+        let mut sp = 0usize;
+        let mut idx = 0i32;
+        let mut t0 = 0.0f32;
+        let mut t1 = 1.0f32;
+        loop {
+            if t0 < best_t {
+                while idx >= 0 {
+                    let Some(n) = nodes.get(idx as usize) else {
+                        break;
                     };
-                    let d1 = ray_a[0] * pl[0] + ray_a[1] * pl[1] + ray_a[2] * pl[2] - pl[3];
-                    let d2 = ray_b[0] * pl[0] + ray_b[1] * pl[1] + ray_b[2] * pl[2] - pl[3];
-                    if d1 > 0.0 {
-                        starts_out = true;
-                        if d2 >= 0.0 {
-                            missed = true;
-                            break;
-                        }
-                    } else if d2 <= 0.0 {
+                    let da = ray_a[0] * n.plane_normal[0]
+                        + ray_a[1] * n.plane_normal[1]
+                        + ray_a[2] * n.plane_normal[2]
+                        - n.plane_dist;
+                    let dd = delta[0] * n.plane_normal[0]
+                        + delta[1] * n.plane_normal[1]
+                        + delta[2] * n.plane_normal[2];
+                    let d0 = da + dd * t0;
+                    let d1 = da + dd * t1;
+                    if d0 >= 0.0 && d1 >= 0.0 {
+                        idx = n.children[0];
                         continue;
                     }
-                    let denom = d1 - d2;
-                    if d1 > d2 {
-                        let f = ((d1 - 0.03125) / denom).max(0.0);
-                        if f > enter_f {
-                            enter_f = f;
-                            hit_sky = (packed_side & BRUSHSIDE_SKY_BIT) != 0;
-                            if enter_f >= leave_f || enter_f >= *best_t {
-                                missed = true;
-                                break;
-                            }
-                        }
+                    if d0 < 0.0 && d1 < 0.0 {
+                        idx = n.children[1];
+                        continue;
+                    }
+                    let denom = d0 - d1;
+                    let frac = if denom.abs() > 1e-6 {
+                        (d0 / denom).clamp(0.0, 1.0)
                     } else {
-                        let f = ((d1 + 0.03125) / denom).min(1.0);
-                        if f < leave_f {
-                            leave_f = f;
-                            if enter_f >= leave_f {
-                                missed = true;
-                                break;
+                        0.5
+                    };
+                    let t_mid = t0 + (t1 - t0) * frac;
+                    let side = if d0 < 0.0 { 1usize } else { 0usize };
+                    if t_mid < best_t && sp < stack.len() {
+                        stack[sp] = (n.children[1 - side], t_mid, t1);
+                        sp += 1;
+                    }
+                    idx = n.children[side];
+                    t1 = t_mid;
+                }
+                if idx < 0 {
+                    let leaf = (-1 - idx) as usize;
+                    if let Some(&(first_lb, num_lb)) = leaf_brush_ranges.get(leaf) {
+                        let lb_start = first_lb as usize;
+                        let lb_end = (lb_start + num_lb as usize).min(leaf_brushes.len());
+                        for &bi in &leaf_brushes[lb_start..lb_end] {
+                            let slot = (bi as usize) & 63;
+                            if seen_brushes[slot] == bi {
+                                continue;
+                            }
+                            seen_brushes[slot] = bi;
+                            let Some(&(first_side, num_sides)) = brushes.get(bi as usize) else {
+                                continue;
+                            };
+                            if num_sides == 0 {
+                                continue;
+                            }
+                            let s_start = first_side as usize;
+                            let s_end = (s_start + num_sides as usize).min(sides.len());
+                            let mut enter_f = -1.0f32;
+                            let mut leave_f = 1.0f32;
+                            let mut starts_out = false;
+                            let mut hit_sky = false;
+                            let mut missed = false;
+                            for &packed_side in &sides[s_start..s_end] {
+                                let plane_idx = (packed_side & BRUSHSIDE_PLANE_MASK) as usize;
+                                let Some(&pl) = planes.get(plane_idx) else {
+                                    continue;
+                                };
+                                let d1 = ray_a[0] * pl[0]
+                                    + ray_a[1] * pl[1]
+                                    + ray_a[2] * pl[2]
+                                    - pl[3];
+                                let d2 = ray_b[0] * pl[0]
+                                    + ray_b[1] * pl[1]
+                                    + ray_b[2] * pl[2]
+                                    - pl[3];
+                                if d1 > 0.0 {
+                                    starts_out = true;
+                                    if d2 >= 0.0 {
+                                        missed = true;
+                                        break;
+                                    }
+                                } else if d2 <= 0.0 {
+                                    continue;
+                                }
+                                let denom = d1 - d2;
+                                if d1 > d2 {
+                                    let f = ((d1 - 0.03125) / denom).max(0.0);
+                                    if f > enter_f {
+                                        enter_f = f;
+                                        hit_sky = (packed_side & BRUSHSIDE_SKY_BIT) != 0;
+                                        if enter_f >= leave_f || enter_f >= best_t {
+                                            missed = true;
+                                            break;
+                                        }
+                                    }
+                                } else {
+                                    let f = ((d1 + 0.03125) / denom).min(1.0);
+                                    if f < leave_f {
+                                        leave_f = f;
+                                        if enter_f >= leave_f {
+                                            missed = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if !missed
+                                && starts_out
+                                && enter_f < leave_f
+                                && enter_f >= 0.0
+                                && enter_f < best_t
+                            {
+                                best_t = enter_f;
+                                best_sky = hit_sky;
                             }
                         }
                     }
-                }
-                if !missed && starts_out && enter_f < leave_f && enter_f >= 0.0 && enter_f < *best_t {
-                    *best_t = enter_f;
-                    *best_sky = hit_sky;
                 }
             }
-            return;
+            if sp == 0 {
+                break;
+            }
+            sp -= 1;
+            let item = stack[sp];
+            idx = item.0;
+            t0 = item.1;
+            t1 = item.2;
         }
-        let Some(n) = self.nodes.get(idx as usize) else {
-            return;
-        };
-        let d0 = p0[0] * n.plane_normal[0] + p0[1] * n.plane_normal[1] + p0[2] * n.plane_normal[2]
-            - n.plane_dist;
-        let d1 = p1[0] * n.plane_normal[0] + p1[1] * n.plane_normal[1] + p1[2] * n.plane_normal[2]
-            - n.plane_dist;
-        if d0 >= 0.0 && d1 >= 0.0 {
-            self.trace_sky_node(
-                n.children[0],
-                t0,
-                t1,
-                p0,
-                p1,
-                ray_a,
-                ray_b,
-                best_t,
-                best_sky,
-                seen_brushes,
-                depth + 1,
-            );
-            return;
-        }
-        if d0 < 0.0 && d1 < 0.0 {
-            self.trace_sky_node(
-                n.children[1],
-                t0,
-                t1,
-                p0,
-                p1,
-                ray_a,
-                ray_b,
-                best_t,
-                best_sky,
-                seen_brushes,
-                depth + 1,
-            );
-            return;
-        }
-        let denom = d0 - d1;
-        let frac = if denom.abs() > 1e-6 {
-            (d0 / denom).clamp(0.0, 1.0)
-        } else {
-            0.5
-        };
-        let t_mid = t0 + (t1 - t0) * frac;
-        let mid = [
-            p0[0] + (p1[0] - p0[0]) * frac,
-            p0[1] + (p1[1] - p0[1]) * frac,
-            p0[2] + (p1[2] - p0[2]) * frac,
-        ];
-        let side = if d0 < 0.0 { 1usize } else { 0usize };
-        self.trace_sky_node(
-            n.children[side],
-            t0,
-            t_mid,
-            p0,
-            mid,
-            ray_a,
-            ray_b,
-            best_t,
-            best_sky,
-            seen_brushes,
-            depth + 1,
-        );
-        if t_mid < *best_t {
-            self.trace_sky_node(
-                n.children[1 - side],
-                t_mid,
-                t1,
-                mid,
-                p1,
-                ray_a,
-                ray_b,
-                best_t,
-                best_sky,
-                seen_brushes,
-                depth + 1,
-            );
-        }
+        best_sky
     }
 
     /// Compute direct sunlight visibility `[0.0..1.0]` at `pos` matching Source Engine
@@ -1883,26 +1945,42 @@ impl BspTree {
         best_slot
     }
 
-    /// Fill up to 16 nearest baked cubemap probes to `cam_pos` into `out` (zero heap allocations!).
-    /// Returns the number of probes written (0..=16) as `[x, y, z, f32::from_bits(slot)]`.
-    pub fn nearest_cubemap_probes_into(&self, cam_pos: [f32; 3], out: &mut [[f32; 4]; 16]) -> usize {
+    /// Fill up to 16 nearest baked cubemap probes to `cam_pos` into `out` AND return
+    /// `(probe_count, nearest_slot)` in a single scan over `self.cubemap_probes` (zero allocs!).
+    pub fn nearest_cubemap_probes_and_closest(
+        &self,
+        cam_pos: [f32; 3],
+        out: &mut [[f32; 4]; 16],
+    ) -> (usize, u32) {
         let n = self.cubemap_probes.len();
         if n == 0 {
-            return 0;
+            return (0, 0);
         }
         if n <= 16 {
+            let mut closest_slot = 0u32;
+            let mut closest_d2 = f32::MAX;
             for (i, p) in self.cubemap_probes.iter().enumerate() {
+                let d2 = dist3_sq(cam_pos, p.pos);
+                if d2 < closest_d2 {
+                    closest_d2 = d2;
+                    closest_slot = p.slot;
+                }
                 out[i] = [p.pos[0], p.pos[1], p.pos[2], f32::from_bits(p.slot)];
             }
-            return n;
+            return (n, closest_slot);
         }
-        // Maintain top-16 smallest squared distances in stack arrays (O(N) worst-case, zero allocs!)
         let mut best_d2 = [f32::INFINITY; 16];
         let mut best_idx = [0usize; 16];
         let mut worst_slot = 0usize;
         let mut worst_d2 = f32::INFINITY;
+        let mut closest_slot = 0u32;
+        let mut closest_d2 = f32::MAX;
         for (i, p) in self.cubemap_probes.iter().enumerate() {
             let d2 = dist3_sq(cam_pos, p.pos);
+            if d2 < closest_d2 {
+                closest_d2 = d2;
+                closest_slot = p.slot;
+            }
             if d2 < worst_d2 {
                 best_d2[worst_slot] = d2;
                 best_idx[worst_slot] = i;
@@ -1922,7 +2000,34 @@ impl BspTree {
             let p = self.cubemap_probes[best_idx[k]];
             out[k] = [p.pos[0], p.pos[1], p.pos[2], f32::from_bits(p.slot)];
         }
-        16
+        (16, closest_slot)
+    }
+
+    /// Fill up to 16 nearest baked cubemap probes to `cam_pos` into `out` (zero heap allocations!).
+    /// Returns the number of probes written (0..=16) as `[x, y, z, f32::from_bits(slot)]`.
+    pub fn nearest_cubemap_probes_into(&self, cam_pos: [f32; 3], out: &mut [[f32; 4]; 16]) -> usize {
+        self.nearest_cubemap_probes_and_closest(cam_pos, out).0
+    }
+
+    /// Resolve BOTH the camera's active PVS stage AND leaf cluster in a single BSP tree walk.
+    #[inline]
+    pub fn stage_and_cluster_for_pos(&self, pos: [f32; 3]) -> (Option<usize>, i32) {
+        let Some(leaf) = self.point_leaf(pos) else {
+            return (None, -1);
+        };
+        let st = self.leaf_stage[leaf];
+        let stage = if st >= 0 { Some(st as usize) } else { None };
+        let cluster = if self.num_clusters == 0 || self.vis_raw.is_empty() {
+            -1
+        } else {
+            let cl = self.leaf_cluster.get(leaf).copied().unwrap_or(-1) as i32;
+            if cl >= 0 && (cl as usize) < self.num_clusters {
+                cl
+            } else {
+                -1
+            }
+        };
+        (stage, cluster)
     }
 
     /// Fill up to `max_out` nearest baked cubemap probes to `cam_pos` as `[x, y, z, f32::from_bits(slot)]`.
@@ -2039,7 +2144,7 @@ pub struct BspWorld {
     pub sky3d: StageRanges,
     pub sky_camera: Option<SkyCameraInfo>,
     pub submodels: Vec<SubmodelRanges>,
-    pub bsp_tree: BspTree,
+    pub bsp_tree: Arc<BspTree>,
     pub textures: Vec<DecodedVtf>,
     /// Number of world textures already streamed incrementally to Vulkan during BSP Stage 3.
     /// When `> 0`, `textures` is empty and Vulkan reuses the already-uploaded prefix slots!
@@ -2073,7 +2178,7 @@ impl BspWorld {
             sky3d: StageRanges::default(),
             sky_camera: None,
             submodels: Vec::new(),
-            bsp_tree: BspTree::default(),
+            bsp_tree: Arc::new(BspTree::default()),
             textures: vec![DecodedVtf::solid_rgba8(1, 1, vec![255, 255, 255, 255], true)],
             streamed_texture_count: 0,
             cubemaps: vec![fallback_cubemap()],
@@ -5575,10 +5680,39 @@ where
 
     let mut submodels = Vec::with_capacity(submodel_buckets.len());
     for (op, nc, tr) in &submodel_buckets {
+        let mut mn = [f32::MAX; 3];
+        let mut mx = [f32::MIN; 3];
+        let mut any_v = false;
+        for slice in [op.as_slice(), nc.as_slice(), tr.as_slice()] {
+            for &vi in slice {
+                if let Some(v) = vertices.get(vi as usize) {
+                    any_v = true;
+                    for k in 0..3 {
+                        mn[k] = mn[k].min(v.pos[k]);
+                        mx[k] = mx[k].max(v.pos[k]);
+                    }
+                }
+            }
+        }
+        let (bound_center, bound_radius) = if any_v {
+            let c = [
+                0.5 * (mn[0] + mx[0]),
+                0.5 * (mn[1] + mx[1]),
+                0.5 * (mn[2] + mx[2]),
+            ];
+            let hx = 0.5 * (mx[0] - mn[0]);
+            let hy = 0.5 * (mx[1] - mn[1]);
+            let hz = 0.5 * (mx[2] - mn[2]);
+            (c, (hx * hx + hy * hy + hz * hz).sqrt() + 8.0)
+        } else {
+            ([0.0; 3], 0.0)
+        };
         submodels.push(SubmodelRanges {
             opaque: plan_slice(&mut idx_plan, &mut idx_cursor, op, 0),
             nocull: plan_slice(&mut idx_plan, &mut idx_cursor, nc, 0),
             translucent: plan_slice(&mut idx_plan, &mut idx_cursor, tr, 0),
+            bound_center,
+            bound_radius,
         });
     }
     debug_assert_eq!(idx_cursor, total_indices);
@@ -5739,7 +5873,7 @@ where
             sky3d,
             sky_camera: primary_sky_camera,
             submodels,
-            bsp_tree,
+            bsp_tree: Arc::new(bsp_tree),
             textures,
             streamed_texture_count,
             cubemaps,
@@ -5769,7 +5903,7 @@ where
         sky3d,
         sky_camera: primary_sky_camera,
         submodels,
-        bsp_tree,
+        bsp_tree: Arc::new(bsp_tree),
         textures,
         streamed_texture_count,
         cubemaps,
@@ -6267,6 +6401,7 @@ fn partition_range_into_chunks(
             [mx[0] + 8.0, mx[1] + 8.0, mx[2] + 8.0],
             &mut clusters,
         );
+        let (pvs_word_base, pvs_words) = build_chunk_pvs_mask(&clusters);
         return vec![WorldChunk {
             range: IndexRange {
                 first_index: range.first_index,
@@ -6275,6 +6410,8 @@ fn partition_range_into_chunks(
             mins: mn,
             maxs: mx,
             clusters,
+            pvs_word_base,
+            pvs_words,
         }];
     }
 
@@ -6456,6 +6593,7 @@ fn partition_range_into_chunks(
             [mx[0] + 8.0, mx[1] + 8.0, mx[2] + 8.0],
             &mut clusters,
         );
+        let (pvs_word_base, pvs_words) = build_chunk_pvs_mask(&clusters);
         chunks.push(WorldChunk {
             range: IndexRange {
                 first_index: range.first_index + cell_starts[c] as u32,
@@ -6464,9 +6602,29 @@ fn partition_range_into_chunks(
             mins: mn,
             maxs: mx,
             clusters,
+            pvs_word_base,
+            pvs_words,
         });
     }
     chunks
+}
+
+fn build_chunk_pvs_mask(clusters: &[u16]) -> (u16, Vec<u64>) {
+    if clusters.is_empty() {
+        return (0, Vec::new());
+    }
+    let mut min_w = usize::MAX;
+    let mut max_w = 0usize;
+    for &c in clusters {
+        let w = (c as usize) >> 6;
+        min_w = min_w.min(w);
+        max_w = max_w.max(w);
+    }
+    let mut words = vec![0u64; max_w - min_w + 1];
+    for &c in clusters {
+        words[((c as usize) >> 6) - min_w] |= 1u64 << (c & 63);
+    }
+    (min_w as u16, words)
 }
 
 // =============================================================================
@@ -7056,6 +7214,8 @@ fn bake_static_props_chunks(
                 let mut lod0_meshes_scratch: Vec<(usize, usize)> = Vec::with_capacity(16);
                 let mut nearby_scored: Vec<(f32, WorldLight)> = Vec::with_capacity(32);
                 let mut nearby_lights: Vec<WorldLight> = Vec::with_capacity(16);
+                let mut seen_wl_stamp: Vec<u32> = Vec::new();
+                let mut cur_wl_stamp: u32 = 0;
 
                 loop {
                     let ci = next_ref.fetch_add(1, Ordering::Relaxed);
@@ -7231,7 +7391,7 @@ fn bake_static_props_chunks(
                                                     world_center[1],
                                                     world_center[2] + lift,
                                                 ];
-                                                for wl in &bsp_tree.world_lights {
+                                                let mut eval_cand = |wl: &WorldLight| {
                                                     let dx = wl.origin[0] - world_center[0];
                                                     let dy = wl.origin[1] - world_center[1];
                                                     let dz = wl.origin[2] - world_center[2];
@@ -7243,7 +7403,7 @@ fn bake_static_props_chunks(
                                                     let r = max_r + prop_radius;
                                                     let d2 = dx * dx + dy * dy + dz * dz;
                                                     if d2 > r * r {
-                                                        continue;
+                                                        return;
                                                     }
                                                     let dist = d2.sqrt();
                                                     let d_min = (dist - prop_radius).max(8.0);
@@ -7255,19 +7415,31 @@ fn bake_static_props_chunks(
                                                                 + wl.quad_attn * d_min * d_min)
                                                                 .max(1.0)
                                                         }
-                                                        _ => continue,
+                                                        _ => return,
                                                     };
                                                     let max_c = wl.intensity[0]
                                                         .max(wl.intensity[1])
                                                         .max(wl.intensity[2]);
                                                     let peak = max_c * falloff_ub * lm_scale;
                                                     if peak < 0.012 {
-                                                        continue;
+                                                        return;
                                                     }
                                                     if bsp_tree.has_los(probe, wl.origin)
                                                         || bsp_tree.has_los(probe_up, wl.origin)
                                                     {
                                                         nearby_scored.push((peak, *wl));
+                                                    }
+                                                };
+                                                if !bsp_tree.wl_grid.for_each_in_xy_radius(
+                                                    world_center,
+                                                    prop_radius,
+                                                    &mut seen_wl_stamp,
+                                                    &mut cur_wl_stamp,
+                                                    bsp_tree.world_lights.len(),
+                                                    |li| eval_cand(&bsp_tree.world_lights[li]),
+                                                ) {
+                                                    for wl in &bsp_tree.world_lights {
+                                                        eval_cand(wl);
                                                     }
                                                 }
                                                 const MAX_PROP_LIGHTS: usize = 12;

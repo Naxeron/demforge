@@ -50,17 +50,18 @@ void main() {
         float edge_fade = 1.0 - smoothstep(0.72, 0.98, length(duv * 2.0 - 1.0));
         if (edge_fade < 0.005) discard;
         vec4 s = texture(sampler2D(u_textures[nonuniformEXT(tex_id)], u_clamp_sampler), duv);
-        vec3 sr = pow(max(s.rgb, vec3(0.0)), vec3(1.0 / 2.2));
         bool is_blood = v_params.x > 0.5;
         if (is_blood) {
             // Blood absorbs G & B strongly relative to neutral 0.5 grey while keeping crimson R!
-            float rgb_mask = clamp((0.46 - min(sr.g, sr.b)) * 2.55, 0.0, 1.0);
+            float gb_min = pow(max(min(s.g, s.b), 0.0), 1.0 / 2.2);
+            float rgb_mask = clamp((0.46 - gb_min) * 2.55, 0.0, 1.0);
             float a = smoothstep(0.06, 0.52, rgb_mask) * s.a * edge_fade * v_color.a;
             if (a < 0.01) discard;
             vec3 blood_lin = vec3(0.24, 0.012, 0.006) * v_color.rgb;
             out_color = vec4(blood_lin * a, a);
         } else {
             // Blast scorch (`scorch1.vtf`): soft radial dark soot weighted by DXT5 alpha & darkness
+            vec3 sr = pow(max(s.rgb, vec3(0.0)), vec3(1.0 / 2.2));
             float luma = dot(sr, vec3(0.299, 0.587, 0.114));
             float dark_mask = clamp((0.50 - luma) * 2.4, 0.0, 1.0);
             float a = smoothstep(0.04, 0.68, dark_mask) * s.a * edge_fade * v_color.a;
@@ -73,8 +74,11 @@ void main() {
     if (high_mode == 7u) {
         // Exact Source `effects/imcookin.vmt` (`UnlitTwoTexture`, `$additive 1`, 40 FPS
         // `fireLayeredSlowTiled512.vtf` scrolling upward at 0.5/s × `effects/imcookin_2.vtf` border mask!)
-        uint fire_tex_id = v_kind & 0x00FFFFFFu;
+        // Sample border mask FIRST and discard black interior pixels (~75% of screen) before fire atlas fetch!
         uint mask_tex_id = uint(v_params.x + 0.5);
+        vec3 mask_col = texture(sampler2D(u_textures[nonuniformEXT(mask_tex_id)], u_clamp_sampler), clamp(v_uv, 0.0, 1.0)).rgb;
+        if (max(mask_col.r, max(mask_col.g, mask_col.b)) < 0.002) discard;
+        uint fire_tex_id = v_kind & 0x00FFFFFFu;
         uint cols = max(uint(v_uv1.x + 0.5), 1u);
         uint n_frames = max(uint(v_uv1.y + 0.5), 1u);
         uint rows = (n_frames + cols - 1u) / cols;
@@ -87,7 +91,6 @@ void main() {
         vec2 fire_uv = fract(vec2(v_uv.x, v_uv.y + v_time * v_params.y));
         vec2 atlas_uv = (vec2(float(col), float(row)) * cell_px + vec2(2.0) + fire_uv * tile_px) / tex_sz;
         vec3 fire_col = textureLod(sampler2D(u_textures[nonuniformEXT(fire_tex_id)], u_clamp_sampler), atlas_uv, 0.0).rgb;
-        vec3 mask_col = texture(sampler2D(u_textures[nonuniformEXT(mask_tex_id)], u_clamp_sampler), clamp(v_uv, 0.0, 1.0)).rgb;
         // Cap night-map exposure boost so POV `imcookin` fire stays a subtle border vignette like live TF2.
         float inv_exp = clamp(u_scene.sky_vscale_1.w, 0.5, 1.25);
         vec3 rgb = fire_col * mask_col * v_color.rgb * inv_exp * 0.72;
@@ -136,7 +139,7 @@ void main() {
         // Soft radial energy glow / rocket exhaust / crit spark / sticky LED (`materials/effects/softglow.vtf`)
         uint tex_id = u_scene.sky_ids_1.z;
         if (tex_id != 0u) {
-            vec4 s = texture(sampler2D(u_textures[nonuniformEXT(tex_id)], u_clamp_sampler), clamp(uv01, 0.0, 1.0));
+            vec4 s = texture(sampler2D(u_textures[tex_id], u_clamp_sampler), clamp(uv01, 0.0, 1.0));
             float mask = max(s.r, max(s.g, s.b)) * s.a;
             if (mask < 0.005) discard;
             out_color = vec4(v_color.rgb * s.rgb * s.a * 1.25, v_color.a * mask);
@@ -173,7 +176,7 @@ void main() {
         uint tex_id = u_scene.fx_tex_ids.y;
         if (tex_id != 0u) {
             vec2 buv = vec2(p.x * 3.5 - v_time * 3.2, p.y * 0.5 + 0.5);
-            vec4 s = texture(sampler2D(u_textures[nonuniformEXT(tex_id)], u_world_sampler), buv);
+            vec4 s = texture(sampler2D(u_textures[tex_id], u_world_sampler), buv);
             float core = exp(-dist_edge * dist_edge * 8.5);
             float lum = max(s.r, max(s.g, s.b));
             vec3 rgb = (v_color.rgb * (lum * 1.35 + core * 0.95) + vec3(0.4, 0.4, 0.45) * core) * end_fade;
@@ -193,7 +196,7 @@ void main() {
         float profile = pow(1.0 - dist_edge, 1.8);
         if (tex_id != 0u) {
             vec2 ruv = vec2(p.x * 2.5 - v_time * 1.5, clamp(p.y * 0.5 + 0.5, 0.01, 0.99));
-            vec4 s = texture(sampler2D(u_textures[nonuniformEXT(tex_id)], u_world_sampler), ruv);
+            vec4 s = texture(sampler2D(u_textures[tex_id], u_world_sampler), ruv);
             profile *= clamp(s.a * 1.35, 0.15, 1.0);
         }
         float a = clamp(profile * end_fade * v_color.a, 0.0, 1.0);
@@ -226,7 +229,7 @@ void main() {
         uint tex_id = u_scene.fx_tex_ids.w;
         float intensity = clamp(max(v_color.r, max(v_color.g, v_color.b)), 0.0, 1.0);
         if (tex_id != 0u) {
-            vec4 s = texture(sampler2D(u_textures[nonuniformEXT(tex_id)], u_clamp_sampler), clamp(uv01, 0.0, 1.0));
+            vec4 s = texture(sampler2D(u_textures[tex_id], u_clamp_sampler), clamp(uv01, 0.0, 1.0));
             float m = max(s.r, max(s.g, s.b)) * s.a;
             if (m < 0.005) discard;
             vec3 rgb = v_color.rgb * s.rgb * 2.2 + vec3(0.9, 0.8, 0.55) * (m * m) * intensity;

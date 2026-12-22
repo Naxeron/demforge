@@ -576,7 +576,7 @@ pub struct TimelineTick {
     pub beam_len: u16,
     pub pov_obs_mode: u8,
     pub pov_obs_target: u8,
-    pub pov_hud: PovHudSnapshot,
+    pub pov_hud_idx: u32,
     pub vm: PovViewModelSnapshot,
 }
 
@@ -638,6 +638,7 @@ pub struct SampledFrame {
     cursor_tick_idx: usize,
     cursor_entity_tick_idx: usize,
     cursor_player_idx: Vec<usize>,
+    cursor_player_lead_idx: Vec<usize>,
     cursor_prop_idx: Vec<usize>,
 }
 
@@ -698,6 +699,8 @@ pub struct DemoTimeline {
     /// Precached `"Materials"` string table (`GetMaterialNameFromIndex`, e.g. custom CP icons & overlays!).
     pub materials: Vec<String>,
     pub ticks: Vec<TimelineTick>,
+    /// Deduplicated POV HUD telemetry states indexed by `TimelineTick::pov_hud_idx`.
+    pub pov_hud_states: Vec<PovHudSnapshot>,
     pub pov_bob_keys: Vec<PovBobKey>,
     pub player_tracks: Vec<PlayerTrack>,
     /// Direct O(1) lookup from `entity_id (0..128)` -> index in `player_tracks` (`u16::MAX` = absent).
@@ -835,7 +838,7 @@ fn bit8192_test_and_set(bits: &mut [u64; 128], idx: u16) -> bool {
 impl DemoTimeline {
     /// Load and index a `.dem` file into a random-access in-memory timeline in a single pass.
     pub fn load(path: &Path, pov_only_highlights: bool) -> Result<Self, DemoError> {
-        Self::load_inner(path, pov_only_highlights, None, |_| {}, |_, _, _| {})
+        Self::load_inner(path, pov_only_highlights, None, |_| {}, None::<fn(Vec<String>, Vec<String>, UsedDemoModels)>, || {})
     }
 
     /// Same as `DemoTimeline::load`, but invokes `on_models_ready(model_precache, dynamic_models, used_models)`
@@ -849,7 +852,7 @@ impl DemoTimeline {
     where
         F: FnOnce(Vec<String>, Vec<String>, UsedDemoModels),
     {
-        Self::load_inner(path, pov_only_highlights, None, |_| {}, on_models_ready)
+        Self::load_inner(path, pov_only_highlights, None, |_| {}, Some(on_models_ready), || {})
     }
 
     /// Same as `DemoTimeline::load`, but streams newly discovered model references incrementally
@@ -865,7 +868,7 @@ impl DemoTimeline {
         B: FnMut(ModelStreamBatch),
         D: FnOnce(),
     {
-        Self::load_inner(path, pov_only_highlights, None, on_batch, |_, _, _| on_stream_done())
+        Self::load_inner(path, pov_only_highlights, None, on_batch, None::<fn(Vec<String>, Vec<String>, UsedDemoModels)>, on_stream_done)
     }
 
     /// Same as `load_with_model_stream`, accepting a pre-reserved critical core slot 1 lease.
@@ -880,19 +883,21 @@ impl DemoTimeline {
         B: FnMut(ModelStreamBatch),
         D: FnOnce(),
     {
-        Self::load_inner(path, pov_only_highlights, tl_lease, on_batch, |_, _, _| on_stream_done())
+        Self::load_inner(path, pov_only_highlights, tl_lease, on_batch, None::<fn(Vec<String>, Vec<String>, UsedDemoModels)>, on_stream_done)
     }
 
-    fn load_inner<B, F>(
+    fn load_inner<B, F, D>(
         path: &Path,
         pov_only_highlights: bool,
         tl_lease: Option<crate::sched::CriticalSlotLease>,
         mut on_batch: B,
-        on_models_ready: F,
+        on_models_ready: Option<F>,
+        on_stream_done: D,
     ) -> Result<Self, DemoError>
     where
         B: FnMut(ModelStreamBatch),
         F: FnOnce(Vec<String>, Vec<String>, UsedDemoModels),
+        D: FnOnce(),
     {
         let _tl_pin = match tl_lease {
             Some(lease) => lease.pin(),
@@ -926,6 +931,9 @@ impl DemoTimeline {
         };
         let est_ticks = (raw_ticks + (raw_ticks >> 5) + 512).clamp(1024, 220_000);
         let mut ticks: Vec<TimelineTick> = Vec::with_capacity(est_ticks);
+        let mut pov_hud_states: Vec<PovHudSnapshot> = Vec::with_capacity((est_ticks / 8).max(256));
+        pov_hud_states.push(PovHudSnapshot::default());
+        let remote_est_ticks = (est_ticks / 3).max(1024);
         // Temporary per-tick local spectator `m_vecViewOffset[2]` used after PCHIP track smoothing
         // to bind `OBS_MODE_IN_EYE` / `OBS_MODE_CHASE` camera height cleanly to the observed player.
         let mut obs_pov_vz: Vec<f32> = Vec::with_capacity(est_ticks);
@@ -944,7 +952,6 @@ impl DemoTimeline {
         let mut objective_states: Vec<ObjectiveResourceState> = Vec::with_capacity(16);
         let mut match_hud_ticks: Vec<i32> = Vec::with_capacity(128);
         let mut match_hud_states: Vec<MatchHudState> = Vec::with_capacity(128);
-        let mut ever_seen_players: u128 = 0;
         let mut wearables_flat: Vec<WearableSnapshot> = Vec::with_capacity((est_ticks / 4).max(4096).min(256_000));
         let mut medibeams_flat: Vec<MediBeamSnapshot> = Vec::with_capacity(est_ticks);
         let mut explosions: Vec<ExplosionEvent> = Vec::with_capacity(256);
@@ -959,9 +966,10 @@ impl DemoTimeline {
         let mut last_minigun_mf_tick = [i32::MIN / 2; 128];
         let mut last_pov_minigun_shot_tick = i32::MIN / 2;
         let mut prev_weapon_state = [0u8; 128];
-        let mut prev_projs: Vec<(u16, u16, [f32; 3], u8, bool, u16, u8)> = Vec::with_capacity(16);
+        let mut prev_proj_range: (usize, usize) = (0, 0);
         let mut vanished_scratch: Vec<(u16, u16, [f32; 3], u8, bool, u16, u8)> =
             Vec::with_capacity(16);
+        let mut last_vm_arm_seq: (u16, u16) = (0, u16::MAX);
         let mut kills: Vec<KillMarker> = Vec::with_capacity(256);
         let mut feed_events: Vec<HudFeedEvent> = Vec::with_capacity(512);
         let mut damage_indicators: Vec<DamageIndicatorEvent> = Vec::with_capacity(128);
@@ -998,8 +1006,6 @@ impl DemoTimeline {
         let mut prop_other_skins: Vec<(u16, i32)> = Vec::new();
         let mut uber_by_owner = [0u8; 128];
         let mut last_wearable_slice: (u32, u16) = (0, 0);
-        let mut last_wearable_player_sig: (u64, u64, u64, u64, u64, u64, u64) =
-            (0, 0, 0, 0, 0, 0, 0);
         let mut has_wearable_slice = false;
 
         while let Some(frame) = iter.next_frame()? {
@@ -1324,12 +1330,12 @@ impl DemoTimeline {
                                                     let mut team = 0u8;
                                                     let mut is_crit = false;
                                                     let mut best_d2 = 96.0f32 * 96.0;
-                                                    for &(_, _, ppos, pteam, pcrit, _, _) in &prev_projs {
-                                                        let d2 = dist3_sq(ppos, origin);
+                                                    for pr in &projectiles_flat[prev_proj_range.0..prev_proj_range.1] {
+                                                        let d2 = dist3_sq(pr.origin, origin);
                                                         if d2 < best_d2 {
                                                             best_d2 = d2;
-                                                            team = pteam;
-                                                            is_crit = pcrit;
+                                                            team = pr.team;
+                                                            is_crit = pr.critical;
                                                         }
                                                     }
                                                     let r_scale = if kind == ExplosionKind::Flare { 0.55 } else { 1.0 };
@@ -2253,45 +2259,6 @@ impl DemoTimeline {
 
                         let (fm_firing_mask, fm_phlog_mask, fm_crit_mask) =
                             world.active_flamethrower_masks(&st);
-                        ever_seen_players |= world.active_players & !1u128;
-                        let mut cur_alive_lo = 0u64;
-                        let mut cur_alive_hi = 0u64;
-                        let mut cur_t0_lo = 0u64;
-                        let mut cur_t0_hi = 0u64;
-                        let mut cur_t1_lo = 0u64;
-                        let mut cur_t1_hi = 0u64;
-                        let mut cur_weap_hash = 0u64;
-                        // Signature over all seen alive players (independent of PVS dips) so
-                        // wearables stay attached across PVS seams and brief player blink bridges.
-                        for eid in iter_u128_ones(ever_seen_players) {
-                            let p = &world.players[eid];
-                            if p.life_state == 0 && (p.team == 2 || p.team == 3) {
-                                let aw = (p.active_weapon_ehandle & 0x7FF) as u64;
-                                cur_weap_hash = cur_weap_hash
-                                    .rotate_left(7)
-                                    ^ (((eid as u64) << 16) | aw)
-                                        .wrapping_mul(0x9E37_79B9_7F4A_7C15);
-                                if eid < 64 {
-                                    let bit = 1u64 << eid;
-                                    cur_alive_lo |= bit;
-                                    if (p.team & 1) != 0 {
-                                        cur_t0_lo |= bit;
-                                    }
-                                    if (p.team & 2) != 0 {
-                                        cur_t1_lo |= bit;
-                                    }
-                                } else {
-                                    let bit = 1u64 << (eid - 64);
-                                    cur_alive_hi |= bit;
-                                    if (p.team & 1) != 0 {
-                                        cur_t0_hi |= bit;
-                                    }
-                                    if (p.team & 2) != 0 {
-                                        cur_t1_hi |= bit;
-                                    }
-                                }
-                            }
-                        }
                         for eid in iter_u128_ones(world.active_players & !1u128) {
                             let p = &world.players[eid];
                             if p.origin == [0.0; 3] {
@@ -2408,16 +2375,18 @@ impl DemoTimeline {
                                     shot_seq: 0,
                                 });
                             }
-                            let w_is_phlog = w_item_def == 594
-                                || st.is_phlogistinator_model(weapon_model_index)
-                                || ((fm_phlog_mask & (1u128 << eid)) != 0);
-                            let w_is_flamethrower =
-                                w_is_phlog || st.is_flamethrower_model(weapon_model_index);
+                            let (w_is_phlog, w_is_flamethrower) = if p.class_id == 7 {
+                                let ph = w_item_def == 594
+                                    || st.is_phlogistinator_model(weapon_model_index)
+                                    || ((fm_phlog_mask & (1u128 << eid)) != 0);
+                                (ph, ph || st.is_flamethrower_model(weapon_model_index))
+                            } else {
+                                (false, false)
+                            };
                             let is_flaming = (fm_firing_mask & (1u128 << eid)) != 0
                                 || (w_is_flamethrower && (w_state == 1 || w_state == 2))
                                 || (is_pov
                                     && !is_stv
-                                    && p.class_id == 7
                                     && w_is_flamethrower
                                     && (tick - pov_last_in_attack_tick <= 3));
                             let mut eff_cond = p.effective_cond();
@@ -2532,7 +2501,7 @@ impl DemoTimeline {
                                     pitch,
                                     yaw,
                                 },
-                                est_ticks,
+                                if is_pov { est_ticks } else { remote_est_ticks },
                             );
                         }
                         if has_mediguns {
@@ -2623,14 +2592,16 @@ impl DemoTimeline {
                         }
                         let proj_len = (projectiles_flat.len() as u32 - proj_start) as u16;
 
-                        // Sparse per-entity dynamic prop tracking: visit ONLY dirty props + parented props!
-                        if !world.dirty_props.is_empty() || !world.parented_props.is_empty() {
-                            world.dirty_props.for_each_union(&world.parented_props, |eid| {
+                        // Sparse per-entity dynamic prop tracking: visit ONLY dirty props (+ parented
+                        // props when any prop moved, or only player-parented props when none moved).
+                        let has_dirty_props = !world.dirty_props.is_empty();
+                        if has_dirty_props || !world.player_parented_props.is_empty() {
+                            let mut process_prop = |eid: usize| {
                                 let dp = &world.dynamic_props[eid];
                                 // Fast skip: if a parented prop is NOT itself dirty and its direct
                                 // move_parent is an active non-player prop that is also NOT dirty
                                 // (and has no further ancestor), skip trig + world transform!
-                                if !world.dirty_props.contains(eid) && dp.move_parent != 0 {
+                                if has_dirty_props && !world.dirty_props.contains(eid) && dp.move_parent != 0 {
                                     let p1 = dp.move_parent as usize;
                                     if p1 < world.dynamic_props.len()
                                         && world.dynamic_props[p1].active
@@ -2754,28 +2725,27 @@ impl DemoTimeline {
                                         pending_has_new = true;
                                     }
                                 }
-                            });
-                            world.dirty_props.clear();
+                            };
+                            if has_dirty_props {
+                                world.dirty_props.for_each_union(&world.parented_props, process_prop);
+                                world.dirty_props.clear();
+                            } else {
+                                for eid in world.player_parented_props.iter_ones() {
+                                    process_prop(eid);
+                                }
+                            }
                             world.props_dirty = false;
                         }
 
                         // Snapshot active player cosmetics & hats (`CTFWearable`) — O(1) reuse when unchanged!
-                        let cur_wearable_sig = (
-                            cur_alive_lo,
-                            cur_alive_hi,
-                            cur_t0_lo,
-                            cur_t0_hi,
-                            cur_t1_lo,
-                            cur_t1_hi,
-                            cur_weap_hash,
-                        );
                         let (wearable_start, wearable_len) = if has_wearable_slice
                             && !world.wearables_dirty
-                            && cur_wearable_sig == last_wearable_player_sig
+                            && !world.wearable_player_dirty
                         {
                             last_wearable_slice
                         } else {
                             let ws = wearables_flat.len() as u32;
+                            let mut weap_wr_players = 0u128;
                             for eid in world.active_wearables.iter_ones() {
                                 let wr = &world.wearables[eid];
                                 if !wr.active
@@ -2796,6 +2766,9 @@ impl DemoTimeline {
                                 } else {
                                     continue;
                                 };
+                                if wr.weapon_assoc != 0 {
+                                    weap_wr_players |= 1u128 << owner;
+                                }
                                 let pl = &world.players[owner];
                                 if pl.life_state != 0 || (pl.team != 2 && pl.team != 3) {
                                     continue;
@@ -2839,25 +2812,34 @@ impl DemoTimeline {
                                 });
                             }
                             let wl = (wearables_flat.len() as u32 - ws) as u16;
+                            world.players_with_weapon_wearable = weap_wr_players;
                             world.wearables_dirty = false;
-                            last_wearable_player_sig = cur_wearable_sig;
+                            world.wearable_player_dirty = false;
                             last_wearable_slice = (ws, wl);
                             has_wearable_slice = true;
                             (ws, wl)
                         };
 
                         // Detect projectile detonations (explosive projectile vanished from active set)
-                        if !prev_projs.is_empty() || proj_len > 0 {
-                            let cur_slice = &projectiles_flat
-                                [proj_start as usize..proj_start as usize + proj_len as usize];
+                        let cur_proj_range = (proj_start as usize, proj_start as usize + proj_len as usize);
+                        if prev_proj_range.0 < prev_proj_range.1 || proj_len > 0 {
+                            let prev_slice = &projectiles_flat[prev_proj_range.0..prev_proj_range.1];
+                            let cur_slice = &projectiles_flat[cur_proj_range.0..cur_proj_range.1];
                             vanished_scratch.clear();
-                            for &(peid, pserial, ppos, pteam, pcrit, pmi, pflags) in &prev_projs {
+                            for pr in prev_slice {
                                 if !cur_slice
                                     .iter()
-                                    .any(|p| p.entity_id == peid && p.serial == pserial)
+                                    .any(|p| p.entity_id == pr.entity_id && p.serial == pr.serial)
                                 {
-                                    vanished_scratch
-                                        .push((peid, pserial, ppos, pteam, pcrit, pmi, pflags));
+                                    vanished_scratch.push((
+                                        pr.entity_id,
+                                        pr.serial,
+                                        pr.origin,
+                                        pr.team,
+                                        pr.critical,
+                                        pr.model_index,
+                                        pr.flags,
+                                    ));
                                 }
                             }
                             // Guard against round-restart mass entity cleanup
@@ -2906,18 +2888,7 @@ impl DemoTimeline {
                                     }
                                 }
                             }
-                            prev_projs.clear();
-                            for pr in cur_slice {
-                                prev_projs.push((
-                                    pr.entity_id,
-                                    pr.serial,
-                                    pr.origin,
-                                    pr.team,
-                                    pr.critical,
-                                    pr.model_index,
-                                    pr.flags,
-                                ));
-                            }
+                            prev_proj_range = cur_proj_range;
                         }
 
                         // Snapshot POV first-person viewmodel state (both alive POV & `OBS_MODE_IN_EYE` spectating!)
@@ -3106,7 +3077,10 @@ impl DemoTimeline {
                                 pending_batch.weapons.push(vm_snap.weapon_model_index);
                                 pending_has_new = true;
                             }
-                            if vm_snap.arms_model_index != 0 {
+                            if vm_snap.arms_model_index != 0
+                                && (vm_snap.arms_model_index, vm_snap.sequence) != last_vm_arm_seq
+                            {
+                                last_vm_arm_seq = (vm_snap.arms_model_index, vm_snap.sequence);
                                 if let Some((_, seqs)) = used_models
                                     .vm_seqs_by_arm_mi
                                     .iter_mut()
@@ -3259,9 +3233,18 @@ impl DemoTimeline {
                             }
                         }
 
-                        let pov_hud = pov_entity_id
-                            .map(|pe| world.snapshot_pov_hud(pe as usize, tick, tick_interval))
-                            .unwrap_or_default();
+                        let pov_hud_idx = if let Some(pe) = pov_entity_id {
+                            let hud = world.snapshot_pov_hud(pe as usize, tick, tick_interval);
+                            if pov_hud_states.last() == Some(&hud) {
+                                (pov_hud_states.len() - 1) as u32
+                            } else {
+                                let idx = pov_hud_states.len() as u32;
+                                pov_hud_states.push(hud);
+                                idx
+                            }
+                        } else {
+                            0
+                        };
 
                         if let Some(last) = ticks.last_mut() {
                             if last.tick == tick {
@@ -3277,7 +3260,7 @@ impl DemoTimeline {
                                     beam_len,
                                     pov_obs_mode,
                                     pov_obs_target,
-                                    pov_hud,
+                                    pov_hud_idx,
                                     vm: vm_snap,
                                 };
                                 if let Some(last_vz) = obs_pov_vz.last_mut() {
@@ -3302,7 +3285,7 @@ impl DemoTimeline {
                             beam_len,
                             pov_obs_mode,
                             pov_obs_target,
-                            pov_hud,
+                            pov_hud_idx,
                             vm: vm_snap,
                         });
                         obs_pov_vz.push(cur_obs_pov_vz);
@@ -3339,11 +3322,14 @@ impl DemoTimeline {
             }
         }
         drop(on_batch);
-        on_models_ready(
-            st.model_precache.clone(),
-            st.dynamic_models.clone(),
-            used_models.clone(),
-        );
+        if let Some(cb) = on_models_ready {
+            cb(
+                st.model_precache.clone(),
+                st.dynamic_models.clone(),
+                used_models.clone(),
+            );
+        }
+        on_stream_done();
 
         let (_total_kills, _player_stats, highlights, clips) = tracker.finish(pov_entity_id, &st);
         crate::prof::mark("tl.tracker_finish", t_post);
@@ -3455,6 +3441,7 @@ impl DemoTimeline {
         if !is_stv {
             finalize_pov_predicted_zoom(
                 &mut ticks,
+                &mut pov_hud_states,
                 &mut player_tracks,
                 pov_entity_id,
                 &pov_in_attack2_edges,
@@ -3552,6 +3539,7 @@ impl DemoTimeline {
             dynamic_models: st.dynamic_models,
             materials: st.materials,
             ticks,
+            pov_hud_states,
             pov_bob_keys,
             player_tracks,
             player_track_by_eid,
@@ -3692,12 +3680,24 @@ impl DemoTimeline {
         let ea = &self.ticks[e_idx];
         let eb = self.ticks.get(e_idx + 1).unwrap_or(ea);
 
-        let track_sim_lead = |tr: &PlayerTrack, ref_tick: i32| -> f64 {
-            if tr.sim_lead.is_empty() || tr.ticks.is_empty() {
+        let track_sim_lead = |tr: &PlayerTrack, ref_tick: i32, cursor: &mut usize| -> f64 {
+            let n = tr.ticks.len();
+            if tr.sim_lead.is_empty() || n == 0 {
                 return 0.0;
             }
-            let pos = tr.ticks.partition_point(|&t| t <= ref_tick).saturating_sub(1);
-            let li = pos.min(tr.sim_lead.len() - 1);
+            let mut c = *cursor;
+            if c < n && tr.ticks[c] <= ref_tick && (c + 1 >= n || tr.ticks[c + 1] > ref_tick) {
+                // sequential hit
+            } else if c + 1 < n
+                && tr.ticks[c + 1] <= ref_tick
+                && (c + 2 >= n || tr.ticks[c + 2] > ref_tick)
+            {
+                c += 1;
+            } else {
+                c = tr.ticks.partition_point(|&t| t <= ref_tick).saturating_sub(1);
+            }
+            *cursor = c;
+            let li = c.min(tr.sim_lead.len() - 1);
             tr.sim_lead[li].max(0) as f64
         };
 
@@ -3731,6 +3731,9 @@ impl DemoTimeline {
         if out.cursor_player_idx.len() < self.player_tracks.len() {
             out.cursor_player_idx.resize(self.player_tracks.len(), 0);
         }
+        if out.cursor_player_lead_idx.len() < self.player_tracks.len() {
+            out.cursor_player_lead_idx.resize(self.player_tracks.len(), 0);
+        }
         for (ti, track) in self.player_tracks.iter().enumerate() {
             let is_pov_track = match self.pov_entity_id {
                 Some(pe) => track.entity_id as u16 == pe,
@@ -3739,7 +3742,7 @@ impl DemoTimeline {
             let (ta_tick, tb_tick, t_clamped, t_alpha) = if !use_interp || is_pov_track {
                 (a.tick, b.tick, clamped, alpha)
             } else {
-                let lead = track_sim_lead(track, a.tick);
+                let lead = track_sim_lead(track, a.tick, &mut out.cursor_player_lead_idx[ti]);
                 let pc = (clamped - base_interp_ticks - lead).clamp(min_t, max_t);
                 let pf = pc.floor() as i32;
                 let pfrac = (pc - pf as f64).clamp(0.0, 1.0) as f32;
@@ -3976,34 +3979,41 @@ impl DemoTimeline {
                                 {
                                     snap.cycle = lerp_cycle_01(sa.cycle, sb.cycle, t_prop);
                                 }
-                                for k in 0..4 {
-                                    if (sa.pose_loop_mask & (1 << k)) != 0 {
-                                        snap.pose_params[k] = lerp_cycle_01(
-                                            sa.pose_params[k],
-                                            sb.pose_params[k],
-                                            t_prop,
-                                        );
-                                    } else {
-                                        snap.pose_params[k] = (sa.pose_params[k]
-                                            + (sb.pose_params[k] - sa.pose_params[k]) * t_prop)
-                                            .clamp(0.0, 1.0);
+                                if sa.pose_params != sb.pose_params {
+                                    for k in 0..4 {
+                                        if sa.pose_params[k] != sb.pose_params[k] {
+                                            if (sa.pose_loop_mask & (1 << k)) != 0 {
+                                                snap.pose_params[k] = lerp_cycle_01(
+                                                    sa.pose_params[k],
+                                                    sb.pose_params[k],
+                                                    t_prop,
+                                                );
+                                            } else {
+                                                snap.pose_params[k] = (sa.pose_params[k]
+                                                    + (sb.pose_params[k] - sa.pose_params[k])
+                                                        * t_prop)
+                                                    .clamp(0.0, 1.0);
+                                            }
+                                        }
                                     }
                                 }
-                                for s in 0..4 {
-                                    let oa = sa.overlays[s];
-                                    let ob = sb.overlays[s];
-                                    if oa.is_active()
-                                        && ob.is_active()
-                                        && oa.sequence == ob.sequence
-                                    {
-                                        snap.overlays[s].cycle =
-                                            lerp_cycle_01(oa.cycle, ob.cycle, t_prop);
-                                        snap.overlays[s].weight =
-                                            (oa.weight + (ob.weight - oa.weight) * t_prop)
-                                                .clamp(0.0, 1.0);
-                                    } else if oa.is_active() && !ob.is_active() {
-                                        snap.overlays[s].weight =
-                                            (oa.weight * (1.0 - t_prop)).clamp(0.0, 1.0);
+                                if sa.overlays != sb.overlays {
+                                    for s in 0..4 {
+                                        let oa = sa.overlays[s];
+                                        let ob = sb.overlays[s];
+                                        if oa.is_active()
+                                            && ob.is_active()
+                                            && oa.sequence == ob.sequence
+                                        {
+                                            snap.overlays[s].cycle =
+                                                lerp_cycle_01(oa.cycle, ob.cycle, t_prop);
+                                            snap.overlays[s].weight =
+                                                (oa.weight + (ob.weight - oa.weight) * t_prop)
+                                                    .clamp(0.0, 1.0);
+                                        } else if oa.is_active() && !ob.is_active() {
+                                            snap.overlays[s].weight =
+                                                (oa.weight * (1.0 - t_prop)).clamp(0.0, 1.0);
+                                        }
                                     }
                                 }
                             }
@@ -4014,10 +4024,24 @@ impl DemoTimeline {
             out.dynamic_props.push(snap);
         }
 
-        out.pov_hud = a.pov_hud;
-        if alpha > 0.0 && a.pov_obs_mode == b.pov_obs_mode && a.pov_obs_target == b.pov_obs_target {
-            let fa = a.pov_hud.active_fov_43;
-            let fb = b.pov_hud.active_fov_43;
+        let hud_a = self
+            .pov_hud_states
+            .get(a.pov_hud_idx as usize)
+            .copied()
+            .unwrap_or_default();
+        out.pov_hud = hud_a;
+        if alpha > 0.0
+            && a.pov_obs_mode == b.pov_obs_mode
+            && a.pov_obs_target == b.pov_obs_target
+            && a.pov_hud_idx != b.pov_hud_idx
+        {
+            let hud_b = self
+                .pov_hud_states
+                .get(b.pov_hud_idx as usize)
+                .copied()
+                .unwrap_or_default();
+            let fa = hud_a.active_fov_43;
+            let fb = hud_b.active_fov_43;
             if (fa >= 10.0 || fb >= 10.0) && (fa - fb).abs() > 1e-4 {
                 let ra = if fa >= 10.0 { fa } else { 90.0 };
                 let rb = if fb >= 10.0 { fb } else { 90.0 };
@@ -4396,6 +4420,11 @@ fn finalize_entity_track_jumps(
     let mut prev_ducking = false;
     let mut duck_change_tick = i32::MIN / 2;
     let mut high_vz_streak = 0u8;
+    let mut inv_dt_lut = [0.0f32; 13];
+    let inv_tick = if tick_interval > 0.0 { 1.0 / tick_interval } else { 0.0 };
+    for dt in 2..inv_dt_lut.len() {
+        inv_dt_lut[dt] = inv_tick / (dt as f32);
+    }
 
     for (&t, s) in ticks.iter().zip(samples.iter_mut()) {
         let alive = s.is_alive();
@@ -4457,7 +4486,7 @@ fn finalize_entity_track_jumps(
             if n > 0 {
                 let dt_t = t - z_hist_t[0];
                 if dt_t >= 2 && dt_t <= 12 {
-                    vz = (z_eff - z_hist_z[0]) / (dt_t as f32 * tick_interval);
+                    vz = (z_eff - z_hist_z[0]) * inv_dt_lut[dt_t as usize];
                 }
             }
             if n < Z_HIST {
@@ -4720,46 +4749,56 @@ fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     ]
 }
 
-#[inline]
-fn lerp_angle(a: f32, b: f32, t: f32) -> f32 {
-    let mut d = (b - a) % 360.0;
-    if d > 180.0 {
-        d -= 360.0;
-    } else if d < -180.0 {
-        d += 360.0;
+#[inline(always)]
+fn shortest_angle_delta(from: f32, to: f32) -> f32 {
+    let mut d = to - from;
+    if d > 180.0 || d < -180.0 {
+        if d > 180.0 && d <= 540.0 {
+            d -= 360.0;
+        } else if d < -180.0 && d >= -540.0 {
+            d += 360.0;
+        } else {
+            d -= (d * (1.0 / 360.0)).round() * 360.0;
+        }
     }
-    a + d * t
+    d
 }
 
-#[inline]
+#[inline(always)]
+fn lerp_angle(a: f32, b: f32, t: f32) -> f32 {
+    a + shortest_angle_delta(a, b) * t
+}
+
+#[inline(always)]
 fn lerp_cycle_01(a: f32, b: f32, t: f32) -> f32 {
     let d = b - a;
     if d < -0.5 {
-        (a + (d + 1.0) * t).rem_euclid(1.0)
+        let mut v = a + (d + 1.0) * t;
+        if v >= 1.0 {
+            v -= 1.0;
+        } else if v < 0.0 {
+            v += 1.0;
+        }
+        v.clamp(0.0, 1.0)
     } else if d > 0.5 {
-        (a + (d - 1.0) * t).rem_euclid(1.0)
+        let mut v = a + (d - 1.0) * t;
+        if v < 0.0 {
+            v += 1.0;
+        } else if v >= 1.0 {
+            v -= 1.0;
+        }
+        v.clamp(0.0, 1.0)
     } else {
         (a + d * t).clamp(0.0, 1.0)
     }
 }
 
-#[inline]
+#[inline(always)]
 fn dist3_sq(a: [f32; 3], b: [f32; 3]) -> f32 {
     let dx = a[0] - b[0];
     let dy = a[1] - b[1];
     let dz = a[2] - b[2];
     dx * dx + dy * dy + dz * dz
-}
-
-#[inline]
-fn shortest_angle_delta(from: f32, to: f32) -> f32 {
-    let mut d = (to - from) % 360.0;
-    if d > 180.0 {
-        d -= 360.0;
-    } else if d < -180.0 {
-        d += 360.0;
-    }
-    d
 }
 
 #[derive(Default)]
@@ -5022,6 +5061,9 @@ fn smooth_non_pov_segment(
 
         let last_kf = sc.kf_t.len() - 1;
         let mut cur_span = 0usize;
+        let mut span_t0 = sc.kf_t[0];
+        let mut span_h = sc.kf_t[1] - span_t0;
+        let mut span_inv_h = 1.0 / span_h;
         for (&demo_tick, s) in seg_t.iter().zip(seg.iter_mut()) {
             let t = demo_tick as f64;
             let (ox, oy, oz, yaw_u, pitch) = if t <= sc.kf_t[0] {
@@ -5035,11 +5077,16 @@ fn smooth_non_pov_segment(
                     sc.kf_pitch[last_kf],
                 )
             } else {
-                while cur_span + 1 < last_kf && sc.kf_t[cur_span + 1] < t {
-                    cur_span += 1;
+                if cur_span + 1 < last_kf && sc.kf_t[cur_span + 1] < t {
+                    while cur_span + 1 < last_kf && sc.kf_t[cur_span + 1] < t {
+                        cur_span += 1;
+                    }
+                    span_t0 = sc.kf_t[cur_span];
+                    span_h = sc.kf_t[cur_span + 1] - span_t0;
+                    span_inv_h = 1.0 / span_h;
                 }
-                let h = sc.kf_t[cur_span + 1] - sc.kf_t[cur_span];
-                let u = ((t - sc.kf_t[cur_span]) / h).clamp(0.0, 1.0);
+                let h = span_h;
+                let u = ((t - span_t0) * span_inv_h).clamp(0.0, 1.0);
                 let u2 = u * u;
                 let u3 = u2 * u;
                 let h00 = 2.0 * u3 - 3.0 * u2 + 1.0;
@@ -5079,6 +5126,11 @@ fn recompute_segment_velocities(seg_t: &[i32], seg: &mut [PlayerSnapshot], tick_
         return;
     }
     const HALF_WIN: usize = 3; // ±3 ticks (~90 ms span at 66.67 Hz)
+    let mut inv_dt_lut = [0.0f32; 17];
+    let inv_tick = 1.0 / tick_interval;
+    for dt in 1..inv_dt_lut.len() {
+        inv_dt_lut[dt] = inv_tick / (dt as f32);
+    }
     for k in 0..n {
         let lo = k.saturating_sub(HALF_WIN);
         let hi = (k + HALF_WIN).min(n - 1);
@@ -5087,7 +5139,12 @@ fn recompute_segment_velocities(seg_t: &[i32], seg: &mut [PlayerSnapshot], tick_
             seg[k].vel = [0.0; 3];
             continue;
         }
-        let inv_dt = 1.0 / (dt_ticks as f32 * tick_interval);
+        let dtu = dt_ticks as usize;
+        let inv_dt = if dtu < inv_dt_lut.len() {
+            inv_dt_lut[dtu]
+        } else {
+            inv_tick / (dt_ticks as f32)
+        };
         let p_lo = seg[lo].origin;
         let p_hi = seg[hi].origin;
         let mut vx = (p_hi[0] - p_lo[0]) * inv_dt;
@@ -5113,12 +5170,16 @@ fn wrap_angle_360(a: f32) -> f32 {
     } else if a >= 360.0 && a < 720.0 {
         a - 360.0
     } else {
-        a.rem_euclid(360.0)
+        let q = a * (1.0 / 360.0);
+        let w = a - q.floor() * 360.0;
+        if w >= 360.0 { 0.0 } else { w }
     }
 }
 
 /// Fused 5-channel Fritsch-Butland (1984) PCHIP tangents: computes knot spans (`h_prev`, `h_next`,
-/// `inv_h`, weights `w1`, `w2`) ONCE per knot instead of 5 times across `(x, y, z, yaw, pitch)`!
+/// `inv_h`, weights `w1`, `w2`) ONCE per knot, carries secants `d_prev = d_next`, uses single-div
+/// algebraic harmonic mean `(wsum * d_prev * d_next) / (w1 * d_next + w2 * d_prev)`, and avoids
+/// zero-fill `memset`s across all 5 output vectors.
 #[allow(clippy::too_many_arguments)]
 fn compute_pchip_tangents_5ch(
     t: &[f64],
@@ -5136,7 +5197,9 @@ fn compute_pchip_tangents_5ch(
     let n = t.len();
     for out in [&mut *mx, &mut *my, &mut *mz, &mut *myaw, &mut *mp] {
         out.clear();
-        out.resize(n, 0.0);
+        if out.capacity() < n {
+            out.reserve(n - out.capacity());
+        }
     }
     if n < 2 {
         return;
@@ -5145,8 +5208,8 @@ fn compute_pchip_tangents_5ch(
         let inv_h = 1.0 / (t[1] - t[0]);
         let set2 = |y: &[f64], m: &mut Vec<f64>| {
             let d = (y[1] - y[0]) * inv_h;
-            m[0] = d;
-            m[1] = d;
+            m.push(d);
+            m.push(d);
         };
         set2(yx, mx);
         set2(yy, my);
@@ -5154,42 +5217,6 @@ fn compute_pchip_tangents_5ch(
         set2(yyaw, myaw);
         set2(yp, mp);
         return;
-    }
-
-    #[inline(always)]
-    fn interior(
-        y: &[f64],
-        i: usize,
-        inv_hp: f64,
-        inv_hn: f64,
-        w1: f64,
-        w2: f64,
-        wsum: f64,
-    ) -> f64 {
-        let d_prev = (y[i] - y[i - 1]) * inv_hp;
-        let d_next = (y[i + 1] - y[i]) * inv_hn;
-        if d_prev * d_next <= 0.0 {
-            0.0
-        } else {
-            wsum / (w1 / d_prev + w2 / d_next)
-        }
-    }
-
-    let mut h_prev = t[1] - t[0];
-    let mut inv_hp = 1.0 / h_prev;
-    for i in 1..n - 1 {
-        let h_next = t[i + 1] - t[i];
-        let inv_hn = 1.0 / h_next;
-        let w1 = 2.0 * h_next + h_prev;
-        let w2 = h_next + 2.0 * h_prev;
-        let wsum = w1 + w2;
-        mx[i] = interior(yx, i, inv_hp, inv_hn, w1, w2, wsum);
-        my[i] = interior(yy, i, inv_hp, inv_hn, w1, w2, wsum);
-        mz[i] = interior(yz, i, inv_hp, inv_hn, w1, w2, wsum);
-        myaw[i] = interior(yyaw, i, inv_hp, inv_hn, w1, w2, wsum);
-        mp[i] = interior(yp, i, inv_hp, inv_hn, w1, w2, wsum);
-        h_prev = h_next;
-        inv_hp = inv_hn;
     }
 
     #[inline(always)]
@@ -5203,65 +5230,98 @@ fn compute_pchip_tangents_5ch(
         m
     }
 
-    // Left endpoint
-    {
-        let h0 = t[1] - t[0];
-        let h1 = t[2] - t[1];
-        let inv_h0 = 1.0 / h0;
-        let inv_h1 = 1.0 / h1;
-        let inv_sum = 1.0 / (h0 + h1);
-        let c0 = (2.0 * h0 + h1) * inv_sum;
-        let c1 = h0 * inv_sum;
-        mx[0] = endpoint((yx[1] - yx[0]) * inv_h0, (yx[2] - yx[1]) * inv_h1, c0, c1);
-        my[0] = endpoint((yy[1] - yy[0]) * inv_h0, (yy[2] - yy[1]) * inv_h1, c0, c1);
-        mz[0] = endpoint((yz[1] - yz[0]) * inv_h0, (yz[2] - yz[1]) * inv_h1, c0, c1);
-        myaw[0] = endpoint(
-            (yyaw[1] - yyaw[0]) * inv_h0,
-            (yyaw[2] - yyaw[1]) * inv_h1,
-            c0,
-            c1,
-        );
-        mp[0] = endpoint((yp[1] - yp[0]) * inv_h0, (yp[2] - yp[1]) * inv_h1, c0, c1);
+    #[inline(always)]
+    fn interior_secant(d_prev: f64, d_next: f64, w1: f64, w2: f64, wsum: f64) -> f64 {
+        let prod = d_prev * d_next;
+        if prod <= 0.0 {
+            0.0
+        } else {
+            (wsum * prod) / (w1 * d_next + w2 * d_prev)
+        }
     }
-    // Right endpoint
+
+    let mut h_prev = t[1] - t[0];
+    let inv_h0 = 1.0 / h_prev;
+    let mut dpx = (yx[1] - yx[0]) * inv_h0;
+    let mut dpy = (yy[1] - yy[0]) * inv_h0;
+    let mut dpz = (yz[1] - yz[0]) * inv_h0;
+    let mut dpyaw = (yyaw[1] - yyaw[0]) * inv_h0;
+    let mut dpp = (yp[1] - yp[0]) * inv_h0;
+
+    let h1 = t[2] - t[1];
+    let inv_h1 = 1.0 / h1;
+    let d1x = (yx[2] - yx[1]) * inv_h1;
+    let d1y = (yy[2] - yy[1]) * inv_h1;
+    let d1z = (yz[2] - yz[1]) * inv_h1;
+    let d1yaw = (yyaw[2] - yyaw[1]) * inv_h1;
+    let d1p = (yp[2] - yp[1]) * inv_h1;
+
+    // Left endpoint (`i = 0`)
     {
-        let h_last = t[n - 1] - t[n - 2];
-        let h_p = t[n - 2] - t[n - 3];
-        let inv_hl = 1.0 / h_last;
-        let inv_hp2 = 1.0 / h_p;
-        let inv_sum = 1.0 / (h_last + h_p);
-        let c0 = (2.0 * h_last + h_p) * inv_sum;
-        let c1 = h_last * inv_sum;
-        mx[n - 1] = endpoint(
-            (yx[n - 1] - yx[n - 2]) * inv_hl,
-            (yx[n - 2] - yx[n - 3]) * inv_hp2,
-            c0,
-            c1,
-        );
-        my[n - 1] = endpoint(
-            (yy[n - 1] - yy[n - 2]) * inv_hl,
-            (yy[n - 2] - yy[n - 3]) * inv_hp2,
-            c0,
-            c1,
-        );
-        mz[n - 1] = endpoint(
-            (yz[n - 1] - yz[n - 2]) * inv_hl,
-            (yz[n - 2] - yz[n - 3]) * inv_hp2,
-            c0,
-            c1,
-        );
-        myaw[n - 1] = endpoint(
-            (yyaw[n - 1] - yyaw[n - 2]) * inv_hl,
-            (yyaw[n - 2] - yyaw[n - 3]) * inv_hp2,
-            c0,
-            c1,
-        );
-        mp[n - 1] = endpoint(
-            (yp[n - 1] - yp[n - 2]) * inv_hl,
-            (yp[n - 2] - yp[n - 3]) * inv_hp2,
-            c0,
-            c1,
-        );
+        let inv_sum = 1.0 / (h_prev + h1);
+        let c0 = (2.0 * h_prev + h1) * inv_sum;
+        let c1 = h_prev * inv_sum;
+        mx.push(endpoint(dpx, d1x, c0, c1));
+        my.push(endpoint(dpy, d1y, c0, c1));
+        mz.push(endpoint(dpz, d1z, c0, c1));
+        myaw.push(endpoint(dpyaw, d1yaw, c0, c1));
+        mp.push(endpoint(dpp, d1p, c0, c1));
+    }
+
+    // Interior knots (`i = 1..n-1`), carrying secants forward (`d_prev <- d_next`)
+    let mut prev_h_for_end = h_prev;
+    let mut prev_dpx = dpx;
+    let mut prev_dpy = dpy;
+    let mut prev_dpz = dpz;
+    let mut prev_dpyaw = dpyaw;
+    let mut prev_dpp = dpp;
+    for i in 1..n - 1 {
+        let (h_next, dnx, dny, dnz, dnyaw, dnp) = if i == 1 {
+            (h1, d1x, d1y, d1z, d1yaw, d1p)
+        } else {
+            let hn = t[i + 1] - t[i];
+            let inv_hn = 1.0 / hn;
+            (
+                hn,
+                (yx[i + 1] - yx[i]) * inv_hn,
+                (yy[i + 1] - yy[i]) * inv_hn,
+                (yz[i + 1] - yz[i]) * inv_hn,
+                (yyaw[i + 1] - yyaw[i]) * inv_hn,
+                (yp[i + 1] - yp[i]) * inv_hn,
+            )
+        };
+        let w1 = 2.0 * h_next + h_prev;
+        let w2 = h_next + 2.0 * h_prev;
+        let wsum = w1 + w2;
+        mx.push(interior_secant(dpx, dnx, w1, w2, wsum));
+        my.push(interior_secant(dpy, dny, w1, w2, wsum));
+        mz.push(interior_secant(dpz, dnz, w1, w2, wsum));
+        myaw.push(interior_secant(dpyaw, dnyaw, w1, w2, wsum));
+        mp.push(interior_secant(dpp, dnp, w1, w2, wsum));
+        prev_h_for_end = h_prev;
+        prev_dpx = dpx;
+        prev_dpy = dpy;
+        prev_dpz = dpz;
+        prev_dpyaw = dpyaw;
+        prev_dpp = dpp;
+        h_prev = h_next;
+        dpx = dnx;
+        dpy = dny;
+        dpz = dnz;
+        dpyaw = dnyaw;
+        dpp = dnp;
+    }
+
+    // Right endpoint (`i = n - 1`), reusing final two carried secants (`dpx` = last, `prev_dpx` = prev)
+    {
+        let inv_sum = 1.0 / (h_prev + prev_h_for_end);
+        let c0 = (2.0 * h_prev + prev_h_for_end) * inv_sum;
+        let c1 = h_prev * inv_sum;
+        mx.push(endpoint(dpx, prev_dpx, c0, c1));
+        my.push(endpoint(dpy, prev_dpy, c0, c1));
+        mz.push(endpoint(dpz, prev_dpz, c0, c1));
+        myaw.push(endpoint(dpyaw, prev_dpyaw, c0, c1));
+        mp.push(endpoint(dpp, prev_dpp, c0, c1));
     }
 }
 
@@ -5412,6 +5472,7 @@ fn finalize_spectator_pov_camera(
 /// immediate client-side zoom prediction (`CL_RunPrediction`) instead of waiting for online RTT.
 fn finalize_pov_predicted_zoom(
     ticks: &mut [TimelineTick],
+    pov_hud_states: &mut Vec<PovHudSnapshot>,
     player_tracks: &mut [PlayerTrack],
     pov_entity_id: Option<u16>,
     pov_in_attack2_edges: &[i32],
@@ -5488,12 +5549,25 @@ fn finalize_pov_predicted_zoom(
                 break;
             }
             let elapsed = ((ts.tick - t_cmd) as f32) * tick_dt;
-            if elapsed < zoom_dur {
+            let new_fov = if elapsed < zoom_dur {
                 let u = (elapsed / zoom_dur).clamp(0.0, 1.0);
                 let s = u * u * (3.0 - 2.0 * u);
-                ts.pov_hud.active_fov_43 = 90.0 + (20.0 - 90.0) * s;
+                90.0 + (20.0 - 90.0) * s
             } else {
-                ts.pov_hud.active_fov_43 = 20.0;
+                20.0
+            };
+            let mut hud = pov_hud_states
+                .get(ts.pov_hud_idx as usize)
+                .copied()
+                .unwrap_or_default();
+            if hud.active_fov_43 != new_fov {
+                hud.active_fov_43 = new_fov;
+                if pov_hud_states.last() == Some(&hud) {
+                    ts.pov_hud_idx = (pov_hud_states.len() - 1) as u32;
+                } else {
+                    ts.pov_hud_idx = pov_hud_states.len() as u32;
+                    pov_hud_states.push(hud);
+                }
             }
         }
     }
@@ -5817,7 +5891,7 @@ mod tests {
             beam_len: 0,
             pov_obs_mode: 0,
             pov_obs_target: 0,
-            pov_hud: PovHudSnapshot::default(),
+            pov_hud_idx: 0,
             vm: PovViewModelSnapshot::default(),
         }
     }
@@ -6157,6 +6231,7 @@ mod tests {
             dynamic_models: Vec::new(),
             materials: Vec::new(),
             ticks: vec![mk_tick(10), mk_tick(11), mk_tick(12), mk_tick(13)],
+            pov_hud_states: Vec::new(),
             pov_bob_keys: Vec::new(),
             player_tracks: vec![mk_track(
                 2,
@@ -6403,6 +6478,7 @@ mod tests {
             dynamic_models: Vec::new(),
             materials: Vec::new(),
             ticks,
+            pov_hud_states: Vec::new(),
             pov_bob_keys,
             player_tracks,
             player_track_by_eid: [u16::MAX; 128],
@@ -6634,6 +6710,7 @@ mod tests {
             dynamic_models: Vec::new(),
             materials: Vec::new(),
             ticks,
+            pov_hud_states: Vec::new(),
             pov_bob_keys: Vec::new(),
             player_tracks: Vec::new(),
             player_track_by_eid: [u16::MAX; 128],
@@ -6806,6 +6883,7 @@ mod tests {
             dynamic_models: Vec::new(),
             materials: Vec::new(),
             ticks: Vec::new(),
+            pov_hud_states: Vec::new(),
             pov_bob_keys: Vec::new(),
             player_tracks: vec![mk_track(19, vec![100, 105, 110], vec![s_fire, s_fire, s_fire])],
             player_track_by_eid: [u16::MAX; 128],
@@ -6901,6 +6979,7 @@ mod tests {
             dynamic_models: Vec::new(),
             materials: Vec::new(),
             ticks,
+            pov_hud_states: Vec::new(),
             pov_bob_keys: Vec::new(),
             player_tracks: vec![p_short, p_long, p_tele],
             player_track_by_eid: [u16::MAX; 128],
@@ -7108,6 +7187,7 @@ mod tests {
             dynamic_models: Vec::new(),
             materials: Vec::new(),
             ticks: (10..=14).map(mk_tick).collect(),
+            pov_hud_states: Vec::new(),
             pov_bob_keys: Vec::new(),
             player_tracks: Vec::new(),
             player_track_by_eid: [u16::MAX; 128],
@@ -7186,11 +7266,25 @@ mod tests {
     #[test]
     fn sample_into_subtick_interpolates_active_fov_smoothly() {
         let mut t0 = mk_tick(405);
-        t0.pov_hud.active_fov_43 = 90.0;
+        t0.pov_hud_idx = 0;
         let mut t1 = mk_tick(406);
-        t1.pov_hud.active_fov_43 = 80.0;
+        t1.pov_hud_idx = 1;
         let mut t2 = mk_tick(407);
-        t2.pov_hud.active_fov_43 = 0.0; // default FOV sentinel (= 90.0)
+        t2.pov_hud_idx = 2;
+        let pov_hud_states = vec![
+            PovHudSnapshot {
+                active_fov_43: 90.0,
+                ..Default::default()
+            },
+            PovHudSnapshot {
+                active_fov_43: 80.0,
+                ..Default::default()
+            },
+            PovHudSnapshot {
+                active_fov_43: 0.0, // default FOV sentinel (= 90.0)
+                ..Default::default()
+            },
+        ];
         let tl = DemoTimeline {
             header: DemoHeader {
                 demo_protocol: 3,
@@ -7212,6 +7306,7 @@ mod tests {
             dynamic_models: Vec::new(),
             materials: Vec::new(),
             ticks: vec![t0, t1, t2],
+            pov_hud_states,
             pov_bob_keys: Vec::new(),
             player_tracks: Vec::new(),
             player_track_by_eid: [u16::MAX; 128],
@@ -7476,27 +7571,34 @@ fn compute_pov_viewmodel_bob_track(
 /// Exact Valve `CalcViewModelBobHelper` waveform evaluation (`tf_weaponbase.cpp:4766-4800`).
 #[inline]
 pub fn eval_tf2_viewmodel_bob(bob_time: f64, speed: f32) -> PovViewModelBob {
-    let fl_bob_cycle = TF2_CL_BOBCYCLE as f64;
-    let fl_bob_up = TF2_CL_BOBUP as f64;
-    let phase_to_rad = |t: f64, period: f64| -> f64 {
-        let cycle = t.rem_euclid(period) / period;
-        if cycle < fl_bob_up {
-            std::f64::consts::PI * cycle / fl_bob_up
-        } else {
-            std::f64::consts::PI
-                + std::f64::consts::PI * (cycle - fl_bob_up) / (1.0 - fl_bob_up)
+    const INV_BOB_CYCLE: f64 = 1.0 / (TF2_CL_BOBCYCLE as f64);
+    const INV_LATERAL: f64 = 1.0 / TF2_BOB_PERIOD_LATERAL;
+    const FL_BOB_UP: f64 = TF2_CL_BOBUP as f64;
+    const INV_BOB_UP: f64 = 1.0 / FL_BOB_UP;
+    const INV_ONE_MINUS_UP: f64 = 1.0 / (1.0 - FL_BOB_UP);
+    #[inline(always)]
+    fn phase_to_rad(t: f64, inv_period: f64) -> f64 {
+        let q = t * inv_period;
+        let mut cycle = q - q.floor();
+        if cycle >= 1.0 {
+            cycle = 0.0;
         }
-    };
+        if cycle < FL_BOB_UP {
+            std::f64::consts::PI * cycle * INV_BOB_UP
+        } else {
+            std::f64::consts::PI + std::f64::consts::PI * (cycle - FL_BOB_UP) * INV_ONE_MINUS_UP
+        }
+    }
 
     let base = speed * TF2_BOB_SPEED_SCALE;
 
     // Vertical bob (period = cl_bobcycle = 0.8s at 320 HU/s)
-    let v_rad = phase_to_rad(bob_time, fl_bob_cycle);
+    let v_rad = phase_to_rad(bob_time, INV_BOB_CYCLE);
     let vertical = (base * 0.3 + base * 0.7 * (v_rad.sin() as f32)).clamp(TF2_BOB_MIN, TF2_BOB_MAX);
 
     // Lateral bob (period = 2 * cl_bobcycle = 1.6s at 320 HU/s;
     // matches Valve's `flBobCycle*2` waveform identically for `cl_bobup = 0.5`)
-    let l_rad = phase_to_rad(bob_time, TF2_BOB_PERIOD_LATERAL);
+    let l_rad = phase_to_rad(bob_time, INV_LATERAL);
     let lateral = (base * 0.3 + base * 0.7 * (l_rad.sin() as f32)).clamp(TF2_BOB_MIN, TF2_BOB_MAX);
 
     PovViewModelBob { vertical, lateral }
@@ -7628,7 +7730,7 @@ mod cloak_tests {
             pov_angles: [0.0, 0.0, 0.0],
             pov_obs_mode: 0,
             pov_obs_target: 0,
-            pov_hud: PovHudSnapshot::default(),
+            pov_hud_idx: 0,
             vm: PovViewModelSnapshot::default(),
             proj_start: p_idx,
             proj_len: 1,
@@ -7662,6 +7764,7 @@ mod cloak_tests {
                 .enumerate()
                 .map(|(i, t)| make_tick(t, (t - 100) as f32 * 10.0, i as u32))
                 .collect(),
+            pov_hud_states: Vec::new(),
             pov_bob_keys: Vec::new(),
             player_tracks: vec![
                 PlayerTrack {
@@ -7766,6 +7869,16 @@ mod cloak_tests {
     fn finalize_pov_predicted_zoom_anchors_to_usercmd_in_attack2() {
         use super::*;
 
+        let mut pov_hud_states = vec![
+            PovHudSnapshot {
+                active_fov_43: 0.0,
+                ..Default::default()
+            },
+            PovHudSnapshot {
+                active_fov_43: 20.0,
+                ..Default::default()
+            },
+        ];
         let mut ticks: Vec<TimelineTick> = (95..=115)
             .map(|t| TimelineTick {
                 tick: t,
@@ -7773,10 +7886,7 @@ mod cloak_tests {
                 pov_angles: [0.0; 3],
                 pov_obs_mode: 0,
                 pov_obs_target: 0,
-                pov_hud: PovHudSnapshot {
-                    active_fov_43: if t >= 104 { 20.0 } else { 0.0 },
-                    ..Default::default()
-                },
+                pov_hud_idx: if t >= 104 { 1 } else { 0 },
                 vm: PovViewModelSnapshot::default(),
                 proj_start: 0,
                 proj_len: 0,
@@ -7815,18 +7925,25 @@ mod cloak_tests {
         }];
 
         // False RMB press at tick 96 (no server zoom), real RMB press at tick 99 (server confirms at 104)
-        finalize_pov_predicted_zoom(&mut ticks, &mut tracks, Some(5), &[96, 99], 0.015);
+        finalize_pov_predicted_zoom(
+            &mut ticks,
+            &mut pov_hud_states,
+            &mut tracks,
+            Some(5),
+            &[96, 99],
+            0.015,
+        );
 
+        let fov_at = |t: usize| pov_hud_states[ticks[t - 95].pov_hud_idx as usize].active_fov_43;
         assert!(!tracks[0].samples[96 - 95].is_zoomed(), "unconfirmed RMB must not zoom");
         assert!(tracks[0].samples[99 - 95].is_zoomed(), "confirmed zoom starts at t_cmd=99");
         assert!(tracks[0].samples[103 - 95].is_zoomed());
-        assert!((ticks[99 - 95].pov_hud.active_fov_43 - 90.0).abs() < 0.01);
+        assert!((fov_at(99) - 90.0).abs() < 0.01);
         assert!(
-            ticks[102 - 95].pov_hud.active_fov_43 > 55.0
-                && ticks[102 - 95].pov_hud.active_fov_43 < 65.0,
+            fov_at(102) > 55.0 && fov_at(102) < 65.0,
             "mid-spline at t=102 (0.045s) expected ~60.25, got {}",
-            ticks[102 - 95].pov_hud.active_fov_43
+            fov_at(102)
         );
-        assert!((ticks[106 - 95].pov_hud.active_fov_43 - 20.0).abs() < 0.01);
+        assert!((fov_at(106) - 20.0).abs() < 0.01);
     }
 }

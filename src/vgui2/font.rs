@@ -8,10 +8,10 @@
 //!   `outline`, `dropshadow`, and `blur` halos are baked directly with the white glyph body so
 //!   tinted outlined/shadowed text renders in ONE quad per glyph with exact alpha fidelity!
 
+use crate::fxhash::FxHashMap;
 use crate::vgui2::fs::VguiFs;
 use crate::vgui2::scheme::{FontFlags, ResolvedFontSpec, VguiScheme};
-use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
-use std::collections::HashMap;
+use ab_glyph::{Font, FontArc, GlyphId, PxScale, ScaleFont};
 use std::path::Path;
 
 pub const ATLAS_W: u32 = 2048;
@@ -48,20 +48,53 @@ pub struct DirtyAtlasRect {
     pub rgba: Vec<u8>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct StyleKey {
+    primary_face_idx: u16,
+    tall_px: u16,
+    flags_bits: u16,
+    blur_px: u8,
+    want_bold_650: bool,
+    want_bold_700: bool,
+}
+
+struct FontStyleSlot {
+    primary_face_idx: usize,
+    tall_f: f32,
+    baseline_y: f32,
+    primary_scale_x: f32,
+    ascii_glyphs: [Option<CachedGlyph>; 96],
+}
+
 struct LoadedFace {
     font: FontArc,
     names: Vec<String>,
     is_bold: bool,
+    /// `100.0 / (ascent_100 - descent_100).max(50.0)` matching `compute_px_scale`.
+    scale_for_tall_factor: f32,
+    /// `scale_for_tall_factor * sf100.scale_factor().horizontal / 100.0`.
+    tall_to_scale_x: f32,
+    /// `scale_for_tall_factor * sf100.ascent() / 100.0`.
+    tall_to_ascent: f32,
+    /// Precomputed GlyphId for ASCII `32..128`.
+    ascii_gids: [GlyphId; 96],
+    /// Precomputed unscaled horizontal advance for ASCII `32..128`.
+    ascii_adv_unscaled: [f32; 96],
+    /// Lazily built unscaled ASCII kerning table (`None` = uninitialized, `Some(None)` = no kern).
+    ascii_kern_unscaled: Option<Option<Box<[f32; 96 * 96]>>>,
 }
 
 pub struct VguiFontManager {
     faces: Vec<LoadedFace>,
     /// Lowercased family/declared name -> `(regular_face_idx, Option<bold_face_idx>)`.
-    name_map: HashMap<String, (usize, Option<usize>)>,
+    name_map: FxHashMap<String, (usize, Option<usize>)>,
     fallback_regular: usize,
     fallback_bold: usize,
     fallback_mono: usize,
-    glyphs: HashMap<GlyphKey, CachedGlyph>,
+    glyphs: FxHashMap<GlyphKey, CachedGlyph>,
+    style_map: FxHashMap<StyleKey, usize>,
+    style_slots: Vec<FontStyleSlot>,
+    non_ascii_kern_cache: FxHashMap<(u16, u16, u16), f32>,
     atlas_rgba: Vec<u8>,
     shelf_x: u32,
     shelf_y: u32,
@@ -74,11 +107,14 @@ impl VguiFontManager {
     pub fn load(fs: &VguiFs, scheme: &VguiScheme) -> Self {
         let mut mgr = Self {
             faces: Vec::new(),
-            name_map: HashMap::new(),
+            name_map: FxHashMap::default(),
             fallback_regular: 0,
             fallback_bold: 0,
             fallback_mono: 0,
-            glyphs: HashMap::with_capacity(512),
+            glyphs: FxHashMap::with_capacity_and_hasher(512, Default::default()),
+            style_map: FxHashMap::with_capacity_and_hasher(64, Default::default()),
+            style_slots: Vec::with_capacity(64),
+            non_ascii_kern_cache: FxHashMap::default(),
             atlas_rgba: vec![0u8; (ATLAS_W * ATLAS_H * 4) as usize],
             shelf_x: 1,
             shelf_y: 1,
@@ -216,11 +252,31 @@ impl VguiFontManager {
             .iter()
             .any(|n| n.contains("bold") || n.contains("extrabold") || n.contains("heavy"));
 
+        let sf100 = font.as_scaled(PxScale::from(100.0));
+        let h100 = (sf100.ascent() - sf100.descent()).max(50.0);
+        let scale_for_tall_factor = 100.0 / h100;
+        let tall_to_scale_x = scale_for_tall_factor * sf100.scale_factor().horizontal * 0.01;
+        let tall_to_ascent = scale_for_tall_factor * sf100.ascent() * 0.01;
+        let mut ascii_gids = [GlyphId(0); 96];
+        let mut ascii_adv_unscaled = [0.0f32; 96];
+        for i in 0..96usize {
+            let ch = (i as u8 + 32) as char;
+            let gid = font.glyph_id(ch);
+            ascii_gids[i] = gid;
+            ascii_adv_unscaled[i] = font.h_advance_unscaled(gid);
+        }
+
         let idx = self.faces.len();
         self.faces.push(LoadedFace {
             font,
             names: names.clone(),
             is_bold,
+            scale_for_tall_factor,
+            tall_to_scale_x,
+            tall_to_ascent,
+            ascii_gids,
+            ascii_adv_unscaled,
+            ascii_kern_unscaled: None,
         });
 
         for n in names {
@@ -238,14 +294,26 @@ impl VguiFontManager {
         self.faces.len()
     }
 
-    /// Resolve a `ResolvedFontSpec` to a loaded face index + effective pixel scale.
+    /// Resolve a `ResolvedFontSpec` to a loaded face index + effective pixel scale (zero alloc on ASCII names).
     pub fn resolve_face_index(&self, spec: &ResolvedFontSpec) -> Option<usize> {
         if self.faces.is_empty() {
             return None;
         }
-        let key = spec.face_name.trim().to_ascii_lowercase();
+        let trimmed = spec.face_name.trim();
         let want_bold = spec.weight >= 650;
-        if let Some(&(reg, bold_opt)) = self.name_map.get(&key) {
+        let mut stack_buf = [0u8; 64];
+        let heap_key;
+        let key: &str = if trimmed.len() <= stack_buf.len() && trimmed.is_ascii() {
+            for (dst, &b) in stack_buf[..trimmed.len()].iter_mut().zip(trimmed.as_bytes()) {
+                *dst = b.to_ascii_lowercase();
+            }
+            // SAFETY: ASCII bytes lowercased remain valid UTF-8
+            unsafe { std::str::from_utf8_unchecked(&stack_buf[..trimmed.len()]) }
+        } else {
+            heap_key = trimmed.to_ascii_lowercase();
+            heap_key.as_str()
+        };
+        if let Some(&(reg, bold_opt)) = self.name_map.get(key) {
             return Some(if want_bold {
                 bold_opt.unwrap_or(reg)
             } else {
@@ -269,25 +337,119 @@ impl VguiFontManager {
         })
     }
 
-    /// Approximate Valve VGUI2 `GetFontAscent` / `GetFontTall` metrics for `spec`.
-    pub fn font_metrics(&self, spec: &ResolvedFontSpec) -> (f32, f32) {
-        let tall = spec.tall_px.max(6) as f32;
-        let Some(face_idx) = self.resolve_face_index(spec) else {
-            return (tall * 0.8, tall);
+    #[inline]
+    fn ensure_ascii_kern(&mut self, face_idx: usize) {
+        if self.faces[face_idx].ascii_kern_unscaled.is_some() {
+            return;
+        }
+        let f = &self.faces[face_idx];
+        let mut any = false;
+        let mut table = vec![0.0f32; 96 * 96].into_boxed_slice();
+        for a in 0..96usize {
+            let ga = f.ascii_gids[a];
+            if ga.0 == 0 {
+                continue;
+            }
+            let row = a * 96;
+            for b in 0..96usize {
+                let gb = f.ascii_gids[b];
+                if gb.0 == 0 {
+                    continue;
+                }
+                let k = f.font.kern_unscaled(ga, gb);
+                if k != 0.0 {
+                    table[row + b] = k;
+                    any = true;
+                }
+            }
+        }
+        self.faces[face_idx].ascii_kern_unscaled = if any {
+            Some(Some(table.try_into().unwrap()))
+        } else {
+            Some(None)
         };
-        let sf = self.faces[face_idx].font.as_scaled(PxScale::from(tall));
-        let asc = sf.ascent();
-        let desc = sf.descent().abs();
-        let line_h = (asc + desc).max(tall * 0.85);
-        // Scale so total ascent+descent matches VGUI2's `tall` pixel box accurately!
-        let ratio = tall / line_h;
-        (asc * ratio, tall)
+    }
+
+    #[inline]
+    fn kern_unscaled_cached(&mut self, face_idx: usize, a: char, b: char) -> f32 {
+        let au = a as u32;
+        let bu = b as u32;
+        if au >= 32 && au < 128 && bu >= 32 && bu < 128 {
+            self.ensure_ascii_kern(face_idx);
+            if let Some(Some(ref tbl)) = self.faces[face_idx].ascii_kern_unscaled {
+                return tbl[(au - 32) as usize * 96 + (bu - 32) as usize];
+            }
+            return 0.0;
+        }
+        let ga = self.faces[face_idx].font.glyph_id(a);
+        let gb = self.faces[face_idx].font.glyph_id(b);
+        if ga.0 == 0 || gb.0 == 0 {
+            return 0.0;
+        }
+        let key = (face_idx as u16, ga.0, gb.0);
+        if let Some(&v) = self.non_ascii_kern_cache.get(&key) {
+            return v;
+        }
+        let v = self.faces[face_idx].font.kern_unscaled(ga, gb);
+        if self.non_ascii_kern_cache.len() < 4096 {
+            self.non_ascii_kern_cache.insert(key, v);
+        }
+        v
+    }
+
+    #[inline]
+    fn get_or_create_style_slot(&mut self, spec: &ResolvedFontSpec) -> Option<usize> {
+        let primary_face_idx = self.resolve_face_index(spec)?;
+        let tall_px = spec.tall_px.clamp(6, 256) as u16;
+        let flags_bits = pack_flags(spec.flags);
+        let blur_px = spec.blur_px.clamp(0, 4) as u8;
+        let want_bold_650 = spec.weight >= 650;
+        let want_bold_700 = spec.weight >= 700;
+        let skey = StyleKey {
+            primary_face_idx: primary_face_idx as u16,
+            tall_px,
+            flags_bits,
+            blur_px,
+            want_bold_650,
+            want_bold_700,
+        };
+        if let Some(&slot_idx) = self.style_map.get(&skey) {
+            return Some(slot_idx);
+        }
+        let tall_f = tall_px as f32;
+        let f = &self.faces[primary_face_idx];
+        let baseline_y = tall_f * f.tall_to_ascent;
+        let primary_scale_x = tall_f * f.tall_to_scale_x;
+        let slot_idx = self.style_slots.len();
+        self.style_slots.push(FontStyleSlot {
+            primary_face_idx,
+            tall_f,
+            baseline_y,
+            primary_scale_x,
+            ascii_glyphs: [None; 96],
+        });
+        self.style_map.insert(skey, slot_idx);
+        Some(slot_idx)
     }
 
     /// Resolve the actual font face for a single character `ch` (falling back to bold/regular
     /// system Unicode fonts for Cyrillic/CJK/symbols when the primary HUD face lacks the glyph).
     #[inline]
     fn resolve_glyph_face(&self, primary_idx: usize, want_bold: bool, ch: char) -> usize {
+        let u = ch as u32;
+        if u >= 32 && u < 128 {
+            let ai = (u - 32) as usize;
+            if self.faces[primary_idx].ascii_gids[ai].0 != 0 || ch == ' ' {
+                return primary_idx;
+            }
+            if want_bold && self.faces[self.fallback_bold].ascii_gids[ai].0 != 0 {
+                return self.fallback_bold;
+            }
+            if self.faces[self.fallback_regular].ascii_gids[ai].0 != 0 {
+                return self.fallback_regular;
+            }
+            return primary_idx;
+        }
         if self.faces[primary_idx].font.glyph_id(ch).0 != 0
             || ch == '\0'
             || ch.is_ascii_whitespace()
@@ -306,39 +468,187 @@ impl VguiFontManager {
     /// Measure `(width_px, height_px)` of `text` in `spec`.
     pub fn measure_text(&mut self, spec: &ResolvedFontSpec, text: &str) -> (f32, f32) {
         let tall = spec.tall_px.max(6) as f32;
+        if text.is_empty() {
+            return (0.0, tall);
+        }
         let Some(face_idx) = self.resolve_face_index(spec) else {
             return (text.chars().count() as f32 * tall * 0.55, tall);
         };
         let want_bold = spec.weight >= 650;
+        self.ensure_ascii_kern(face_idx);
         let mut w = 0.0f32;
-        let mut prev: Option<(usize, ab_glyph::GlyphId)> = None;
+        let mut prev_face: usize = usize::MAX;
+        let mut prev_ch: char = '\0';
+
+        // Fast ASCII loop when all bytes are printable ASCII (`32..128`)
+        if text.is_ascii() {
+            let primary_scale_x = tall * self.faces[face_idx].tall_to_scale_x;
+            for &b in text.as_bytes() {
+                if b < 32 || b == 127 {
+                    prev_face = usize::MAX;
+                    continue;
+                }
+                let ai = (b - 32) as usize;
+                let ch = b as char;
+                let f_idx = if self.faces[face_idx].ascii_gids[ai].0 != 0 || b == b' ' {
+                    face_idx
+                } else {
+                    self.resolve_glyph_face(face_idx, want_bold, ch)
+                };
+                let scale_x = if f_idx == face_idx {
+                    primary_scale_x
+                } else {
+                    tall * self.faces[f_idx].tall_to_scale_x
+                };
+                if prev_face == f_idx {
+                    let prev_ai = (prev_ch as u32 - 32) as usize;
+                    if f_idx != face_idx {
+                        self.ensure_ascii_kern(f_idx);
+                    }
+                    if let Some(Some(ref tbl)) = self.faces[f_idx].ascii_kern_unscaled {
+                        w += tbl[prev_ai * 96 + ai] * scale_x;
+                    }
+                }
+                w += self.faces[f_idx].ascii_adv_unscaled[ai] * scale_x;
+                prev_face = f_idx;
+                prev_ch = ch;
+            }
+            return (w.ceil(), tall);
+        }
+
         for ch in text.chars() {
             if ch == '\n' || ch == '\r' || ch < ' ' {
-                prev = None;
+                prev_face = usize::MAX;
                 continue;
             }
             let f_idx = self.resolve_glyph_face(face_idx, want_bold, ch);
-            let px_scale = self.compute_px_scale(f_idx, tall);
-            let sf = self.faces[f_idx].font.as_scaled(px_scale);
-            let gid = self.faces[f_idx].font.glyph_id(ch);
-            if let Some((pf, pg)) = prev {
-                if pf == f_idx {
-                    w += sf.kern(pg, gid);
-                }
+            let scale_x = tall * self.faces[f_idx].tall_to_scale_x;
+            if prev_face == f_idx {
+                let k = self.kern_unscaled_cached(f_idx, prev_ch, ch);
+                w += k * scale_x;
             }
-            w += sf.h_advance(gid);
-            prev = Some((f_idx, gid));
+            let u = ch as u32;
+            let adv_unscaled = if u >= 32 && u < 128 {
+                self.faces[f_idx].ascii_adv_unscaled[(u - 32) as usize]
+            } else {
+                let gid = self.faces[f_idx].font.glyph_id(ch);
+                self.faces[f_idx].font.h_advance_unscaled(gid)
+            };
+            w += adv_unscaled * scale_x;
+            prev_face = f_idx;
+            prev_ch = ch;
         }
         (w.ceil(), tall)
+    }
+
+    /// High-speed single-pass text layout emitting glyph quads directly into a caller callback
+    /// (`emit_quad(gx, gy, gw, gh, uv)`), resolving face/style once and hitting O(1) ASCII tables!
+    #[inline]
+    pub fn layout_text_quads<F: FnMut(f32, f32, f32, f32, [f32; 4])>(
+        &mut self,
+        spec: &ResolvedFontSpec,
+        start_x: f32,
+        start_y_top: f32,
+        text: &str,
+        mut emit_quad: F,
+    ) {
+        let Some(slot_idx) = self.get_or_create_style_slot(spec) else {
+            return;
+        };
+        let (primary_face_idx, tall_f, baseline_y, primary_scale_x) = {
+            let s = &self.style_slots[slot_idx];
+            (s.primary_face_idx, s.tall_f, s.baseline_y, s.primary_scale_x)
+        };
+        let want_bold = spec.weight >= 650;
+        self.ensure_ascii_kern(primary_face_idx);
+
+        let mut pen_x = start_x;
+        let base_y = start_y_top + baseline_y;
+        let base_y_rounded = base_y.round();
+        let mut prev_face: usize = usize::MAX;
+        let mut prev_ch: char = '\0';
+
+        for ch in text.chars() {
+            if ch == '\n' || ch == '\r' || ch < ' ' {
+                prev_face = usize::MAX;
+                continue;
+            }
+            let u = ch as u32;
+            let f_idx = self.resolve_glyph_face(primary_face_idx, want_bold, ch);
+            if prev_face == f_idx {
+                let scale_x = if f_idx == primary_face_idx {
+                    primary_scale_x
+                } else {
+                    tall_f * self.faces[f_idx].tall_to_scale_x
+                };
+                if u >= 32 && u < 128 && (prev_ch as u32) >= 32 && (prev_ch as u32) < 128 {
+                    if f_idx != primary_face_idx {
+                        self.ensure_ascii_kern(f_idx);
+                    }
+                    if let Some(Some(ref tbl)) = self.faces[f_idx].ascii_kern_unscaled {
+                        let k = tbl[(prev_ch as u32 - 32) as usize * 96 + (u - 32) as usize];
+                        pen_x += k * scale_x;
+                    }
+                } else {
+                    let k = self.kern_unscaled_cached(f_idx, prev_ch, ch);
+                    pen_x += k * scale_x;
+                }
+            }
+            let glyph_opt = if u >= 32 && u < 128 {
+                let ai = (u - 32) as usize;
+                if let Some(g) = self.style_slots[slot_idx].ascii_glyphs[ai] {
+                    Some(g)
+                } else {
+                    let g = self.get_or_rasterize_resolved(spec, f_idx, ch);
+                    self.style_slots[slot_idx].ascii_glyphs[ai] = g;
+                    g
+                }
+            } else {
+                self.get_or_rasterize_resolved(spec, f_idx, ch)
+            };
+            if let Some(g) = glyph_opt {
+                if g.size[0] > 0.0 && g.size[1] > 0.0 {
+                    let gx = (pen_x + g.offset[0]).round();
+                    let gy = (base_y_rounded + g.offset[1]).round();
+                    emit_quad(gx, gy, g.size[0], g.size[1], g.uv);
+                }
+                pen_x += g.advance;
+            }
+            prev_face = f_idx;
+            prev_ch = ch;
+        }
+    }
+
+    /// Approximate Valve VGUI2 `GetFontAscent` / `GetFontTall` metrics for `spec`.
+    pub fn font_metrics(&self, spec: &ResolvedFontSpec) -> (f32, f32) {
+        let tall = spec.tall_px.max(6) as f32;
+        let Some(face_idx) = self.resolve_face_index(spec) else {
+            return (tall * 0.8, tall);
+        };
+        let sf = self.faces[face_idx].font.as_scaled(PxScale::from(tall));
+        let asc = sf.ascent();
+        let desc = sf.descent().abs();
+        let line_h = (asc + desc).max(tall * 0.85);
+        let ratio = tall / line_h;
+        (asc * ratio, tall)
     }
 
     /// Look up or lazily rasterize a glyph into the RGBA8 atlas.
     pub fn get_or_rasterize(&mut self, spec: &ResolvedFontSpec, ch: char) -> Option<CachedGlyph> {
         let face_idx = self.resolve_face_index(spec)?;
-        let tall_px = spec.tall_px.clamp(6, 256) as u16;
-        let flags_bits = pack_flags(spec.flags);
         let want_bold = spec.weight >= 650;
         let actual_face_idx = self.resolve_glyph_face(face_idx, want_bold, ch);
+        self.get_or_rasterize_resolved(spec, actual_face_idx, ch)
+    }
+
+    fn get_or_rasterize_resolved(
+        &mut self,
+        spec: &ResolvedFontSpec,
+        actual_face_idx: usize,
+        ch: char,
+    ) -> Option<CachedGlyph> {
+        let tall_px = spec.tall_px.clamp(6, 256) as u16;
+        let flags_bits = pack_flags(spec.flags);
         let weight_bold = spec.weight >= 700 && !self.faces[actual_face_idx].is_bold;
         let key = GlyphKey {
             face_idx: actual_face_idx as u16,
@@ -585,11 +895,7 @@ impl VguiFontManager {
 
     #[inline]
     fn compute_px_scale(&self, face_idx: usize, tall_px: f32) -> PxScale {
-        // Match GDI/FreeType VGUI2 `tall` (total ascent+descent box height):
-        let f = &self.faces[face_idx].font;
-        let sf1 = f.as_scaled(PxScale::from(100.0));
-        let h100 = (sf1.ascent() - sf1.descent()).max(50.0);
-        PxScale::from(tall_px * (100.0 / h100))
+        PxScale::from(tall_px * self.faces[face_idx].scale_for_tall_factor)
     }
 
     pub fn baseline_y(&self, spec: &ResolvedFontSpec) -> f32 {
@@ -597,9 +903,7 @@ impl VguiFontManager {
         let Some(face_idx) = self.resolve_face_index(spec) else {
             return tall * 0.8;
         };
-        let px_scale = self.compute_px_scale(face_idx, tall);
-        let sf = self.faces[face_idx].font.as_scaled(px_scale);
-        sf.ascent()
+        tall * self.faces[face_idx].tall_to_ascent
     }
 
     pub fn kern(&self, spec: &ResolvedFontSpec, a: char, b: char) -> f32 {
@@ -612,11 +916,10 @@ impl VguiFontManager {
         if fa != fb {
             return 0.0;
         }
-        let px_scale = self.compute_px_scale(fa, spec.tall_px.max(6) as f32);
-        let sf = self.faces[fa].font.as_scaled(px_scale);
+        let scale_x = spec.tall_px.max(6) as f32 * self.faces[fa].tall_to_scale_x;
         let ga = self.faces[fa].font.glyph_id(a);
         let gb = self.faces[fa].font.glyph_id(b);
-        sf.kern(ga, gb)
+        self.faces[fa].font.kern_unscaled(ga, gb) * scale_x
     }
 
     /// Take pending GPU atlas upload (either full `2048x2048` image on first frame/reset, or

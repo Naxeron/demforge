@@ -144,14 +144,10 @@ impl ParsedMdl {
             }
         }
 
-        // Try each cdtexture search directory (collapsing `..` segments for materials like
-        // Medic's `..\..\effects\invulnfx_red` or Spy's `/../../effects/invulnfx_red`!)
-        for cd in &self.cd_textures {
-            let mut dir = cd.replace('\\', "/").trim_matches('/').to_ascii_lowercase();
-            if let Some(stripped) = dir.strip_prefix("materials/") {
-                dir = stripped.to_string();
-            }
-            let cand = join_and_normalize_mat_path(&dir, &tex_clean);
+        // Try each pre-normalized cdtexture search directory (collapsing `..` segments for
+        // materials like Medic's `..\..\effects\invulnfx_red` or Spy's `/../../effects/invulnfx_red`!)
+        for dir in &self.cd_textures {
+            let cand = join_and_normalize_mat_path(dir, &tex_clean);
             if assets.has_file(&format!("materials/{cand}.vmt"))
                 || assets.has_file(&format!("materials/{cand}.vtf"))
             {
@@ -161,8 +157,7 @@ impl ParsedMdl {
 
         // Fallback: try basename inside each cdtexture even if raw_tex had a stale prefix
         if let Some((_, base)) = tex_clean.rsplit_once('/') {
-            for cd in &self.cd_textures {
-                let dir = cd.replace('\\', "/").trim_matches('/').to_ascii_lowercase();
+            for dir in &self.cd_textures {
                 let cand = if dir.is_empty() {
                     base.to_string()
                 } else {
@@ -298,7 +293,7 @@ pub fn parse_mdl_buffers(mdl: &[u8], vvd: &[u8], vtx: &[u8]) -> Option<ParsedMdl
         texture_names.push(name);
     }
 
-    // 2. Read cdtexture search paths (offsets are from start of MDL)
+    // 2. Read & pre-normalize cdtexture search paths (offsets are from start of MDL)
     let mut cd_textures = Vec::with_capacity(num_cdtextures);
     for i in 0..num_cdtextures {
         let p = cdtexture_index + i * 4;
@@ -307,7 +302,11 @@ pub fn parse_mdl_buffers(mdl: &[u8], vvd: &[u8], vtx: &[u8]) -> Option<ParsedMdl
         }
         let off = i32_le(mdl, p);
         if let Some(s) = read_cstr_rel(mdl, 0, off) {
-            cd_textures.push(s);
+            let mut dir = s.replace('\\', "/").trim_matches('/').to_ascii_lowercase();
+            if let Some(stripped) = dir.strip_prefix("materials/") {
+                dir = stripped.to_string();
+            }
+            cd_textures.push(dir);
         }
     }
 
@@ -859,24 +858,31 @@ fn parse_vvd_lod0(vvd: &[u8]) -> Option<Vec<MdlVertex>> {
             return None;
         }
         let num_bones = (vvd[o + 15] as usize).min(3);
-        let mut bone_ids = [0u8; 4];
-        let mut bone_weights = [0.0f32; 4];
-        let mut w_sum = 0.0f32;
-        for k in 0..num_bones {
-            let b = vvd[o + 12 + k];
-            let w = f32_le(vvd, o + k * 4).clamp(0.0, 1.0);
-            bone_ids[k] = b;
-            bone_weights[k] = w;
-            w_sum += w;
-        }
-        if w_sum > 1e-4 {
-            let inv = 1.0 / w_sum;
-            for w in &mut bone_weights {
-                *w *= inv;
-            }
+        let (bone_ids, bone_weights) = if num_bones == 1 {
+            ([vvd[o + 12], 0, 0, 0], [1.0f32, 0.0, 0.0, 0.0])
+        } else if num_bones == 0 {
+            ([0u8; 4], [1.0f32, 0.0, 0.0, 0.0])
         } else {
-            bone_weights[0] = 1.0;
-        }
+            let mut bone_ids = [0u8; 4];
+            let mut bone_weights = [0.0f32; 4];
+            let mut w_sum = 0.0f32;
+            for k in 0..num_bones {
+                let b = vvd[o + 12 + k];
+                let w = f32_le(vvd, o + k * 4).clamp(0.0, 1.0);
+                bone_ids[k] = b;
+                bone_weights[k] = w;
+                w_sum += w;
+            }
+            if w_sum > 1e-4 {
+                let inv = 1.0 / w_sum;
+                for k in 0..num_bones {
+                    bone_weights[k] *= inv;
+                }
+            } else {
+                bone_weights[0] = 1.0;
+            }
+            (bone_ids, bone_weights)
+        };
         Some(MdlVertex {
             pos: [f32_le(vvd, o + 16), f32_le(vvd, o + 20), f32_le(vvd, o + 24)],
             normal: [f32_le(vvd, o + 28), f32_le(vvd, o + 32), f32_le(vvd, o + 36)],

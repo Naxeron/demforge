@@ -249,6 +249,9 @@ impl HighlightTracker {
         pov_entity_id: Option<u16>,
         world: &EntityWorld,
     ) {
+        if self.cfg.pov_only && pov_entity_id.is_some() {
+            return;
+        }
         for eid in iter_u128_ones(world.active_players & !1u128) {
             let p = &world.players[eid];
             if p.last_update_tick == tick && Some(eid as u16) != pov_entity_id {
@@ -417,7 +420,7 @@ pub fn analyze_buffer(
                             if !is_stv {
                                 pov_entity_id = Some(info.player_slot as u16 + 1);
                             }
-                            server_info = Some(info);
+                            server_info = Some(*info);
                         }
                         NetMessage::GameEventList {
                             num_events,

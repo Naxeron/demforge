@@ -1,11 +1,11 @@
 //! VGUI2 `ISurface` 2D command builder, lazy VTF/VMT material texture cache, and GPU batch
 //! structures consumed directly by `VkRenderer`'s native Vulkan 1.3 VGUI2 pass.
 
+use crate::fxhash::FxHashMap;
 use crate::vgui2::font::{DirtyAtlasRect, VguiFontManager, ATLAS_H, ATLAS_W};
 use crate::vgui2::fs::{decode_source_text, VguiFs};
 use crate::vgui2::scheme::{ResolvedFontSpec, SchemeBorder, VguiColor, VguiScheme};
 use crate::vtf::decode_vtf_to_rgba8;
-use std::collections::HashMap;
 
 /// Dedicated texture IDs in VGUI2's Vulkan texture table:
 /// - `0`: 1x1 solid white RGBA8 (solid fills, borders, rounded rects)
@@ -69,6 +69,7 @@ pub struct VguiFrameBatch {
     pub indices: Vec<u32>,
     pub calls: Vec<VguiDrawCall>,
     pub screen_size: [f32; 2],
+    pub generation: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -117,7 +118,8 @@ impl PixelRect {
     /// Stateful VGUI2 `ISurface` renderer backed by `VguiFontManager` and lazy VTF texture loading.
 pub struct VguiSurface {
     pub fonts: VguiFontManager,
-    tex_cache: HashMap<String, Option<VguiTexMeta>>,
+    tex_cache: FxHashMap<String, Option<VguiTexMeta>>,
+    tex_key_scratch: String,
     next_tex_id: u32,
     pending_uploads: Vec<VguiTextureUpload>,
     /// Cached source VTFs for Sniper `UnlitTwoTexture` `HUD/sniperscope_numbers` proxy.
@@ -149,7 +151,8 @@ impl VguiSurface {
         });
         Self {
             fonts,
-            tex_cache: HashMap::with_capacity(128),
+            tex_cache: FxHashMap::with_capacity_and_hasher(128, Default::default()),
+            tex_key_scratch: String::with_capacity(128),
             next_tex_id: 3,
             pending_uploads,
             scope_charge_src_loaded: false,
@@ -178,6 +181,7 @@ impl VguiSurface {
         self.batch.indices.clear();
         self.batch.calls.clear();
         self.batch.screen_size = [fb_w.max(1) as f32, fb_h.max(1) as f32];
+        self.batch.generation = self.batch.generation.wrapping_add(1).max(1);
         self.clip_stack.clear();
         self.clip_stack.push([
             vp_x.max(0),
@@ -251,20 +255,28 @@ impl VguiSurface {
         raw_name: &str,
         prepend_vgui: bool,
     ) -> Option<VguiTexMeta> {
-        let trimmed = raw_name.trim().replace('\\', "/");
+        let trimmed = raw_name.trim();
         if trimmed.is_empty() {
             return None;
         }
-        let cache_key = format!(
-            "{}:{}",
-            if prepend_vgui { 'v' } else { 'r' },
-            trimmed.to_ascii_lowercase()
-        );
-        if let Some(&cached) = self.tex_cache.get(&cache_key) {
+        // Build normalized cache key in reusable scratch buffer -> 0 heap allocations on cache hit!
+        self.tex_key_scratch.clear();
+        self.tex_key_scratch.push(if prepend_vgui { 'v' } else { 'r' });
+        self.tex_key_scratch.push(':');
+        for ch in trimmed.chars() {
+            if ch == '\\' {
+                self.tex_key_scratch.push('/');
+            } else {
+                self.tex_key_scratch.push(ch.to_ascii_lowercase());
+            }
+        }
+        if let Some(&cached) = self.tex_cache.get(self.tex_key_scratch.as_str()) {
             return cached;
         }
 
-        let resolved = resolve_vgui_material_image(fs, &trimmed, prepend_vgui);
+        let cache_key = self.tex_key_scratch.clone();
+        let norm_path = &cache_key[2..];
+        let resolved = resolve_vgui_material_image(fs, norm_path, prepend_vgui);
         let meta = resolved.map(|(w, h, rgba, additive, multiply)| {
             let tex_id = self.next_tex_id;
             self.next_tex_id += 1;
@@ -374,8 +386,9 @@ impl VguiSurface {
         let ox = self.vp_x as f32 + x;
         let oy = self.vp_y as f32 + y;
         let c = color.to_rgba_u8();
-        let segs = 6usize;
-        let mut ring: Vec<[f32; 2]> = Vec::with_capacity(4 * (segs + 1));
+        const SEGS: usize = 6;
+        let mut ring = [[0.0f32; 2]; 4 * (SEGS + 1)];
+        let mut ring_len = 0usize;
 
         let corners = [
             // (center_x, center_y, start_angle, end_angle, rounded)
@@ -386,39 +399,65 @@ impl VguiSurface {
         ];
         for (cx, cy, a0, a1, is_r, sharp) in corners {
             if is_r {
-                for s in 0..=segs {
-                    let t = s as f32 / segs as f32;
+                for s in 0..=SEGS {
+                    let t = s as f32 / SEGS as f32;
                     let ang = a0 + (a1 - a0) * t;
-                    ring.push([cx + r * ang.cos(), cy + r * ang.sin()]);
+                    let (sa, ca) = ang.sin_cos();
+                    ring[ring_len] = [cx + r * ca, cy + r * sa];
+                    ring_len += 1;
                 }
             } else {
-                ring.push(sharp);
+                ring[ring_len] = sharp;
+                ring_len += 1;
             }
         }
-        if ring.len() < 3 {
+        if ring_len < 3 {
             return;
         }
-        let mut verts = Vec::with_capacity(ring.len() + 1);
-        verts.push(VguiGpuVertex {
+        let clip = self.current_clip();
+        if clip[2] <= clip[0] || clip[3] <= clip[1] {
+            return;
+        }
+        let base_v = self.batch.vertices.len() as u32;
+        let first_i = self.batch.indices.len() as u32;
+        self.batch.vertices.push(VguiGpuVertex {
             pos: [ox + w * 0.5, oy + h * 0.5],
             uv: [0.5, 0.5],
             color: c,
         });
-        for p in &ring {
-            verts.push(VguiGpuVertex {
+        for p in &ring[..ring_len] {
+            self.batch.vertices.push(VguiGpuVertex {
                 pos: *p,
                 uv: [0.5, 0.5],
                 color: c,
             });
         }
-        let n = ring.len() as u32;
-        let mut indices = Vec::with_capacity(ring.len() * 3);
+        let n = ring_len as u32;
         for i in 0..n {
-            indices.push(0);
-            indices.push(1 + i);
-            indices.push(1 + ((i + 1) % n));
+            self.batch.indices.push(base_v);
+            self.batch.indices.push(base_v + 1 + i);
+            self.batch.indices.push(base_v + 1 + ((i + 1) % n));
         }
-        self.push_draw(VGUI_TEX_WHITE, VguiBlendMode::Alpha, false, &verts, &indices);
+        let idx_count = n * 3;
+        if let Some(last) = self.batch.calls.last_mut() {
+            if last.tex_id == VGUI_TEX_WHITE
+                && last.blend == VguiBlendMode::Alpha
+                && !last.is_premul_tex
+                && last.clip == clip
+                && last.first_index + last.index_count == first_i
+            {
+                last.index_count += idx_count;
+                return;
+            }
+        }
+        self.batch.calls.push(VguiDrawCall {
+            tex_id: VGUI_TEX_WHITE,
+            blend: VguiBlendMode::Alpha,
+            is_premul_tex: false,
+            clip,
+            first_index: first_i,
+            index_count: idx_count,
+        });
     }
 
     /// Draw a textured quad in viewport coordinates with explicit UVs and blend mode.
@@ -883,48 +922,51 @@ impl VguiSurface {
         if text.is_empty() || color.a == 0 {
             return;
         }
-        let baseline = self.fonts.baseline_y(spec);
+        let clip = self.current_clip();
+        if clip[2] <= clip[0] || clip[3] <= clip[1] {
+            return;
+        }
         let blend = if spec.flags.additive {
             VguiBlendMode::Additive
         } else {
             VguiBlendMode::Alpha
         };
         let c = color.to_rgba_u8();
-        let mut pen_x = self.vp_x as f32 + x.round();
-        let base_y = self.vp_y as f32 + (y + baseline).round();
-        let mut prev_ch: Option<char> = None;
-
-        let mut verts = Vec::with_capacity(text.len() * 4);
-        let mut indices = Vec::with_capacity(text.len() * 6);
-
-        for ch in text.chars() {
-            if ch == '\n' || ch == '\r' || ch < ' ' {
-                prev_ch = None;
-                continue;
-            }
-            if let Some(prev) = prev_ch {
-                pen_x += self.fonts.kern(spec, prev, ch);
-            }
-            if let Some(g) = self.fonts.get_or_rasterize(spec, ch) {
-                if g.size[0] > 0.0 && g.size[1] > 0.0 {
-                    let gx = (pen_x + g.offset[0]).round();
-                    let gy = (base_y + g.offset[1]).round();
-                    let gw = g.size[0];
-                    let gh = g.size[1];
-                    let b = verts.len() as u32;
-                    verts.push(VguiGpuVertex { pos: [gx, gy], uv: [g.uv[0], g.uv[1]], color: c });
-                    verts.push(VguiGpuVertex { pos: [gx + gw, gy], uv: [g.uv[2], g.uv[1]], color: c });
-                    verts.push(VguiGpuVertex { pos: [gx + gw, gy + gh], uv: [g.uv[2], g.uv[3]], color: c });
-                    verts.push(VguiGpuVertex { pos: [gx, gy + gh], uv: [g.uv[0], g.uv[3]], color: c });
-                    indices.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
+        let start_x = self.vp_x as f32 + x.round();
+        let start_y_top = self.vp_y as f32 + y;
+        let first_i = self.batch.indices.len() as u32;
+        let batch_verts = &mut self.batch.vertices;
+        let batch_indices = &mut self.batch.indices;
+        self.fonts
+            .layout_text_quads(spec, start_x, start_y_top, text, |gx, gy, gw, gh, uv| {
+                let b = batch_verts.len() as u32;
+                batch_verts.push(VguiGpuVertex { pos: [gx, gy], uv: [uv[0], uv[1]], color: c });
+                batch_verts.push(VguiGpuVertex { pos: [gx + gw, gy], uv: [uv[2], uv[1]], color: c });
+                batch_verts.push(VguiGpuVertex { pos: [gx + gw, gy + gh], uv: [uv[2], uv[3]], color: c });
+                batch_verts.push(VguiGpuVertex { pos: [gx, gy + gh], uv: [uv[0], uv[3]], color: c });
+                batch_indices.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
+            });
+        let added = self.batch.indices.len() as u32 - first_i;
+        if added > 0 {
+            if let Some(last) = self.batch.calls.last_mut() {
+                if last.tex_id == VGUI_TEX_FONT_ATLAS
+                    && last.blend == blend
+                    && last.is_premul_tex
+                    && last.clip == clip
+                    && last.first_index + last.index_count == first_i
+                {
+                    last.index_count += added;
+                    return;
                 }
-                pen_x += g.advance;
             }
-            prev_ch = Some(ch);
-        }
-
-        if !verts.is_empty() {
-            self.push_draw(VGUI_TEX_FONT_ATLAS, blend, true, &verts, &indices);
+            self.batch.calls.push(VguiDrawCall {
+                tex_id: VGUI_TEX_FONT_ATLAS,
+                blend,
+                is_premul_tex: true,
+                clip,
+                first_index: first_i,
+                index_count: added,
+            });
         }
     }
 }

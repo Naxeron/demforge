@@ -28,8 +28,7 @@ vec3 tonemap_source_hdr(vec3 x) {
     const float shoulder = 0.86;
     const float knee = 1.0 - shoulder; // 0.14
     vec3 over = max(c - vec3(shoulder), vec3(0.0));
-    vec3 rolled = vec3(shoulder) + (over * knee) / (over + vec3(knee));
-    return mix(c, rolled, step(vec3(shoulder), c));
+    return min(c, vec3(shoulder)) + (over * knee) / (over + vec3(knee));
 }
 
 vec3 linear_to_srgb(vec3 c) {

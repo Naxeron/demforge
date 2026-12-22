@@ -24,9 +24,41 @@ fn main() {
         println!("cargo:rustc-link-lib=lzma");
     }
 
+    let has_spirv_opt = Command::new("spirv-opt")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
+    let compile = |src: &str, out_name: &str, define: Option<&str>| {
+        let spv_out = out_dir.join(out_name);
+        let spv_str = spv_out.to_str().unwrap();
+        let mut cmd = Command::new("glslangValidator");
+        cmd.args(["-V", "--target-env", "vulkan1.3"]);
+        if let Some(def) = define {
+            cmd.arg(def);
+        }
+        let status = cmd
+            .args([src, "-o", spv_str])
+            .status()
+            .expect("failed to execute glslangValidator (is glslang installed?)");
+        assert!(
+            status.success(),
+            "glslangValidator failed on {src} ({define:?})"
+        );
+        if has_spirv_opt {
+            let opt_status = Command::new("spirv-opt")
+                .args(["-O", spv_str, "-o", spv_str])
+                .status()
+                .expect("failed to execute spirv-opt");
+            assert!(opt_status.success(), "spirv-opt -O failed on {out_name}");
+        }
+    };
+
     let shaders = [
         "shaders/world.vert",
+        "shaders/world_static.vert",
         "shaders/world.frag",
         "shaders/sky_bg.vert",
         "shaders/sky.frag",
@@ -47,7 +79,9 @@ fn main() {
         "shaders/egui.frag",
         "shaders/vgui.vert",
         "shaders/vgui.frag",
+        "shaders/glow_mask.vert",
         "shaders/glow_mask.frag",
+        "shaders/glow_tile.vert",
         "shaders/glow_composite.frag",
     ];
 
@@ -58,39 +92,17 @@ fn main() {
             .unwrap()
             .to_string_lossy()
             .to_string();
-        let spv_out = out_dir.join(format!("{file_name}.spv"));
-        let status = Command::new("glslangValidator")
-            .args([
-                "-V",
-                "--target-env",
-                "vulkan1.3",
-                src,
-                "-o",
-                spv_out.to_str().unwrap(),
-            ])
-            .status()
-            .expect("failed to execute glslangValidator (is glslang installed?)");
-        assert!(status.success(), "glslangValidator failed on {src}");
+        compile(src, &format!("{file_name}.spv"), None);
     }
 
-    // Compile discard-free Early-Z opaque fragment variants for world & models!
-    for (src, out_name) in [
-        ("shaders/world.frag", "world_opaque.frag.spv"),
-        ("shaders/model.frag", "model_opaque.frag.spv"),
+    // Specialized dead-branch-free & Early-Z fragment variants for world & models!
+    for (src, out_name, def) in [
+        ("shaders/world.frag", "world_opaque.frag.spv", "-DOPAQUE_ONLY"),
+        ("shaders/world.frag", "world_nocull.frag.spv", "-DWORLD_NOCULL"),
+        ("shaders/model.frag", "model_opaque.frag.spv", "-DOPAQUE_ONLY"),
+        ("shaders/model.frag", "model_nocull.frag.spv", "-DMODEL_NOCULL"),
+        ("shaders/model.frag", "model_cloak.frag.spv", "-DMODEL_CLOAK"),
     ] {
-        let spv_out = out_dir.join(out_name);
-        let status = Command::new("glslangValidator")
-            .args([
-                "-V",
-                "--target-env",
-                "vulkan1.3",
-                "-DOPAQUE_ONLY",
-                src,
-                "-o",
-                spv_out.to_str().unwrap(),
-            ])
-            .status()
-            .expect("failed to execute glslangValidator");
-        assert!(status.success(), "glslangValidator failed on {src} (-DOPAQUE_ONLY)");
+        compile(src, out_name, Some(def));
     }
 }

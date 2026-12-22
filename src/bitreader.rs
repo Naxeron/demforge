@@ -275,12 +275,8 @@ impl<'a> BitReader<'a> {
     pub fn read_i32(&mut self, n: usize) -> Result<i32, BitError> {
         debug_assert!(n >= 1 && n <= 32);
         let raw = self.read_bits_u64(n)? as u32;
-        if n == 32 {
-            Ok(raw as i32)
-        } else {
-            let shift = 32 - n;
-            Ok(((raw << shift) as i32) >> shift)
-        }
+        let shift = 32 - n;
+        Ok(((raw << shift) as i32) >> shift)
     }
 
     #[inline(always)]
@@ -313,11 +309,11 @@ impl<'a> BitReader<'a> {
             // SAFETY: `bit_pos + 34 <= end_bit <= logical_len * 8`, 16-byte tail padding holds >= 8 bytes.
             let word = unsafe { (self.base.add(byte_idx) as *const u64).read_unaligned().to_le() }
                 >> bit_off;
-            let enc = (word & 3) as usize;
-            const WIDTHS: [usize; 4] = [4, 8, 12, 32];
-            const MASKS: [u64; 4] = [0xF, 0xFF, 0xFFF, 0xFFFF_FFFF];
-            self.bit_pos += 2 + WIDTHS[enc];
-            return Ok(((word >> 2) & MASKS[enc]) as u32);
+            let enc = (word & 3) as u32;
+            let w = if enc == 3 { 32u32 } else { 4 + (enc << 2) };
+            let mask = (1u64 << w) - 1;
+            self.bit_pos += 2 + w as usize;
+            return Ok(((word >> 2) & mask) as u32);
         }
         let six = self.read_u32(6)?;
         let encoding = six & 3;
@@ -345,13 +341,12 @@ impl<'a> BitReader<'a> {
             // SAFETY: `bit_pos + 36 <= end_bit <= logical_len * 8`, 16-byte tail padding holds >= 8 bytes.
             let word = unsafe { (self.base.add(byte_idx) as *const u64).read_unaligned().to_le() }
                 >> bit_off;
-            let enc = (word & 3) as usize;
-            const WIDTHS: [usize; 4] = [4, 8, 12, 32];
-            const MASKS: [u64; 4] = [0xF, 0xFF, 0xFFF, 0xFFFF_FFFF];
-            let w = WIDTHS[enc];
-            let delta = ((word >> 2) & MASKS[enc]) as u32;
+            let enc = (word & 3) as u32;
+            let w = if enc == 3 { 32u32 } else { 4 + (enc << 2) };
+            let mask = (1u64 << w) - 1;
+            let delta = ((word >> 2) & mask) as u32;
             let flags = (word >> (2 + w)) & 3;
-            self.bit_pos += 4 + w;
+            self.bit_pos += 4 + w as usize;
             return Ok((delta, (flags & 1) != 0, (flags & 2) != 0));
         }
         let delta = self.read_ubitvar()?;
@@ -373,16 +368,36 @@ impl<'a> BitReader<'a> {
                 self.bit_pos += 1;
                 return Ok(None);
             }
-            let enc = ((word >> 1) & 3) as usize;
-            const WIDTHS: [usize; 4] = [4, 8, 12, 32];
-            const MASKS: [u64; 4] = [0xF, 0xFF, 0xFFF, 0xFFFF_FFFF];
-            self.bit_pos += 3 + WIDTHS[enc];
-            return Ok(Some(((word >> 3) & MASKS[enc]) as u32));
+            let enc = ((word >> 1) & 3) as u32;
+            let w = if enc == 3 { 32u32 } else { 4 + (enc << 2) };
+            let mask = (1u64 << w) - 1;
+            self.bit_pos += 3 + w as usize;
+            return Ok(Some(((word >> 3) & mask) as u32));
         }
         if !self.read_bit()? {
             return Ok(None);
         }
         Ok(Some(self.read_ubitvar()?))
+    }
+
+    /// 3-instruction branchless skip for LEB128 `VarInt32` (up to 5 bytes).
+    #[inline(always)]
+    pub fn skip_varint32(&mut self) -> Result<(), BitError> {
+        if self.bit_pos + 40 <= self.end_bit {
+            let byte_idx = self.bit_pos >> 3;
+            let bit_off = self.bit_pos & 7;
+            let word =
+                unsafe { (self.base.add(byte_idx) as *const u64).read_unaligned().to_le() }
+                    >> bit_off;
+            let term = (!word) & 0x0000_0080_8080_8080u64;
+            if term == 0 {
+                return Err(BitError::InvalidVarInt);
+            }
+            self.bit_pos += (term.trailing_zeros() + 1) as usize;
+            return Ok(());
+        }
+        let _ = self.read_varint32()?;
+        Ok(())
     }
 
     /// Source Engine `bf_read::ReadVarInt32` (unsigned LEB128, up to 5 bytes).
@@ -505,16 +520,16 @@ impl<'a> BitReader<'a> {
         Ok(if sign { -val } else { val })
     }
 
-    /// Fast skip for `ReadBitCoord` with zero float math and zero branches on the hot path.
+    /// Fast skip for `ReadBitCoord` with zero float math, zero `.rodata` loads, and zero branches on the hot path.
     #[inline(always)]
     pub fn skip_bit_coord(&mut self) -> Result<(), BitError> {
         if self.bit_pos + 22 <= self.end_bit {
             let byte_idx = self.bit_pos >> 3;
             let bit_off = self.bit_pos & 7;
             let w = unsafe { (self.base.add(byte_idx) as *const u16).read_unaligned().to_le() };
-            let flags = ((w >> bit_off) & 3) as usize;
-            const SKIP: [usize; 4] = [2, 17, 8, 22];
-            self.bit_pos += SKIP[flags];
+            let flags = ((w >> bit_off) & 3) as u32;
+            // Packed [2, 17, 8, 22] in immediate u32 (0x16, 0x08, 0x11, 0x02)
+            self.bit_pos += ((0x1608_1102u32 >> (flags << 3)) & 0xFF) as usize;
             return Ok(());
         }
         let flags = self.read_u32(2)?;
@@ -527,23 +542,24 @@ impl<'a> BitReader<'a> {
         Ok(())
     }
 
-    /// Fast skip for `ReadBitCoordMP` with zero float math and zero branches on the hot path.
+    /// Fast skip for `ReadBitCoordMP` with zero float math, zero `.rodata` loads, and zero branches on the hot path.
     #[inline(always)]
     pub fn skip_bit_coord_mp(&mut self, integral: bool, low_precision: bool) -> Result<(), BitError> {
         if self.bit_pos + 22 <= self.end_bit {
             let byte_idx = self.bit_pos >> 3;
             let bit_off = self.bit_pos & 7;
             let w = unsafe { (self.base.add(byte_idx) as *const u16).read_unaligned().to_le() };
-            let flags = ((w >> bit_off) & 3) as usize;
+            let flags = ((w >> bit_off) & 3) as u32;
             // flags bit0 = in_bounds, bit1 = has_int
-            let table: &[usize; 4] = if integral {
-                &[2, 2, 17, 14]
+            // integral: [2, 2, 17, 14] | low_prec: [6, 6, 20, 17] | regular: [8, 8, 22, 19]
+            let packed = if integral {
+                0x0E11_0202u32
             } else if low_precision {
-                &[6, 6, 20, 17]
+                0x1114_0606u32
             } else {
-                &[8, 8, 22, 19]
+                0x1316_0808u32
             };
-            self.bit_pos += table[flags];
+            self.bit_pos += ((packed >> (flags << 3)) & 0xFF) as usize;
             return Ok(());
         }
         let flags = self.read_u32(2)?;

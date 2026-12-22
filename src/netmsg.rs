@@ -51,7 +51,7 @@ pub enum NetMessage<'a> {
         spawn_count: i32,
     },
     Print(String),
-    ServerInfo(ServerInfo),
+    ServerInfo(Box<ServerInfo>),
     SendTable {
         needs_decoder: bool,
         data: BitReader<'a>,
@@ -277,7 +277,7 @@ pub fn read_net_message<'a>(
             let sky_name = r.read_cstring()?;
             let host_name = r.read_cstring()?;
             let is_replay = if protocol >= 16 { r.read_bit()? } else { false };
-            NetMessage::ServerInfo(ServerInfo {
+            NetMessage::ServerInfo(Box::new(ServerInfo {
                 protocol,
                 server_count,
                 is_hltv,
@@ -294,7 +294,7 @@ pub fn read_net_message<'a>(
                 sky_name,
                 host_name,
                 is_replay,
-            })
+            }))
         }
         9 => {
             let needs_decoder = r.read_bit()?;

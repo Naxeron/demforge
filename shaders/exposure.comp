@@ -1,6 +1,6 @@
 #version 460
 
-layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 12, local_size_y = 8, local_size_z = 1) in;
 
 layout(set = 0, binding = 1) uniform sampler2D u_bloom;
 layout(std430, set = 0, binding = 5) buffer ExposureState {
@@ -16,48 +16,56 @@ layout(push_constant) uniform ExposurePush {
     vec4 overlay;   // x = 0, y = 0, z = tonemap_min, w = tonemap_max
 } pc;
 
+shared float s_lum[96];
+
 // Authentic Valve Source HDR auto-exposure (`viewpostprocess.cpp` `mat_tonemap_algorithm 1` +
 // `cmatrendercontext.cpp` `CMatRenderContextBase::TurnOnToneMapping()`):
-// Runs ONCE per frame (1 GPU thread, <0.002 ms) on the blurred quarter-res luminance field
-// `u_bloom.a`, computing an outlier-resistant 92nd-percentile luminance target over Valve's
-// center exposure region (`0.90 x 0.85`) and smoothly adapting `cur_exposure` over time so
-// bright localized flames/muzzle-flashes/rockets NEVER cause full-screen exposure strobing!
+// Parallel 12x8 workgroup fetches all 96 samples in 1 memory round-trip into LDS, then lane 0
+// computes the exact 92nd-percentile luminance target over Valve's center region (`0.90 x 0.85`).
 void main() {
+    uint ix = gl_LocalInvocationID.x;
+    uint iy = gl_LocalInvocationID.y;
+    uint idx = iy * 12u + ix;
+
     float fallback = pc.params.y;
     float tmin = pc.overlay.z;
     float tmax = pc.overlay.w;
     bool use_auto = (pc.ctrl.z > 0.5) && (pc.params.x > 0.001) && (tmax > tmin + 1e-4);
 
     if (!use_auto) {
-        u_exposure.cur_exposure = fallback;
-        u_exposure.initialized = 1.0;
+        if (idx == 0u) {
+            u_exposure.cur_exposure = fallback;
+            u_exposure.initialized = 1.0;
+        }
         return;
     }
 
-    // 12x8 = 96 samples across Valve's `mat_exposure_center_region` (0.90 x 0.85).
-    // Track top 10 values descending so we can read the ~91st-93rd percentile (`top[6..9]`),
-    // completely ignoring transient localized flame/explosion/particle hotspots (<8% of screen)!
+    float sx = 0.05 + (float(ix) + 0.5) * (0.90 / 12.0);
+    float sy = 0.075 + (float(iy) + 0.5) * (0.85 / 8.0);
+    s_lum[idx] = clamp(textureLod(u_bloom, vec2(sx, sy), 0.0).a, 0.0, 1.25);
+    barrier();
+
+    if (idx != 0u) {
+        return;
+    }
+
     float top[10];
     for (int k = 0; k < 10; ++k) {
         top[k] = 0.0;
     }
     float lum_sum = 0.0;
-    for (int iy = 0; iy < 8; ++iy) {
-        float sy = 0.075 + (float(iy) + 0.5) * (0.85 / 8.0);
-        for (int ix = 0; ix < 12; ++ix) {
-            float sx = 0.05 + (float(ix) + 0.5) * (0.90 / 12.0);
-            float l = clamp(textureLod(u_bloom, vec2(sx, sy), 0.0).a, 0.0, 1.25);
-            lum_sum += l;
-            if (l > top[9]) {
-                top[9] = l;
-                for (int k = 9; k > 0; --k) {
-                    if (top[k] > top[k - 1]) {
-                        float tmp = top[k - 1];
-                        top[k - 1] = top[k];
-                        top[k] = tmp;
-                    } else {
-                        break;
-                    }
+    for (int i = 0; i < 96; ++i) {
+        float l = s_lum[i];
+        lum_sum += l;
+        if (l > top[9]) {
+            top[9] = l;
+            for (int k = 9; k > 0; --k) {
+                if (top[k] > top[k - 1]) {
+                    float tmp = top[k - 1];
+                    top[k - 1] = top[k];
+                    top[k] = tmp;
+                } else {
+                    break;
                 }
             }
         }
@@ -79,9 +87,6 @@ void main() {
     float cur = clamp(u_exposure.cur_exposure, tmin, tmax);
     float dt = clamp(pc.ctrl.x, 0.0, 0.1);
     if (dt > 1e-6) {
-        // Exact Valve `CMatRenderContextBase::TurnOnToneMapping()` (`cmatrendercontext.cpp:935-965`):
-        // Base rate = `2.0/s`, accelerated up to 3x when darkening, capped per frame so exposure
-        // adapts smoothly over ~0.5-1.5s and never rides waves or flickers on transient flames.
         float rate = 2.0;
         if (goal < cur) {
             float accel = clamp((cur - goal) / 1.5, 0.0, 1.0);

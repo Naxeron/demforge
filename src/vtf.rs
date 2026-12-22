@@ -106,6 +106,14 @@ impl VtfSheet {
     }
 
     #[inline]
+    pub fn is_single_card(&self) -> bool {
+        self.sequences.len() == 1
+            && self.sequences[0]
+                .as_ref()
+                .is_some_and(|s| s.frames.len() <= 1 && s.frames.first().is_none_or(|f| f.uv0 == [0.0, 0.0, 1.0, 1.0]))
+    }
+
+    #[inline]
     pub fn get_seq(&self, seq_num: usize) -> Option<&VtfSheetSequence> {
         self.sequences
             .get(seq_num)
@@ -740,6 +748,30 @@ pub struct DecodedAnimAtlas {
     pub frame_count: u32,
     pub cols: u32,
     pub rows: u32,
+}
+
+/// Shared process-wide cache for `materials/effects/tiledfire/firelayeredslowtiled512.vtf`
+/// so `BaseModelCache::build` and `ParticleBank::load_from_tf_dir` decode the 121-frame atlas ONCE.
+pub fn shared_fire_layered_atlas(
+    tf_dir: &std::path::Path,
+    assets: &crate::vpk::AssetStore,
+) -> Option<(std::sync::Arc<DecodedVtf>, u32)> {
+    use std::sync::{Arc, Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<Option<(std::path::PathBuf, Arc<DecodedVtf>, u32)>>> =
+        OnceLock::new();
+    let mtx = CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = mtx.lock().unwrap();
+    if let Some((ref cached_dir, ref vtf, meta)) = *guard {
+        if cached_dir == tf_dir {
+            return Some((Arc::clone(vtf), meta));
+        }
+    }
+    let raw = assets.read_file("materials/effects/tiledfire/firelayeredslowtiled512.vtf")?;
+    let atlas = decode_vtf_animated_atlas(&raw, true, 2)?;
+    let meta = ((atlas.cols & 0xFFFF) << 16) | (atlas.frame_count & 0xFFFF);
+    let vtf = Arc::new(atlas.vtf);
+    *guard = Some((tf_dir.to_path_buf(), Arc::clone(&vtf), meta));
+    Some((vtf, meta))
 }
 
 /// Decode all mip-0 animation frames of a multi-frame VTF into a wrap-bordered 2D RGBA8 GPU atlas

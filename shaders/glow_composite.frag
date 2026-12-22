@@ -37,9 +37,10 @@ void main() {
         vec2(-0.70710678, -0.70710678)
     );
 
+    const float INV_COV_DENOM = 1.0 / ((1.00 + 0.62 + 0.24 + 0.06) * 8.0 * 0.42);
+
     vec3 col_acc = vec3(0.0);
     float w_acc = 0.0;
-    float total_kw = 0.0;
 
     // Smooth 4-ring 32-tap 2D Gaussian halo reproducing Valve's `_rt_SmallFB0 -> _rt_SmallFB1`
     // quarter-res separable Gaussian blur (`glow_outline_effect.cpp` `halo_add_to_screen`):
@@ -48,17 +49,15 @@ void main() {
     const float weights[4] = float[4](1.00, 0.62, 0.24, 0.06);
 
     for (int r = 0; r < 4; ++r) {
-        float rad = radii[r];
+        vec2 step_r = step_px * radii[r];
         float rw = weights[r];
-        total_kw += rw * 8.0;
         for (int i = 0; i < 8; ++i) {
-            vec2 suv = clamp(uv + dirs[i] * (step_px * rad), uv_lo, uv_hi);
+            vec2 suv = clamp(uv + dirs[i] * step_r, uv_lo, uv_hi);
             vec4 s = textureLod(u_glow_mask, suv, 0.0);
             // Reject MSAA-mixed edges between occluded silhouettes and unoccluded cutouts (`rgb == 0, a == 1`)
             // so visible teammates/buildings never pick up faint ghost halos.
             if (max(s.r, max(s.g, s.b)) > 0.28 && s.a > 0.38) {
-                vec3 straight = s.rgb / max(s.a, 0.38);
-                col_acc += straight * (s.a * rw);
+                col_acc += s.rgb * rw;
                 w_acc += s.a * rw;
             }
         }
@@ -69,7 +68,7 @@ void main() {
     }
 
     vec3 glow_srgb = clamp(col_acc / w_acc, 0.0, 1.0);
-    float cov = clamp(w_acc / max(total_kw * 0.42, 1e-4), 0.0, 1.0);
+    float cov = clamp(w_acc * INV_COV_DENOM, 0.0, 1.0);
     float halo = pow(cov, 0.80) * pc.params.w;
     vec3 glow_lin = srgb_to_linear(glow_srgb) * halo;
     out_color = vec4(glow_lin, 0.0);

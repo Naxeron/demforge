@@ -371,8 +371,19 @@ impl VguiScheme {
         screen_tall: i32,
         proportional: bool,
     ) -> ResolvedFontSpec {
-        let key = font_name.trim().to_ascii_lowercase();
-        if let Some(tiers) = self.fonts.get(&key) {
+        let trimmed = font_name.trim();
+        let mut stack_buf = [0u8; 64];
+        let heap_key;
+        let key: &str = if trimmed.len() <= stack_buf.len() && trimmed.is_ascii() {
+            for (dst, &b) in stack_buf[..trimmed.len()].iter_mut().zip(trimmed.as_bytes()) {
+                *dst = b.to_ascii_lowercase();
+            }
+            unsafe { std::str::from_utf8_unchecked(&stack_buf[..trimmed.len()]) }
+        } else {
+            heap_key = trimmed.to_ascii_lowercase();
+            heap_key.as_str()
+        };
+        if let Some(tiers) = self.fonts.get(key) {
             let mut chosen: Option<&SchemeFontTier> = None;
             for tier in tiers {
                 if tier.yres_min > 0 {

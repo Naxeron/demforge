@@ -533,11 +533,13 @@ pub enum TrackSlot {
     RagdollCloaked,   // m_bCloaked
 }
 
-/// Pre-decoded float encoding strategy.
+/// Pre-decoded float encoding strategy (3 separate `CoordMp*` variants avoid runtime bool branches).
 #[derive(Debug, Clone, Copy)]
 pub enum FloatDecoder {
     Coord,
-    CoordMp { integral: bool, low_precision: bool },
+    CoordMp,
+    CoordMpLow,
+    CoordMpInt,
     NoScale,
     Normal,
     Scaled { bits: u8, low: f32, scale: f32 },
@@ -549,20 +551,11 @@ impl FloatDecoder {
         if (f & SPROP_COORD) != 0 {
             FloatDecoder::Coord
         } else if (f & SPROP_COORD_MP) != 0 {
-            FloatDecoder::CoordMp {
-                integral: false,
-                low_precision: false,
-            }
+            FloatDecoder::CoordMp
         } else if (f & SPROP_COORD_MP_LOWPRECISION) != 0 {
-            FloatDecoder::CoordMp {
-                integral: false,
-                low_precision: true,
-            }
+            FloatDecoder::CoordMpLow
         } else if (f & SPROP_COORD_MP_INTEGRAL) != 0 {
-            FloatDecoder::CoordMp {
-                integral: true,
-                low_precision: false,
-            }
+            FloatDecoder::CoordMpInt
         } else if (f & SPROP_NOSCALE) != 0 {
             FloatDecoder::NoScale
         } else if (f & SPROP_NORMAL) != 0 {
@@ -591,10 +584,9 @@ impl FloatDecoder {
     pub fn decode(self, r: &mut BitReader<'_>) -> Result<f32, DemoError> {
         Ok(match self {
             FloatDecoder::Coord => r.read_bit_coord()?,
-            FloatDecoder::CoordMp {
-                integral,
-                low_precision,
-            } => r.read_bit_coord_mp(integral, low_precision)?,
+            FloatDecoder::CoordMp => r.read_bit_coord_mp(false, false)?,
+            FloatDecoder::CoordMpLow => r.read_bit_coord_mp(false, true)?,
+            FloatDecoder::CoordMpInt => r.read_bit_coord_mp(true, false)?,
             FloatDecoder::NoScale => r.read_f32()?,
             FloatDecoder::Normal => r.read_bit_normal()?,
             FloatDecoder::Scaled { bits, low, scale } => {
@@ -611,10 +603,9 @@ impl FloatDecoder {
             FloatDecoder::Normal => r.skip_bits(12)?,
             FloatDecoder::Scaled { bits, .. } => r.skip_bits(bits as usize)?,
             FloatDecoder::Coord => r.skip_bit_coord()?,
-            FloatDecoder::CoordMp {
-                integral,
-                low_precision,
-            } => r.skip_bit_coord_mp(integral, low_precision)?,
+            FloatDecoder::CoordMp => r.skip_bit_coord_mp(false, false)?,
+            FloatDecoder::CoordMpLow => r.skip_bit_coord_mp(false, true)?,
+            FloatDecoder::CoordMpInt => r.skip_bit_coord_mp(true, false)?,
         }
         Ok(())
     }
@@ -802,13 +793,14 @@ impl PropDecoder {
 /// Compact `Copy` L1-hot decoder for tracked properties (zero `String`s, zero `Box`es).
 /// Stored densely in `CompiledClass::tracked_props` so `decode_prop_list` never touches
 /// the cold 85 KiB `CompiledClass::props` array during hot demo playback!
+/// Flattened integer variants (`IntU`, `IntS`, `IntVarU`, `IntVarS`) allow single-site
+/// decoder-first dispatch without code-size explosion or cold varint call spills.
 #[derive(Debug, Clone, Copy)]
 pub enum HotDecoder {
-    Int {
-        bits: u8,
-        unsigned: bool,
-        varint: bool,
-    },
+    IntU(u8),
+    IntS(u8),
+    IntVarU,
+    IntVarS,
     Float(FloatDecoder),
     Vector {
         elem: FloatDecoder,
@@ -821,25 +813,20 @@ pub enum HotDecoder {
 }
 
 impl HotDecoder {
-    /// Zero-enum typed `i32` decode: inlines ONLY fixed-width `Int` (the ~99.9% case)
-    /// and passes `BitReader` BY VALUE into the cold path so `br` never spills to stack!
+    /// Zero-enum typed `i32` decode (handles both fixed-width and varint inline!).
     #[inline(always)]
     pub fn decode_i32(self, r: &mut BitReader<'_>, cold: &[CompiledProp]) -> Result<i32, DemoError> {
-        if let HotDecoder::Int {
-            bits,
-            unsigned,
-            varint: false,
-        } = self
-        {
-            return Ok(if unsigned {
-                r.read_u32(bits as usize)? as i32
-            } else {
-                r.read_i32(bits as usize)?
-            });
+        match self {
+            HotDecoder::IntU(bits) => Ok(r.read_u32(bits as usize)? as i32),
+            HotDecoder::IntS(bits) => Ok(r.read_i32(bits as usize)?),
+            HotDecoder::IntVarU => Ok(r.read_varint32()? as i32),
+            HotDecoder::IntVarS => Ok(r.read_svarint32()?),
+            other => {
+                let (v, next) = other.decode_i32_cold(*r, cold)?;
+                *r = next;
+                Ok(v)
+            }
         }
-        let (v, next) = self.decode_i32_cold(*r, cold)?;
-        *r = next;
-        Ok(v)
     }
 
     #[cold]
@@ -849,28 +836,14 @@ impl HotDecoder {
         mut br: BitReader<'a>,
         cold: &[CompiledProp],
     ) -> Result<(i32, BitReader<'a>), DemoError> {
-        let v = match self {
-            HotDecoder::Int {
-                unsigned,
-                varint: true,
-                ..
-            } => {
-                if unsigned {
-                    br.read_varint32()? as i32
-                } else {
-                    br.read_svarint32()?
-                }
-            }
-            other => match other.decode(&mut br, cold)? {
-                DecodedValue::Int(v) => v,
-                _ => 0,
-            },
+        let v = match self.decode(&mut br, cold)? {
+            DecodedValue::Int(v) => v,
+            _ => 0,
         };
         Ok((v, br))
     }
 
-    /// Zero-enum typed `f32` decode: keeps `FloatDecoder::decode` inline while passing
-    /// `BitReader` by value to the cold fallback so `br` stays in registers!
+    /// Zero-enum typed `f32` decode.
     #[inline(always)]
     pub fn decode_f32(self, r: &mut BitReader<'_>, cold: &[CompiledProp]) -> Result<f32, DemoError> {
         if let HotDecoder::Float(fd) = self {
@@ -895,7 +868,7 @@ impl HotDecoder {
         Ok((v, br))
     }
 
-    /// Zero-enum typed `[f32; 2]` decode (inlines `VectorXy`, passes `br` by value to cold fallback).
+    /// Zero-enum typed `[f32; 2]` decode.
     #[inline(always)]
     pub fn decode_vec2(self, r: &mut BitReader<'_>, cold: &[CompiledProp]) -> Result<[f32; 2], DemoError> {
         if let HotDecoder::VectorXy { elem } = self {
@@ -920,7 +893,7 @@ impl HotDecoder {
         Ok((v, br))
     }
 
-    /// Zero-enum typed `[f32; 3]` decode (inlines `Vector`, passes `br` by value to cold fallback).
+    /// Zero-enum typed `[f32; 3]` decode.
     #[inline(always)]
     pub fn decode_vec3(self, r: &mut BitReader<'_>, cold: &[CompiledProp]) -> Result<[f32; 3], DemoError> {
         if let HotDecoder::Vector { elem, is_normal } = self {
@@ -957,7 +930,7 @@ impl HotDecoder {
 
     #[cold]
     #[inline(never)]
-    fn decode_fallback_cold<'a>(
+    pub fn decode_fallback_cold<'a>(
         idx: u32,
         mut br: BitReader<'a>,
         cold: &[CompiledProp],
@@ -969,24 +942,10 @@ impl HotDecoder {
     #[inline(always)]
     pub fn decode(self, r: &mut BitReader<'_>, cold: &[CompiledProp]) -> Result<DecodedValue, DemoError> {
         Ok(match self {
-            HotDecoder::Int {
-                bits,
-                unsigned,
-                varint,
-            } => {
-                let v = if varint {
-                    if unsigned {
-                        r.read_varint32()? as i32
-                    } else {
-                        r.read_svarint32()?
-                    }
-                } else if unsigned {
-                    r.read_u32(bits as usize)? as i32
-                } else {
-                    r.read_i32(bits as usize)?
-                };
-                DecodedValue::Int(v)
-            }
+            HotDecoder::IntU(bits) => DecodedValue::Int(r.read_u32(bits as usize)? as i32),
+            HotDecoder::IntS(bits) => DecodedValue::Int(r.read_i32(bits as usize)?),
+            HotDecoder::IntVarU => DecodedValue::Int(r.read_varint32()? as i32),
+            HotDecoder::IntVarS => DecodedValue::Int(r.read_svarint32()?),
             HotDecoder::Float(fd) => DecodedValue::Float(fd.decode(r)?),
             HotDecoder::Vector { elem, is_normal } => {
                 let x = elem.decode(r)?;
@@ -1017,13 +976,8 @@ impl HotDecoder {
     #[inline(always)]
     pub fn skip(self, r: &mut BitReader<'_>, cold: &[CompiledProp]) -> Result<(), DemoError> {
         match self {
-            HotDecoder::Int { bits, varint, .. } => {
-                if varint {
-                    let _ = r.read_varint32()?;
-                } else {
-                    r.skip_bits(bits as usize)?;
-                }
-            }
+            HotDecoder::IntU(bits) | HotDecoder::IntS(bits) => r.skip_bits(bits as usize)?,
+            HotDecoder::IntVarU | HotDecoder::IntVarS => r.skip_varint32()?,
             HotDecoder::Float(fd) => fd.skip(r)?,
             HotDecoder::Vector { elem, is_normal } => {
                 elem.skip(r)?;
@@ -1119,9 +1073,9 @@ impl FastProp {
                 FloatDecoder::Normal => Self::pack(Self::K_FIXED_BITS, 12),
                 FloatDecoder::Scaled { bits, .. } => Self::pack(Self::K_FIXED_BITS, *bits as u32),
                 FloatDecoder::Coord => Self::pack(Self::K_COORD, 0),
-                FloatDecoder::CoordMp { integral: true, .. } => Self::pack(Self::K_COORD_MP_INT, 0),
-                FloatDecoder::CoordMp { low_precision: true, .. } => Self::pack(Self::K_COORD_MP_LOW, 0),
-                FloatDecoder::CoordMp { .. } => Self::pack(Self::K_COORD_MP, 0),
+                FloatDecoder::CoordMpInt => Self::pack(Self::K_COORD_MP_INT, 0),
+                FloatDecoder::CoordMpLow => Self::pack(Self::K_COORD_MP_LOW, 0),
+                FloatDecoder::CoordMp => Self::pack(Self::K_COORD_MP, 0),
             },
             PropDecoder::Vector { elem, is_normal } => match elem {
                 FloatDecoder::NoScale => {
@@ -1135,13 +1089,9 @@ impl FastProp {
                     Self::pack(Self::K_FIXED_BITS, if *is_normal { b * 2 + 1 } else { b * 3 })
                 }
                 FloatDecoder::Coord if !*is_normal => Self::pack(Self::K_VEC_COORD, 0),
-                FloatDecoder::CoordMp { integral: true, .. } if !*is_normal => {
-                    Self::pack(Self::K_VEC_COORD_MP_INT, 0)
-                }
-                FloatDecoder::CoordMp { low_precision: true, .. } if !*is_normal => {
-                    Self::pack(Self::K_VEC_COORD_MP_LOW, 0)
-                }
-                FloatDecoder::CoordMp { .. } if !*is_normal => Self::pack(Self::K_VEC_COORD_MP, 0),
+                FloatDecoder::CoordMpInt if !*is_normal => Self::pack(Self::K_VEC_COORD_MP_INT, 0),
+                FloatDecoder::CoordMpLow if !*is_normal => Self::pack(Self::K_VEC_COORD_MP_LOW, 0),
+                FloatDecoder::CoordMp if !*is_normal => Self::pack(Self::K_VEC_COORD_MP, 0),
                 _ => Self::pack(Self::K_COMPLEX_SKIP, idx as u32),
             },
             PropDecoder::VectorXy { elem } => match elem {
@@ -1149,9 +1099,9 @@ impl FastProp {
                 FloatDecoder::Normal => Self::pack(Self::K_FIXED_BITS, 24),
                 FloatDecoder::Scaled { bits, .. } => Self::pack(Self::K_FIXED_BITS, (*bits as u32) * 2),
                 FloatDecoder::Coord => Self::pack(Self::K_VECXY_COORD, 0),
-                FloatDecoder::CoordMp { integral: true, .. } => Self::pack(Self::K_VECXY_COORD_MP_INT, 0),
-                FloatDecoder::CoordMp { low_precision: true, .. } => Self::pack(Self::K_VECXY_COORD_MP_LOW, 0),
-                FloatDecoder::CoordMp { .. } => Self::pack(Self::K_VECXY_COORD_MP, 0),
+                FloatDecoder::CoordMpInt => Self::pack(Self::K_VECXY_COORD_MP_INT, 0),
+                FloatDecoder::CoordMpLow => Self::pack(Self::K_VECXY_COORD_MP_LOW, 0),
+                FloatDecoder::CoordMp => Self::pack(Self::K_VECXY_COORD_MP, 0),
             },
             PropDecoder::String => Self::pack(Self::K_STRING, 0),
             PropDecoder::Array { .. } => Self::pack(Self::K_COMPLEX_SKIP, idx as u32),
@@ -1190,9 +1140,7 @@ impl FastProp {
             Self::K_COORD_MP_LOW => r.skip_bit_coord_mp(false, true)?,
             Self::K_COORD_MP_INT => r.skip_bit_coord_mp(true, false)?,
             Self::K_COORD => r.skip_bit_coord()?,
-            Self::K_VARINT => {
-                let _ = r.read_varint32()?;
-            }
+            Self::K_VARINT => r.skip_varint32()?,
             Self::K_VEC_COORD_MP => {
                 r.skip_bit_coord_mp(false, false)?;
                 r.skip_bit_coord_mp(false, false)?;
@@ -1207,6 +1155,41 @@ impl FastProp {
             }
         }
         Ok(true)
+    }
+
+    /// Dedicated skip-only fast path for `ClassKind::Other` (no `K_TRACKED` check or bool return).
+    #[inline(always)]
+    pub fn skip_only(
+        self,
+        r: &mut BitReader<'_>,
+        cold_props: &[CompiledProp],
+    ) -> Result<(), DemoError> {
+        let raw = self.0;
+        if raw < (1 << Self::KIND_SHIFT) {
+            r.skip_bits_small(raw as usize)?;
+            return Ok(());
+        }
+        let kind = raw >> Self::KIND_SHIFT;
+        match kind {
+            Self::K_COORD_MP => r.skip_bit_coord_mp(false, false)?,
+            Self::K_COORD_MP_LOW => r.skip_bit_coord_mp(false, true)?,
+            Self::K_COORD_MP_INT => r.skip_bit_coord_mp(true, false)?,
+            Self::K_COORD => r.skip_bit_coord()?,
+            Self::K_VARINT => r.skip_varint32()?,
+            Self::K_VEC_COORD_MP => {
+                r.skip_bit_coord_mp(false, false)?;
+                r.skip_bit_coord_mp(false, false)?;
+                r.skip_bit_coord_mp(false, false)?;
+            }
+            Self::K_VECXY_COORD_MP => {
+                r.skip_bit_coord_mp(false, false)?;
+                r.skip_bit_coord_mp(false, false)?;
+            }
+            _ => {
+                *r = self.skip_variable_cold(kind, *r, cold_props)?;
+            }
+        }
+        Ok(())
     }
 
     #[cold]
@@ -1285,6 +1268,8 @@ pub struct CompiledClass {
     pub prop_is_transient: bool,
     /// True for Engineer buildings (`CObjectSentrygun`/`CObjectDispenser`/`CObjectTeleporter`/`CBaseObject`).
     pub prop_is_building: bool,
+    /// Precomputed `DynamicPropState::obj_kind` (1=Sentry, 2=Dispenser, 3=Teleporter, 4=Sapper, 5=Flag, 6=DroppedWeapon).
+    pub prop_obj_kind: u8,
     /// Bitmask of looping pose parameters (`bit i` = `PoseParam[i].loop != 0.0`) for smooth
     /// shortest-path mod-1.0 interpolation across sparse server updates:
     /// - `CObjectSentrygun`: bit 1 (`aim_yaw`, 360° loop; bit 0 `aim_pitch` does NOT loop)
@@ -1325,11 +1310,19 @@ impl CompiledClass {
                         bits,
                         unsigned,
                         varint,
-                    } => HotDecoder::Int {
-                        bits: *bits,
-                        unsigned: *unsigned,
-                        varint: *varint,
-                    },
+                    } => {
+                        if *varint {
+                            if *unsigned {
+                                HotDecoder::IntVarU
+                            } else {
+                                HotDecoder::IntVarS
+                            }
+                        } else if *unsigned {
+                            HotDecoder::IntU(*bits)
+                        } else {
+                            HotDecoder::IntS(*bits)
+                        }
+                    }
                     PropDecoder::Float(fd) => HotDecoder::Float(*fd),
                     PropDecoder::Vector { elem, is_normal } => HotDecoder::Vector {
                         elem: *elem,
@@ -1456,6 +1449,7 @@ impl DataTables {
                 is_no_model_proj: false,
                 prop_is_transient: false,
                 prop_is_building: false,
+                prop_obj_kind: 0,
                 prop_pose_loop_mask: 0,
                 weapon_hud_flags: 0,
                 fast_props: Vec::new(),
@@ -1505,6 +1499,15 @@ impl DataTables {
                         | "CPhysicsProp"
                         | "CPhysicsPropMultiplayer"
                 );
+            let prop_obj_kind = match info.class_name.as_str() {
+                "CObjectSentrygun" => 1,
+                "CObjectDispenser" | "CObjectCartDispenser" => 2,
+                "CObjectTeleporter" => 3,
+                "CObjectSapper" => 4,
+                "CCaptureFlag" | "CTFCaptureFlag" => 5,
+                "CTFDroppedWeapon" => 6,
+                _ => 0,
+            };
             let prop_pose_loop_mask = match info.class_name.as_str() {
                 "CObjectSentrygun" => 1 << 1,  // aim_yaw (index 1) wraps 360°
                 "CObjectTeleporter" => 1 << 0, // direction (index 0) wraps 360°
@@ -1523,6 +1526,7 @@ impl DataTables {
                 is_no_model_proj,
                 prop_is_transient,
                 prop_is_building,
+                prop_obj_kind,
                 prop_pose_loop_mask,
                 weapon_hud_flags,
                 fast_props,

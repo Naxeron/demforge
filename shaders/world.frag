@@ -59,12 +59,13 @@ layout(location = 8) in flat uint v_flags;
 layout(location = 0) out vec4 out_color;
 
 vec3 sample_skybox(vec3 dir) {
-    vec3 d = normalize(dir);
     if (u_scene.sun_dir_has_sky.w < 0.5) {
+        vec3 d = normalize(dir);
         vec3 horizon = u_scene.fog_color_density.rgb;
         vec3 zenith = max(u_scene.ambient_fog_end.rgb * 0.7, horizon * 0.45);
         return mix(horizon, zenith, clamp(d.z * 0.85 + 0.15, 0.0, 1.0));
     }
+    vec3 d = dir;
     vec3 ad = abs(d);
     uint tex_id;
     float v_scale;
@@ -123,13 +124,12 @@ vec3 sample_local_env(vec3 world_pos, vec3 refl_dir, float lod) {
 // Voronoi seams across ponds/rivers) and transitions to the true skybox on open/distant ocean
 // and 3D skybox water.
 vec3 sample_water_env(vec3 world_pos, vec3 refl_dir, bool is_sky3d) {
-    vec3 sky_refl = sample_skybox(refl_dir);
     if (is_sky3d || u_scene.dlight_info.z == 0u) {
-        return sky_refl;
+        return sample_skybox(refl_dir);
     }
     uint count = min(u_scene.dlight_info.y, 16u);
     if (count == 0u) {
-        return sky_refl;
+        return sample_skybox(refl_dir);
     }
     uint best_slot = u_scene.dlight_info.w & 0x7FFFFFFFu;
     uint second_slot = best_slot;
@@ -152,7 +152,7 @@ vec3 sample_water_env(vec3 world_pos, vec3 refl_dir, bool is_sky3d) {
     float d1 = sqrt(best_d2);
     float sky_mix = smoothstep(650.0, 1750.0, d1);
     if (sky_mix >= 0.999) {
-        return sky_refl;
+        return sample_skybox(refl_dir);
     }
     vec3 local_refl = min(
         textureLod(samplerCube(u_cubemaps[nonuniformEXT(best_slot)], u_clamp_sampler), refl_dir, 0.65).rgb,
@@ -169,7 +169,10 @@ vec3 sample_water_env(vec3 world_pos, vec3 refl_dir, bool is_sky3d) {
             local_refl = mix(local_refl, refl2, blend2);
         }
     }
-    return mix(local_refl, sky_refl, sky_mix);
+    if (sky_mix > 0.001) {
+        return mix(local_refl, sample_skybox(refl_dir), sky_mix);
+    }
+    return local_refl;
 }
 
 vec3 perturb_normal_from_uv(vec3 N, vec3 world_pos, vec2 uv, vec3 ts_n, float strength) {
@@ -308,6 +311,13 @@ void main() {
     const bool is_translucent = false;
     const bool is_overlay     = false;
     const bool is_additive    = false;
+#elif defined(WORLD_NOCULL)
+    bool is_alphatest         = (v_flags &     1u) != 0u;
+    bool is_nocull            = (v_flags &     4u) != 0u;
+    const bool is_water       = false;
+    const bool is_translucent = false;
+    const bool is_overlay     = false;
+    const bool is_additive    = false;
 #else
     bool is_alphatest   = (v_flags &     1u) != 0u;
     bool is_nocull      = (v_flags &     4u) != 0u;
@@ -342,70 +352,79 @@ void main() {
         uv.y -= t_sec * 0.34;
     }
 
-    vec4 albedo = texture(sampler2D(u_textures[nonuniformEXT(albedo_id)], u_world_sampler), uv);
-
-    // 2-texture displacement blending (`WorldVertexTransition`) with exact Valve `$blendmodulatetexture`!
-    if (albedo2_id != 0u) {
-        float bf = v_blend;
-        if (has_blend_mod) {
-            uint bm_id = (v_tex_id2 >> 16u) & 0xFFFFu;
-            if (bm_id != 0u) {
-                vec4 modt = texture(sampler2D(u_textures[nonuniformEXT(bm_id)], u_world_sampler), uv);
-                float minb = clamp(modt.g - modt.r, 0.0, 1.0);
-                float maxb = clamp(modt.g + modt.r, 0.0, 1.0);
-                bf = smoothstep(minb, maxb, bf);
-            }
-        }
-        if (bf > 0.001) {
-            vec4 albedo2 = texture(sampler2D(u_textures[nonuniformEXT(albedo2_id)], u_world_sampler), uv);
-            albedo = mix(albedo, albedo2, bf);
-        }
-    }
-
-    // Authentic Source `$detail` painterly brushstroke surface grain (`overlays/detail001..006`)
-    // plus `$detailblendmode 5` (`TCOMBINE_RGB_ADDITIVE_SELFILLUM`, encoded as `detail_add && detail_soft`,
-    // e.g. glowing Halloween pumpkins in `koth_harvest_final`)!
+    vec4 albedo = vec4(1.0);
     bool detail_add_si = detail_add && detail_soft;
     vec3 detail_si_emit = vec3(0.0);
-    if (detail_id != 0u && !is_water) {
-        const float DETAIL_SCALES[16] = float[16](
-            1.0, 1.2, 1.5, 1.9, 2.0, 2.5, 3.0, 4.0,
-            5.0, 6.0, 7.0, 8.0, 10.0, 12.0, 16.0, 0.5
-        );
-        vec2 duv = uv * DETAIL_SCALES[detail_sc];
-        vec3 det = texture(sampler2D(u_textures[nonuniformEXT(detail_id)], u_world_sampler), duv).rgb;
-        if (detail_add_si) {
-            // Unlit sRGB additive self-illumination added after world lighting (`common_ps_fxc.h:730`)
-            detail_si_emit = det * 1.15;
-        } else if (detail_add) {
-            albedo.rgb += det * (0.88 * 0.45);
-        } else {
-            // Source `TCOMBINE_RGB_EQUALS_BASE_x_DETAILx2`: linear UNORM 0.5 * 2.0 = 1.0 neutral!
-            float dfac = detail_soft ? 0.48 : 0.88;
-            albedo.rgb *= mix(vec3(1.0), det * 2.0, dfac);
+    if (!is_water) {
+        albedo = texture(sampler2D(u_textures[nonuniformEXT(albedo_id)], u_world_sampler), uv);
+
+        // 2-texture displacement blending (`WorldVertexTransition`) with exact Valve `$blendmodulatetexture`!
+        if (albedo2_id != 0u) {
+            float bf = v_blend;
+            if (has_blend_mod) {
+                uint bm_id = (v_tex_id2 >> 16u) & 0xFFFFu;
+                if (bm_id != 0u) {
+                    vec4 modt = texture(sampler2D(u_textures[nonuniformEXT(bm_id)], u_world_sampler), uv);
+                    float minb = clamp(modt.g - modt.r, 0.0, 1.0);
+                    float maxb = clamp(modt.g + modt.r, 0.0, 1.0);
+                    bf = smoothstep(minb, maxb, bf);
+                }
+            }
+            if (bf > 0.001) {
+                vec4 albedo2 = texture(sampler2D(u_textures[nonuniformEXT(albedo2_id)], u_world_sampler), uv);
+                albedo = mix(albedo, albedo2, bf);
+            }
         }
-    }
+
+        // Authentic Source `$detail` painterly brushstroke surface grain (`overlays/detail001..006`)
+        // plus `$detailblendmode 5` (`TCOMBINE_RGB_ADDITIVE_SELFILLUM`, encoded as `detail_add && detail_soft`,
+        // e.g. glowing Halloween pumpkins in `koth_harvest_final`)!
+        if (detail_id != 0u) {
+            const float DETAIL_SCALES[16] = float[16](
+                1.0, 1.2, 1.5, 1.9, 2.0, 2.5, 3.0, 4.0,
+                5.0, 6.0, 7.0, 8.0, 10.0, 12.0, 16.0, 0.5
+            );
+            vec2 duv = uv * DETAIL_SCALES[detail_sc];
+            vec3 det = texture(sampler2D(u_textures[nonuniformEXT(detail_id)], u_world_sampler), duv).rgb;
+            if (detail_add_si) {
+                // Unlit sRGB additive self-illumination added after world lighting (`common_ps_fxc.h:730`)
+                detail_si_emit = det * 1.15;
+            } else if (detail_add) {
+                albedo.rgb += det * (0.88 * 0.45);
+            } else {
+                // Source `TCOMBINE_RGB_EQUALS_BASE_x_DETAILx2`: linear UNORM 0.5 * 2.0 = 1.0 neutral!
+                float dfac = detail_soft ? 0.48 : 0.88;
+                albedo.rgb *= mix(vec3(1.0), det * 2.0, dfac);
+            }
+        }
 
 #ifndef OPAQUE_ONLY
-    // Strict alpha-test discard ONLY when VMT sets $alphatest
-    if (is_alphatest && !is_translucent && albedo.a < 0.35) {
-        discard;
-    }
+        // Strict alpha-test discard ONLY when VMT sets $alphatest
+        if (is_alphatest && !is_translucent && albedo.a < 0.35) {
+            discard;
+        }
 #endif
+    }
 
     vec3 geo_n = normalize(v_normal);
-    vec3 to_cam = u_scene.cam_pos_pad.xyz - v_world_pos;
-    float cam_d2 = dot(to_cam, to_cam);
-    float inv_cam_d = inversesqrt(max(cam_d2, 1e-8));
-    float dist = cam_d2 * inv_cam_d;
-    vec3 view_dir = to_cam * inv_cam_d;
+    float dist = 0.0;
+    vec3 view_dir = vec3(0.0, 0.0, 1.0);
+    if (is_water || has_phong || has_envmap) {
+        vec3 to_cam = u_scene.cam_pos_pad.xyz - v_world_pos;
+        float cam_d2 = dot(to_cam, to_cam);
+        float inv_cam_d = inversesqrt(max(cam_d2, 1e-8));
+        dist = cam_d2 * inv_cam_d;
+        view_dir = to_cam * inv_cam_d;
+    }
 
-#ifndef OPAQUE_ONLY
+#if !defined(OPAQUE_ONLY) && !defined(WORLD_NOCULL)
     // Single-sided water surfaces: prevents `$abovewater 0` (`*_beneath`) underside faces
     // from double-blending on top of above-water surfaces while still rendering from underwater!
     if (is_water && dot(geo_n, view_dir) <= 0.0) {
         discard;
     }
+#endif
+#ifndef OPAQUE_ONLY
     if ((is_nocull || (is_translucent && !is_water)) && !gl_FrontFacing) {
         geo_n = -geo_n;
     }
@@ -416,22 +435,29 @@ void main() {
     const vec3 BUMP_B1 = vec3(-0.40824829,  0.70710678, 0.57735027);
     const vec3 BUMP_B2 = vec3(-0.40824829, -0.70710678, 0.57735027);
 
-    // Real VMT $bumpmap / $ssbump tangent-space sample & world-space normal perturbation
+    // Real VMT $bumpmap / $ssbump tangent-space sample & world-space normal perturbation.
+    // Matte brushes/displacements without Phong/envmap/dlights only need tangent-space
+    // `ts_n_valve` / `bsample` for 3-basis lightmapping and skip `perturb_normal_from_uv` (~35 ALU + 4 dFdx/y)!
     vec3 n = geo_n;
     float spec_mask = has_phong ? 0.45 : (has_envmap ? 0.35 : 0.0);
     vec4 bsample = vec4(0.5, 0.5, 1.0, 1.0);
     vec3 ts_n_valve = vec3(0.0, 0.0, 1.0);
     if (bump_id != 0u && !is_water && !is_unlit) {
         bsample = texture(sampler2D(u_textures[nonuniformEXT(bump_id)], u_world_sampler), uv);
+        bool need_world_n = is_prop || is_overlay || has_phong || has_envmap || (u_scene.dlight_info.x != 0u);
         if (is_ssbump) {
-            // Exact Valve `lightmappedgeneric_ps2_3_x.h:447`: reconstruct reflection normal from ssbump
-            vec3 ts_n = normalize(bsample.r * BUMP_B0 + bsample.g * BUMP_B1 + bsample.b * BUMP_B2 + vec3(0.0, 0.0, 0.001));
-            n = perturb_normal_from_uv(geo_n, v_world_pos, uv, ts_n, 0.68);
+            if (need_world_n) {
+                // Exact Valve `lightmappedgeneric_ps2_3_x.h:447`: reconstruct reflection normal from ssbump
+                vec3 ts_n = normalize(bsample.r * BUMP_B0 + bsample.g * BUMP_B1 + bsample.b * BUMP_B2 + vec3(0.0, 0.0, 0.001));
+                n = perturb_normal_from_uv(geo_n, v_world_pos, uv, ts_n, 0.68);
+            }
         } else {
             // Exact Valve `lightmappedgeneric_ps2_3_x.h:218`: `vNormal = bsample.xyz * 2 - 1`
             ts_n_valve = normalize(vec3(bsample.x * 2.0 - 1.0, bsample.y * 2.0 - 1.0, max(bsample.z * 2.0 - 1.0, 0.08)));
-            vec3 ts_n_gl = vec3(ts_n_valve.x, -ts_n_valve.y, ts_n_valve.z);
-            n = perturb_normal_from_uv(geo_n, v_world_pos, uv, ts_n_gl, 0.72);
+            if (need_world_n) {
+                vec3 ts_n_gl = vec3(ts_n_valve.x, -ts_n_valve.y, ts_n_valve.z);
+                n = perturb_normal_from_uv(geo_n, v_world_pos, uv, ts_n_gl, 0.72);
+            }
             if (has_phong || has_envmap) {
                 spec_mask = clamp(bsample.a, 0.08, 1.0);
             }
@@ -449,7 +475,7 @@ void main() {
     vec3 dlight = is_unlit ? vec3(0.0) : eval_dlights(v_world_pos, n);
 
     if (is_water) {
-#ifndef OPAQUE_ONLY
+#if !defined(OPAQUE_ONLY) && !defined(WORLD_NOCULL)
         bool is_sky3d = (u_scene.dlight_info.w & 0x80000000u) != 0u;
         // Scale world-space water ripple UVs consistently between playable world and 16x 3D skybox
         // and attenuate ripple amplitude with distance to eliminate far-field checkerboard moire!
@@ -498,7 +524,7 @@ void main() {
 #endif
     } else if (is_unlit) {
         lit = albedo.rgb * v_color * (has_scroll ? 0.82 : 0.96) * mix(1.0, inv_exp, 0.5);
-#ifndef OPAQUE_ONLY
+#if !defined(OPAQUE_ONLY) && !defined(WORLD_NOCULL)
         if (is_translucent) {
             out_alpha = clamp(albedo.a * mat_alpha, 0.0, 1.0);
             if (out_alpha < 0.02) {
@@ -548,7 +574,7 @@ void main() {
         if (detail_add_si) {
             lit += detail_si_emit;
         }
-#ifndef OPAQUE_ONLY
+#if !defined(OPAQUE_ONLY) && !defined(WORLD_NOCULL)
         if (is_translucent || is_overlay) {
             out_alpha = clamp(albedo.a * mat_alpha, 0.0, 1.0);
             if (out_alpha < 0.02) {
@@ -609,7 +635,7 @@ void main() {
         if (detail_add_si) {
             lit += detail_si_emit;
         }
-#ifndef OPAQUE_ONLY
+#if !defined(OPAQUE_ONLY) && !defined(WORLD_NOCULL)
         if (is_translucent) {
             out_alpha = (albedo_id == 0u) ? mat_alpha : clamp(albedo.a * mat_alpha, 0.0, 1.0);
             if (out_alpha < 0.02) {
@@ -619,7 +645,7 @@ void main() {
 #endif
     }
 
-#ifndef OPAQUE_ONLY
+#if !defined(OPAQUE_ONLY) && !defined(WORLD_NOCULL)
     if (is_additive) {
         float lum = max(lit.r, max(lit.g, lit.b));
         out_alpha = clamp(lum * mat_alpha, 0.0, 0.85);

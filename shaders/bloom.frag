@@ -14,9 +14,10 @@ vec3 soft_bright(vec3 c, float thresh) {
     // Clamp extreme fireflies while letting explosions, flames, rockets, muzzle flashes, & lamps glow richly
     vec3 clamped = min(c, vec3(8.0));
     float br = max(clamped.r, max(clamped.g, clamped.b));
-    float knee = 0.25;
+    const float knee = 0.25;
+    const float inv_4_knee = 1.0 / (4.0 * knee + 1e-5);
     float soft = clamp(br - thresh + knee, 0.0, 2.0 * knee);
-    soft = (soft * soft) / (4.0 * knee + 1e-5);
+    soft = (soft * soft) * inv_4_knee;
     float contrib = max(soft, br - thresh) / max(br, 1e-4);
     return clamped * max(contrib, 0.0);
 }

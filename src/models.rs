@@ -4,8 +4,8 @@
 //! loaded directly from TF2's VPKs & BSP pakfiles via `src/mdl.rs` + `src/anim.rs`.
 
 use crate::anim::{
-    classify_weapon_stance, ClassAnimSet, PropAnimSet, PropPose, ViewModelAnimSet, WeaponStance,
-    IDENTITY_3X4,
+    build_bonemerge_table, build_child_local_binds, classify_weapon_stance, ClassAnimSet,
+    PropAnimSet, PropPose, ViewModelAnimSet, WeaponStance, IDENTITY_3X4,
 };
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::items_game::{player_bodygroup_bit, ItemSchema};
@@ -14,8 +14,8 @@ use crate::stringtable::resolve_model_path;
 use crate::timeline::{DemoTimeline, ModelStreamBatch, UsedDemoModels};
 use crate::vpk::{AssetStore, VmtInfo, ZipPak};
 use crate::vtf::{
-    decode_vtf, decode_vtf_animated_atlas, decode_vtf_cubemap, decode_vtf_linear, DecodedCubemap,
-    DecodedVtf,
+    decode_vtf, decode_vtf_animated_atlas, decode_vtf_cubemap, decode_vtf_linear,
+    shared_fire_layered_atlas, DecodedCubemap, DecodedVtf,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -239,12 +239,30 @@ pub struct BodyPartSlices {
 pub struct WeaponMesh {
     pub skins: [ModelSlices; 2], // 0 = RED/default, 1 = BLU
     pub bones: Vec<MdlBone>,
+    /// Precomputed bind-pose local 3×4 matrices (`quat_pos_to_mat3x4(b.quat, b.pos)`) per bone.
+    pub local_binds: Vec<[[f32; 4]; 3]>,
+    /// Index of `"barrel"` bone for Minigun procedural spin (if any).
+    pub barrel_bone_idx: Option<usize>,
+    /// Lazily cached child-to-parent bone index tables per player class `1..=9` (`-1` = unmatched).
+    pub class_bone_maps: Arc<[OnceLock<Vec<i16>>; 10]>,
     pub root_pose_to_bone: [[f32; 4]; 3],
     pub use_left_hand: bool,
     pub path_lower: String,
     pub stance_by_class: [WeaponStance; 10],
     pub is_tfc_sniper: bool,
     pub muzzle_attachment: Option<MdlAttachment>,
+}
+
+impl WeaponMesh {
+    #[inline]
+    pub fn bonemerge_map_for_class(
+        &self,
+        class_id: usize,
+        parent_name_to_idx: &FxHashMap<String, usize>,
+    ) -> &[i16] {
+        self.class_bone_maps[class_id.min(9)]
+            .get_or_init(|| build_bonemerge_table(parent_name_to_idx, &self.bones))
+    }
 }
 
 /// One selectable `m_nBody` bodypart on a multi-variant cosmetic wearable
@@ -265,6 +283,22 @@ pub struct WearableMesh {
     /// Non-empty when the MDL defines multi-variant `m_nBody` bodyparts.
     pub bodyparts: Vec<WearableBodyPart>,
     pub bones: Vec<MdlBone>,
+    /// Precomputed bind-pose local 3×4 matrices per bone.
+    pub local_binds: Vec<[[f32; 4]; 3]>,
+    /// Lazily cached child-to-parent bone index tables per player class `1..=9`.
+    pub class_bone_maps: Arc<[OnceLock<Vec<i16>>; 10]>,
+}
+
+impl WearableMesh {
+    #[inline]
+    pub fn bonemerge_map_for_class(
+        &self,
+        class_id: usize,
+        parent_name_to_idx: &FxHashMap<String, usize>,
+    ) -> &[i16] {
+        self.class_bone_maps[class_id.min(9)]
+            .get_or_init(|| build_bonemerge_table(parent_name_to_idx, &self.bones))
+    }
 }
 
 /// First-person POV viewmodel arms (`models/weapons/c_models/c_<class>_arms.mdl`) + sequence decoder.
@@ -294,6 +328,8 @@ pub struct DynamicModelEntry {
     pub prop_anim: Option<Arc<PropAnimSet>>,
     pub is_y_aligned_proj: bool,
     pub has_geometry: bool,
+    /// Conservative local-space bounding sphere radius around entity origin (includes anim travel).
+    pub bound_radius: f32,
 }
 
 impl DynamicModelEntry {
@@ -781,60 +817,83 @@ impl BaseModelCache {
         }
 
         let mut textures = vec![Arc::new(DecodedVtf::solid_rgba8(4, 4, vec![255u8; 4 * 4 * 4], true))];
-        let (burn_detail_tex_id, burn_detail_meta) = assets
-            .read_file("materials/effects/tiledfire/firelayeredslowtiled512.vtf")
-            .and_then(|raw| decode_vtf_animated_atlas(&raw, true, 2))
-            .map(|atlas| {
-                let id = textures.len() as u32;
-                textures.push(Arc::new(atlas.vtf));
-                let meta = ((atlas.cols & 0xFFFF) << 16) | (atlas.frame_count & 0xFFFF);
-                (id, meta)
-            })
-            .unwrap_or((0, 0));
-
-        // Authentic TF2 60-frame animated water normal map (`water/tfwater001_normal.vtf`, 70 FPS)
-        // used by EVERY `*_invun.vmt` & `invulnfx_{red,blue}.vmt` material!
-        let (water_bump_tex_id, water_bump_meta) = assets
-            .read_file("materials/water/tfwater001_normal.vtf")
-            .and_then(|raw| decode_vtf_animated_atlas(&raw, false, 2))
-            .map(|atlas| {
-                let id = textures.len() as u32;
-                textures.push(Arc::new(atlas.vtf));
-                let meta = (atlas.frame_count & 0xFF) | ((atlas.cols & 0xFF) << 8);
-                (id, meta)
-            })
-            .unwrap_or((0, 0));
-
-        // Authentic TF2 Ubercharge studio cubemaps (`effects/invun_red.vtf` for RED, `effects/cubemapper.vtf` for BLU)!
         let mut cubemaps: Vec<Arc<DecodedCubemap>> = vec![Arc::new(fallback_char_cubemap())];
-        let invun_red_cm_slot = assets
-            .read_file("materials/effects/invun_red.vtf")
-            .and_then(|raw| decode_vtf_cubemap(&raw))
-            .map(|cm| {
-                let slot = cubemaps.len() as u32;
-                cubemaps.push(Arc::new(cm));
-                slot
-            })
-            .unwrap_or(0);
-        let cubemapper_cm_slot = assets
-            .read_file("materials/effects/cubemapper.vtf")
-            .and_then(|raw| decode_vtf_cubemap(&raw))
-            .map(|cm| {
-                let slot = cubemaps.len() as u32;
-                cubemaps.push(Arc::new(cm));
-                slot
-            })
-            .unwrap_or(0);
 
-        // Authentic TF2 POV invulnerability `Refract` screen overlay textures (`effects/invuln_overlay_{red,blue}.vmt`)!
-        let invuln_overlay_normal = assets
-            .read_file("materials/effects/invuln_overlay_normal.vtf")
-            .and_then(|raw| decode_vtf_linear(&raw))
-            .map(Arc::new);
-        let invuln_overlay_tint = assets
-            .read_file("materials/effects/invulnoverlay/invuln_overlay.vtf")
-            .and_then(|raw| decode_vtf(&raw))
-            .map(Arc::new);
+        // Decode all 6 standalone special textures/cubemaps IN PARALLEL (sharing `firelayeredslowtiled512.vtf`
+        // with `ParticleBank` via process-wide cache so it is never decoded twice!).
+        let mut burn_atlas_res: Option<(Arc<DecodedVtf>, u32)> = None;
+        let mut water_atlas_res: Option<(Arc<DecodedVtf>, u32)> = None;
+        let mut invun_red_res: Option<Arc<DecodedCubemap>> = None;
+        let mut cubemapper_res: Option<Arc<DecodedCubemap>> = None;
+        let mut invuln_overlay_normal: Option<Arc<DecodedVtf>> = None;
+        let mut invuln_overlay_tint: Option<Arc<DecodedVtf>> = None;
+        std::thread::scope(|s| {
+            let a = &assets;
+            let t0 = s.spawn(move || shared_fire_layered_atlas(tf_dir, a));
+            let t1 = s.spawn(move || {
+                a.read_file("materials/water/tfwater001_normal.vtf")
+                    .and_then(|raw| decode_vtf_animated_atlas(&raw, false, 2))
+                    .map(|atlas| {
+                        let meta = (atlas.frame_count & 0xFF) | ((atlas.cols & 0xFF) << 8);
+                        (Arc::new(atlas.vtf), meta)
+                    })
+            });
+            let t2 = s.spawn(move || {
+                a.read_file("materials/effects/invun_red.vtf")
+                    .and_then(|raw| decode_vtf_cubemap(&raw))
+                    .map(Arc::new)
+            });
+            let t3 = s.spawn(move || {
+                a.read_file("materials/effects/cubemapper.vtf")
+                    .and_then(|raw| decode_vtf_cubemap(&raw))
+                    .map(Arc::new)
+            });
+            let t4 = s.spawn(move || {
+                a.read_file("materials/effects/invuln_overlay_normal.vtf")
+                    .and_then(|raw| decode_vtf_linear(&raw))
+                    .map(Arc::new)
+            });
+            let t5 = s.spawn(move || {
+                a.read_file("materials/effects/invulnoverlay/invuln_overlay.vtf")
+                    .and_then(|raw| decode_vtf(&raw))
+                    .map(Arc::new)
+            });
+            burn_atlas_res = t0.join().ok().flatten();
+            water_atlas_res = t1.join().ok().flatten();
+            invun_red_res = t2.join().ok().flatten();
+            cubemapper_res = t3.join().ok().flatten();
+            invuln_overlay_normal = t4.join().ok().flatten();
+            invuln_overlay_tint = t5.join().ok().flatten();
+        });
+
+        let (burn_detail_tex_id, burn_detail_meta) = burn_atlas_res
+            .map(|(vtf, meta)| {
+                let id = textures.len() as u32;
+                textures.push(vtf);
+                (id, meta)
+            })
+            .unwrap_or((0, 0));
+        let (water_bump_tex_id, water_bump_meta) = water_atlas_res
+            .map(|(vtf, meta)| {
+                let id = textures.len() as u32;
+                textures.push(vtf);
+                (id, meta)
+            })
+            .unwrap_or((0, 0));
+        let invun_red_cm_slot = invun_red_res
+            .map(|cm| {
+                let slot = cubemaps.len() as u32;
+                cubemaps.push(cm);
+                slot
+            })
+            .unwrap_or(0);
+        let cubemapper_cm_slot = cubemapper_res
+            .map(|cm| {
+                let slot = cubemaps.len() as u32;
+                cubemaps.push(cm);
+                slot
+            })
+            .unwrap_or(0);
 
         let special_mat_assets = SpecialMatAssets {
             water_bump_tex_id,
@@ -875,9 +934,12 @@ impl BaseModelCache {
 
         crate::prof::mark("models.base_stageB_mats_vtfs", t_base_b);
         let t_base_c = std::time::Instant::now();
-        // Stage C: Pack vertices/indices cleanly using reusable O(1) remap scratch!
-        let mut vertices: Vec<ModelVertex> = Vec::with_capacity(140_000);
-        let mut indices: Vec<u32> = Vec::with_capacity(420_000);
+        // Stage C: Pack vertices/indices cleanly with ZERO duplicate class default-variant packing!
+        // `parsed.submeshes` is the exact concatenation of `bp.variants[0]` across bodyparts, so
+        // packing `bp[0..K].variants[0]` contiguously per skin slot serves BOTH `class_meshes[cls][skin]`
+        // and `class_bodyparts[cls][bpi].variants[0][skin]` in a single pass (~2x smaller & faster!).
+        let mut vertices: Vec<ModelVertex> = Vec::with_capacity(90_000);
+        let mut indices: Vec<u32> = Vec::with_capacity(280_000);
         let mut remap = ModelRemapScratch::new();
         let mut class_meshes = [[MeshSlice::default(); 4]; 10];
         let mut class_bodyparts: [Vec<BodyPartSlices>; 10] = std::array::from_fn(|_| Vec::new());
@@ -890,68 +952,74 @@ impl BaseModelCache {
             if let Some(c) = classes[cls_id].take() {
                 class_anims[cls_id] = c.anim.map(Arc::new);
                 class_hitboxes[cls_id] = c.parsed.hitboxes.clone();
-                for skin_slot in 0..4 {
-                    class_meshes[cls_id][skin_slot] = append_submeshes_preresolved(
-                        &c.parsed,
-                        &c.parsed.submeshes,
-                        &c.main_mats[skin_slot],
-                        &mat_cache,
-                        &mut vertices,
-                        &mut indices,
-                        &mut remap,
-                    );
-                }
-                let mut bp_slices = Vec::with_capacity(c.parsed.bodyparts.len());
-                for (bpi, bp) in c.parsed.bodyparts.iter().enumerate() {
-                    let mut variants = Vec::with_capacity(bp.variants.len());
-                    for (vi, var_subs) in bp.variants.iter().enumerate() {
-                        if var_subs.is_empty() {
-                            variants.push([MeshSlice::default(); 4]);
-                        } else {
-                            let s0 = append_submeshes_preresolved(
-                                &c.parsed,
-                                var_subs,
-                                &c.bp_mats[bpi][vi][0],
-                                &mat_cache,
-                                &mut vertices,
-                                &mut indices,
-                                &mut remap,
-                            );
-                            let s1 = append_submeshes_preresolved(
-                                &c.parsed,
-                                var_subs,
-                                &c.bp_mats[bpi][vi][1],
-                                &mat_cache,
-                                &mut vertices,
-                                &mut indices,
-                                &mut remap,
-                            );
-                            let s2 = append_submeshes_preresolved(
-                                &c.parsed,
-                                var_subs,
-                                &c.bp_mats[bpi][vi][2],
-                                &mat_cache,
-                                &mut vertices,
-                                &mut indices,
-                                &mut remap,
-                            );
-                            let s3 = append_submeshes_preresolved(
-                                &c.parsed,
-                                var_subs,
-                                &c.bp_mats[bpi][vi][3],
-                                &mat_cache,
-                                &mut vertices,
-                                &mut indices,
-                                &mut remap,
-                            );
-                            variants.push([s0, s1, s2, s3]);
-                        }
-                    }
-                    bp_slices.push(BodyPartSlices {
+                let mut bp_slices: Vec<BodyPartSlices> = c
+                    .parsed
+                    .bodyparts
+                    .iter()
+                    .map(|bp| BodyPartSlices {
                         base: bp.base,
                         hide_bit: player_bodygroup_bit(&bp.name),
-                        variants,
-                    });
+                        variants: vec![[MeshSlice::default(); 4]; bp.variants.len()],
+                    })
+                    .collect();
+
+                // Pack default variant (`vi == 0`) contiguously across all bodyparts per skin slot
+                // so `class_meshes[cls_id][skin_slot]` spans them directly without duplicating geometry!
+                if !bp_slices.is_empty() {
+                    for skin_slot in 0..4 {
+                        let cls_first = indices.len() as u32;
+                        for (bpi, bp) in c.parsed.bodyparts.iter().enumerate() {
+                            if let Some(var_subs) = bp.variants.first() {
+                                if !var_subs.is_empty() {
+                                    let sl = append_submeshes_preresolved(
+                                        &c.parsed,
+                                        var_subs,
+                                        &c.bp_mats[bpi][0][skin_slot],
+                                        &mat_cache,
+                                        &mut vertices,
+                                        &mut indices,
+                                        &mut remap,
+                                    );
+                                    bp_slices[bpi].variants[0][skin_slot] = sl;
+                                }
+                            }
+                        }
+                        class_meshes[cls_id][skin_slot] = MeshSlice {
+                            first_index: cls_first,
+                            index_count: (indices.len() as u32) - cls_first,
+                        };
+                    }
+                    // Pack alternate bodypart variants (`vi >= 1`)
+                    for (bpi, bp) in c.parsed.bodyparts.iter().enumerate() {
+                        for (vi, var_subs) in bp.variants.iter().enumerate().skip(1) {
+                            if !var_subs.is_empty() {
+                                for skin_slot in 0..4 {
+                                    bp_slices[bpi].variants[vi][skin_slot] =
+                                        append_submeshes_preresolved(
+                                            &c.parsed,
+                                            var_subs,
+                                            &c.bp_mats[bpi][vi][skin_slot],
+                                            &mat_cache,
+                                            &mut vertices,
+                                            &mut indices,
+                                            &mut remap,
+                                        );
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for skin_slot in 0..4 {
+                        class_meshes[cls_id][skin_slot] = append_submeshes_preresolved(
+                            &c.parsed,
+                            &c.parsed.submeshes,
+                            &c.main_mats[skin_slot],
+                            &mat_cache,
+                            &mut vertices,
+                            &mut indices,
+                            &mut remap,
+                        );
+                    }
                 }
                 class_bodyparts[cls_id] = bp_slices;
             }
@@ -2492,12 +2560,17 @@ fn finish_demo_models_stage_bc(
                             if !has_any {
                                 None
                             } else {
+                                let local_binds = build_child_local_binds(&parsed.bones);
                                 Some(PackedModelMeta::Wearable {
                                     mi,
                                     wm: WearableMesh {
                                         skins,
                                         bodyparts,
                                         bones: parsed.bones.clone(),
+                                        local_binds,
+                                        class_bone_maps: Arc::new(std::array::from_fn(|_| {
+                                            OnceLock::new()
+                                        })),
                                     },
                                 })
                             }
@@ -2574,6 +2647,42 @@ fn finish_demo_models_stage_bc(
                                     || bodyparts
                                         .iter()
                                         .any(|bp| bp.variants.iter().any(|v| !v.is_empty()));
+                                let bound_radius = {
+                                    let mut max_r2 = 0.0f32;
+                                    for v in &parsed.vertices {
+                                        let p = v.pos;
+                                        let r2 = p[0] * p[0] + p[1] * p[1] + p[2] * p[2];
+                                        if r2 > max_r2 {
+                                            max_r2 = r2;
+                                        }
+                                    }
+                                    let mut max_anim_disp = 0.0f32;
+                                    if let Some(ref pa) = prop_anim {
+                                        for seq in pa.sequences.iter().flatten() {
+                                            for clip in &seq.clips {
+                                                let nb = clip.num_bones;
+                                                if nb == 0 || clip.num_frames <= 1 {
+                                                    continue;
+                                                }
+                                                for f in 1..clip.num_frames {
+                                                    let b0 = f * nb;
+                                                    for bi in 0..nb {
+                                                        let p0 = clip.pos[bi];
+                                                        let pf = clip.pos[b0 + bi];
+                                                        let dx = pf[0] - p0[0];
+                                                        let dy = pf[1] - p0[1];
+                                                        let dz = pf[2] - p0[2];
+                                                        let d = (dx * dx + dy * dy + dz * dz).sqrt();
+                                                        if d > max_anim_disp {
+                                                            max_anim_disp = d;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    (max_r2.sqrt() * 1.18 + max_anim_disp + 20.0).max(32.0)
+                                };
                                 let entry = DynamicModelEntry {
                                     slices,
                                     bodyparts,
@@ -2584,6 +2693,7 @@ fn finish_demo_models_stage_bc(
                                         false
                                     },
                                     has_geometry,
+                                    bound_radius,
                                 };
                                 if entry.has_any_geometry() {
                                     entries.push((skin, entry));
@@ -3259,10 +3369,18 @@ fn pack_weapon_mesh_ref(
     let path_lower = path.replace('\\', "/").to_ascii_lowercase();
     let stance_by_class = std::array::from_fn(|cid| classify_weapon_stance(cid, &path_lower));
     let is_tfc_sniper = path_lower.contains("tfc_sniper");
+    let local_binds = build_child_local_binds(&parsed.bones);
+    let barrel_bone_idx = parsed
+        .bones
+        .iter()
+        .position(|b| b.name.eq_ignore_ascii_case("barrel"));
 
     Some(WeaponMesh {
         skins: [s0, s1],
         bones: parsed.bones.clone(),
+        local_binds,
+        barrel_bone_idx,
+        class_bone_maps: Arc::new(std::array::from_fn(|_| OnceLock::new())),
         root_pose_to_bone,
         use_left_hand,
         path_lower,
