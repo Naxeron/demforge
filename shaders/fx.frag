@@ -22,7 +22,35 @@ layout(set = 0, binding = 3) uniform SceneUniforms {
     uvec4 fx_tex_ids;          // fire, medibeam, beam, starflash
     vec4 shadow_col_exposure;  // rgb = shadow_control color, w = map tonemap exposure
     vec4 cubemap_probes[16];
+#ifdef STYLE_CUSTOM
+    vec4 st_world_albedo;
+    vec4 st_world_clay;
+    vec4 st_world_lm;
+    vec4 st_world_surf;
+    vec4 st_world_misc;
+    vec4 st_water_params;
+    vec4 st_water_extra;
+    vec4 st_model_albedo;
+    vec4 st_model_light;
+    vec4 st_model_spec;
+    vec4 st_model_rim_tint;
+    vec4 st_model_misc;
+    vec4 st_model_fx;
+    vec4 st_fx_params;         // x = overbright_scale, y = opacity_scale, z = fx_sat, w = decal_opacity
+    vec4 st_sky_params;
+    vec4 st_sky_extra;
+    uvec4 st_flags;
+#endif
 } u_scene;
+
+#ifdef STYLE_CUSTOM
+vec4 style_fx_color(vec4 c) {
+    float l = dot(c.rgb, vec3(0.2126, 0.7152, 0.0722));
+    vec3 rgb = max(mix(vec3(l), c.rgb, u_scene.st_fx_params.z), vec3(0.0));
+    float op = clamp(u_scene.st_fx_params.y, 0.0, 4.0);
+    return vec4(rgb * (u_scene.st_fx_params.x * op), clamp(c.a * op, 0.0, 1.0));
+}
+#endif
 
 layout(location = 0) in vec2 v_uv;
 layout(location = 1) in vec2 v_uv1;
@@ -56,8 +84,15 @@ void main() {
             float gb_min = pow(max(min(s.g, s.b), 0.0), 1.0 / 2.2);
             float rgb_mask = clamp((0.46 - gb_min) * 2.55, 0.0, 1.0);
             float a = smoothstep(0.06, 0.52, rgb_mask) * s.a * edge_fade * v_color.a;
+#ifdef STYLE_CUSTOM
+            a = clamp(a * u_scene.st_fx_params.w, 0.0, 1.0);
+#endif
             if (a < 0.01) discard;
             vec3 blood_lin = vec3(0.24, 0.012, 0.006) * v_color.rgb;
+#ifdef STYLE_CUSTOM
+            float bl = dot(blood_lin, vec3(0.2126, 0.7152, 0.0722));
+            blood_lin = max(mix(vec3(bl), blood_lin, u_scene.st_fx_params.z), vec3(0.0));
+#endif
             out_color = vec4(blood_lin * a, a);
         } else {
             // Blast scorch (`scorch1.vtf`): soft radial dark soot weighted by DXT5 alpha & darkness
@@ -65,6 +100,9 @@ void main() {
             float luma = dot(sr, vec3(0.299, 0.587, 0.114));
             float dark_mask = clamp((0.50 - luma) * 2.4, 0.0, 1.0);
             float a = smoothstep(0.04, 0.68, dark_mask) * s.a * edge_fade * v_color.a;
+#ifdef STYLE_CUSTOM
+            a = clamp(a * u_scene.st_fx_params.w, 0.0, 1.0);
+#endif
             if (a < 0.01) discard;
             vec3 soot_lin = vec3(0.018, 0.016, 0.015) * v_color.rgb;
             out_color = vec4(soot_lin * a, a);
@@ -115,19 +153,31 @@ void main() {
             // Exact Source SpriteCard `$additive 1`: HW (SRC_ALPHA, ONE) => FB += (t.rgb * overbright * v_color.rgb) * a
             if (a < 0.004) discard;
             vec3 rgb = t.rgb * overbright * v_color.rgb * a * inv_exp;
+#ifdef STYLE_CUSTOM
+            out_color = style_fx_color(vec4(rgb, 0.0));
+#else
             out_color = vec4(rgb, 0.0);
+#endif
         } else if (addself > 0.001) {
             // Exact Source `spritecard_ps2x.fxc` lines 144, 182-186 (`$addself` + `$overbrightfactor`):
             // HW (ONE, ONE_MINUS_SRC_ALPHA) => FB = C_out + FB * (1 - A_out)
             if (a < 0.002) discard;
             vec3 base = t.rgb * overbright * a;
             vec3 rgb = base * (1.0 + overbright * addself * v_color.a) * v_color.rgb * inv_exp;
+#ifdef STYLE_CUSTOM
+            out_color = style_fx_color(vec4(rgb, a));
+#else
             out_color = vec4(rgb, a);
+#endif
         } else {
             // Standard translucent SpriteCard: HW (SRC_ALPHA, ONE_MINUS_SRC_ALPHA)
             if (a < 0.004) discard;
             vec3 rgb = t.rgb * overbright * v_color.rgb * a * inv_exp;
+#ifdef STYLE_CUSTOM
+            out_color = style_fx_color(vec4(rgb, a));
+#else
             out_color = vec4(rgb, a);
+#endif
         }
         return;
     }
@@ -241,4 +291,9 @@ void main() {
             out_color = vec4(v_color.rgb * (1.0 - r) * 1.5 + vec3(1.1, 1.0, 0.7) * core * intensity, 0.0);
         }
     }
+#ifdef STYLE_CUSTOM
+    if (v_kind != 4u) {
+        out_color = style_fx_color(out_color);
+    }
+#endif
 }

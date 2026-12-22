@@ -4,6 +4,33 @@ layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) uniform sampler2D u_tex0;
 layout(set = 0, binding = 6, rgba16f) writeonly uniform image2D u_dst;
+#ifdef BLOOM_CUSTOM
+layout(set = 0, binding = 10) uniform PostStyleUbo {
+    vec4 bloom_params;    // x=threshold, y=knee, z=clamp, w=radius
+    vec4 bloom_tint_exp;
+    vec4 exp_ctrl;
+    vec4 ao_params;
+    vec4 outline_params;
+    vec4 outline_col_vm;
+    vec4 dof_params;
+    vec4 shafts_params;
+    vec4 shafts_tint_sun;
+    vec4 sun_screen_proj;
+    vec4 depth_fog_col;
+    vec4 depth_fog_range;
+    vec4 grade_a;
+    vec4 grade_b;
+    vec4 lift_pad;
+    vec4 gamma_pad;
+    vec4 gain_pad;
+    vec4 vig_grain;
+    vec4 fx_retro;
+    uvec4 modes;
+    vec4 vp_info;
+    vec4 cam_info;
+    vec4 user_params[4];
+} u_post;
+#endif
 
 layout(push_constant) uniform BloomPush {
     vec4 uv_bounds;     // xy = vp_uv_min, zw = vp_uv_max
@@ -13,10 +40,17 @@ layout(push_constant) uniform BloomPush {
 
 vec3 soft_bright(vec3 c, float thresh) {
     // Clamp extreme fireflies while letting explosions, flames, rockets, muzzle flashes, & lamps glow richly
+#ifdef BLOOM_CUSTOM
+    vec3 clamped = min(max(c, vec3(0.0)), vec3(max(u_post.bloom_params.z, 0.5)));
+    float br = max(clamped.r, max(clamped.g, clamped.b));
+    float knee = max(u_post.bloom_params.y, 1e-4);
+    float inv_4_knee = 1.0 / (4.0 * knee + 1e-5);
+#else
     vec3 clamped = min(c, vec3(8.0));
     float br = max(clamped.r, max(clamped.g, clamped.b));
     const float knee = 0.25;
     const float inv_4_knee = 1.0 / (4.0 * knee + 1e-5);
+#endif
     float soft = clamp(br - thresh + knee, 0.0, 2.0 * knee);
     soft = (soft * soft) * inv_4_knee;
     float contrib = max(soft, br - thresh) / max(br, 1e-4);

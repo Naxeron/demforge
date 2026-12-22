@@ -1,0 +1,60 @@
+#version 460
+
+#ifdef BLUR_H
+layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
+#else
+layout(local_size_x = 8, local_size_y = 32, local_size_z = 1) in;
+#endif
+
+layout(set = 0, binding = 0) uniform sampler2D u_tex0;
+layout(set = 0, binding = 6, rg16f) writeonly uniform image2D u_dst;
+
+layout(push_constant) uniform AoBlurPush {
+    vec4 uv_bounds;
+    vec4 dst_info;   // x = w, y = h, z = inv_w, w = inv_h
+    vec4 src_info;
+} pc;
+
+void main() {
+    ivec2 dim = ivec2(int(pc.dst_info.x), int(pc.dst_info.y));
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= dim.x || gid.y >= dim.y) {
+        return;
+    }
+
+    vec2 texel = pc.dst_info.zw;
+    vec2 uv = (vec2(gid) + 0.5) * texel;
+    vec2 center = textureLod(u_tex0, uv, 0.0).rg;
+    float c_ao = center.r;
+    float c_z = center.g;
+    if (c_z <= 0.01) {
+        imageStore(u_dst, gid, vec4(1.0, 0.0, 0.0, 0.0));
+        return;
+    }
+
+#ifdef BLUR_H
+    vec2 dir = vec2(texel.x, 0.0);
+#else
+    vec2 dir = vec2(0.0, texel.y);
+#endif
+
+    // Depth-preserving 7-tap bilateral filter (eliminates GTAO grain without bleeding across silhouettes)
+    const float w_sp[4] = float[4](0.26, 0.21, 0.12, 0.04);
+    float sum_ao = c_ao * w_sp[0];
+    float sum_w = w_sp[0];
+    float z_scale = 1.0 / max(c_z * 0.06, 2.5);
+
+    for (int i = 1; i <= 3; ++i) {
+        vec2 off = dir * float(i);
+        vec2 s_pos = textureLod(u_tex0, clamp(uv + off, vec2(0.001), vec2(0.999)), 0.0).rg;
+        vec2 s_neg = textureLod(u_tex0, clamp(uv - off, vec2(0.001), vec2(0.999)), 0.0).rg;
+        float wz_p = (s_pos.g > 0.01) ? exp(-abs(s_pos.g - c_z) * z_scale) : 0.0;
+        float wz_n = (s_neg.g > 0.01) ? exp(-abs(s_neg.g - c_z) * z_scale) : 0.0;
+        float wp = w_sp[i] * wz_p;
+        float wn = w_sp[i] * wz_n;
+        sum_ao += s_pos.r * wp + s_neg.r * wn;
+        sum_w += wp + wn;
+    }
+
+    imageStore(u_dst, gid, vec4(sum_ao / max(sum_w, 1e-4), c_z, 0.0, 0.0));
+}

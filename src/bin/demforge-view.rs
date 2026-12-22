@@ -42,6 +42,11 @@ use demforge::timeline::{
     PlayerAnimEventKind, RagdollEvent, SampledFrame, WearableSnapshot,
 };
 use demforge::vgui2::{HudProfile, HudRenderInput, Tf2VguiHud, VguiFs};
+use demforge::visuals::{
+    compile_custom_post_glsl, delete_named_preset, list_saved_presets, load_lut3d_rgba32,
+    load_named_preset, resolve_cli_preset, save_named_preset, write_starter_post_shader,
+    VisualConfig, VisualFrameState, VisualPreset,
+};
 use demforge::vpk::ZipPak;
 use demforge::vtf::DecodedVtf;
 use demforge::vk_renderer::{
@@ -76,6 +81,9 @@ struct CliOpts {
     hud_profile: Option<HudProfile>,
     hud_minmode: bool,
     match_hud_mode: i8,
+    visual_preset: VisualPreset,
+    custom_preset_name: String,
+    visual_custom: VisualConfig,
     win_width: Option<u32>,
     win_height: Option<u32>,
 }
@@ -96,6 +104,9 @@ fn parse_cli() -> CliOpts {
     let mut hud_profile: Option<HudProfile> = Some(HudProfile::Vanilla);
     let mut hud_minmode = false;
     let mut match_hud_mode: i8 = 0;
+    let mut preset_spec: Option<String> = None;
+    let mut lut_override: Option<String> = None;
+    let mut post_shader_override: Option<String> = None;
     let mut win_width: Option<u32> = None;
     let mut win_height: Option<u32> = None;
 
@@ -119,6 +130,9 @@ fn parse_cli() -> CliOpts {
                        --hud <MODE>           VGUI2 HUD: vanilla (default), auto, off, or custom HUD name\n  \
                        --hud-minmode          Enable TF2 HUD minimal mode (cl_hud_minmode 1)\n  \
                        --match-hud <MODE>     Match status bar: auto (default), on, or off (tf_use_match_hud)\n  \
+                       --preset <SPEC>        Visual preset: vanilla (default), upgraded, custom[:name], or <file.cfg>\n  \
+                       --lut <FILE>           Load a custom .cube / .raw 3D LUT (activates Custom if on Vanilla)\n  \
+                       --post-shader <FILE>   Load a custom GLSL 460 fragment post shader (activates Custom if on Vanilla)\n  \
                        --width <PX>           Initial window width in logical pixels (default 1600)\n  \
                        --height <PX>          Initial window height in logical pixels (default 920/900)\n  \
                        --screenshot <FILE>    Save a rendered PPM screenshot and exit\n  \
@@ -126,6 +140,7 @@ fn parse_cli() -> CliOpts {
                      SHORTCUTS:\n  \
                        H / F1           Toggle fullscreen 3D monitor (hide/show panels)\n  \
                        F2 / F3 / F4     Toggle Media Pool / Inspector / Timeline panels\n  \
+                       F5 / F6 / \\      Cycle Visual Preset / Reload Custom GLSL Shader / Hold Vanilla Compare\n  \
                        1 / 2 / 3        Camera: POV / Free-Cam / Follow Player\n  \
                        WASD + Space/Q   Fly in Free-Cam (Shift = 3x speed, RMB or Tab = mouse look)\n  \
                        Space / K        Play / Pause (J / L = slower / faster)\n  \
@@ -173,6 +188,9 @@ fn parse_cli() -> CliOpts {
                     }
                 }
             }
+            "--preset" => preset_spec = args.next(),
+            "--lut" => lut_override = args.next(),
+            "--post-shader" => post_shader_override = args.next(),
             "--width" => win_width = args.next().and_then(|s| s.parse().ok()),
             "--height" => win_height = args.next().and_then(|s| s.parse().ok()),
             other if !other.starts_with('-') && demo_path.is_none() && browse_dir.is_none() => {
@@ -195,6 +213,32 @@ fn parse_cli() -> CliOpts {
     // benchmark mode defaults to uncapped unless --vsync is explicitly requested.
     let vsync = vsync_flag.unwrap_or(bench_frames.is_none());
 
+    let (mut visual_preset, custom_preset_name, mut visual_custom) = if let Some(spec) = preset_spec {
+        match resolve_cli_preset(&spec) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("--preset error: {e}");
+                std::process::exit(2);
+            }
+        }
+    } else {
+        (VisualPreset::Vanilla, "default".to_owned(), VisualConfig::vanilla())
+    };
+    if let Some(lut) = lut_override {
+        if visual_preset == VisualPreset::Upgraded {
+            visual_custom = VisualConfig::upgraded();
+        }
+        visual_custom.custom_lut_path = lut;
+        visual_preset = VisualPreset::Custom;
+    }
+    if let Some(sh) = post_shader_override {
+        if visual_preset == VisualPreset::Upgraded {
+            visual_custom = VisualConfig::upgraded();
+        }
+        visual_custom.custom_post_shader = sh;
+        visual_preset = VisualPreset::Custom;
+    }
+
     CliOpts {
         demo_path,
         browse_dir,
@@ -210,6 +254,9 @@ fn parse_cli() -> CliOpts {
         hud_profile,
         hud_minmode,
         match_hud_mode,
+        visual_preset,
+        custom_preset_name,
+        visual_custom,
         win_width,
         win_height,
     }
@@ -1359,6 +1406,16 @@ impl ViewerApp {
             damage_text_rgb: [255, 0, 0], // Exact stock TF2 `hud_combattext_red/green/blue` (255, 0, 0)
             show_killfeed: true,
             show_sightlines: false,
+            visual_preset: opts.visual_preset,
+            visual_vanilla: VisualConfig::vanilla(),
+            visual_upgraded: VisualConfig::upgraded(),
+            visual_custom: opts.visual_custom.clone(),
+            custom_preset_name: opts.custom_preset_name.clone(),
+            saved_presets: list_saved_presets(),
+            compare_vanilla_held: false,
+            compare_split_x: 0.0,
+            custom_shader_status: None,
+            custom_lut_status: None,
             mark_in: None,
             mark_out: None,
             sequence: Vec::new(),
@@ -1978,6 +2035,114 @@ impl ViewerApp {
         });
     }
 
+    fn expand_user_path(raw: &str) -> PathBuf {
+        let s = raw.trim();
+        if let Some(rest) = s.strip_prefix("~/") {
+            if let Ok(home) = std::env::var("HOME") {
+                return PathBuf::from(home).join(rest);
+            }
+        }
+        PathBuf::from(s)
+    }
+
+    fn apply_custom_lut_from_config(&mut self, toast: bool) {
+        let raw = self.gui.visual_custom.custom_lut_path.trim().to_owned();
+        let Some(r) = self.renderer.as_mut() else {
+            return;
+        };
+        if raw.is_empty() {
+            let _ = r.set_custom_lut(None);
+            self.gui.custom_lut_status = None;
+            if toast {
+                self.gui.set_toast("Cleared custom 3D LUT");
+            }
+            return;
+        }
+        let path = Self::expand_user_path(&raw);
+        match load_lut3d_rgba32(&path).and_then(|rgba| r.set_custom_lut(Some(&rgba))) {
+            Ok(()) => {
+                let msg = format!(
+                    "Loaded 3D LUT: {}",
+                    path.file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(&raw)
+                );
+                self.gui.custom_lut_status = Some(Ok(msg.clone()));
+                if toast {
+                    self.gui.set_toast(msg);
+                }
+            }
+            Err(e) => {
+                eprintln!("custom LUT error: {e}");
+                self.gui.custom_lut_status = Some(Err(e.clone()));
+                if toast {
+                    self.gui.set_toast(format!("LUT error: {e}"));
+                }
+            }
+        }
+    }
+
+    fn reload_custom_post_shader(&mut self, toast: bool) {
+        let raw = self.gui.visual_custom.custom_post_shader.trim().to_owned();
+        let Some(r) = self.renderer.as_mut() else {
+            return;
+        };
+        if raw.is_empty() {
+            let _ = r.set_user_post_shader_spv(None);
+            self.gui.custom_shader_status = None;
+            if toast {
+                self.gui
+                    .set_toast("No custom post shader set (using built-in composite)");
+            }
+            return;
+        }
+        let path = Self::expand_user_path(&raw);
+        let t0 = Instant::now();
+        match compile_custom_post_glsl(&path).and_then(|spv| r.set_user_post_shader_spv(Some(&spv)))
+        {
+            Ok(()) => {
+                let ms = t0.elapsed().as_secs_f64() * 1e3;
+                let msg = format!(
+                    "Compiled {} ({:.1} ms)",
+                    path.file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(&raw),
+                    ms
+                );
+                self.gui.custom_shader_status = Some(Ok(msg.clone()));
+                if toast {
+                    self.gui.set_toast(msg);
+                }
+            }
+            Err(e) => {
+                eprintln!("custom post shader error:\n{e}");
+                self.gui.custom_shader_status = Some(Err(e.clone()));
+                if toast {
+                    self.gui
+                        .set_toast("Custom GLSL compile error (see Visuals tab)");
+                }
+            }
+        }
+    }
+
+    fn sync_visual_assets(&mut self, toast: bool) {
+        if self.gui.visual_preset != VisualPreset::Custom {
+            return;
+        }
+        if !self.gui.visual_custom.custom_lut_path.trim().is_empty() {
+            self.apply_custom_lut_from_config(toast);
+        } else if let Some(r) = self.renderer.as_mut() {
+            let _ = r.set_custom_lut(None);
+            self.gui.custom_lut_status = None;
+        }
+        if !self.gui.visual_custom.custom_post_shader.trim().is_empty() {
+            self.reload_custom_post_shader(toast);
+        } else if let Some(r) = self.renderer.as_mut() {
+            let _ = r.set_user_post_shader_spv(None);
+            self.gui.custom_shader_status = None;
+        }
+    }
+
     fn jump_highlight(&mut self, dir: isize) {
         let Some(tl) = &self.timeline else {
             return;
@@ -2373,6 +2538,78 @@ impl ViewerApp {
             if let Some(r) = self.renderer.as_mut() {
                 r.set_vsync(self.vsync);
             }
+        }
+        if let Some(vp) = actions.set_visual_preset {
+            self.gui.visual_preset = vp;
+            self.sync_visual_assets(false);
+            self.gui
+                .set_toast(format!("Visual preset: {}", vp.label()));
+        }
+        if let Some(name) = actions.save_custom_preset {
+            match save_named_preset(&name, &self.gui.visual_custom) {
+                Ok(path) => {
+                    self.gui.saved_presets = list_saved_presets();
+                    self.gui.set_toast(format!("Saved preset -> {}", path.display()));
+                }
+                Err(e) => self.gui.set_toast(format!("Save preset error: {e}")),
+            }
+        }
+        if let Some(name) = actions.load_custom_preset {
+            match load_named_preset(&name) {
+                Ok(cfg) => {
+                    self.gui.visual_custom = cfg;
+                    self.gui.custom_preset_name = name.clone();
+                    self.gui.visual_preset = VisualPreset::Custom;
+                    self.sync_visual_assets(true);
+                    self.gui.set_toast(format!("Loaded preset: {name}"));
+                }
+                Err(e) => self.gui.set_toast(format!("Load preset error: {e}")),
+            }
+        }
+        if let Some(name) = actions.delete_custom_preset {
+            match delete_named_preset(&name) {
+                Ok(()) => {
+                    self.gui.saved_presets = list_saved_presets();
+                    self.gui.set_toast(format!("Deleted preset: {name}"));
+                }
+                Err(e) => self.gui.set_toast(format!("Delete preset error: {e}")),
+            }
+        }
+        if actions.refresh_visual_presets {
+            self.gui.saved_presets = list_saved_presets();
+        }
+        if let Some(lut_path) = actions.apply_custom_lut {
+            self.gui.visual_custom.custom_lut_path = lut_path;
+            self.apply_custom_lut_from_config(true);
+        }
+        if actions.create_starter_post_shader {
+            match write_starter_post_shader() {
+                Ok(path) => {
+                    self.gui.visual_custom.custom_post_shader =
+                        path.to_string_lossy().into_owned();
+                    self.reload_custom_post_shader(true);
+                }
+                Err(e) => {
+                    self.gui.custom_shader_status = Some(Err(e.clone()));
+                    self.gui.set_toast(format!("Starter shader error: {e}"));
+                }
+            }
+        }
+        if actions.reload_custom_post_shader {
+            self.reload_custom_post_shader(true);
+        }
+        if actions.clear_custom_post_shader {
+            self.gui.visual_custom.custom_post_shader.clear();
+            if let Some(r) = self.renderer.as_mut() {
+                let _ = r.set_user_post_shader_spv(None);
+            }
+            self.gui.custom_shader_status = None;
+        }
+        if actions.copy_preset_cfg {
+            self.egui_ctx
+                .copy_text(self.gui.visual_custom.to_cfg_string());
+            self.gui
+                .set_toast("Copied Custom preset .cfg diff to clipboard");
         }
         if actions.toggle_pov_filter {
             if let Some(p) = self.gui.current_demo_path.clone() {
@@ -5563,7 +5800,6 @@ impl ViewerApp {
             }
         }
 
-        let bloom_strength = if self.gui.show_bloom { 0.22 } else { 0.0 };
         let pov_invuln_overlay: u8 = if self.cam_mode == CameraMode::Pov && self.gui.show_combat_fx
         {
             self.sampled
@@ -6041,6 +6277,16 @@ impl ViewerApp {
             None
         };
 
+        let visuals = VisualFrameState {
+            preset: self.gui.visual_preset,
+            config: self.gui.active_visual_config(),
+            compare_vanilla: self.gui.compare_vanilla_held,
+            split_wipe_x: if self.gui.visual_preset == VisualPreset::Vanilla {
+                0.0
+            } else {
+                self.gui.compare_split_x
+            },
+        };
         let draw_t0 = Instant::now();
         if self.bench_frames.is_none() && self.fps_frames >= 2 {
             if let Some(shot_path) = self.screenshot.take() {
@@ -6061,7 +6307,8 @@ impl ViewerApp {
                     &self.fx_verts,
                     &self.vm_fx_verts,
                     &self.dlights,
-                    bloom_strength,
+                    self.gui.show_bloom,
+                    &visuals,
                     pov_invuln_overlay,
                     &self.instances,
                     &self.hud_verts,
@@ -6101,7 +6348,8 @@ impl ViewerApp {
             &self.fx_verts,
             &self.vm_fx_verts,
             &self.dlights,
-            bloom_strength,
+            self.gui.show_bloom,
+            &visuals,
             pov_invuln_overlay,
             &self.instances,
             &self.hud_verts,
@@ -6205,6 +6453,16 @@ impl ViewerApp {
                         );
                     }
                     if let Some(shot_path) = self.screenshot.take() {
+                        let visuals_shot = VisualFrameState {
+                            preset: self.gui.visual_preset,
+                            config: self.gui.active_visual_config(),
+                            compare_vanilla: self.gui.compare_vanilla_held,
+                            split_wipe_x: if self.gui.visual_preset == VisualPreset::Vanilla {
+                                0.0
+                            } else {
+                                self.gui.compare_split_x
+                            },
+                        };
                         if let Ok((sw, sh, rgba)) = renderer.draw_and_capture(
                             view_proj,
                             cam_pos,
@@ -6222,7 +6480,8 @@ impl ViewerApp {
                             &self.fx_verts,
                             &self.vm_fx_verts,
                             &self.dlights,
-                            bloom_strength,
+                            self.gui.show_bloom,
+                            &visuals_shot,
                             pov_invuln_overlay,
                             &self.instances,
                             &self.hud_verts,
@@ -6580,6 +6839,7 @@ impl ApplicationHandler for ViewerApp {
         self.egui_state = Some(egui_state);
         self.window = Some(window);
         self.renderer = Some(renderer);
+        self.sync_visual_assets(false);
         self.rebuild_bsp_seed_tables();
         self.last_frame = Instant::now();
     }
@@ -6698,6 +6958,24 @@ impl ApplicationHandler for ViewerApp {
                             KeyCode::F4 => {
                                 self.gui.show_timeline = !self.gui.show_timeline;
                             }
+                            KeyCode::F5 => {
+                                self.gui.visual_preset = match self.gui.visual_preset {
+                                    VisualPreset::Vanilla => VisualPreset::Upgraded,
+                                    VisualPreset::Upgraded => VisualPreset::Custom,
+                                    VisualPreset::Custom => VisualPreset::Vanilla,
+                                };
+                                self.sync_visual_assets(false);
+                                self.gui.set_toast(format!(
+                                    "Visual preset: {}",
+                                    self.gui.visual_preset.label()
+                                ));
+                            }
+                            KeyCode::F6 => {
+                                self.reload_custom_post_shader(true);
+                            }
+                            KeyCode::Backslash => {
+                                self.gui.compare_vanilla_held = true;
+                            }
                             KeyCode::Digit1 => {
                                 self.set_cursor_grab(false);
                                 self.cam_mode = CameraMode::Pov;
@@ -6807,6 +7085,9 @@ impl ApplicationHandler for ViewerApp {
                     }
                 } else {
                     self.keys.remove(&code);
+                    if code == KeyCode::Backslash {
+                        self.gui.compare_vanilla_held = false;
+                    }
                 }
             }
             WindowEvent::RedrawRequested => {

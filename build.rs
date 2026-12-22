@@ -31,12 +31,12 @@ fn main() {
         .unwrap_or(false);
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
-    let compile = |src: &str, out_name: &str, define: Option<&str>| {
+    let compile = |src: &str, out_name: &str, defines: &[&str]| {
         let spv_out = out_dir.join(out_name);
         let spv_str = spv_out.to_str().unwrap();
         let mut cmd = Command::new("glslangValidator");
         cmd.args(["-V", "--target-env", "vulkan1.3"]);
-        if let Some(def) = define {
+        for &def in defines {
             cmd.arg(def);
         }
         let status = cmd
@@ -45,7 +45,7 @@ fn main() {
             .expect("failed to execute glslangValidator (is glslang installed?)");
         assert!(
             status.success(),
-            "glslangValidator failed on {src} ({define:?})"
+            "glslangValidator failed on {src} ({defines:?})"
         );
         if has_spirv_opt {
             let opt_status = Command::new("spirv-opt")
@@ -75,6 +75,8 @@ fn main() {
         "shaders/bloom_extract.comp",
         "shaders/exposure.comp",
         "shaders/composite.frag",
+        "shaders/composite_custom.frag",
+        "shaders/gtao.comp",
         "shaders/egui.vert",
         "shaders/egui.frag",
         "shaders/vgui.vert",
@@ -92,19 +94,37 @@ fn main() {
             .unwrap()
             .to_string_lossy()
             .to_string();
-        compile(src, &format!("{file_name}.spv"), None);
+        compile(src, &format!("{file_name}.spv"), &[]);
     }
 
-    // Specialized dead-branch-free & Early-Z fragment variants for world & models!
-    for (src, out_name, def) in [
-        ("shaders/world.frag", "world_opaque.frag.spv", "-DOPAQUE_ONLY"),
-        ("shaders/world.frag", "world_nocull.frag.spv", "-DWORLD_NOCULL"),
-        ("shaders/model.frag", "model_opaque.frag.spv", "-DOPAQUE_ONLY"),
-        ("shaders/model.frag", "model_nocull.frag.spv", "-DMODEL_NOCULL"),
-        ("shaders/model.frag", "model_cloak.frag.spv", "-DMODEL_CLOAK"),
-        ("shaders/bloom_blur.comp", "bloom_blur_h.comp.spv", "-DBLUR_H"),
-        ("shaders/bloom_blur.comp", "bloom_blur_v.comp.spv", "-DBLUR_V"),
-    ] {
-        compile(src, out_name, Some(def));
+    // Specialized dead-branch-free, Early-Z, & STYLE_CUSTOM variants (Vanilla SPIR-V stays 100% untouched!)
+    let variants: &[(&str, &str, &[&str])] = &[
+        ("shaders/world.frag", "world_opaque.frag.spv", &["-DOPAQUE_ONLY"]),
+        ("shaders/world.frag", "world_nocull.frag.spv", &["-DWORLD_NOCULL"]),
+        ("shaders/model.frag", "model_opaque.frag.spv", &["-DOPAQUE_ONLY"]),
+        ("shaders/model.frag", "model_nocull.frag.spv", &["-DMODEL_NOCULL"]),
+        ("shaders/model.frag", "model_cloak.frag.spv", &["-DMODEL_CLOAK"]),
+        ("shaders/bloom_blur.comp", "bloom_blur_h.comp.spv", &["-DBLUR_H"]),
+        ("shaders/bloom_blur.comp", "bloom_blur_v.comp.spv", &["-DBLUR_V"]),
+        // Custom / Upgraded style variants
+        ("shaders/world.frag", "world_custom_opaque.frag.spv", &["-DOPAQUE_ONLY", "-DSTYLE_CUSTOM"]),
+        ("shaders/world.frag", "world_custom_nocull.frag.spv", &["-DWORLD_NOCULL", "-DSTYLE_CUSTOM"]),
+        ("shaders/world.frag", "world_custom.frag.spv", &["-DSTYLE_CUSTOM"]),
+        ("shaders/model.frag", "model_custom_opaque.frag.spv", &["-DOPAQUE_ONLY", "-DSTYLE_CUSTOM"]),
+        ("shaders/model.frag", "model_custom_nocull.frag.spv", &["-DMODEL_NOCULL", "-DSTYLE_CUSTOM"]),
+        ("shaders/model.frag", "model_custom_cloak.frag.spv", &["-DMODEL_CLOAK", "-DSTYLE_CUSTOM"]),
+        ("shaders/model.frag", "model_custom.frag.spv", &["-DSTYLE_CUSTOM"]),
+        ("shaders/sky.frag", "sky_custom.frag.spv", &["-DSTYLE_CUSTOM"]),
+        ("shaders/fx.frag", "fx_custom.frag.spv", &["-DSTYLE_CUSTOM"]),
+        ("shaders/bloom_extract.comp", "bloom_extract_custom.comp.spv", &["-DBLOOM_CUSTOM"]),
+        ("shaders/exposure.comp", "exposure_custom.comp.spv", &["-DEXPOSURE_CUSTOM"]),
+        ("shaders/kawase_bloom.comp", "kawase_extract.comp.spv", &["-DKAWASE_EXTRACT"]),
+        ("shaders/kawase_bloom.comp", "kawase_down.comp.spv", &["-DKAWASE_DOWN"]),
+        ("shaders/kawase_bloom.comp", "kawase_up.comp.spv", &["-DKAWASE_UP"]),
+        ("shaders/gtao_blur.comp", "gtao_blur_h.comp.spv", &["-DBLUR_H"]),
+        ("shaders/gtao_blur.comp", "gtao_blur_v.comp.spv", &["-DBLUR_V"]),
+    ];
+    for &(src, out_name, defs) in variants {
+        compile(src, out_name, defs);
     }
 }

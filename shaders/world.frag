@@ -7,6 +7,11 @@ layout(set = 0, binding = 1) uniform sampler2DArray u_lightmap;
 layout(set = 0, binding = 2) uniform texture2D u_textures[];
 layout(set = 0, binding = 4) uniform sampler u_clamp_sampler;
 layout(set = 0, binding = 5) uniform textureCube u_cubemaps[];
+#ifdef STYLE_CUSTOM
+float ign_world(vec2 p) {
+    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+#endif
 
 // Per-player hardware depth shadow atlas (2048x1024 = 8x4 tiles of 256x256) + 32x32 XY bitmask grid.
 struct GpuPlayerShadow {
@@ -45,6 +50,25 @@ layout(set = 0, binding = 3) uniform SceneUniforms {
     uvec4 fx_tex_ids;          // fire, medibeam, beam, starflash
     vec4 shadow_col_exposure;  // rgb = shadow_control color, w = map tonemap exposure
     vec4 cubemap_probes[16];   // xyz = probe world pos, w = uintBitsToFloat(slot)
+#ifdef STYLE_CUSTOM
+    vec4 st_world_albedo;   // xyz = tint, w = sat
+    vec4 st_world_clay;     // xyz = clay_color, w = clay_mix
+    vec4 st_world_lm;       // x = lm_scale, y = lm_gamma, z = lm_sat, w = fullbright_mix
+    vec4 st_world_surf;     // x = bump_str, y = detail_str, z = spec_scale, w = env_scale
+    vec4 st_world_misc;     // x = lod_bias, y = albedo_scale, z = fog_power, w = fog_enabled
+    vec4 st_water_params;   // xyz = water_tint, w = water_refl_scale
+    vec4 st_water_extra;    // x = water_alpha_bias, y = shadow_opacity, z = shadow_filter_scale, w = shadow_bias_scale
+    vec4 st_model_albedo;
+    vec4 st_model_light;
+    vec4 st_model_spec;
+    vec4 st_model_rim_tint;
+    vec4 st_model_misc;
+    vec4 st_model_fx;
+    vec4 st_fx_params;
+    vec4 st_sky_params;
+    vec4 st_sky_extra;
+    uvec4 st_flags;         // x = bit0: sky_solid, bit1: shadow_9tap
+#endif
 } u_scene;
 
 layout(location = 0) in vec3 v_world_pos;
@@ -107,7 +131,7 @@ vec3 sample_local_env(vec3 world_pos, vec3 refl_dir, float lod) {
         return sample_skybox(refl_dir);
     }
     uint count = min(u_scene.dlight_info.y, 16u);
-    uint best_slot = u_scene.dlight_info.w & 0x7FFFFFFFu;
+    uint best_slot = u_scene.dlight_info.w & 0x3FFFFFFFu;
     float best_d2 = 1e30;
     for (uint i = 0u; i < count; ++i) {
         vec3 dp = world_pos - u_scene.cubemap_probes[i].xyz;
@@ -132,7 +156,7 @@ vec3 sample_water_env(vec3 world_pos, vec3 refl_dir, bool is_sky3d) {
     if (count == 0u) {
         return sample_skybox(refl_dir);
     }
-    uint best_slot = u_scene.dlight_info.w & 0x7FFFFFFFu;
+    uint best_slot = u_scene.dlight_info.w & 0x3FFFFFFFu;
     uint second_slot = best_slot;
     float best_d2 = 1e30;
     float second_d2 = 1e30;
@@ -293,10 +317,39 @@ vec3 eval_player_shadows(vec3 wp, vec3 geo_n) {
         float r = mix(1.75, 0.85, falloff) * inv_tile;
         vec2 t0 = tf.xy;
         vec2 auv = t0 + vec2(u, v) * tile_scale;
-        vec2 ao1 = vec2(0.95, 0.35) * (r * tile_scale);
-        vec2 ao2 = vec2(-0.35, 0.95) * (r * tile_scale);
         vec2 lo = t0 + vec2(0.006) * tile_scale;
         vec2 hi = t0 + vec2(0.994) * tile_scale;
+
+#ifdef STYLE_CUSTOM
+        ref_z = z_ndc - sp.x * slope_bias * max(u_scene.st_water_extra.w, 0.1);
+        r *= max(u_scene.st_water_extra.z, 0.15);
+        float lit;
+        if ((u_scene.st_flags.x & 2u) != 0u) {
+            // 9-tap Vogel-disk PCF rotated by Interleaved Gradient Noise (zero banding!)
+            float rot = ign_world(gl_FragCoord.xy) * 6.2831853;
+            float s_acc = 0.0;
+            const float GOLDEN = 2.39996323;
+            for (int ti = 0; ti < 9; ++ti) {
+                float vr = sqrt((float(ti) + 0.5) / 9.0) * (r * 1.45);
+                float va = float(ti) * GOLDEN + rot;
+                vec2 off = vec2(cos(va), sin(va)) * (vr * tile_scale);
+                s_acc += texture(u_shadow_atlas, vec3(clamp(auv + off, lo, hi), ref_z));
+            }
+            lit = s_acc * (1.0 / 9.0);
+        } else {
+            vec2 ao1 = vec2(0.95, 0.35) * (r * tile_scale);
+            vec2 ao2 = vec2(-0.35, 0.95) * (r * tile_scale);
+            lit = texture(u_shadow_atlas, vec3(clamp(auv,       lo, hi), ref_z));
+            lit += texture(u_shadow_atlas, vec3(clamp(auv + ao1, lo, hi), ref_z));
+            lit += texture(u_shadow_atlas, vec3(clamp(auv - ao1, lo, hi), ref_z));
+            lit += texture(u_shadow_atlas, vec3(clamp(auv + ao2, lo, hi), ref_z));
+            lit += texture(u_shadow_atlas, vec3(clamp(auv - ao2, lo, hi), ref_z));
+            lit *= 0.2;
+        }
+        float cov = (1.0 - lit) * falloff * sp.y;
+#else
+        vec2 ao1 = vec2(0.95, 0.35) * (r * tile_scale);
+        vec2 ao2 = vec2(-0.35, 0.95) * (r * tile_scale);
 
         float lit = texture(u_shadow_atlas, vec3(clamp(auv,       lo, hi), ref_z));
         lit +=      texture(u_shadow_atlas, vec3(clamp(auv + ao1, lo, hi), ref_z));
@@ -305,6 +358,7 @@ vec3 eval_player_shadows(vec3 wp, vec3 geo_n) {
         lit +=      texture(u_shadow_atlas, vec3(clamp(auv - ao2, lo, hi), ref_z));
 
         float cov = (1.0 - lit * 0.2) * falloff * sp.y;
+#endif
         max_cov = max(max_cov, cov);
         if (max_cov >= 0.995) {
             break;
@@ -318,7 +372,12 @@ vec3 eval_player_shadows(vec3 wp, vec3 geo_n) {
     // Steep vertical walls under raised ledges (when sun casts mostly downward) soften smoothly
     // so player shadows never streak darkly down vertical masonry below a ledge.
     float vert_fade = mix(1.0, smoothstep(-0.05, 0.45, geo_n.z), smoothstep(-0.35, -0.75, u_shadows.shadow_dir_pad.z));
+#ifdef STYLE_CUSTOM
+    float sh_cov = clamp(max_cov * n_fade * vert_fade * u_scene.st_water_extra.y, 0.0, 1.0);
+    return mix(vec3(1.0), u_shadows.shadow_col_pad.rgb, sh_cov);
+#else
     return mix(vec3(1.0), u_shadows.shadow_col_pad.rgb, max_cov * n_fade * vert_fade);
+#endif
 }
 
 void main() {
@@ -374,7 +433,12 @@ void main() {
     bool detail_add_si = detail_add && detail_soft;
     vec3 detail_si_emit = vec3(0.0);
     if (!is_water) {
+#ifdef STYLE_CUSTOM
+        float lod_b = u_scene.st_world_misc.x;
+        albedo = texture(sampler2D(u_textures[nonuniformEXT(albedo_id)], u_world_sampler), uv, lod_b);
+#else
         albedo = texture(sampler2D(u_textures[nonuniformEXT(albedo_id)], u_world_sampler), uv);
+#endif
 
         // 2-texture displacement blending (`WorldVertexTransition`) with exact Valve `$blendmodulatetexture`!
         if (albedo2_id != 0u) {
@@ -389,7 +453,11 @@ void main() {
                 }
             }
             if (bf > 0.001) {
+#ifdef STYLE_CUSTOM
+                vec4 albedo2 = texture(sampler2D(u_textures[nonuniformEXT(albedo2_id)], u_world_sampler), uv, lod_b);
+#else
                 vec4 albedo2 = texture(sampler2D(u_textures[nonuniformEXT(albedo2_id)], u_world_sampler), uv);
+#endif
                 albedo = mix(albedo, albedo2, bf);
             }
         }
@@ -404,6 +472,17 @@ void main() {
             );
             vec2 duv = uv * DETAIL_SCALES[detail_sc];
             vec3 det = texture(sampler2D(u_textures[nonuniformEXT(detail_id)], u_world_sampler), duv).rgb;
+#ifdef STYLE_CUSTOM
+            float dstr = max(u_scene.st_world_surf.y, 0.0);
+            if (detail_add_si) {
+                detail_si_emit = det * (1.15 * dstr);
+            } else if (detail_add) {
+                albedo.rgb += det * (0.88 * 0.45 * dstr);
+            } else {
+                float dfac = (detail_soft ? 0.48 : 0.88) * clamp(dstr, 0.0, 2.0);
+                albedo.rgb *= mix(vec3(1.0), det * 2.0, dfac);
+            }
+#else
             if (detail_add_si) {
                 // Unlit sRGB additive self-illumination added after world lighting (`common_ps_fxc.h:730`)
                 detail_si_emit = det * 1.15;
@@ -414,6 +493,7 @@ void main() {
                 float dfac = detail_soft ? 0.48 : 0.88;
                 albedo.rgb *= mix(vec3(1.0), det * 2.0, dfac);
             }
+#endif
         }
 
 #ifndef OPAQUE_ONLY
@@ -421,6 +501,14 @@ void main() {
         if (is_alphatest && !is_translucent && albedo.a < 0.35) {
             discard;
         }
+#endif
+#ifdef STYLE_CUSTOM
+        if (u_scene.st_world_clay.w > 0.001) {
+            albedo.rgb = mix(albedo.rgb, u_scene.st_world_clay.rgb, clamp(u_scene.st_world_clay.w, 0.0, 1.0));
+        }
+        float a_lum = dot(albedo.rgb, vec3(0.2126, 0.7152, 0.0722));
+        albedo.rgb = max(mix(vec3(a_lum), albedo.rgb, u_scene.st_world_albedo.w), vec3(0.0));
+        albedo.rgb *= u_scene.st_world_albedo.rgb * u_scene.st_world_misc.y;
 #endif
     }
 
@@ -485,7 +573,11 @@ void main() {
             }
         }
         if (need_world_n) {
+#ifdef STYLE_CUSTOM
+            n = perturb_normal_from_uv(geo_n, v_world_pos, uv, ts_n_pert, pert_str * max(u_scene.st_world_surf.x, 0.0));
+#else
             n = perturb_normal_from_uv(geo_n, v_world_pos, uv, ts_n_pert, pert_str);
+#endif
         }
     }
 
@@ -538,11 +630,20 @@ void main() {
         // local `env_cubemap` reflection and let shallow pond beds (`mat_alpha` from `$waterdepth / $fogend`)
         // show cleanly through at downward viewing angles!
         vec3 deep = v_color * (0.55 + amb_col * 0.55 + sun_col * 0.25 + dlight * 0.45);
+#ifdef STYLE_CUSTOM
+        deep *= u_scene.st_water_params.rgb;
+        env_refl *= u_scene.st_water_params.w;
+        float refl_mix = clamp(fresnel * 1.15 * clamp(u_scene.st_water_params.w, 0.0, 2.0), 0.08, 0.95);
+        lit = mix(deep, env_refl, refl_mix)
+            + sun_col * (spec * 0.85 * u_scene.st_world_surf.z) + dlight * 0.20;
+        float depth_alpha = clamp(mat_alpha + u_scene.st_water_extra.x, 0.04, 1.0);
+#else
         float refl_mix = clamp(fresnel * 1.15, 0.08, 0.92);
         lit = mix(deep, env_refl, refl_mix)
             + sun_col * (spec * 0.85) + dlight * 0.20;
         // Deep 3D skybox ocean & distant world ocean become opaque; shallow courtyard ponds stay clear!
         float depth_alpha = clamp(mat_alpha, 0.14, 0.92);
+#endif
         out_alpha = is_sky3d
             ? 1.0
             : clamp(max(depth_alpha, fresnel * 0.92) + smoothstep(1400.0, 3200.0, dist) * 0.45, 0.14, 1.0);
@@ -567,9 +668,19 @@ void main() {
             // Static prop or map overlay: `v_color` carries true linear HDR VRAD `.vhv` / ambient cube * VMT tint!
             float hl = dot(n, sun_dir) * 0.5 + 0.5;
             float bump_contrast = (bump_id != 0u) ? (0.86 + 0.28 * hl) : (0.94 + 0.12 * hl);
+#ifdef STYLE_CUSTOM
+            vec3 prop_base = pow(max(v_color, vec3(1e-4)), vec3(max(u_scene.st_world_lm.y, 0.1))) * u_scene.st_world_lm.x;
+            float pl = dot(prop_base, vec3(0.2126, 0.7152, 0.0722));
+            prop_base = max(mix(vec3(pl), prop_base, u_scene.st_world_lm.z), vec3(0.0));
+            prop_base = mix(prop_base, vec3(1.0), clamp(u_scene.st_world_lm.w, 0.0, 1.0));
+            vec3 prop_light = prop_base * bump_contrast * shadow_mul + dlight;
+            lit = albedo.rgb * prop_light;
+            gate_src = prop_base;
+#else
             vec3 prop_light = v_color * bump_contrast * shadow_mul + dlight;
             lit = albedo.rgb * prop_light;
             gate_src = v_color;
+#endif
         } else {
             // Brush & displacement surfaces: EXACT Valve 4-layer linear HDR VRAD lightmap
             // (`lightmappedgeneric_ps2_3_x.h:440-472`, `SURF_BUMPLIGHT` layers 1..3)!
@@ -590,9 +701,21 @@ void main() {
                     float dp_sum = max(dp.x + dp.y + dp.z, 1e-4);
                     lm = (dp.x * lm1 + dp.y * lm2 + dp.z * lm3) / dp_sum;
                 }
+#ifdef STYLE_CUSTOM
+                if (abs(u_scene.st_world_surf.x - 1.0) > 1e-3) {
+                    vec3 lm0 = texture(u_lightmap, vec3(v_lm_uv, 0.0)).rgb;
+                    lm = max(mix(lm0, lm, clamp(u_scene.st_world_surf.x, 0.0, 2.5)), vec3(0.0));
+                }
+#endif
             } else {
                 lm = texture(u_lightmap, vec3(v_lm_uv, 0.0)).rgb;
             }
+#ifdef STYLE_CUSTOM
+            lm = pow(max(lm, vec3(0.002)), vec3(max(u_scene.st_world_lm.y, 0.1))) * u_scene.st_world_lm.x;
+            float lml = dot(lm, vec3(0.2126, 0.7152, 0.0722));
+            lm = max(mix(vec3(lml), lm, u_scene.st_world_lm.z), vec3(0.002));
+            lm = mix(lm, vec3(1.0), clamp(u_scene.st_world_lm.w, 0.0, 1.0));
+#endif
             vec3 light = max(lm, vec3(0.002)) * shadow_mul + dlight;
             lit = albedo.rgb * v_color * light;
             gate_src = lm;
@@ -609,10 +732,17 @@ void main() {
             float spec = pow(max(dot(n, half_v), 0.0), spec_exp) * ndl_pos;
             float lum_gate = clamp(dot(gate_src, vec3(0.3, 0.6, 0.1)), 0.05, 1.6);
             float spec_w = is_prop ? (spec_mask * 0.42) : (max(spec_mask, 0.18) * 0.35);
+#ifdef STYLE_CUSTOM
+            lit += sun_col * (spec * spec_w * lum_gate * u_scene.st_world_surf.z) * shadow_mul;
+#else
             lit += sun_col * (spec * spec_w * lum_gate) * shadow_mul;
+#endif
             if (has_envmap) {
                 float env_lod = is_prop ? 1.0 : (is_translucent ? 0.5 : 1.2);
                 vec3 env_refl = sample_local_env(v_world_pos, reflect(-view_dir, n), env_lod);
+#ifdef STYLE_CUSTOM
+                env_refl *= u_scene.st_world_surf.w;
+#endif
                 if (is_prop) {
                     lit += env_refl * (spec_mask * (0.05 + 0.24 * fresnel) * clamp(lum_gate, 0.25, 1.2));
                 } else {
@@ -672,7 +802,11 @@ void main() {
     float fog_start = u_scene.sun_color_fog_start.w;
     float fog_max = u_scene.fog_color_density.w;
     float fog_f = clamp(min(fog_max, (proj_z - fog_start) * u_scene.ambient_fog_end.w), 0.0, 1.0);
+#ifdef STYLE_CUSTOM
+    float fog = (u_scene.st_world_misc.w > 0.5) ? pow(fog_f, max(u_scene.st_world_misc.z, 0.1)) : 0.0;
+#else
     float fog = fog_f * fog_f;
+#endif
     vec3 fog_hdr = u_scene.fog_color_density.rgb;
     out_color = vec4(mix(lit, fog_hdr, fog), out_alpha);
 }

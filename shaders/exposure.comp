@@ -9,6 +9,33 @@ layout(std430, set = 0, binding = 5) buffer ExposureState {
     float pad0;
     float pad1;
 } u_exposure;
+#ifdef EXPOSURE_CUSTOM
+layout(set = 0, binding = 10) uniform PostStyleUbo {
+    vec4 bloom_params;
+    vec4 bloom_tint_exp;
+    vec4 exp_ctrl;        // x=manual_exp, y=speed_scale, z=target_lum, w=auto_exp
+    vec4 ao_params;
+    vec4 outline_params;
+    vec4 outline_col_vm;
+    vec4 dof_params;
+    vec4 shafts_params;
+    vec4 shafts_tint_sun;
+    vec4 sun_screen_proj;
+    vec4 depth_fog_col;
+    vec4 depth_fog_range;
+    vec4 grade_a;
+    vec4 grade_b;
+    vec4 lift_pad;
+    vec4 gamma_pad;
+    vec4 gain_pad;
+    vec4 vig_grain;
+    vec4 fx_retro;
+    uvec4 modes;
+    vec4 vp_info;
+    vec4 cam_info;
+    vec4 user_params[4];
+} u_post;
+#endif
 
 layout(push_constant) uniform ExposurePush {
     vec4 ctrl;      // x = dt_secs, y = reset_flag, z = use_auto_exposure, w = 0
@@ -73,9 +100,18 @@ void main() {
 
     float p92_lum = max(0.25 * (top[6] + top[7] + top[8] + top[9]), 0.01);
     float avg_lum = max(lum_sum * (1.0 / 96.0), 0.004);
+#ifdef EXPOSURE_CUSTOM
+    float tgt_lum = clamp(u_post.exp_ctrl.z, 0.05, 1.5);
+    float exp_bright = tgt_lum / p92_lum;
+    float exp_floor = (tgt_lum * 0.202) / avg_lum;
+    float goal = (u_post.exp_ctrl.x > 0.001)
+        ? u_post.exp_ctrl.x
+        : clamp(max(exp_bright, exp_floor), tmin, tmax);
+#else
     float exp_bright = 0.42 / p92_lum;
     float exp_floor = 0.085 / avg_lum;
     float goal = clamp(max(exp_bright, exp_floor), tmin, tmax);
+#endif
 
     bool do_reset = (pc.ctrl.y > 0.5) || (u_exposure.initialized < 0.5);
     if (do_reset) {
@@ -87,12 +123,20 @@ void main() {
     float cur = clamp(u_exposure.cur_exposure, tmin, tmax);
     float dt = clamp(pc.ctrl.x, 0.0, 0.1);
     if (dt > 1e-6) {
+#ifdef EXPOSURE_CUSTOM
+        float rate = 2.0 * clamp(u_post.exp_ctrl.y, 0.05, 20.0);
+#else
         float rate = 2.0;
+#endif
         if (goal < cur) {
             float accel = clamp((cur - goal) / 1.5, 0.0, 1.0);
             rate = mix(rate, rate * 3.0, accel);
         }
+#ifdef EXPOSURE_CUSTOM
+        float alpha = clamp(min(rate * dt, 0.025 * clamp(u_post.exp_ctrl.y, 0.1, 20.0)), 0.0, 1.0);
+#else
         float alpha = clamp(min(rate * dt, 0.025), 0.0, 1.0);
+#endif
         cur = mix(cur, goal, alpha);
     }
     u_exposure.cur_exposure = clamp(cur, tmin, tmax);

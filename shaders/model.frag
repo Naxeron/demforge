@@ -5,6 +5,11 @@ layout(set = 0, binding = 0) uniform sampler u_world_sampler;
 layout(set = 0, binding = 2) uniform texture2D u_textures[];
 layout(set = 0, binding = 4) uniform sampler u_clamp_sampler;
 layout(set = 0, binding = 5) uniform textureCube u_cubemaps[];
+#ifdef STYLE_CUSTOM
+float ign_model(vec2 p) {
+    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+#endif
 
 layout(set = 0, binding = 3) uniform SceneUniforms {
     vec4 sun_dir_has_sky;
@@ -23,6 +28,25 @@ layout(set = 0, binding = 3) uniform SceneUniforms {
     uvec4 fx_tex_ids;
     vec4 shadow_col_exposure;
     vec4 cubemap_probes[16];
+#ifdef STYLE_CUSTOM
+    vec4 st_world_albedo;
+    vec4 st_world_clay;
+    vec4 st_world_lm;
+    vec4 st_world_surf;
+    vec4 st_world_misc;     // z = fog_power, w = fog_enabled
+    vec4 st_water_params;
+    vec4 st_water_extra;    // y = shadow_opacity, z = shadow_filter_scale, w = shadow_bias_scale
+    vec4 st_model_albedo;   // xyz = tint, w = sat
+    vec4 st_model_light;    // x = amb_scale, y = sun_scale, z = key_scale, w = lightwarp_mix
+    vec4 st_model_spec;     // x = phong_boost, y = phong_exp, z = rim_boost, w = rim_exp
+    vec4 st_model_rim_tint; // xyz = rim_tint, w = rim_ambient_add
+    vec4 st_model_misc;     // x = env_scale, y = lod_bias, z = albedo_scale, w = cel_softness
+    vec4 st_model_fx;       // x = uber_scale, y = burn_scale, z = vm_brightness, w = vm_sat
+    vec4 st_fx_params;
+    vec4 st_sky_params;
+    vec4 st_sky_extra;
+    uvec4 st_flags;         // x = bit0: sky_solid, bit1: shadow_9tap; y = cel_bands
+#endif
 } u_scene;
 
 layout(set = 1, binding = 0) uniform texture2D u_char_textures[];
@@ -273,10 +297,38 @@ vec3 eval_player_shadows(vec3 wp, vec3 geo_n, uint skip_slot) {
         float r = mix(1.75, 0.85, falloff) * inv_tile;
         vec2 t0 = tf.xy;
         vec2 auv = t0 + vec2(u, v) * tile_scale;
-        vec2 ao1 = vec2(0.95, 0.35) * (r * tile_scale);
-        vec2 ao2 = vec2(-0.35, 0.95) * (r * tile_scale);
         vec2 lo = t0 + vec2(0.006) * tile_scale;
         vec2 hi = t0 + vec2(0.994) * tile_scale;
+
+#ifdef STYLE_CUSTOM
+        ref_z = z_ndc - sp.x * slope_bias * max(u_scene.st_water_extra.w, 0.1);
+        r *= max(u_scene.st_water_extra.z, 0.15);
+        float lit;
+        if ((u_scene.st_flags.x & 2u) != 0u) {
+            float rot = ign_model(gl_FragCoord.xy) * 6.2831853;
+            float s_acc = 0.0;
+            const float GOLDEN = 2.39996323;
+            for (int ti = 0; ti < 9; ++ti) {
+                float vr = sqrt((float(ti) + 0.5) / 9.0) * (r * 1.45);
+                float va = float(ti) * GOLDEN + rot;
+                vec2 off = vec2(cos(va), sin(va)) * (vr * tile_scale);
+                s_acc += texture(u_shadow_atlas, vec3(clamp(auv + off, lo, hi), ref_z));
+            }
+            lit = s_acc * (1.0 / 9.0);
+        } else {
+            vec2 ao1 = vec2(0.95, 0.35) * (r * tile_scale);
+            vec2 ao2 = vec2(-0.35, 0.95) * (r * tile_scale);
+            lit = texture(u_shadow_atlas, vec3(clamp(auv,       lo, hi), ref_z));
+            lit += texture(u_shadow_atlas, vec3(clamp(auv + ao1, lo, hi), ref_z));
+            lit += texture(u_shadow_atlas, vec3(clamp(auv - ao1, lo, hi), ref_z));
+            lit += texture(u_shadow_atlas, vec3(clamp(auv + ao2, lo, hi), ref_z));
+            lit += texture(u_shadow_atlas, vec3(clamp(auv - ao2, lo, hi), ref_z));
+            lit *= 0.2;
+        }
+        float cov = (1.0 - lit) * falloff * sp.y;
+#else
+        vec2 ao1 = vec2(0.95, 0.35) * (r * tile_scale);
+        vec2 ao2 = vec2(-0.35, 0.95) * (r * tile_scale);
 
         float lit = texture(u_shadow_atlas, vec3(clamp(auv,       lo, hi), ref_z));
         lit +=      texture(u_shadow_atlas, vec3(clamp(auv + ao1, lo, hi), ref_z));
@@ -285,6 +337,7 @@ vec3 eval_player_shadows(vec3 wp, vec3 geo_n, uint skip_slot) {
         lit +=      texture(u_shadow_atlas, vec3(clamp(auv - ao2, lo, hi), ref_z));
 
         float cov = (1.0 - lit * 0.2) * falloff * sp.y;
+#endif
         max_cov = max(max_cov, cov);
         if (max_cov >= 0.995) {
             break;
@@ -295,7 +348,12 @@ vec3 eval_player_shadows(vec3 wp, vec3 geo_n, uint skip_slot) {
         return vec3(1.0);
     }
     float n_fade = smoothstep(0.02, 0.22, ndotl_s);
+#ifdef STYLE_CUSTOM
+    float sh_cov = clamp(max_cov * n_fade * u_scene.st_water_extra.y, 0.0, 1.0);
+    return mix(vec3(1.0), u_shadows.shadow_col_pad.rgb, sh_cov);
+#else
     return mix(vec3(1.0), u_shadows.shadow_col_pad.rgb, max_cov * n_fade);
+#endif
 }
 
 void main() {
@@ -420,7 +478,11 @@ void main() {
     float proj_z = 1.0 / max(gl_FragCoord.w, 1e-6);
     float fog_start = u_scene.sun_color_fog_start.w;
     float fog_f = clamp(min(u_scene.fog_color_density.w, (proj_z - fog_start) * u_scene.ambient_fog_end.w), 0.0, 1.0);
+#ifdef STYLE_CUSTOM
+    float fog = (u_scene.st_world_misc.w > 0.5) ? pow(fog_f, max(u_scene.st_world_misc.z, 0.1)) : 0.0;
+#else
     float fog = fog_f * fog_f;
+#endif
     float inv_exp = u_scene.sky_vscale_1.w;
 
 #if !defined(OPAQUE_ONLY) && !defined(MODEL_NOCULL)
@@ -517,7 +579,11 @@ void main() {
         ? vec4(mat_col, 1.0)
         : (clamp_uv
             ? texture(sampler2D(u_char_textures[nonuniformEXT(albedo_id)], u_clamp_sampler), uv1)
+#ifdef STYLE_CUSTOM
+            : texture(sampler2D(u_char_textures[nonuniformEXT(albedo_id)], u_world_sampler), uv1, u_scene.st_model_misc.y));
+#else
             : texture(sampler2D(u_char_textures[nonuniformEXT(albedo_id)], u_world_sampler), uv1));
+#endif
 
 #ifndef OPAQUE_ONLY
     if (is_alphatest && !blend_tint_a && albedo.a < 0.35) {
@@ -662,6 +728,13 @@ void main() {
     } else {
         base_rgb = albedo.rgb * eff_tint;
     }
+#ifdef STYLE_CUSTOM
+    bool is_vm_pass = (u_scene.dlight_info.w & 0x40000000u) != 0u;
+    float m_sat = u_scene.st_model_albedo.w * (is_vm_pass ? u_scene.st_model_fx.w : 1.0);
+    float m_scl = u_scene.st_model_misc.z * (is_vm_pass ? u_scene.st_model_fx.z : 1.0);
+    float m_lum = dot(base_rgb, vec3(0.2126, 0.7152, 0.0722));
+    base_rgb = max(mix(vec3(m_lum), base_rgb, m_sat), vec3(0.0)) * u_scene.st_model_albedo.rgb * m_scl;
+#endif
 
     vec3 sun_dir = u_scene.sun_dir_has_sky.xyz;
     float ndotv = max(dot(n, view_dir), 0.0);
@@ -696,6 +769,13 @@ void main() {
     vec3 local_warp = (local_key_luma > 0.004)
         ? eval_lightwarp(lightwarp_id, use_halflambert, k_ndotl_raw)
         : vec3(0.0);
+#ifdef STYLE_CUSTOM
+    if (u_scene.st_model_light.w < 0.999) {
+        float lw_mix = clamp(u_scene.st_model_light.w, 0.0, 1.0);
+        diffuse_warp = mix(vec3(ndotl_pos), diffuse_warp, lw_mix);
+        local_warp = mix(vec3(k_ndotl_pos), local_warp, lw_mix);
+    }
+#endif
 
     // Exact VRAD `emit_skylight` linear HDR radiance (`lm_scale = 1.0` on HDR maps):
     // combined with TF2's `2.0 * lightwarp` (peaking ~1.5x on lit side), matches Valve `skin_ps20b.fxc`!
@@ -704,7 +784,25 @@ void main() {
     vec3 shadow_mul = (invuln_state == 0u && shadow_slot != 0xFFu)
         ? eval_player_shadows(v_world_pos, geo_n, shadow_slot)
         : vec3(1.0);
+#ifdef STYLE_CUSTOM
+    vec3 diffuse_light = (
+        vrad_amb * u_scene.st_model_light.x
+        + sun_col * (diffuse_warp * sun_vis * u_scene.st_model_light.y)
+        + local_key_col * (local_warp * u_scene.st_model_light.z)
+    ) * shadow_mul + dlight;
+    if (u_scene.st_flags.y >= 2u) {
+        float bands = float(u_scene.st_flags.y);
+        float soft = clamp(u_scene.st_model_misc.w, 0.005, 0.45);
+        float dl = max(dot(diffuse_light, vec3(0.2126, 0.7152, 0.0722)), 1e-4);
+        float scaled = dl * bands;
+        float lo_b = floor(scaled);
+        float frac_b = fract(scaled);
+        float q = (lo_b + smoothstep(0.5 - soft, 0.5 + soft, frac_b)) / bands;
+        diffuse_light *= max(q / dl, 0.0);
+    }
+#else
     vec3 diffuse_light = (vrad_amb + sun_col * (diffuse_warp * sun_vis) + local_key_col * local_warp) * shadow_mul + dlight;
+#endif
 
     // 3. Exact Valve Phong Specular (`$phong` + `$phongexponenttexture` + `$phongfresnelranges` + `$phongalbedotint`)
     //    Driven ONLY by real directional lights (sun + dominant local worldlight + dynamic lights),
@@ -736,6 +834,9 @@ void main() {
                 rim_mask = exp_s.a;
             }
         }
+#ifdef STYLE_CUSTOM
+        phong_exp = max(phong_exp * max(u_scene.st_model_spec.y, 0.05), 1.0);
+#endif
         float f_term = valve_fresnel(ndotv, u_materials[mat_id].fresnel_rim.xyz);
         float sun_spec_pow = (sun_vis > 0.0 && ndotl_pos > 0.0 && ldotr > 0.0)
             ? (pow(ldotr, phong_exp) * ndotl_pos)
@@ -750,8 +851,13 @@ void main() {
         vec3 key_spec_col = (char_cm_slot != 0u)
             ? (local_key_col * 0.50)
             : (local_key_col * shadow_mul);
+#ifdef STYLE_CUSTOM
+        specular = (sun_spec_col * sun_spec_pow + key_spec_col * key_spec_pow)
+            * spec_tint * (phong_mask * f_term * eff_phong_boost * 0.90 * u_scene.st_model_spec.x);
+#else
         specular = (sun_spec_col * sun_spec_pow + key_spec_col * key_spec_pow)
             * spec_tint * (phong_mask * f_term * eff_phong_boost * 0.90);
+#endif
     }
 
     // 4. Exact Valve TF2 Dedicated Rim Lighting (`skin_ps20b.fxc:341-355`) + Crit/Ready Glow (non-invuln only)
@@ -761,8 +867,13 @@ void main() {
     vec3 rim = vec3(0.0);
     float rim_up = max(n.z, 0.0);
     if (has_rimlight) {
+#ifdef STYLE_CUSTOM
+        float rim_exp = max(u_materials[mat_id].fresnel_rim.w * max(u_scene.st_model_spec.w, 0.05), 1.0);
+        float rim_boost = u_materials[mat_id].env_rim_tint.w * max(u_scene.st_model_spec.z, 0.0);
+#else
         float rim_exp = max(u_materials[mat_id].fresnel_rim.w, 1.0);
         float rim_boost = u_materials[mat_id].env_rim_tint.w;
+#endif
         // Valve folds directional rim into specular via `max()` (no `$phongmask` attenuation!),
         // then adds upward-masked view-ray ambient cube rim (`vRimAmbientCubeColor * $rimlightboost`).
         vec3 dir_rim = vec3(0.0);
@@ -776,6 +887,9 @@ void main() {
             vec3 rim_key = (char_cm_slot != 0u) ? (local_key_col * 0.50) : local_key_col;
             dir_rim += rim_key * (pow(k_ldotr, rim_exp) * k_ndotl_pos * fresnel4 * rim_mask) * spec_tint;
         }
+#ifdef STYLE_CUSTOM
+        dir_rim *= u_scene.st_model_rim_tint.rgb * max(u_scene.st_model_spec.z, 0.0);
+#endif
         specular = max(specular, dir_rim);
         vec3 rim_amb_col = mix(pc.amb_bot_burn.rgb, pc.amb_top_sun.rgb, view_dir.z * 0.5 + 0.5);
         if (char_cm_slot != 0u) {
@@ -785,7 +899,15 @@ void main() {
         } else {
             rim = rim_amb_col * (fresnel4 * rim_up * rim_boost * rim_mask * 0.85) * spec_tint;
         }
+#ifdef STYLE_CUSTOM
+        rim *= u_scene.st_model_rim_tint.rgb;
+#endif
     }
+#ifdef STYLE_CUSTOM
+    if (u_scene.st_model_rim_tint.w > 0.001) {
+        rim += u_scene.st_model_rim_tint.rgb * (fresnel4 * (0.4 + 0.6 * rim_up) * u_scene.st_model_rim_tint.w);
+    }
+#endif
     if (glow_amt > 0.01) {
         rim += vec3(1.65, 1.30, 0.35) * (fresnel4 * (0.35 + 0.65 * rim_up) * glow_amt * 1.35);
     }
@@ -805,7 +927,11 @@ void main() {
             float env_mask = has_selfillum_fresnel
                 ? (norm_alpha_envmask ? 0.0 : albedo.a)
                 : (norm_alpha_envmask && bump_id != 0u ? bump_alpha : (base_alpha_envmask ? albedo.a : 1.0));
+#ifdef STYLE_CUSTOM
+            env_spec = env_refl * env_tint * (env_mask * u_scene.st_model_fx.x);
+#else
             env_spec = env_refl * env_tint * env_mask;
+#endif
         } else {
             vec3 env_refl = sample_entity_env(refl_v, 1.0);
             float env_mask = 1.0;
@@ -816,7 +942,11 @@ void main() {
             } else if (has_phong) {
                 env_mask = phong_mask;
             }
+#ifdef STYLE_CUSTOM
+            env_spec = env_refl * env_tint * (env_mask * (0.12 + 0.38 * fresnel4) * u_scene.st_model_misc.x);
+#else
             env_spec = env_refl * env_tint * (env_mask * (0.12 + 0.38 * fresnel4));
+#endif
         }
     }
 
@@ -898,7 +1028,11 @@ void main() {
         float f = burn_level - 0.5;
         float f_mult = (f >= 0.0) ? (1.0 / max(burn_level, 0.001)) : (4.0 * burn_level);
         float f_add = (f >= 0.0) ? (1.0 - f_mult) : (-0.5 * f_mult);
+#ifdef STYLE_CUSTOM
+        diffuse_component += clamp(f_mult * detail_col + vec3(f_add), 0.0, 1.0) * u_scene.st_model_fx.y;
+#else
         diffuse_component += clamp(f_mult * detail_col + vec3(f_add), 0.0, 1.0);
+#endif
     }
 
     vec3 lit = diffuse_component + specular + rim + env_spec;

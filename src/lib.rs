@@ -33,6 +33,8 @@ pub mod ragdoll;
 #[cfg(feature = "viewer")]
 pub mod vgui2;
 #[cfg(feature = "viewer")]
+pub mod visuals;
+#[cfg(feature = "viewer")]
 pub mod vk_renderer;
 #[cfg(feature = "viewer")]
 pub mod vpk;

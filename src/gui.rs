@@ -17,6 +17,7 @@ use crate::hud_assets::Tf2HudAssets;
 use crate::math::{project_world_to_screen, source_angles_forward, source_fov_43_to_fov_y, Mat4};
 use crate::timeline::{CombatTextKind, DemoTimeline, SampledFrame};
 use crate::vgui2::{DiscoveredHud, HudProfile};
+use crate::visuals::{BloomMode, TonemapMode, VisualConfig, VisualPreset};
 use egui::{
     Align, Color32, CornerRadius, FontFamily, FontId, Layout, Pos2, Rect, Sense, Stroke,
     StrokeKind, Vec2,
@@ -149,6 +150,7 @@ pub enum LeftTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RightTab {
     Inspector,
+    Visuals,
     Sequence,
     Players,
 }
@@ -219,6 +221,18 @@ pub struct GuiState {
     pub show_killfeed: bool,
     pub show_sightlines: bool,
 
+    // Visual presets & raw Custom shader/post-processing sandbox
+    pub visual_preset: VisualPreset,
+    pub visual_vanilla: VisualConfig,
+    pub visual_upgraded: VisualConfig,
+    pub visual_custom: VisualConfig,
+    pub custom_preset_name: String,
+    pub saved_presets: Vec<String>,
+    pub compare_vanilla_held: bool,
+    pub compare_split_x: f32,
+    pub custom_shader_status: Option<Result<String, String>>,
+    pub custom_lut_status: Option<Result<String, String>>,
+
     // Editing / Timeline state
     pub mark_in: Option<i32>,
     pub mark_out: Option<i32>,
@@ -251,6 +265,15 @@ impl GuiState {
     pub fn set_toast(&mut self, msg: impl Into<String>) {
         self.status_toast = Some(msg.into());
         self.toast_age_secs = 0.0;
+    }
+
+    #[inline]
+    pub fn active_visual_config(&self) -> &VisualConfig {
+        match self.visual_preset {
+            VisualPreset::Vanilla => &self.visual_vanilla,
+            VisualPreset::Upgraded => &self.visual_upgraded,
+            VisualPreset::Custom => &self.visual_custom,
+        }
     }
 }
 
@@ -288,6 +311,16 @@ pub struct GuiActions {
     pub add_all_highlights_to_seq: bool,
     pub jump_sequence_clip: Option<u64>,
     pub toggle_play_sequence: bool,
+    pub set_visual_preset: Option<VisualPreset>,
+    pub save_custom_preset: Option<String>,
+    pub load_custom_preset: Option<String>,
+    pub delete_custom_preset: Option<String>,
+    pub refresh_visual_presets: bool,
+    pub apply_custom_lut: Option<String>,
+    pub reload_custom_post_shader: bool,
+    pub clear_custom_post_shader: bool,
+    pub create_starter_post_shader: bool,
+    pub copy_preset_cfg: bool,
 }
 
 /// Apply our crisp DaVinci-style dark NLE studio visuals once on startup.
@@ -434,6 +467,31 @@ pub fn build_ui(
                         {
                             actions.set_cam_mode = Some(m);
                         }
+                    }
+
+                    ui.separator();
+
+                    // Visual preset quick-switch (F5 to cycle, hold \ for live Vanilla compare)
+                    for p in [
+                        VisualPreset::Vanilla,
+                        VisualPreset::Upgraded,
+                        VisualPreset::Custom,
+                    ] {
+                        if ui
+                            .selectable_label(gui.visual_preset == p, p.label())
+                            .on_hover_text("Visual preset (F5 cycles, hold \\ for Vanilla compare)")
+                            .clicked()
+                        {
+                            actions.set_visual_preset = Some(p);
+                        }
+                    }
+                    if gui.compare_vanilla_held {
+                        ui.label(
+                            egui::RichText::new("[VANILLA]")
+                                .strong()
+                                .small()
+                                .color(ACCENT_AMBER),
+                        );
                     }
                 } else {
                     ui.label(
@@ -617,9 +675,15 @@ pub fn build_ui(
                         gui.right_tab = RightTab::Inspector;
                     }
                     if ui
+                        .selectable_label(gui.right_tab == RightTab::Visuals, "Visuals")
+                        .clicked()
+                    {
+                        gui.right_tab = RightTab::Visuals;
+                    }
+                    if ui
                         .selectable_label(
                             gui.right_tab == RightTab::Sequence,
-                            format!("Sequence ({})", gui.sequence.len()),
+                            format!("Seq ({})", gui.sequence.len()),
                         )
                         .clicked()
                     {
@@ -645,6 +709,9 @@ pub fn build_ui(
                 match gui.right_tab {
                     RightTab::Inspector => {
                         draw_inspector_tab(ui, gui, timeline, cam_mode, &mut actions);
+                    }
+                    RightTab::Visuals => {
+                        draw_visuals_tab(ui, gui, &mut actions);
                     }
                     RightTab::Sequence => {
                         draw_sequence_tab(ui, gui, timeline, &mut actions);
@@ -1531,6 +1598,586 @@ fn draw_inspector_tab(
                     }
                 }
             });
+        });
+}
+
+fn vis_f32(ui: &mut egui::Ui, label: &str, v: &mut f32, speed: f32, range: std::ops::RangeInclusive<f32>) {
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(label).small().color(TEXT_SECONDARY));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.add(
+                egui::DragValue::new(v)
+                    .speed(speed)
+                    .range(range)
+                    .fixed_decimals(3),
+            );
+        });
+    });
+}
+
+fn vis_u32(ui: &mut egui::Ui, label: &str, v: &mut u32, range: std::ops::RangeInclusive<u32>) {
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(label).small().color(TEXT_SECONDARY));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.add(egui::DragValue::new(v).speed(0.1).range(range));
+        });
+    });
+}
+
+fn vis_rgb(ui: &mut egui::Ui, label: &str, rgb: &mut [f32; 3], allow_hdr: bool) {
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(label).small().color(TEXT_SECONDARY));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let max_v = if allow_hdr { 4.0 } else { 1.0 };
+            let min_v = if allow_hdr { -1.0 } else { 0.0 };
+            for ch in (0..3).rev() {
+                ui.add(
+                    egui::DragValue::new(&mut rgb[ch])
+                        .speed(0.01)
+                        .range(min_v..=max_v)
+                        .fixed_decimals(2),
+                );
+            }
+            if !allow_hdr {
+                ui.color_edit_button_rgb(rgb);
+            } else {
+                let mut preview = [
+                    rgb[0].clamp(0.0, 1.0),
+                    rgb[1].clamp(0.0, 1.0),
+                    rgb[2].clamp(0.0, 1.0),
+                ];
+                if ui.color_edit_button_rgb(&mut preview).changed() {
+                    *rgb = preview;
+                }
+            }
+        });
+    });
+}
+
+fn draw_visuals_tab(ui: &mut egui::Ui, gui: &mut GuiState, actions: &mut GuiActions) {
+    egui::ScrollArea::vertical()
+        .id_salt("visuals_scroll")
+        .show(ui, |ui| {
+            // 1. Active Visual Preset & Compare Bar
+            section_card(ui, "VISUAL PRESET (F5)", |ui| {
+                ui.horizontal(|ui| {
+                    for p in [
+                        VisualPreset::Vanilla,
+                        VisualPreset::Upgraded,
+                        VisualPreset::Custom,
+                    ] {
+                        if ui
+                            .selectable_label(gui.visual_preset == p, p.label())
+                            .clicked()
+                        {
+                            actions.set_visual_preset = Some(p);
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                if gui.visual_preset != VisualPreset::Vanilla {
+                    ui.add(
+                        egui::Slider::new(&mut gui.compare_split_x, 0.0..=1.0)
+                            .text("Vanilla Wipe"),
+                    );
+                    ui.label(
+                        egui::RichText::new("Hold '\\' for full-frame Vanilla compare")
+                            .small()
+                            .color(TEXT_MUTED),
+                    );
+                } else {
+                    ui.label(
+                        egui::RichText::new(
+                            "Locked exact TF2 mastercomfig ultra + Source HDR parity (0 extra GPU passes).",
+                        )
+                        .small()
+                        .color(TEXT_SECONDARY),
+                    );
+                }
+
+                if gui.visual_preset != VisualPreset::Custom {
+                    ui.add_space(4.0);
+                    if ui
+                        .button(format!(
+                            "Clone {} -> Custom & Edit",
+                            gui.visual_preset.label()
+                        ))
+                        .clicked()
+                    {
+                        gui.visual_custom = gui.active_visual_config().clone();
+                        actions.set_visual_preset = Some(VisualPreset::Custom);
+                        gui.set_toast("Cloned active preset into Custom");
+                    }
+                    if gui.visual_preset == VisualPreset::Upgraded {
+                        ui.add_space(2.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "Upgraded baseline: AgX, 5-mip Kawase bloom, GTAO, 9-tap IGN shadows, CAS.",
+                            )
+                            .small()
+                            .color(TEXT_MUTED),
+                        );
+                    }
+                }
+            });
+
+            if gui.visual_preset != VisualPreset::Custom {
+                return;
+            }
+
+            ui.add_space(6.0);
+
+            // 2. Preset Files & Quick Templates
+            section_card(ui, "CUSTOM PRESETS & TEMPLATES", |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Name:").small().color(TEXT_MUTED));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut gui.custom_preset_name)
+                            .desired_width(118.0),
+                    );
+                    if ui.small_button("Save").clicked() {
+                        actions.save_custom_preset = Some(gui.custom_preset_name.clone());
+                    }
+                });
+
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt("saved_visual_presets_cb")
+                        .selected_text(if gui.saved_presets.is_empty() {
+                            "No saved .cfg"
+                        } else {
+                            "Load saved..."
+                        })
+                        .width(126.0)
+                        .show_ui(ui, |ui| {
+                            for name in &gui.saved_presets {
+                                if ui.selectable_label(false, name).clicked() {
+                                    actions.load_custom_preset = Some(name.clone());
+                                }
+                            }
+                        });
+                    if ui
+                        .small_button("Del")
+                        .on_hover_text("Delete saved preset with current Name")
+                        .clicked()
+                    {
+                        actions.delete_custom_preset = Some(gui.custom_preset_name.clone());
+                    }
+                    if ui
+                        .small_button("Refresh")
+                        .on_hover_text("Rescan ~/.config/demforge/presets/")
+                        .clicked()
+                    {
+                        actions.refresh_visual_presets = true;
+                    }
+                });
+
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt("visual_templates_cb")
+                        .selected_text("Starter template...")
+                        .width(142.0)
+                        .show_ui(ui, |ui| {
+                            for &(name, ctor) in VisualConfig::built_in_templates() {
+                                if ui.selectable_label(false, name).clicked() {
+                                    gui.visual_custom = ctor();
+                                    gui.custom_preset_name =
+                                        name.to_ascii_lowercase().replace(' ', "_");
+                                    if gui.visual_custom.custom_lut_path.is_empty() {
+                                        actions.apply_custom_lut = Some(String::new());
+                                    }
+                                    if gui.visual_custom.custom_post_shader.is_empty() {
+                                        actions.clear_custom_post_shader = true;
+                                    }
+                                    gui.set_toast(format!("Loaded template: {name}"));
+                                }
+                            }
+                        });
+                    if ui.small_button("Reset").clicked() {
+                        gui.visual_custom = VisualConfig::vanilla();
+                        actions.apply_custom_lut = Some(String::new());
+                        actions.clear_custom_post_shader = true;
+                        gui.set_toast("Reset Custom preset to Vanilla values");
+                    }
+                    if ui
+                        .small_button("Copy .cfg")
+                        .on_hover_text("Copy diff-based preset .cfg text to clipboard")
+                        .clicked()
+                    {
+                        actions.copy_preset_cfg = true;
+                    }
+                });
+
+                // Live capability readout
+                let world_ext = gui.visual_custom.needs_world_custom_shaders();
+                let depth_ext = gui.visual_custom.needs_depth_resolve();
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Active: world_ext={} | depth_1x={} | bloom={}",
+                        if world_ext { "ON" } else { "vanilla" },
+                        if depth_ext { "ON" } else { "off" },
+                        gui.visual_custom.bloom_mode.as_str()
+                    ))
+                    .monospace()
+                    .small()
+                    .color(TEXT_MUTED),
+                );
+            });
+
+            ui.add_space(6.0);
+            let c = &mut gui.visual_custom;
+
+            // --- Section 1: Sky & Atmosphere ---
+            egui::CollapsingHeader::new("1. Sky & Atmosphere")
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.checkbox(&mut c.sun_override_dir, "Override Sun Direction");
+                    if c.sun_override_dir {
+                        vis_f32(ui, "Sun Azimuth °", &mut c.sun_azimuth_deg, 1.0, -360.0..=360.0);
+                        vis_f32(ui, "Sun Elevation °", &mut c.sun_elevation_deg, 0.5, -85.0..=89.0);
+                    }
+                    vis_f32(ui, "Sun Intensity", &mut c.sun_intensity, 0.02, 0.0..=6.0);
+                    vis_rgb(ui, "Sun Tint", &mut c.sun_tint, true);
+                    vis_f32(ui, "Ambient Scale", &mut c.ambient_scale, 0.02, 0.0..=4.0);
+                    vis_rgb(ui, "Ambient Tint", &mut c.ambient_tint, true);
+                    ui.separator();
+                    ui.checkbox(&mut c.fog_enabled, "Fog Enabled");
+                    ui.checkbox(&mut c.fog_override, "Override Fog Range");
+                    if c.fog_override {
+                        vis_f32(ui, "Fog Start HU", &mut c.fog_start, 20.0, 0.0..=20000.0);
+                        vis_f32(ui, "Fog End HU", &mut c.fog_end, 25.0, 100.0..=40000.0);
+                        vis_f32(ui, "Fog Max Density", &mut c.fog_max_density, 0.01, 0.0..=1.0);
+                    }
+                    vis_f32(ui, "Fog Density Scale", &mut c.fog_density_scale, 0.02, 0.0..=4.0);
+                    vis_f32(ui, "Fog Power (2=PS2b)", &mut c.fog_power, 0.05, 0.1..=6.0);
+                    ui.checkbox(&mut c.fog_color_override, "Override Fog Color");
+                    if c.fog_color_override {
+                        vis_rgb(ui, "Fog Color", &mut c.fog_color, true);
+                    } else {
+                        vis_rgb(ui, "Fog Tint", &mut c.fog_tint, true);
+                    }
+                    ui.separator();
+                    vis_f32(ui, "Sky Exposure", &mut c.sky_exposure, 0.02, 0.0..=5.0);
+                    vis_f32(ui, "Sky Saturation", &mut c.sky_saturation, 0.02, 0.0..=3.0);
+                    vis_rgb(ui, "Sky Tint", &mut c.sky_tint, true);
+                    ui.checkbox(&mut c.sky_solid_override, "Solid Sky Color (Chroma/Void)");
+                    if c.sky_solid_override {
+                        vis_rgb(ui, "Solid Sky RGB", &mut c.sky_solid_color, true);
+                    }
+                });
+
+            // --- Section 2: World Surfaces ---
+            egui::CollapsingHeader::new("2. World Surfaces & Lightmaps")
+                .default_open(false)
+                .show(ui, |ui| {
+                    vis_f32(ui, "Albedo Saturation", &mut c.world_albedo_sat, 0.02, 0.0..=3.0);
+                    vis_f32(ui, "Albedo Scale", &mut c.world_albedo_scale, 0.02, 0.0..=4.0);
+                    vis_rgb(ui, "Albedo Tint", &mut c.world_albedo_tint, true);
+                    vis_f32(ui, "Clay Override Mix", &mut c.world_clay_mix, 0.02, 0.0..=1.0);
+                    if c.world_clay_mix > 0.001 {
+                        vis_rgb(ui, "Clay RGB", &mut c.world_clay_color, false);
+                    }
+                    vis_f32(ui, "Texture LOD Bias", &mut c.world_lod_bias, 0.05, -3.0..=6.0);
+                    ui.separator();
+                    vis_f32(ui, "Lightmap Scale", &mut c.lightmap_scale, 0.02, 0.0..=4.0);
+                    vis_f32(ui, "Lightmap Gamma", &mut c.lightmap_gamma, 0.02, 0.2..=3.0);
+                    vis_f32(ui, "Lightmap Sat", &mut c.lightmap_sat, 0.02, 0.0..=3.0);
+                    vis_f32(ui, "Fullbright Mix", &mut c.fullbright_mix, 0.02, 0.0..=1.0);
+                    ui.separator();
+                    vis_f32(ui, "Bump / SSBump Str", &mut c.world_bump_strength, 0.02, 0.0..=2.5);
+                    vis_f32(ui, "$detail Strength", &mut c.world_detail_strength, 0.02, 0.0..=2.5);
+                    vis_f32(ui, "World Spec Scale", &mut c.world_spec_scale, 0.02, 0.0..=4.0);
+                    vis_f32(ui, "World Envmap Scale", &mut c.world_env_scale, 0.02, 0.0..=4.0);
+                    ui.separator();
+                    vis_f32(ui, "Water Refl Scale", &mut c.water_refl_scale, 0.02, 0.0..=3.0);
+                    vis_f32(ui, "Water Alpha Bias", &mut c.water_alpha_bias, 0.02, -0.8..=0.8);
+                    vis_rgb(ui, "Water Tint", &mut c.water_tint, true);
+                });
+
+            // --- Section 3: Models & Viewmodel ---
+            egui::CollapsingHeader::new("3. Models, Mercs & Viewmodel")
+                .default_open(false)
+                .show(ui, |ui| {
+                    vis_f32(ui, "Model Saturation", &mut c.model_albedo_sat, 0.02, 0.0..=3.0);
+                    vis_f32(ui, "Model Scale", &mut c.model_albedo_scale, 0.02, 0.0..=4.0);
+                    vis_rgb(ui, "Model Tint", &mut c.model_albedo_tint, true);
+                    vis_f32(ui, "Model LOD Bias", &mut c.model_lod_bias, 0.05, -3.0..=6.0);
+                    ui.separator();
+                    vis_f32(ui, "VRAD Ambient Scale", &mut c.model_ambient_scale, 0.02, 0.0..=4.0);
+                    vis_f32(ui, "Sun Diffuse Scale", &mut c.model_sun_scale, 0.02, 0.0..=4.0);
+                    vis_f32(ui, "Local Key Scale", &mut c.model_local_key_scale, 0.02, 0.0..=4.0);
+                    vis_f32(ui, "$lightwarp Mix", &mut c.lightwarp_mix, 0.02, 0.0..=1.0);
+                    ui.separator();
+                    vis_f32(ui, "Phong Boost Scale", &mut c.phong_boost_scale, 0.02, 0.0..=5.0);
+                    vis_f32(ui, "Phong Exp Scale", &mut c.phong_exp_scale, 0.02, 0.1..=4.0);
+                    vis_f32(ui, "Rim Boost Scale", &mut c.rim_boost_scale, 0.02, 0.0..=5.0);
+                    vis_f32(ui, "Rim Exp Scale", &mut c.rim_exp_scale, 0.02, 0.1..=4.0);
+                    vis_rgb(ui, "Rim Tint", &mut c.rim_tint, true);
+                    vis_f32(ui, "Extra Fresnel Rim", &mut c.rim_ambient_add, 0.02, 0.0..=3.0);
+                    vis_f32(ui, "Envmap Scale", &mut c.model_env_scale, 0.02, 0.0..=4.0);
+                    ui.separator();
+                    vis_u32(ui, "Cel Bands (0=off)", &mut c.cel_bands, 0..=8);
+                    if c.cel_bands >= 2 {
+                        vis_f32(ui, "Cel Edge Softness", &mut c.cel_softness, 0.005, 0.005..=0.45);
+                    }
+                    vis_f32(ui, "Uber Chrome Scale", &mut c.uber_fx_scale, 0.02, 0.0..=3.0);
+                    vis_f32(ui, "Burn Detail Scale", &mut c.burn_fx_scale, 0.02, 0.0..=3.0);
+                    ui.separator();
+                    vis_f32(ui, "Viewmodel Bright", &mut c.vm_brightness, 0.02, 0.0..=3.0);
+                    vis_f32(ui, "Viewmodel Sat", &mut c.vm_saturation, 0.02, 0.0..=3.0);
+                });
+
+            // --- Section 4: Dynamic Lights & Player Shadows ---
+            egui::CollapsingHeader::new("4. Dynamic Lights & Shadows")
+                .default_open(false)
+                .show(ui, |ui| {
+                    vis_f32(ui, "DLight Intensity", &mut c.dlight_intensity, 0.02, 0.0..=5.0);
+                    vis_f32(ui, "DLight Radius", &mut c.dlight_radius_scale, 0.02, 0.1..=3.0);
+                    ui.separator();
+                    ui.checkbox(&mut c.shadow_pcf_9tap, "9-Tap IGN Soft PCF");
+                    vis_f32(ui, "Shadow Opacity", &mut c.shadow_opacity, 0.02, 0.0..=2.0);
+                    vis_f32(ui, "Shadow Filter Rad", &mut c.shadow_filter_scale, 0.02, 0.2..=3.5);
+                    vis_f32(ui, "Shadow Bias Scale", &mut c.shadow_bias_scale, 0.02, 0.2..=3.0);
+                    ui.checkbox(&mut c.shadow_tint_override, "Override Shadow Color");
+                    if c.shadow_tint_override {
+                        vis_rgb(ui, "Shadow Color", &mut c.shadow_tint, false);
+                    }
+                });
+
+            // --- Section 5: FX & Decals ---
+            egui::CollapsingHeader::new("5. FX, Particles & Decals")
+                .default_open(false)
+                .show(ui, |ui| {
+                    vis_f32(ui, "FX Overbright", &mut c.fx_overbright_scale, 0.02, 0.0..=4.0);
+                    vis_f32(ui, "FX Opacity", &mut c.fx_opacity_scale, 0.02, 0.0..=2.5);
+                    vis_f32(ui, "FX Saturation", &mut c.fx_saturation, 0.02, 0.0..=3.0);
+                    vis_f32(ui, "Decal Opacity", &mut c.decal_opacity_scale, 0.02, 0.0..=2.5);
+                });
+
+            // --- Section 6: Bloom & Auto-Exposure ---
+            egui::CollapsingHeader::new("6. Bloom & Exposure")
+                .default_open(true)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Bloom:").small().color(TEXT_SECONDARY));
+                        egui::ComboBox::from_id_salt("vis_bloom_mode_cb")
+                            .selected_text(c.bloom_mode.label())
+                            .width(136.0)
+                            .show_ui(ui, |ui| {
+                                for m in [
+                                    BloomMode::Off,
+                                    BloomMode::VanillaQuarter,
+                                    BloomMode::Kawase5Mip,
+                                ] {
+                                    ui.selectable_value(&mut c.bloom_mode, m, m.label());
+                                }
+                            });
+                    });
+                    vis_f32(ui, "Bloom Strength", &mut c.bloom_strength, 0.01, 0.0..=2.5);
+                    vis_f32(ui, "Bloom Threshold", &mut c.bloom_threshold, 0.02, 0.0..=5.0);
+                    vis_f32(ui, "Bloom Soft Knee", &mut c.bloom_knee, 0.01, 0.01..=2.0);
+                    vis_f32(ui, "Bloom Firefly Clamp", &mut c.bloom_clamp, 0.1, 0.5..=32.0);
+                    vis_f32(ui, "Kawase Radius", &mut c.bloom_radius, 0.02, 0.2..=3.0);
+                    vis_rgb(ui, "Bloom Tint", &mut c.bloom_tint, true);
+                    ui.checkbox(&mut c.bloom_ignore_map_scale, "Ignore Map Bloom Scale");
+                    ui.separator();
+                    ui.checkbox(&mut c.auto_exposure, "Auto-Exposure");
+                    vis_f32(ui, "EV Bias (Stops)", &mut c.exposure_ev_bias, 0.02, -4.0..=4.0);
+                    vis_f32(ui, "Manual Exp (0=auto)", &mut c.exposure_manual, 0.02, 0.0..=4.0);
+                    vis_f32(ui, "Auto Target Lum", &mut c.exposure_target_lum, 0.01, 0.05..=1.5);
+                    vis_f32(ui, "Adapt Speed Scale", &mut c.exposure_speed_scale, 0.05, 0.1..=10.0);
+                    vis_f32(ui, "Min Clamp (0=map)", &mut c.exposure_min_override, 0.02, 0.0..=3.0);
+                    vis_f32(ui, "Max Clamp (0=map)", &mut c.exposure_max_override, 0.02, 0.0..=6.0);
+                });
+
+            // --- Section 7: Depth-Aware Passes ---
+            egui::CollapsingHeader::new("7. Depth Passes (GTAO, Outlines, DoF, Shafts)")
+                .default_open(false)
+                .show(ui, |ui| {
+                    vis_f32(ui, "GTAO Strength", &mut c.ao_strength, 0.01, 0.0..=1.5);
+                    if c.ao_strength > 0.001 {
+                        vis_f32(ui, "GTAO Radius HU", &mut c.ao_radius, 0.5, 4.0..=128.0);
+                        vis_f32(ui, "GTAO Power", &mut c.ao_power, 0.05, 0.3..=4.0);
+                        vis_f32(ui, "GTAO Bias", &mut c.ao_bias, 0.005, 0.0..=0.35);
+                    }
+                    ui.separator();
+                    vis_f32(ui, "Ink Outline Str", &mut c.outline_strength, 0.02, 0.0..=1.0);
+                    if c.outline_strength > 0.001 {
+                        vis_f32(ui, "Outline Width px", &mut c.outline_thickness, 0.05, 0.5..=4.0);
+                        vis_f32(ui, "Depth Edge Thresh", &mut c.outline_depth_thresh, 0.01, 0.02..=2.0);
+                        vis_f32(ui, "Luma Edge Thresh", &mut c.outline_luma_thresh, 0.01, 0.0..=1.5);
+                        vis_rgb(ui, "Outline Color", &mut c.outline_color, false);
+                        ui.checkbox(&mut c.outline_affect_vm, "Outline Viewmodel");
+                    }
+                    ui.separator();
+                    vis_f32(ui, "DoF Strength", &mut c.dof_strength, 0.02, 0.0..=1.0);
+                    if c.dof_strength > 0.001 {
+                        vis_f32(ui, "Focus Dist HU", &mut c.dof_focus_dist, 5.0, 16.0..=6000.0);
+                        vis_f32(ui, "Focus Range HU", &mut c.dof_focus_range, 5.0, 16.0..=3000.0);
+                        vis_f32(ui, "Max Blur px", &mut c.dof_max_blur, 0.1, 0.5..=20.0);
+                    }
+                    ui.separator();
+                    vis_f32(ui, "Sun Shafts Str", &mut c.sun_shafts_strength, 0.01, 0.0..=2.0);
+                    if c.sun_shafts_strength > 0.001 {
+                        vis_f32(ui, "Shafts Density", &mut c.sun_shafts_density, 0.02, 0.1..=1.5);
+                        vis_f32(ui, "Shafts Decay", &mut c.sun_shafts_decay, 0.005, 0.80..=0.995);
+                        vis_rgb(ui, "Shafts Tint", &mut c.sun_shafts_tint, true);
+                    }
+                    ui.separator();
+                    vis_f32(ui, "Post Depth Fog Str", &mut c.depth_fog_strength, 0.01, 0.0..=1.0);
+                    if c.depth_fog_strength > 0.001 {
+                        vis_f32(ui, "Depth Fog Start", &mut c.depth_fog_start, 20.0, 0.0..=12000.0);
+                        vis_f32(ui, "Depth Fog End", &mut c.depth_fog_end, 25.0, 50.0..=25000.0);
+                        vis_rgb(ui, "Depth Fog RGB", &mut c.depth_fog_color, true);
+                    }
+                });
+
+            // --- Section 8: Tonemap, LUT & Color Grading ---
+            egui::CollapsingHeader::new("8. Tonemap, 3D LUT & Grading")
+                .default_open(true)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Tonemap:").small().color(TEXT_SECONDARY));
+                        egui::ComboBox::from_id_salt("vis_tonemap_cb")
+                            .selected_text(c.tonemap_mode.label())
+                            .width(134.0)
+                            .show_ui(ui, |ui| {
+                                for tm in TonemapMode::ALL {
+                                    ui.selectable_value(&mut c.tonemap_mode, tm, tm.label());
+                                }
+                            });
+                    });
+                    if c.tonemap_mode == TonemapMode::SourceHdr {
+                        vis_f32(ui, "Source Shoulder", &mut c.tonemap_shoulder, 0.01, 0.2..=0.99);
+                    }
+                    vis_f32(ui, "Map LUT Weight", &mut c.map_lut_weight_scale, 0.02, 0.0..=2.0);
+                    ui.separator();
+                    ui.label(egui::RichText::new("Custom .cube / .raw 3D LUT:").small().color(TEXT_MUTED));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut c.custom_lut_path)
+                            .hint_text("/path/to/look.cube")
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.small_button("Load LUT").clicked() {
+                            actions.apply_custom_lut = Some(c.custom_lut_path.clone());
+                        }
+                        if ui.small_button("Clear").clicked() {
+                            c.custom_lut_path.clear();
+                            actions.apply_custom_lut = Some(String::new());
+                        }
+                    });
+                    if let Some(st) = &gui.custom_lut_status {
+                        match st {
+                            Ok(m) => {
+                                ui.label(egui::RichText::new(m).small().color(ACCENT_EMERALD));
+                            }
+                            Err(e) => {
+                                ui.label(egui::RichText::new(e).small().color(ACCENT_RED));
+                            }
+                        }
+                    }
+                    if !c.custom_lut_path.is_empty() {
+                        vis_f32(ui, "Custom LUT Weight", &mut c.custom_lut_weight, 0.02, 0.0..=1.0);
+                    }
+                    ui.separator();
+                    vis_f32(ui, "Contrast", &mut c.contrast, 0.01, 0.2..=2.5);
+                    vis_f32(ui, "Contrast Pivot", &mut c.contrast_pivot, 0.01, 0.02..=0.8);
+                    vis_f32(ui, "Saturation", &mut c.saturation, 0.01, 0.0..=3.0);
+                    vis_f32(ui, "Vibrance", &mut c.vibrance, 0.01, -1.0..=1.5);
+                    vis_f32(ui, "Hue Shift °", &mut c.hue_shift_deg, 1.0, -180.0..=180.0);
+                    vis_f32(ui, "Temperature", &mut c.temperature, 0.01, -1.0..=1.0);
+                    vis_f32(ui, "Tint (G <-> M)", &mut c.tint, 0.01, -1.0..=1.0);
+                    vis_rgb(ui, "Lift (Shadows)", &mut c.lift, true);
+                    vis_rgb(ui, "Gamma (Mids)", &mut c.gamma, true);
+                    vis_rgb(ui, "Gain (Highs)", &mut c.gain, true);
+                    ui.separator();
+                    vis_f32(ui, "CAS Sharpen", &mut c.cas_sharpen, 0.02, 0.0..=1.5);
+                    vis_f32(ui, "Vignette Str", &mut c.vignette_strength, 0.01, 0.0..=1.0);
+                    if c.vignette_strength > 0.001 {
+                        vis_f32(ui, "Vignette Radius", &mut c.vignette_radius, 0.01, 0.2..=1.5);
+                        vis_f32(ui, "Vignette Soft", &mut c.vignette_softness, 0.01, 0.05..=1.0);
+                    }
+                    vis_f32(ui, "Film Grain", &mut c.grain_strength, 0.005, 0.0..=0.25);
+                    if c.grain_strength > 0.001 {
+                        vis_f32(ui, "Grain Size px", &mut c.grain_size, 0.1, 0.5..=4.0);
+                        ui.checkbox(&mut c.grain_colored, "Colored Grain");
+                    }
+                    vis_f32(ui, "Chroma Aberration", &mut c.chroma_aberration, 0.0002, 0.0..=0.02);
+                    vis_u32(ui, "Pixelate Scale", &mut c.pixelate_scale, 1..=16);
+                    vis_u32(ui, "Bayer Dither Bits", &mut c.dither_bits, 0..=8);
+                    vis_f32(ui, "CRT Scanlines", &mut c.scanline_strength, 0.02, 0.0..=1.0);
+                    vis_f32(ui, "Letterbox Aspect", &mut c.letterbox_aspect, 0.05, 0.0..=3.5);
+                });
+
+            // --- Section 9: Layer B Live GLSL Post Shader (F6) ---
+            egui::CollapsingHeader::new("9. Live GLSL Post Shader (F6)")
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new("Custom Vulkan 1.3 GLSL 460 fragment shader:")
+                            .small()
+                            .color(TEXT_MUTED),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut c.custom_post_shader)
+                            .hint_text("~/.config/demforge/shaders/starter_post.frag")
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.small_button("Reload (F6)").clicked() {
+                            actions.reload_custom_post_shader = true;
+                        }
+                        if ui
+                            .small_button("Create Starter")
+                            .on_hover_text("Write documented starter_post.frag in ~/.config/demforge/shaders/")
+                            .clicked()
+                        {
+                            actions.create_starter_post_shader = true;
+                        }
+                        if ui.small_button("Clear").clicked() {
+                            c.custom_post_shader.clear();
+                            actions.clear_custom_post_shader = true;
+                        }
+                    });
+                    if let Some(st) = &gui.custom_shader_status {
+                        match st {
+                            Ok(m) => {
+                                ui.label(egui::RichText::new(m).small().color(ACCENT_EMERALD));
+                            }
+                            Err(e) => {
+                                ui.label(
+                                    egui::RichText::new(e)
+                                        .monospace()
+                                        .small()
+                                        .color(ACCENT_RED),
+                                );
+                            }
+                        }
+                    }
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new("u_post.user_params[0..3] (raw floats):")
+                            .small()
+                            .color(TEXT_MUTED),
+                    );
+                    for row in 0..4 {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!("[{row}]"))
+                                    .monospace()
+                                    .small()
+                                    .color(TEXT_MUTED),
+                            );
+                            for col in 0..4 {
+                                let idx = row * 4 + col;
+                                ui.add(
+                                    egui::DragValue::new(&mut c.user_params[idx])
+                                        .speed(0.02)
+                                        .fixed_decimals(2),
+                                );
+                            }
+                        });
+                    }
+                });
         });
 }
 

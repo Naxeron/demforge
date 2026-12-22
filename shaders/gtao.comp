@@ -1,0 +1,180 @@
+#version 460
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 7) uniform sampler2D u_depth;
+layout(set = 0, binding = 6, rg16f) writeonly uniform image2D u_dst;
+
+layout(set = 0, binding = 10) uniform PostStyleUbo {
+    vec4 bloom_params;
+    vec4 bloom_tint_exp;
+    vec4 exp_ctrl;
+    vec4 ao_params;       // x=strength, y=radius_hu, z=power, w=bias
+    vec4 outline_params;
+    vec4 outline_col_vm;
+    vec4 dof_params;
+    vec4 shafts_params;
+    vec4 shafts_tint_sun;
+    vec4 sun_screen_proj; // xy=sun_uv, z=tan_half_fov_x, w=tan_half_fov_y
+    vec4 depth_fog_col;
+    vec4 depth_fog_range; // x=start, y=end, z=near_plane, w=split_wipe_x
+    vec4 grade_a;
+    vec4 grade_b;
+    vec4 lift_pad;
+    vec4 gamma_pad;
+    vec4 gain_pad;
+    vec4 vig_grain;
+    vec4 fx_retro;
+    uvec4 modes;
+    vec4 vp_info;         // xy=vp_size_px, zw=inv_vp_size_px
+    vec4 cam_info;
+    vec4 user_params[4];
+} u_post;
+
+layout(push_constant) uniform AoPush {
+    vec4 uv_bounds;  // xy = vp_uv_min, zw = vp_uv_max
+    vec4 dst_info;   // x = ao_w, y = ao_h, z = inv_ao_w, w = inv_ao_h
+    vec4 src_info;   // x = inv_sw, y = inv_sh, z = 0, w = 0
+} pc;
+
+const float SKY3D_MAX_D = 1.0 / 131072.0;
+const float PLAYABLE_MAX_D = 0.875;
+
+float linear_depth_from_buf(float d) {
+    return (u_post.depth_fog_range.z * PLAYABLE_MAX_D) / max(d, 1e-7);
+}
+
+vec3 view_pos_from_uv(vec2 v_uv, float lin_z) {
+    vec2 ndc = v_uv * 2.0 - 1.0;
+    return vec3(
+        ndc.x * lin_z * u_post.sun_screen_proj.z,
+        -ndc.y * lin_z * u_post.sun_screen_proj.w,
+        -lin_z
+    );
+}
+
+float ign(vec2 p) {
+    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+
+void main() {
+    ivec2 dim = ivec2(int(pc.dst_info.x), int(pc.dst_info.y));
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= dim.x || gid.y >= dim.y) {
+        return;
+    }
+
+    vec2 v_uv = (vec2(gid) + 0.5) * pc.dst_info.zw;
+    vec2 vp_span = max(pc.uv_bounds.zw - pc.uv_bounds.xy, vec2(1e-4));
+    vec2 uv_min = pc.uv_bounds.xy + pc.src_info.xy * 0.5;
+    vec2 uv_max = pc.uv_bounds.zw - pc.src_info.xy * 0.5;
+    vec2 hdr_uv = clamp(pc.uv_bounds.xy + v_uv * vp_span, uv_min, uv_max);
+
+    float d_c = textureLod(u_depth, hdr_uv, 0.0).r;
+    // Skip skybox (<= 1/131072) and first-person POV viewmodel (>= 0.875)
+    if (d_c <= SKY3D_MAX_D * 1.1 || d_c >= PLAYABLE_MAX_D - 1e-5) {
+        imageStore(u_dst, gid, vec4(1.0, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    float z_c = linear_depth_from_buf(d_c);
+    vec3 P = view_pos_from_uv(v_uv, z_c);
+
+    // Reconstruct crisp view-space normal using min-derivative depth taps (no halos across edges!)
+    vec2 step_uv = pc.dst_info.zw;
+    vec2 uv_r = v_uv + vec2(step_uv.x, 0.0);
+    vec2 uv_l = v_uv - vec2(step_uv.x, 0.0);
+    vec2 uv_d = v_uv + vec2(0.0, step_uv.y);
+    vec2 uv_u = v_uv - vec2(0.0, step_uv.y);
+
+    float dr = textureLod(u_depth, clamp(pc.uv_bounds.xy + uv_r * vp_span, uv_min, uv_max), 0.0).r;
+    float dl = textureLod(u_depth, clamp(pc.uv_bounds.xy + uv_l * vp_span, uv_min, uv_max), 0.0).r;
+    float dd = textureLod(u_depth, clamp(pc.uv_bounds.xy + uv_d * vp_span, uv_min, uv_max), 0.0).r;
+    float du = textureLod(u_depth, clamp(pc.uv_bounds.xy + uv_u * vp_span, uv_min, uv_max), 0.0).r;
+
+    vec3 Pr = view_pos_from_uv(uv_r, linear_depth_from_buf(dr));
+    vec3 Pl = view_pos_from_uv(uv_l, linear_depth_from_buf(dl));
+    vec3 Pd = view_pos_from_uv(uv_d, linear_depth_from_buf(dd));
+    vec3 Pu = view_pos_from_uv(uv_u, linear_depth_from_buf(du));
+
+    vec3 dx_p = (abs(Pr.z - P.z) < abs(P.z - Pl.z)) ? (Pr - P) : (P - Pl);
+    vec3 dy_p = (abs(Pd.z - P.z) < abs(P.z - Pu.z)) ? (Pd - P) : (P - Pu);
+    vec3 N = normalize(cross(dy_p, dx_p));
+    vec3 V = normalize(-P);
+    if (dot(N, V) < 0.0) {
+        N = -N;
+    }
+
+    float radius_hu = max(u_post.ao_params.y, 4.0);
+    float bias = clamp(u_post.ao_params.w, 0.0, 0.45);
+    // Project world-space radius (in Hammer Units) into viewport UV radius
+    float rad_uv_x = radius_hu / max(z_c * u_post.sun_screen_proj.z * 2.0, 1e-3);
+    float rad_uv_y = radius_hu / max(z_c * u_post.sun_screen_proj.w * 2.0, 1e-3);
+    vec2 max_rad = vec2(min(rad_uv_x, 0.12), min(rad_uv_y, 0.12));
+    if (max(max_rad.x * pc.dst_info.x, max_rad.y * pc.dst_info.y) < 1.25) {
+        imageStore(u_dst, gid, vec4(1.0, z_c, 0.0, 0.0));
+        return;
+    }
+
+    // Horizon-based GTAO over 4 rotated directions x 3 steps per side (24 taps, super crisp & fast)
+    float noise = ign(vec2(gid));
+    float step_jitter = ign(vec2(gid) + vec2(37.0, 17.0));
+    float occ = 0.0;
+    const int DIRS = 4;
+    const int STEPS = 3;
+
+    for (int i = 0; i < DIRS; ++i) {
+        float ang = (float(i) + noise) * (3.14159265 / float(DIRS));
+        vec2 dir = vec2(cos(ang), sin(ang)) * max_rad;
+
+        float max_sin_pos = bias;
+        float max_sin_neg = bias;
+
+        for (int s = 1; s <= STEPS; ++s) {
+            float frac = (float(s) - 0.5 + step_jitter * 0.5) / float(STEPS);
+            frac = frac * frac * 0.85 + frac * 0.15;
+
+            // Positive direction
+            vec2 suv_p = v_uv + dir * frac;
+            if (suv_p.x > 0.002 && suv_p.x < 0.998 && suv_p.y > 0.002 && suv_p.y < 0.998) {
+                float ds = textureLod(u_depth, clamp(pc.uv_bounds.xy + suv_p * vp_span, uv_min, uv_max), 0.0).r;
+                if (ds > SKY3D_MAX_D * 1.1 && ds < PLAYABLE_MAX_D - 1e-5) {
+                    vec3 Ps = view_pos_from_uv(suv_p, linear_depth_from_buf(ds));
+                    vec3 diff = Ps - P;
+                    float d2 = dot(diff, diff);
+                    float dist = sqrt(max(d2, 1e-6));
+                    float falloff = clamp(1.0 - (dist / (radius_hu * 1.65)) * (dist / (radius_hu * 1.65)), 0.0, 1.0);
+                    float sh = dot(diff / dist, N);
+                    if (sh > max_sin_pos) {
+                        max_sin_pos = mix(max_sin_pos, sh, falloff);
+                    }
+                }
+            }
+
+            // Negative direction
+            vec2 suv_n = v_uv - dir * frac;
+            if (suv_n.x > 0.002 && suv_n.x < 0.998 && suv_n.y > 0.002 && suv_n.y < 0.998) {
+                float ds = textureLod(u_depth, clamp(pc.uv_bounds.xy + suv_n * vp_span, uv_min, uv_max), 0.0).r;
+                if (ds > SKY3D_MAX_D * 1.1 && ds < PLAYABLE_MAX_D - 1e-5) {
+                    vec3 Ps = view_pos_from_uv(suv_n, linear_depth_from_buf(ds));
+                    vec3 diff = Ps - P;
+                    float d2 = dot(diff, diff);
+                    float dist = sqrt(max(d2, 1e-6));
+                    float falloff = clamp(1.0 - (dist / (radius_hu * 1.65)) * (dist / (radius_hu * 1.65)), 0.0, 1.0);
+                    float sh = dot(diff / dist, N);
+                    if (sh > max_sin_neg) {
+                        max_sin_neg = mix(max_sin_neg, sh, falloff);
+                    }
+                }
+            }
+        }
+
+        occ += clamp(max_sin_pos - bias, 0.0, 1.0) + clamp(max_sin_neg - bias, 0.0, 1.0);
+    }
+
+    float ao = 1.0 - clamp(occ * (0.5 / float(DIRS)), 0.0, 1.0);
+    // Gentle distance fade beyond 1800 HU so distant hills don't over-darken
+    float dist_fade = 1.0 - smoothstep(1400.0, 2800.0, z_c);
+    ao = mix(1.0, pow(clamp(ao, 0.0, 1.0), max(u_post.ao_params.z, 0.2)), dist_fade);
+    imageStore(u_dst, gid, vec4(ao, z_c, 0.0, 0.0));
+}
