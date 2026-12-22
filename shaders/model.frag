@@ -1,7 +1,14 @@
 #version 460
 #extension GL_EXT_nonuniform_qualifier : require
+#ifdef RT_HYBRID
+#extension GL_EXT_ray_query : require
+#extension GL_GOOGLE_include_directive : require
+#endif
 
 layout(set = 0, binding = 0) uniform sampler u_world_sampler;
+#ifdef RT_HYBRID
+layout(set = 0, binding = 1) uniform sampler2DArray u_lightmap;
+#endif
 layout(set = 0, binding = 2) uniform texture2D u_textures[];
 layout(set = 0, binding = 4) uniform sampler u_clamp_sampler;
 layout(set = 0, binding = 5) uniform textureCube u_cubemaps[];
@@ -46,6 +53,10 @@ layout(set = 0, binding = 3) uniform SceneUniforms {
     vec4 st_sky_params;
     vec4 st_sky_extra;
     uvec4 st_flags;         // x = bit0: sky_solid, bit1: shadow_9tap; y = cel_bands
+    vec4 st_rt_refl;        // x = refl_str, y = refl_rough, z = water_refl, w = uber_refl
+    vec4 st_rt_shadow;      // x = sun_shadows, y = cone_tan, z = dlight_shadows, w = wetness
+    vec4 st_rt_ao_gi;       // x = ao_str, y = ao_rad, z = gi_str, w = gi_rad
+    uvec4 st_rt_flags;      // x = bit0: rt_active, bit1: dyn_models; y = shadow_samples, z = ao_samples, w = frame
 #endif
 } u_scene;
 
@@ -69,6 +80,11 @@ layout(set = 1, binding = 2, std430) readonly buffer ModelMaterials {
 layout(set = 1, binding = 3) uniform textureCube u_char_cubemaps[];
 #ifdef MODEL_CLOAK
 layout(set = 1, binding = 4) uniform sampler2D u_refract_bg;
+#endif
+
+#ifdef RT_HYBRID
+#define RT_SET 3
+#include "rt_common.glsl"
 #endif
 
 layout(push_constant) uniform ModelPush {
@@ -223,6 +239,11 @@ vec3 eval_dlights(vec3 world_pos, vec3 n) {
     if (count == 0u) {
         return vec3(0.0);
     }
+#ifdef RT_HYBRID
+    bool is_vm = (u_scene.dlight_info.w & 0x40000000u) != 0u;
+    bool rt_dl_ok = ((u_scene.st_rt_flags.x & 1u) != 0u) && !is_vm && (u_scene.st_rt_shadow.z > 0.001);
+    float rt_dl_str = clamp(u_scene.st_rt_shadow.z, 0.0, 1.0);
+#endif
     vec3 acc = vec3(0.0);
     for (uint i = 0u; i < count; ++i) {
         vec3 to_l = u_scene.dlight_pos_rad[i].xyz - world_pos;
@@ -235,7 +256,23 @@ vec3 eval_dlights(vec3 world_pos, vec3 n) {
             atten = atten * atten;
             vec3 ldir = to_l * inv_d;
             float ndl = clamp(dot(n, ldir) * 0.65 + 0.35, 0.15, 1.0);
+#ifdef RT_HYBRID
+            float vis = 1.0;
+            if (rt_dl_ok && dist > 10.0) {
+                // World & moving doors block explosions through walls cleanly without self-shadowing muzzle flashes
+                bool occ = rt_trace_occluded(
+                    world_pos + n * 1.5,
+                    ldir,
+                    0.5,
+                    max(dist - 5.0, 1.0),
+                    RT_MASK_WORLD | RT_MASK_SUBMODEL
+                );
+                vis = occ ? (1.0 - rt_dl_str) : 1.0;
+            }
+            acc += u_scene.dlight_col[i].rgb * (atten * ndl * vis);
+#else
             acc += u_scene.dlight_col[i].rgb * (atten * ndl);
+#endif
         }
     }
     return acc;
@@ -781,9 +818,36 @@ void main() {
     // combined with TF2's `2.0 * lightwarp` (peaking ~1.5x on lit side), matches Valve `skin_ps20b.fxc`!
     vec3 sun_col = u_scene.sun_color_fog_start.rgb * lm_scale;
     vec3 dlight = eval_dlights(v_world_pos, n);
+#ifdef RT_HYBRID
+    bool rt_model_ok = (u_scene.st_rt_flags.x & 1u) != 0u;
+    vec3 shadow_mul = vec3(1.0);
+    if (rt_model_ok && u_scene.st_rt_shadow.x > 0.001 && !is_vm_pass && invuln_state == 0u && shadow_slot != 0xFFu) {
+        // True pixel-accurate world + door + player RT shadows across mercenaries & carts!
+        if (sun_vis > 0.01 && ndotl_pos > 0.02) {
+            float rt_sun_occ = rt_eval_soft_shadow(
+                v_world_pos,
+                geo_n,
+                sun_dir,
+                u_scene.st_rt_shadow.y,
+                u_scene.st_rt_flags.y,
+                RT_MASK_ALL,
+                2.0,
+                6000.0,
+                gl_FragCoord.xy
+            );
+            sun_vis *= (1.0 - clamp(rt_sun_occ * u_scene.st_rt_shadow.x * u_scene.st_water_extra.y, 0.0, 0.92));
+        }
+        if (u_scene.st_rt_shadow.x < 0.99) {
+            shadow_mul = eval_player_shadows(v_world_pos, geo_n, shadow_slot);
+        }
+    } else if (invuln_state == 0u && shadow_slot != 0xFFu) {
+        shadow_mul = eval_player_shadows(v_world_pos, geo_n, shadow_slot);
+    }
+#else
     vec3 shadow_mul = (invuln_state == 0u && shadow_slot != 0xFFu)
         ? eval_player_shadows(v_world_pos, geo_n, shadow_slot)
         : vec3(1.0);
+#endif
 #ifdef STYLE_CUSTOM
     vec3 diffuse_light = (
         vrad_amb * u_scene.st_model_light.x
@@ -924,6 +988,20 @@ void main() {
                 refl_v,
                 0.0
             ).rgb;
+#ifdef RT_HYBRID
+            if (rt_model_ok && u_scene.st_rt_refl.w > 0.001) {
+                // Live ray-traced map, skybox, explosion, & player chrome reflections on Übercharged mercenaries!
+                float hit_t;
+                vec3 rt_orig = is_vm_pass ? v_world_pos : (v_world_pos + geo_n * 1.8);
+                vec3 rt_uber = rt_trace_radiance(rt_orig, refl_v, is_vm_pass ? 10.0 : 0.75, 8000.0, RT_MASK_ALL, 0.5, hit_t);
+                // Keep Uber chrome bright & readable even in shadowed interiors
+                rt_uber = rt_uber * 1.45 + vec3(0.12);
+                env_refl = mix(env_refl, rt_uber, clamp(u_scene.st_rt_refl.w, 0.0, 1.0));
+                if (u_scene.st_rt_refl.w > 1.0) {
+                    env_refl *= u_scene.st_rt_refl.w;
+                }
+            }
+#endif
             float env_mask = has_selfillum_fresnel
                 ? (norm_alpha_envmask ? 0.0 : albedo.a)
                 : (norm_alpha_envmask && bump_id != 0u ? bump_alpha : (base_alpha_envmask ? albedo.a : 1.0));
@@ -934,6 +1012,26 @@ void main() {
 #endif
         } else {
             vec3 env_refl = sample_entity_env(refl_v, 1.0);
+#ifdef RT_HYBRID
+            if (rt_model_ok && u_scene.st_rt_refl.x > 0.001) {
+                vec3 rdir = refl_v;
+                float rough = u_scene.st_rt_refl.y;
+                if (rough > 0.002) {
+                    vec3 tang, bitang;
+                    rt_make_onb(refl_v, tang, bitang);
+                    float a = rt_ign(gl_FragCoord.xy) * 6.2831853;
+                    float r = sqrt(rt_ign(gl_FragCoord.xy + vec2(17.0, 31.0))) * rough;
+                    rdir = normalize(refl_v + (tang * cos(a) + bitang * sin(a)) * r);
+                }
+                float hit_t;
+                vec3 rt_orig = is_vm_pass ? v_world_pos : (v_world_pos + geo_n * 1.8);
+                vec3 rt_m = rt_trace_radiance(rt_orig, rdir, is_vm_pass ? 10.0 : 0.75, 8000.0, RT_MASK_ALL, 1.0, hit_t);
+                env_refl = mix(env_refl, rt_m, clamp(u_scene.st_rt_refl.x, 0.0, 1.0));
+                if (u_scene.st_rt_refl.x > 1.0) {
+                    env_refl *= u_scene.st_rt_refl.x;
+                }
+            }
+#endif
             float env_mask = 1.0;
             if (norm_alpha_envmask && bump_id != 0u) {
                 env_mask = bump_alpha;

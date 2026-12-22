@@ -1,0 +1,59 @@
+#version 460
+
+#ifdef BLUR_H
+layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
+#else
+layout(local_size_x = 8, local_size_y = 32, local_size_z = 1) in;
+#endif
+
+layout(set = 0, binding = 0) uniform sampler2D u_tex0;
+layout(set = 0, binding = 6, rgba16f) writeonly uniform image2D u_dst;
+
+layout(push_constant) uniform GiBlurPush {
+    vec4 uv_bounds;
+    vec4 dst_info; // x = w, y = h, z = inv_w, w = inv_h
+    vec4 src_info;
+} pc;
+
+void main() {
+    ivec2 dim = ivec2(int(pc.dst_info.x), int(pc.dst_info.y));
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= dim.x || gid.y >= dim.y) {
+        return;
+    }
+
+    vec2 texel = pc.dst_info.zw;
+    vec2 uv = (vec2(gid) + 0.5) * texel;
+    vec4 center = textureLod(u_tex0, uv, 0.0);
+    float c_z = center.a;
+    if (c_z <= 0.01) {
+        imageStore(u_dst, gid, vec4(0.0));
+        return;
+    }
+
+#ifdef BLUR_H
+    vec2 dir = vec2(texel.x * 1.5, 0.0);
+#else
+    vec2 dir = vec2(0.0, texel.y * 1.5);
+#endif
+
+    // Wide 11-tap depth-preserving bilateral filter (smooth indirect light, razor-sharp silhouettes)
+    const float w_sp[6] = float[6](0.20, 0.17, 0.13, 0.09, 0.05, 0.025);
+    vec3 sum_gi = center.rgb * w_sp[0];
+    float sum_w = w_sp[0];
+    float z_scale = 1.0 / max(c_z * 0.075, 3.0);
+
+    for (int i = 1; i <= 5; ++i) {
+        vec2 off = dir * float(i);
+        vec4 sp = textureLod(u_tex0, clamp(uv + off, vec2(0.001), vec2(0.999)), 0.0);
+        vec4 sn = textureLod(u_tex0, clamp(uv - off, vec2(0.001), vec2(0.999)), 0.0);
+        float wz_p = (sp.a > 0.01) ? exp(-abs(sp.a - c_z) * z_scale) : 0.0;
+        float wz_n = (sn.a > 0.01) ? exp(-abs(sn.a - c_z) * z_scale) : 0.0;
+        float wp = w_sp[i] * wz_p;
+        float wn = w_sp[i] * wz_n;
+        sum_gi += sp.rgb * wp + sn.rgb * wn;
+        sum_w += wp + wn;
+    }
+
+    imageStore(u_dst, gid, vec4(sum_gi / max(sum_w, 1e-4), c_z));
+}

@@ -232,6 +232,11 @@ pub struct GuiState {
     pub compare_split_x: f32,
     pub custom_shader_status: Option<Result<String, String>>,
     pub custom_lut_status: Option<Result<String, String>>,
+    pub rt_supported: bool,
+    pub rt_dyn_tris: u32,
+    pub rt_instances: u32,
+    pub pt_accum_spp: u32,
+    pub pt_target_spp: u32,
 
     // Editing / Timeline state
     pub mark_in: Option<i32>,
@@ -321,6 +326,7 @@ pub struct GuiActions {
     pub clear_custom_post_shader: bool,
     pub create_starter_post_shader: bool,
     pub copy_preset_cfg: bool,
+    pub reset_pt_accum: bool,
 }
 
 /// Apply our crisp DaVinci-style dark NLE studio visuals once on startup.
@@ -488,6 +494,24 @@ pub fn build_ui(
                     if gui.compare_vanilla_held {
                         ui.label(
                             egui::RichText::new("[VANILLA]")
+                                .strong()
+                                .small()
+                                .color(ACCENT_AMBER),
+                        );
+                    } else if gui.visual_preset == VisualPreset::Custom
+                        && gui.visual_custom.pt_enabled
+                        && gui.rt_supported
+                    {
+                        let badge = if gui.pt_target_spp == 0 {
+                            format!("[PT {} spp]", gui.pt_accum_spp)
+                        } else if gui.pt_accum_spp >= gui.pt_target_spp {
+                            format!("[PT {} spp ✓]", gui.pt_accum_spp)
+                        } else {
+                            format!("[PT {}/{}]", gui.pt_accum_spp, gui.pt_target_spp)
+                        };
+                        ui.label(
+                            egui::RichText::new(badge)
+                                .monospace()
                                 .strong()
                                 .small()
                                 .color(ACCENT_AMBER),
@@ -2177,6 +2201,198 @@ fn draw_visuals_tab(ui: &mut egui::Ui, gui: &mut GuiState, actions: &mut GuiActi
                             }
                         });
                     }
+                });
+
+            // --- Section 10: Hardware Ray Tracing (VK_KHR_ray_query Hybrid RT) ---
+            egui::CollapsingHeader::new("10. Ray Tracing (Hardware)")
+                .default_open(c.rt_enabled)
+                .show(ui, |ui| {
+                    if !gui.rt_supported {
+                        ui.label(
+                            egui::RichText::new("Hardware Ray Tracing unavailable on this GPU/driver.")
+                                .small()
+                                .color(ACCENT_RED),
+                        );
+                    } else if c.rt_any_enabled() {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "VK_KHR_ray_query Active  |  {} dyn tris, {} TLAS inst",
+                                gui.rt_dyn_tris, gui.rt_instances
+                            ))
+                            .monospace()
+                            .small()
+                            .color(ACCENT_EMERALD),
+                        );
+                    } else {
+                        ui.label(
+                            egui::RichText::new("VK_KHR_ray_query Ready (0 ms cost when off)")
+                                .small()
+                                .color(TEXT_MUTED),
+                        );
+                    }
+                    ui.add_enabled_ui(gui.rt_supported, |ui| {
+                        ui.horizontal(|ui| {
+                            if ui.checkbox(&mut c.rt_enabled, "Enable Hardware RT").changed()
+                                && c.rt_enabled
+                                && !c.rt_any_enabled()
+                            {
+                                // Give instant visible feedback when toggling on from a Vanilla/clean Custom base
+                                c.rt_refl_strength = 0.85;
+                                c.rt_water_refl = 1.0;
+                                c.rt_uber_refl = 0.90;
+                                c.rt_sun_shadows = 1.0;
+                                c.rt_dlight_shadows = 1.0;
+                                c.rt_ao_strength = 0.55;
+                                c.rt_gi_strength = 0.42;
+                            }
+                            if ui.small_button("Balanced").clicked() {
+                                *c = VisualConfig::template_ray_traced();
+                            }
+                            if ui.small_button("Rainy").clicked() {
+                                *c = VisualConfig::template_ray_traced_rainy();
+                            }
+                        });
+
+                        ui.add_enabled_ui(c.rt_enabled, |ui| {
+                            ui.separator();
+                            ui.label(
+                                egui::RichText::new("Reflections (Water / Metal / Über / Wet)")
+                                    .small()
+                                    .color(TEXT_MUTED),
+                            );
+                            vis_f32(ui, "RT Reflections", &mut c.rt_refl_strength, 0.02, 0.0..=1.5);
+                            vis_f32(ui, "Gloss Roughness", &mut c.rt_refl_roughness, 0.005, 0.0..=0.35);
+                            vis_f32(ui, "RT Water Mirror", &mut c.rt_water_refl, 0.02, 0.0..=1.5);
+                            vis_f32(ui, "RT Über Chrome", &mut c.rt_uber_refl, 0.02, 0.0..=1.5);
+                            vis_f32(ui, "Wet Glossy Floors", &mut c.rt_wetness, 0.02, 0.0..=1.0);
+
+                            ui.separator();
+                            ui.label(
+                                egui::RichText::new("Shadows (Sun / Players / Explosions)")
+                                    .small()
+                                    .color(TEXT_MUTED),
+                            );
+                            vis_f32(ui, "RT Sun & Players", &mut c.rt_sun_shadows, 0.02, 0.0..=1.0);
+                            vis_f32(ui, "Softness (deg)", &mut c.rt_shadow_softness, 0.05, 0.0..=5.0);
+                            vis_u32(ui, "Shadow Samples", &mut c.rt_shadow_samples, 1..=4);
+                            vis_f32(ui, "RT DLight Shadows", &mut c.rt_dlight_shadows, 0.02, 0.0..=1.0);
+
+                            ui.separator();
+                            ui.label(
+                                egui::RichText::new("RTAO & 1-Bounce Colored GI (Half-Res)")
+                                    .small()
+                                    .color(TEXT_MUTED),
+                            );
+                            vis_f32(ui, "Hardware RTAO", &mut c.rt_ao_strength, 0.02, 0.0..=1.5);
+                            vis_f32(ui, "RTAO Radius HU", &mut c.rt_ao_radius, 1.0, 8.0..=180.0);
+                            vis_f32(ui, "1-Bounce RT GI", &mut c.rt_gi_strength, 0.02, 0.0..=1.5);
+                            vis_f32(ui, "GI Radius HU", &mut c.rt_gi_radius, 4.0, 40.0..=640.0);
+                            vis_u32(ui, "AO/GI Rays/px", &mut c.rt_ao_samples, 1..=8);
+
+                            ui.separator();
+                            ui.checkbox(
+                                &mut c.rt_dynamic_models,
+                                "Dynamic Skinned Players & Carts in BLAS",
+                            );
+                        });
+                    });
+                });
+
+            // --- Section 11: Phase 2 Full Path Tracing ("TF2 RTX") ---
+            egui::CollapsingHeader::new("11. Path Tracing (TF2 RTX)")
+                .default_open(c.pt_enabled)
+                .show(ui, |ui| {
+                    if !gui.rt_supported {
+                        ui.label(
+                            egui::RichText::new("Hardware Ray Tracing unavailable on this GPU/driver.")
+                                .small()
+                                .color(ACCENT_RED),
+                        );
+                    } else if c.pt_enabled {
+                        let status = if gui.pt_target_spp == 0 {
+                            format!("Path Tracing Active  |  {} spp (unlimited)", gui.pt_accum_spp)
+                        } else if gui.pt_accum_spp >= gui.pt_target_spp {
+                            format!("Converged  |  {} / {} spp (paused idle)", gui.pt_accum_spp, gui.pt_target_spp)
+                        } else if gui.pt_accum_spp <= 2 {
+                            format!("Interactive Denoised  |  {} / {} spp", gui.pt_accum_spp, gui.pt_target_spp)
+                        } else {
+                            format!("Accumulating  |  {} / {} spp", gui.pt_accum_spp, gui.pt_target_spp)
+                        };
+                        ui.label(
+                            egui::RichText::new(status)
+                                .monospace()
+                                .small()
+                                .color(if gui.pt_target_spp > 0 && gui.pt_accum_spp >= gui.pt_target_spp {
+                                    ACCENT_EMERALD
+                                } else {
+                                    ACCENT_AMBER
+                                }),
+                        );
+                        if gui.pt_target_spp > 0 {
+                            let frac = (gui.pt_accum_spp as f32 / gui.pt_target_spp as f32).clamp(0.0, 1.0);
+                            ui.add(egui::ProgressBar::new(frac).desired_height(6.0));
+                        }
+                    } else {
+                        ui.label(
+                            egui::RichText::new("Multi-bounce GGX Path Tracer + Progressive Accumulator (pause to converge)")
+                                .small()
+                                .color(TEXT_MUTED),
+                        );
+                    }
+
+                    ui.add_enabled_ui(gui.rt_supported, |ui| {
+                        ui.horizontal(|ui| {
+                            if ui.checkbox(&mut c.pt_enabled, "Enable Path Tracing (TF2 RTX)").changed()
+                                && c.pt_enabled
+                            {
+                                c.rt_enabled = false;
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            if ui.small_button("TF2 RTX").clicked() {
+                                *c = VisualConfig::template_path_traced();
+                            }
+                            if ui.small_button("Golden Sun RTX").clicked() {
+                                *c = VisualConfig::template_path_traced_golden();
+                            }
+                            if c.pt_enabled && ui.small_button("Reset Accum").clicked() {
+                                actions.reset_pt_accum = true;
+                            }
+                        });
+
+                        ui.add_enabled_ui(c.pt_enabled, |ui| {
+                            ui.separator();
+                            ui.label(
+                                egui::RichText::new("Integrator & Progressive Sampling")
+                                    .small()
+                                    .color(TEXT_MUTED),
+                            );
+                            vis_u32(ui, "Max Bounces", &mut c.pt_bounces, 1..=6);
+                            vis_u32(ui, "SPP / Frame", &mut c.pt_spp_per_frame, 1..=8);
+                            vis_u32(ui, "Max Accum SPP (0=∞)", &mut c.pt_max_accum, 0..=2048);
+                            vis_u32(ui, "Screenshot SPP", &mut c.pt_screenshot_spp, 1..=1024);
+                            ui.checkbox(&mut c.pt_denoise, "À-Trous Albedo-Demod Denoiser");
+
+                            ui.separator();
+                            ui.label(
+                                egui::RichText::new("Physical Lighting & Materials")
+                                    .small()
+                                    .color(TEXT_MUTED),
+                            );
+                            vis_f32(ui, "Sun Radius °", &mut c.pt_sun_radius_deg, 0.05, 0.05..=12.0);
+                            vis_f32(ui, "Sun Intensity", &mut c.pt_sun_intensity, 0.02, 0.0..=5.0);
+                            vis_f32(ui, "Sky Intensity", &mut c.pt_sky_intensity, 0.02, 0.0..=5.0);
+                            vis_f32(ui, "Map Lights Scale", &mut c.pt_world_light_scale, 0.02, 0.0..=5.0);
+                            vis_f32(ui, "Emissive Scale", &mut c.pt_emissive_scale, 0.02, 0.0..=5.0);
+                            vis_f32(ui, "Roughness Bias", &mut c.pt_roughness_bias, 0.01, -0.5..=0.5);
+                            vis_f32(ui, "Wet Glossy Floors", &mut c.rt_wetness, 0.02, 0.0..=1.0);
+                            vis_f32(ui, "Firefly Clamp", &mut c.pt_firefly_clamp, 0.25, 1.0..=64.0);
+                            ui.checkbox(
+                                &mut c.rt_dynamic_models,
+                                "Dynamic Skinned Players & Carts in BLAS",
+                            );
+                        });
+                    });
                 });
         });
 }

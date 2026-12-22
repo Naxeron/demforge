@@ -1,0 +1,109 @@
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 1, rgba16f) writeonly uniform image2D u_dst_a;
+layout(set = 0, binding = 4) uniform sampler2D u_src_a;
+layout(set = 0, binding = 5) uniform sampler2D u_src_b;
+layout(set = 0, binding = 6) uniform sampler2D u_gbuf;
+layout(set = 0, binding = 8, rgba16f) writeonly uniform image2D u_dst_b;
+layout(set = 0, binding = 10) uniform sampler2D u_albedo;
+
+layout(push_constant) uniform PtDenoisePush {
+    ivec4 vp_rect; // x = vx, y = vy, z = vw, w = vh
+    vec4 params;   // x = step_size, y = src_is_b (0/1), z = blend_weight, w = sigma_luma
+} pc;
+
+vec3 oct_decode(vec2 e) {
+    vec3 v = vec3(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
+    if (v.z < 0.0) {
+        vec2 s = vec2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
+        v.xy = (1.0 - abs(v.yx)) * s;
+    }
+    return normalize(v);
+}
+
+float luma_lin(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+vec3 fetch_src(ivec2 p, bool src_is_b) {
+    return src_is_b ? texelFetch(u_src_b, p, 0).rgb : texelFetch(u_src_a, p, 0).rgb;
+}
+
+void store_dst(ivec2 p, vec3 col, bool src_is_b) {
+    if (src_is_b) {
+        imageStore(u_dst_a, p, vec4(col, 1.0));
+    } else {
+        imageStore(u_dst_b, p, vec4(col, 1.0));
+    }
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= pc.vp_rect.z || gid.y >= pc.vp_rect.w) {
+        return;
+    }
+    ivec2 lo = pc.vp_rect.xy;
+    ivec2 hi = pc.vp_rect.xy + pc.vp_rect.zw - ivec2(1);
+    ivec2 px = lo + gid;
+    bool src_is_b = pc.params.y > 0.5;
+
+    vec3 c0 = fetch_src(px, src_is_b);
+    vec4 g0 = texelFetch(u_gbuf, px, 0);
+    float z0 = g0.z;
+    // Skip skybox pixels (keep razor-sharp skybox)
+    if (z0 <= 0.01) {
+        store_dst(px, c0, src_is_b);
+        return;
+    }
+
+    vec4 a0 = texelFetch(u_albedo, px, 0);
+    bool demod0 = a0.a > 0.5;
+    vec3 alb0 = max(a0.rgb, vec3(0.05));
+    vec3 sig0 = demod0 ? (c0 / alb0) : c0;
+
+    vec3 n0 = oct_decode(g0.xy);
+    float l0 = luma_lin(sig0);
+    int step = max(int(pc.params.x + 0.5), 1);
+    float z_inv = 1.0 / max(z0 * 0.045, 2.0);
+    // Keep reflections/glass/emissives tighter so sharp speculars don't smear
+    float l_sigma = demod0 ? pc.params.w : (pc.params.w * 0.45);
+    float l_inv = 1.0 / max(l_sigma * (0.28 + l0), 0.10);
+
+    const float kw[3] = float[3](0.375, 0.25, 0.0625);
+    vec3 sum_s = sig0 * (kw[0] * kw[0]);
+    float sum_w = kw[0] * kw[0];
+
+    for (int dy = -2; dy <= 2; ++dy) {
+        for (int dx = -2; dx <= 2; ++dx) {
+            if (dx == 0 && dy == 0) {
+                continue;
+            }
+            ivec2 q = clamp(px + ivec2(dx, dy) * step, lo, hi);
+            vec4 g1 = texelFetch(u_gbuf, q, 0);
+            if (g1.z <= 0.01) {
+                continue;
+            }
+            vec4 a1 = texelFetch(u_albedo, q, 0);
+            bool demod1 = a1.a > 0.5;
+            if (demod1 != demod0) {
+                continue;
+            }
+            vec3 n1 = oct_decode(g1.xy);
+            float wn = pow(max(dot(n0, n1), 0.0), 32.0);
+            float wz = exp(-abs(g1.z - z0) * z_inv);
+            vec3 c1 = fetch_src(q, src_is_b);
+            vec3 sig1 = demod1 ? (c1 / max(a1.rgb, vec3(0.05))) : c1;
+            float wl = exp(-abs(luma_lin(sig1) - l0) * l_inv);
+            float w = kw[abs(dx)] * kw[abs(dy)] * wn * wz * wl;
+            sum_s += sig1 * w;
+            sum_w += w;
+        }
+    }
+
+    vec3 filtered_sig = sum_s / max(sum_w, 1e-5);
+    vec3 filtered = demod0 ? (filtered_sig * alb0) : filtered_sig;
+    vec3 out_c = mix(c0, filtered, clamp(pc.params.z, 0.0, 1.0));
+    store_dst(px, out_c, src_is_b);
+}

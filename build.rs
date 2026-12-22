@@ -77,6 +77,11 @@ fn main() {
         "shaders/composite.frag",
         "shaders/composite_custom.frag",
         "shaders/gtao.comp",
+        "shaders/rt_skin.comp",
+        "shaders/rt_ao_gi.comp",
+        "shaders/rt_pathtrace.comp",
+        "shaders/rt_pt_denoise.comp",
+        "shaders/pt_blit.frag",
         "shaders/egui.vert",
         "shaders/egui.frag",
         "shaders/vgui.vert",
@@ -123,7 +128,18 @@ fn main() {
         ("shaders/kawase_bloom.comp", "kawase_up.comp.spv", &["-DKAWASE_UP"]),
         ("shaders/gtao_blur.comp", "gtao_blur_h.comp.spv", &["-DBLUR_H"]),
         ("shaders/gtao_blur.comp", "gtao_blur_v.comp.spv", &["-DBLUR_V"]),
+        // Hardware Ray Tracing (VK_KHR_ray_query) Hybrid variants — Vanilla & non-RT SPIR-V untouched!
+        ("shaders/rt_gi_blur.comp", "rt_gi_blur_h.comp.spv", &["-DBLUR_H"]),
+        ("shaders/rt_gi_blur.comp", "rt_gi_blur_v.comp.spv", &["-DBLUR_V"]),
+        ("shaders/world.frag", "world_rt_opaque.frag.spv", &["-DOPAQUE_ONLY", "-DSTYLE_CUSTOM", "-DRT_HYBRID"]),
+        ("shaders/world.frag", "world_rt_nocull.frag.spv", &["-DWORLD_NOCULL", "-DSTYLE_CUSTOM", "-DRT_HYBRID"]),
+        ("shaders/world.frag", "world_rt.frag.spv", &["-DSTYLE_CUSTOM", "-DRT_HYBRID"]),
+        ("shaders/model.frag", "model_rt_opaque.frag.spv", &["-DOPAQUE_ONLY", "-DSTYLE_CUSTOM", "-DRT_HYBRID"]),
+        ("shaders/model.frag", "model_rt_nocull.frag.spv", &["-DMODEL_NOCULL", "-DSTYLE_CUSTOM", "-DRT_HYBRID"]),
+        ("shaders/model.frag", "model_rt_cloak.frag.spv", &["-DMODEL_CLOAK", "-DSTYLE_CUSTOM", "-DRT_HYBRID"]),
+        ("shaders/model.frag", "model_rt.frag.spv", &["-DSTYLE_CUSTOM", "-DRT_HYBRID"]),
     ];
+    println!("cargo:rerun-if-changed=shaders/rt_common.glsl");
     for &(src, out_name, defs) in variants {
         compile(src, out_name, defs);
     }

@@ -107,6 +107,7 @@ fn parse_cli() -> CliOpts {
     let mut preset_spec: Option<String> = None;
     let mut lut_override: Option<String> = None;
     let mut post_shader_override: Option<String> = None;
+    let mut pt_spp_override: Option<u32> = None;
     let mut win_width: Option<u32> = None;
     let mut win_height: Option<u32> = None;
 
@@ -131,6 +132,7 @@ fn parse_cli() -> CliOpts {
                        --hud-minmode          Enable TF2 HUD minimal mode (cl_hud_minmode 1)\n  \
                        --match-hud <MODE>     Match status bar: auto (default), on, or off (tf_use_match_hud)\n  \
                        --preset <SPEC>        Visual preset: vanilla (default), upgraded, custom[:name], or <file.cfg>\n  \
+                       --pt-spp <N>           Samples per pixel for Path-Traced --screenshot renders (default 64)\n  \
                        --lut <FILE>           Load a custom .cube / .raw 3D LUT (activates Custom if on Vanilla)\n  \
                        --post-shader <FILE>   Load a custom GLSL 460 fragment post shader (activates Custom if on Vanilla)\n  \
                        --width <PX>           Initial window width in logical pixels (default 1600)\n  \
@@ -189,6 +191,7 @@ fn parse_cli() -> CliOpts {
                 }
             }
             "--preset" => preset_spec = args.next(),
+            "--pt-spp" => pt_spp_override = args.next().and_then(|s| s.parse().ok()),
             "--lut" => lut_override = args.next(),
             "--post-shader" => post_shader_override = args.next(),
             "--width" => win_width = args.next().and_then(|s| s.parse().ok()),
@@ -237,6 +240,10 @@ fn parse_cli() -> CliOpts {
         }
         visual_custom.custom_post_shader = sh;
         visual_preset = VisualPreset::Custom;
+    }
+    if let Some(spp) = pt_spp_override {
+        let s = spp.clamp(1, 2048);
+        visual_custom.pt_screenshot_spp = s;
     }
 
     CliOpts {
@@ -1416,6 +1423,11 @@ impl ViewerApp {
             compare_split_x: 0.0,
             custom_shader_status: None,
             custom_lut_status: None,
+            rt_supported: false,
+            rt_dyn_tris: 0,
+            rt_instances: 0,
+            pt_accum_spp: 0,
+            pt_target_spp: 0,
             mark_in: None,
             mark_out: None,
             sequence: Vec::new(),
@@ -2604,6 +2616,11 @@ impl ViewerApp {
                 let _ = r.set_user_post_shader_spv(None);
             }
             self.gui.custom_shader_status = None;
+        }
+        if actions.reset_pt_accum {
+            if let Some(r) = self.renderer.as_mut() {
+                r.reset_pt_accum();
+            }
         }
         if actions.copy_preset_cfg {
             self.egui_ctx
@@ -6362,6 +6379,16 @@ impl ViewerApp {
             event_loop.exit();
             return;
         }
+        self.gui.rt_supported = renderer.rt_supported();
+        let (rt_tris, rt_inst) = renderer.rt_stats();
+        self.gui.rt_dyn_tris = rt_tris;
+        self.gui.rt_instances = rt_inst;
+        let (pt_spp, pt_tgt) = renderer.pt_stats();
+        if pt_spp != self.gui.pt_accum_spp || pt_tgt != self.gui.pt_target_spp {
+            self.gui.pt_accum_spp = pt_spp;
+            self.gui.pt_target_spp = pt_tgt;
+            self.egui_dirty = true;
+        }
         let draw_ns = draw_t0.elapsed().as_nanos() as u64;
         let draw_ms = draw_ns as f64 * 1e-6;
         let frame_end = Instant::now();
@@ -6565,6 +6592,7 @@ impl ApplicationHandler for ViewerApp {
         let t_vk = Instant::now();
         let mut renderer = VkRenderer::new(&window, &BspWorld::empty(), None, self.vsync)
             .expect("init Vulkan 1.3 renderer");
+        self.gui.rt_supported = renderer.rt_supported();
         demforge::prof::mark("resumed.VkRenderer::new", t_vk);
 
         // Full CPU <-> GPU streaming startup preload (--bench-frames / --screenshot):

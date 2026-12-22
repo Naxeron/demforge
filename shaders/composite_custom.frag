@@ -14,6 +14,7 @@ layout(std430, set = 0, binding = 5) readonly buffer ExposureState {
 layout(set = 0, binding = 7) uniform sampler2D u_depth;
 layout(set = 0, binding = 8) uniform sampler2D u_ao;
 layout(set = 0, binding = 9) uniform sampler3D u_custom_lut;
+layout(set = 0, binding = 11) uniform sampler2D u_rt_gi;
 
 layout(set = 0, binding = 10) uniform PostStyleUbo {
     vec4 bloom_params;    // x=threshold, y=knee, z=clamp, w=radius
@@ -39,6 +40,10 @@ layout(set = 0, binding = 10) uniform PostStyleUbo {
     vec4 vp_info;         // xy=vp_size_px, zw=inv_vp_size_px
     vec4 cam_info;        // xyz=cam_pos, w=time_secs
     vec4 user_params[4];
+    vec4 cam_fwd_gi;      // xyz=cam_fwd, w=rt_gi_strength
+    vec4 cam_right_ao;    // xyz=cam_right_scaled, w=rt_ao_strength
+    vec4 cam_up_rad;      // xyz=cam_up_scaled, w=rt_ao_radius
+    vec4 cam_pos_gi_rad;  // xyz=cam_pos, w=rt_gi_radius
 } u_post;
 
 layout(push_constant) uniform CompositePush {
@@ -304,13 +309,23 @@ void main() {
         }
     }
 
-    // 3. Half-res GTAO Ambient Occlusion (applied smoothly in linear HDR before bloom; skips sky & VM!)
+    // 3. Half-res GTAO / Hardware RTAO Ambient Occlusion (applied smoothly in linear HDR; skips sky & VM!)
     if ((u_post.modes.w & 4u) != 0u && u_post.ao_params.x > 0.001 && is_world_px) {
         float ao = texture(u_ao, clamp(sample_vuv, vec2(0.002), vec2(0.998))).r;
-        // Preserve bright emissives/flames so GTAO never darkens fire or neon signs
+        // Preserve bright emissives/flames so AO never darkens fire or neon signs
         float emissive_guard = 1.0 - smoothstep(1.2, 3.2, luma_lin(hdr));
         float ao_mul = mix(1.0, ao, clamp(u_post.ao_params.x, 0.0, 1.5) * emissive_guard);
         hdr *= max(ao_mul, 0.05);
+    }
+
+    // 3b. Half-res 1-Bounce Colored RT Indirect Light (energy-conserving color bleed & explosion bounce!)
+    if ((u_post.modes.w & 16u) != 0u && u_post.cam_fwd_gi.w > 0.001 && is_world_px) {
+        vec3 gi = texture(u_rt_gi, clamp(sample_vuv, vec2(0.002), vec2(0.998))).rgb;
+        // Modulate softly by local surface luminance ceiling so bounce illuminates shadows naturally without blowing out bright sky/lights
+        float lum_h = luma_lin(hdr);
+        float gi_guard = 1.0 - smoothstep(1.6, 4.5, lum_h);
+        vec3 albedo_approx = mix(vec3(0.45), clamp(hdr / max(lum_h, 0.08), vec3(0.15), vec3(1.15)), 0.45);
+        hdr += gi * albedo_approx * (0.34 * u_post.cam_fwd_gi.w * gi_guard);
     }
 
     // 4. Optional Post-Process Depth Fog (smooth linear distance fog in linear HDR)

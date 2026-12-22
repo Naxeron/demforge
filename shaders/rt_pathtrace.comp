@@ -1,0 +1,982 @@
+#version 460
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_ray_query : require
+#extension GL_GOOGLE_include_directive : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// Set 0: Phase 2 Path Tracer targets (`VkRtContext::pt_desc_layout`)
+layout(set = 0, binding = 0, rgba32f) uniform image2D u_pt_accum;
+layout(set = 0, binding = 1, rgba16f) writeonly uniform image2D u_pt_hdr_a;
+layout(set = 0, binding = 2, rgba16f) writeonly uniform image2D u_pt_gbuf;
+layout(set = 0, binding = 3, r32f) writeonly uniform image2D u_pt_depth;
+layout(set = 0, binding = 9, rgba8) writeonly uniform image2D u_pt_albedo;
+
+// Set 2: world desc_layout
+layout(set = 2, binding = 0) uniform sampler u_world_sampler;
+layout(set = 2, binding = 1) uniform sampler2DArray u_lightmap;
+layout(set = 2, binding = 2) uniform texture2D u_textures[];
+layout(set = 2, binding = 4) uniform sampler u_clamp_sampler;
+layout(set = 2, binding = 3) uniform SceneUniforms {
+    vec4 sun_dir_has_sky;
+    vec4 sun_color_fog_start;
+    vec4 ambient_fog_end;
+    vec4 fog_color_density;
+    uvec4 sky_ids_0;
+    uvec4 sky_ids_1;
+    vec4 sky_vscale_0;
+    vec4 sky_vscale_1;
+    vec4 cam_pos_pad;
+    mat4 view_proj;
+    uvec4 dlight_info;
+    vec4 dlight_pos_rad[16];
+    vec4 dlight_col[16];
+    uvec4 fx_tex_ids;
+    vec4 shadow_col_exposure;
+    vec4 cubemap_probes[16];
+    vec4 st_world_albedo;
+    vec4 st_world_clay;
+    vec4 st_world_lm;
+    vec4 st_world_surf;
+    vec4 st_world_misc;
+    vec4 st_water_params;
+    vec4 st_water_extra;
+    vec4 st_model_albedo;
+    vec4 st_model_light;
+    vec4 st_model_spec;
+    vec4 st_model_rim_tint;
+    vec4 st_model_misc;
+    vec4 st_model_fx;
+    vec4 st_fx_params;
+    vec4 st_sky_params;
+    vec4 st_sky_extra;
+    uvec4 st_flags;
+    vec4 st_rt_refl;
+    vec4 st_rt_shadow;
+    vec4 st_rt_ao_gi;
+    uvec4 st_rt_flags;
+} u_scene;
+
+// Set 3: char_desc_layout
+layout(set = 3, binding = 0) uniform texture2D u_char_textures[];
+struct GpuModelMaterial {
+    vec4 phong_params;
+    vec4 fresnel_rim;
+    vec4 env_rim_tint;
+    uvec4 tex_slots;
+    vec4 scroll_vel;
+    vec4 fx_params;
+    vec4 fx_color;
+    uvec4 fx_slots;
+};
+layout(set = 3, binding = 2, std430) readonly buffer ModelMaterials {
+    GpuModelMaterial u_materials[];
+};
+layout(set = 3, binding = 3) uniform textureCube u_char_cubemaps[];
+
+// Set 1: rt_desc_layout
+#define RT_SET 1
+#include "rt_common.glsl"
+
+layout(push_constant) uniform PtPush {
+    vec4 cam_pos_time;      // xyz = cam_pos, w = time_secs
+    vec4 cam_fwd_sun_rad;   // xyz = cam_fwd, w = tan(sun_radius)
+    vec4 cam_right_sun_int; // xyz = cam_right_scaled, w = pt_sun_intensity
+    vec4 cam_up_sky_int;    // xyz = cam_up_scaled, w = pt_sky_intensity
+    ivec4 vp_rect;          // x = vx, y = vy, z = vw, w = vh
+    uvec4 counts;           // x = accum_start_spp, y = spp_batch, z = bounces, w = world_light_count
+    vec4 params_a;          // x = wl_scale, y = emissive_scale, z = rough_bias, w = firefly_clamp
+    vec4 params_b;          // x = wetness, y = near_plane(4.0), z = seed_bits, w = flags
+} pc;
+
+const float PI = 3.14159265359;
+const float INV_PI = 0.31830988618;
+const float PLAYABLE_MAX_D = 0.875;
+const float SKY3D_MAX_D = 1.0 / 131072.0;
+
+// Fast PCG32 RNG
+uint pcg_hash(uint v) {
+    uint state = v * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+float rng_next(inout uint state) {
+    state = pcg_hash(state);
+    return float(state & 0x00FFFFFFu) * (1.0 / 16777216.0);
+}
+
+vec2 oct_encode(vec3 n) {
+    vec3 a = abs(n);
+    n /= max(a.x + a.y + a.z, 1e-6);
+    if (n.z < 0.0) {
+        vec2 s = vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+        n.xy = (1.0 - abs(n.yx)) * s;
+    }
+    return n.xy;
+}
+
+float pt_luma(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+vec3 pt_clamp_rad(vec3 c, float cap) {
+    float m = max(c.r, max(c.g, c.b));
+    return (m > cap) ? (c * (cap / m)) : c;
+}
+
+// Compute triangle-space normal perturbation without screen derivatives
+vec3 pt_perturb_tri_normal(
+    vec3 N,
+    vec3 p0, vec3 p1, vec3 p2,
+    vec2 uv0, vec2 uv1, vec2 uv2,
+    vec3 ts_n,
+    float strength
+) {
+    vec3 dp1 = p1 - p0;
+    vec3 dp2 = p2 - p0;
+    vec2 duv1 = uv1 - uv0;
+    vec2 duv2 = uv2 - uv0;
+    float det = duv1.x * duv2.y - duv1.y * duv2.x;
+    if (abs(det) < 1e-8) {
+        return N;
+    }
+    float s = (det >= 0.0) ? 1.0 : -1.0;
+    vec3 T = (dp1 * duv2.y - dp2 * duv1.y) * s;
+    vec3 B = (dp2 * duv1.x - dp1 * duv2.x) * s;
+    T -= N * dot(N, T);
+    B -= N * dot(N, B);
+    float t2 = dot(T, T);
+    float b2 = dot(B, B);
+    if (t2 < 1e-10 || b2 < 1e-10) {
+        return N;
+    }
+    T *= inversesqrt(t2);
+    B *= inversesqrt(b2);
+    return normalize(T * (ts_n.x * strength) + B * (ts_n.y * strength) + N * max(ts_n.z, 0.15));
+}
+
+struct PtSurface {
+    vec3 pos;
+    vec3 geo_n;
+    vec3 n;
+    vec3 albedo;
+    vec3 emissive;
+    float roughness;
+    float metallic;
+    float alpha;
+    uint kind; // 0 = opaque PBR, 1 = water, 2 = glass/translucent, 3 = additive FX/decal
+};
+
+// Exact GGX + Lambertian microfacet BRDF evaluation (for direct NEE lights)
+vec3 pt_eval_brdf(PtSurface s, vec3 V, vec3 L) {
+    float ndl = max(dot(s.n, L), 0.0);
+    float ndv = max(dot(s.n, V), 1e-4);
+    if (ndl <= 0.0) {
+        return vec3(0.0);
+    }
+    vec3 H = normalize(V + L);
+    float ndh = max(dot(s.n, H), 0.0);
+    float vdh = max(dot(V, H), 0.0);
+
+    vec3 F0 = mix(vec3(0.04), s.albedo, s.metallic);
+    float f1 = 1.0 - vdh;
+    float f2 = f1 * f1;
+    vec3 F = F0 + (vec3(1.0) - F0) * (f2 * f2 * f1);
+
+    float a = max(s.roughness * s.roughness, 0.0025);
+    float a2 = a * a;
+    float d_den = ndh * ndh * (a2 - 1.0) + 1.0;
+    float D = a2 / max(PI * d_den * d_den, 1e-6);
+
+    float k = (s.roughness + 1.0);
+    k = (k * k) * 0.125;
+    float g1_v = ndv / (ndv * (1.0 - k) + k);
+    float g1_l = ndl / (ndl * (1.0 - k) + k);
+    float G = g1_v * g1_l;
+
+    vec3 spec = (D * G * F) / max(4.0 * ndv * ndl, 1e-4);
+    vec3 diff = s.albedo * ((vec3(1.0) - F) * (1.0 - s.metallic) * INV_PI);
+    return diff + spec;
+}
+
+// Sample cosine-weighted hemisphere around N
+vec3 pt_sample_cosine(vec3 N, float u1, float u2) {
+    vec3 T, B;
+    rt_make_onb(N, T, B);
+    float r = sqrt(clamp(u1, 0.0, 0.9999));
+    float phi = 6.28318530718 * u2;
+    float z = sqrt(max(1.0 - u1, 1e-5));
+    return normalize(T * (r * cos(phi)) + B * (r * sin(phi)) + N * z);
+}
+
+// Importance-sample GGX microfacet half-vector H
+vec3 pt_sample_ggx_h(vec3 N, float roughness, float u1, float u2) {
+    vec3 T, B;
+    rt_make_onb(N, T, B);
+    float a = max(roughness * roughness, 0.0025);
+    float a2 = a * a;
+    float phi = 6.28318530718 * u2;
+    float cos_t = sqrt(clamp((1.0 - u1) / max(1.0 + (a2 - 1.0) * u1, 1e-5), 0.0, 1.0));
+    float sin_t = sqrt(max(1.0 - cos_t * cos_t, 0.0));
+    return normalize(T * (sin_t * cos(phi)) + B * (sin_t * sin(phi)) + N * cos_t);
+}
+
+// Evaluate exact Source Engine VRAD worldlight irradiance (unshadowed) at `(pos, n)`
+vec3 pt_eval_vrad_light(RtWorldLight wl, vec3 pos, vec3 n, out vec3 l_dir, out float dist) {
+    vec3 to_l = wl.origin_radius.xyz - pos;
+    float d2 = dot(to_l, to_l);
+    float max_r = wl.origin_radius.w;
+    if (d2 >= max_r * max_r || d2 < 1.0) {
+        l_dir = vec3(0.0, 0.0, 1.0);
+        dist = 1.0;
+        return vec3(0.0);
+    }
+    dist = sqrt(d2);
+    l_dir = to_l / dist;
+    float ndl = dot(n, l_dir);
+    if (ndl <= 0.005) {
+        return vec3(0.0);
+    }
+
+    int ltype = int(wl.intensity_type.w + 0.5);
+    float falloff = 0.0;
+    if (ltype == 1) {
+        // emit_point
+        float denom = max(wl.attn_spot.x + wl.attn_spot.y * dist + wl.attn_spot.z * max(d2, 64.0), 1.0);
+        falloff = 1.0 / denom;
+    } else if (ltype == 0) {
+        // emit_surface
+        float dot2 = dot(-l_dir, wl.normal_stop.xyz);
+        if (dot2 <= 0.01) {
+            return vec3(0.0);
+        }
+        falloff = dot2 / max(d2, 64.0);
+    } else if (ltype == 2) {
+        // emit_spotlight
+        vec2 stops = unpackSnorm2x16(floatBitsToUint(wl.normal_stop.w));
+        float dot2 = dot(-l_dir, wl.normal_stop.xyz);
+        if (dot2 <= stops.y) {
+            return vec3(0.0);
+        }
+        float cone = (dot2 >= stops.x)
+            ? 1.0
+            : pow(clamp((dot2 - stops.y) / max(stops.x - stops.y, 1e-4), 0.0, 1.0), max(wl.attn_spot.w, 1.0));
+        float denom = max(wl.attn_spot.x + wl.attn_spot.y * dist + wl.attn_spot.z * max(d2, 64.0), 1.0);
+        falloff = cone / denom;
+    }
+    // Smooth edge fade near `max_r` so no hard radius cutoff ring appears
+    float edge_fade = 1.0 - smoothstep(max_r * 0.78, max_r, dist);
+    float lm_scale = max(u_scene.sky_vscale_1.z, 1.0);
+    // Multiply by PI to convert VRAD diffuse irradiance scale into BRDF-ready radiance
+    return min(wl.intensity_type.rgb * (falloff * edge_fade * lm_scale * PI), vec3(18.0));
+}
+
+// Reconstruct full PBR surface properties from any committed rayQueryEXT hit
+PtSurface pt_reconstruct_hit(rayQueryEXT rq, vec3 ray_orig, vec3 ray_dir, float hit_t, uint bounce) {
+    PtSurface s;
+    s.pos = ray_orig + ray_dir * hit_t;
+    s.emissive = vec3(0.0);
+    s.roughness = 0.76;
+    s.metallic = 0.0;
+    s.alpha = 1.0;
+    s.kind = 0u;
+
+    uint custom = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
+    uint geom = rayQueryGetIntersectionGeometryIndexEXT(rq, true);
+    uint prim = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
+    vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+    float w0 = 1.0 - bary.x - bary.y;
+    RtGeoEntry ge = u_rt_geo[custom + geom];
+    float lod = (bounce == 0u) ? 0.0 : float(min(bounce, 2u));
+
+    if ((ge.flags & 1u) == 0u) {
+        // Static BSP world / displacements / static props / moving submodels / translucent water & glass
+        uint ib = ge.first_index + prim * 3u;
+        GpuWorldVertRaw v0 = u_rt_world_vb[u_rt_world_ib[ib]];
+        GpuWorldVertRaw v1 = u_rt_world_vb[u_rt_world_ib[ib + 1u]];
+        GpuWorldVertRaw v2 = u_rt_world_vb[u_rt_world_ib[ib + 2u]];
+
+        vec3 n_local = normalize(
+            vec3(v0.a.w, v0.b.xy) * w0
+            + vec3(v1.a.w, v1.b.xy) * bary.x
+            + vec3(v2.a.w, v2.b.xy) * bary.y
+        );
+        vec3 geo_n = n_local;
+        if ((ge.flags & 4u) != 0u) {
+            mat4x3 o2w = rayQueryGetIntersectionObjectToWorldEXT(rq, true);
+            geo_n = normalize(mat3(o2w) * n_local);
+        }
+        if (dot(geo_n, ray_dir) > 0.0) {
+            geo_n = -geo_n;
+        }
+        s.geo_n = geo_n;
+        s.n = geo_n;
+
+        vec2 uv = v0.b.zw * w0 + v1.b.zw * bary.x + v2.b.zw * bary.y;
+        vec3 vcol = vec3(v0.c.zw, v0.d.x) * w0
+            + vec3(v1.c.zw, v1.d.x) * bary.x
+            + vec3(v2.c.zw, v2.d.x) * bary.y;
+
+        uint tex_id = floatBitsToUint(v0.d.y);
+        uint tex_id2 = floatBitsToUint(v0.d.z);
+        uint bf_raw = floatBitsToUint(v0.d.w);
+        uint bflags = bf_raw >> 16u;
+
+        bool is_prop        = (bflags &     2u) != 0u;
+        bool is_selfillum   = (bflags &     8u) != 0u;
+        bool is_unlit       = (bflags &    16u) != 0u;
+        bool is_water       = (bflags &    32u) != 0u;
+        bool is_translucent = (bflags &    64u) != 0u;
+        bool is_additive    = (bflags &   256u) != 0u;
+        bool is_ssbump      = (bflags &   512u) != 0u;
+        bool has_phong      = (bflags &  1024u) != 0u;
+        bool has_envmap     = (bflags &  2048u) != 0u;
+        bool has_scroll     = (bflags &  4096u) != 0u;
+        bool detail_soft    = (bflags &  8192u) != 0u;
+        bool detail_add     = (bflags & 16384u) != 0u;
+        bool has_blend_mod  = (bflags & 32768u) != 0u;
+
+        uint albedo_id = tex_id & 0xFFFFu;
+        uint bump_id = tex_id >> 16u;
+        uint albedo2_id = is_prop ? 0u : (tex_id2 & 0xFFFFu);
+        uint selfillum_mask_id = is_prop ? (tex_id2 & 0xFFFFu) : 0u;
+        uint detail_id = has_blend_mod ? 0u : ((tex_id2 >> 16u) & 0xFFFu);
+        uint detail_sc = (tex_id2 >> 28u) & 0xFu;
+
+        if (has_scroll) {
+            uv.y -= pc.cam_pos_time.w * 0.34;
+        }
+
+        float b0 = float(bf_raw & 0xFFFFu) * (1.0 / 65535.0);
+        float b1 = float(floatBitsToUint(v1.d.w) & 0xFFFFu) * (1.0 / 65535.0);
+        float b2 = float(floatBitsToUint(v2.d.w) & 0xFFFFu) * (1.0 / 65535.0);
+        float v_blend = b0 * w0 + b1 * bary.x + b2 * bary.y;
+
+        if (is_water) {
+            s.kind = 1u;
+            s.albedo = max(vcol, vec3(0.08));
+            s.roughness = 0.02;
+            s.alpha = clamp(v_blend, 0.14, 0.92);
+            vec2 wpos_uv = s.pos.xy * (1.0 / 192.0);
+            float t_sec = pc.cam_pos_time.w;
+            if (bump_id != 0u) {
+                vec2 uv_a = wpos_uv + vec2(t_sec * 0.045, t_sec * 0.028);
+                vec2 uv_b = vec2(wpos_uv.x * 0.63 - wpos_uv.y * 0.37, wpos_uv.x * 0.37 + wpos_uv.y * 0.63)
+                    - vec2(t_sec * 0.031, t_sec * 0.042);
+                vec3 na = textureLod(sampler2D(u_textures[nonuniformEXT(bump_id)], u_world_sampler), uv_a, 0.0).xyz * 2.0 - 1.0;
+                vec3 nb = textureLod(sampler2D(u_textures[nonuniformEXT(bump_id)], u_world_sampler), uv_b, 0.0).xyz * 2.0 - 1.0;
+                s.n = normalize(geo_n + vec3((na.xy + nb.xy) * 0.11, 0.0));
+            } else {
+                vec2 wp = s.pos.xy;
+                float w1 = sin(wp.x * 0.037 + wp.y * 0.023 + t_sec * 1.45) * 0.02;
+                float w2 = cos(wp.y * 0.051 - wp.x * 0.019 - t_sec * 1.15) * 0.016;
+                s.n = normalize(geo_n + vec3(w1, w2, 0.0));
+            }
+            return s;
+        }
+
+        vec4 albedo = textureLod(
+            sampler2D(u_textures[nonuniformEXT(albedo_id)], u_world_sampler),
+            uv,
+            lod
+        );
+        if (albedo2_id != 0u) {
+            float bf = v_blend;
+            if (has_blend_mod) {
+                uint bm_id = (tex_id2 >> 16u) & 0xFFFFu;
+                if (bm_id != 0u) {
+                    vec4 modt = textureLod(sampler2D(u_textures[nonuniformEXT(bm_id)], u_world_sampler), uv, lod);
+                    bf = smoothstep(clamp(modt.g - modt.r, 0.0, 1.0), clamp(modt.g + modt.r, 0.0, 1.0), bf);
+                }
+            }
+            if (bf > 0.005) {
+                vec4 a2 = textureLod(sampler2D(u_textures[nonuniformEXT(albedo2_id)], u_world_sampler), uv, lod);
+                albedo = mix(albedo, a2, bf);
+            }
+        }
+        vec3 detail_si = vec3(0.0);
+        if (detail_id != 0u && bounce == 0u) {
+            const float DETAIL_SCALES[16] = float[16](
+                1.0, 1.2, 1.5, 1.9, 2.0, 2.5, 3.0, 4.0,
+                5.0, 6.0, 7.0, 8.0, 10.0, 12.0, 16.0, 0.5
+            );
+            vec3 det = textureLod(
+                sampler2D(u_textures[nonuniformEXT(detail_id)], u_world_sampler),
+                uv * DETAIL_SCALES[detail_sc],
+                0.0
+            ).rgb;
+            if (detail_add && detail_soft) {
+                detail_si = det * 1.25;
+            } else if (detail_add) {
+                albedo.rgb += det * 0.35;
+            } else {
+                albedo.rgb *= mix(vec3(1.0), det * 2.0, detail_soft ? 0.45 : 0.80);
+            }
+        }
+
+        // Static prop `vcol` stores baked VRAD lighting; do NOT multiply prop albedo by baked lighting in Path Tracing!
+        vec3 base_albedo = is_prop ? albedo.rgb : (albedo.rgb * clamp(vcol, vec3(0.05), vec3(1.5)));
+        if (u_scene.st_world_clay.w > 0.001) {
+            base_albedo = mix(base_albedo, u_scene.st_world_clay.rgb, clamp(u_scene.st_world_clay.w, 0.0, 1.0));
+        }
+        float a_lum = pt_luma(base_albedo);
+        base_albedo = max(mix(vec3(a_lum), base_albedo, u_scene.st_world_albedo.w), vec3(0.0));
+        base_albedo *= u_scene.st_world_albedo.rgb * u_scene.st_world_misc.y;
+        s.albedo = clamp(base_albedo, vec3(0.005), vec3(0.96));
+
+        if (is_translucent || (ge.flags & 8u) != 0u) {
+            s.alpha = clamp(albedo.a * v_blend, 0.0, 1.0);
+            s.kind = is_additive ? 3u : 2u;
+            s.roughness = 0.03;
+            return s;
+        }
+
+        // Triangle-space bump mapping on primary & first bounce
+        float spec_mask = has_phong ? 0.55 : (has_envmap ? 0.45 : 0.0);
+        if (bump_id != 0u && bounce <= 1u) {
+            const vec3 BUMP_B0 = vec3( 0.81649658,  0.0,        0.57735027);
+            const vec3 BUMP_B1 = vec3(-0.40824829,  0.70710678, 0.57735027);
+            const vec3 BUMP_B2 = vec3(-0.40824829, -0.70710678, 0.57735027);
+            vec4 bs = textureLod(sampler2D(u_textures[nonuniformEXT(bump_id)], u_world_sampler), uv, lod);
+            vec3 ts_n;
+            float pstr;
+            if (is_ssbump) {
+                pstr = 0.65;
+                ts_n = normalize(bs.r * BUMP_B0 + bs.g * BUMP_B1 + bs.b * BUMP_B2 + vec3(0.0, 0.0, 0.001));
+            } else {
+                ts_n = normalize(vec3(bs.x * 2.0 - 1.0, -(bs.y * 2.0 - 1.0), max(bs.z * 2.0 - 1.0, 0.08)));
+                pstr = 0.68;
+                if (has_phong || has_envmap) {
+                    spec_mask = clamp(bs.a, 0.12, 1.0);
+                }
+            }
+            vec3 p0 = v0.a.xyz;
+            vec3 p1 = v1.a.xyz;
+            vec3 p2 = v2.a.xyz;
+            if ((ge.flags & 4u) != 0u) {
+                mat4x3 o2w = rayQueryGetIntersectionObjectToWorldEXT(rq, true);
+                p0 = (o2w * vec4(p0, 1.0));
+                p1 = (o2w * vec4(p1, 1.0));
+                p2 = (o2w * vec4(p2, 1.0));
+            }
+            s.n = pt_perturb_tri_normal(geo_n, p0, p1, p2, v0.b.zw, v1.b.zw, v2.b.zw, ts_n, pstr * max(u_scene.st_world_surf.x, 0.0));
+        }
+
+        // Auto-PBR roughness & metallic from TF2 VMT material flags (distinguishing real metals from snow/plaster dielectrics!)
+        float max_c = max(s.albedo.r, max(s.albedo.g, s.albedo.b));
+        float min_c = min(s.albedo.r, min(s.albedo.g, s.albedo.b));
+        float sat = (max_c - min_c) / max(max_c, 1e-4);
+        bool is_snow_or_plaster = !is_prop && a_lum > 0.52 && sat < 0.16;
+
+        if (is_snow_or_plaster) {
+            s.roughness = has_envmap ? mix(0.68, 0.54, spec_mask) : 0.82;
+            s.metallic = 0.0;
+        } else if (has_envmap && has_phong) {
+            s.roughness = mix(0.28, 0.12, spec_mask);
+            s.metallic = mix(0.30, 0.65, spec_mask);
+        } else if (has_envmap) {
+            if (a_lum < 0.45) {
+                s.roughness = mix(0.36, 0.16, spec_mask);
+                s.metallic = mix(0.18, 0.48, spec_mask);
+            } else {
+                s.roughness = mix(0.44, 0.24, spec_mask);
+                s.metallic = 0.06;
+            }
+        } else if (has_phong) {
+            s.roughness = mix(0.50, 0.26, spec_mask);
+            s.metallic = 0.06;
+        } else {
+            s.roughness = 0.78;
+            s.metallic = 0.0;
+        }
+
+        // Optional wet puddle glossy floors (`rt_wetness`; spares bright snow so winter maps stay natural)
+        float wet = pc.params_b.x;
+        if (wet > 0.001 && !is_snow_or_plaster) {
+            float up_m = smoothstep(0.30, 0.72, geo_n.z);
+            vec2 wp_p = s.pos.xy * 0.014;
+            float pw = sin(wp_p.x * 1.3 + cos(wp_p.y * 0.9)) * cos(wp_p.y * 1.1 - sin(wp_p.x * 0.7));
+            float puddle = smoothstep(-0.32, 0.52, pw) * 0.65 + 0.35;
+            float sw = wet * mix(0.18, puddle, up_m);
+            s.roughness = mix(s.roughness, 0.025, sw);
+            s.albedo *= (1.0 - sw * 0.28 * up_m);
+            s.n = normalize(mix(s.n, geo_n, sw * up_m * 0.75));
+        }
+
+        // Emissives (`$unlitgeneric`, `$selfillum`, `$selfillummask`, glowing pumpkins/signs)
+        float em_sc = pc.params_a.y;
+        if (is_unlit) {
+            s.emissive = s.albedo * (1.25 * em_sc);
+        } else if (is_selfillum) {
+            if (is_prop && selfillum_mask_id != 0u) {
+                vec3 sm = clamp(textureLod(sampler2D(u_textures[nonuniformEXT(selfillum_mask_id)], u_world_sampler), uv, lod).rgb, 0.0, 1.0);
+                s.emissive = s.albedo * sm * (2.4 * em_sc);
+            } else {
+                s.emissive = s.albedo * (clamp(albedo.a, 0.0, 1.0) * 2.4 * em_sc);
+            }
+        }
+        s.emissive += detail_si * em_sc;
+    } else {
+        // Dynamic GPU-skinned TF2 mercenary, cosmetic, weapon, building, payload cart, or projectile
+        uint vb = ge.first_index + prim * 3u;
+        RtDynVertAttr a0 = u_rt_dyn_attr[vb];
+        RtDynVertAttr a1 = u_rt_dyn_attr[vb + 1u];
+        RtDynVertAttr a2 = u_rt_dyn_attr[vb + 2u];
+        RtDynDrawDesc d = u_rt_dyn_draws[a0.meta.w];
+
+        vec3 geo_n = normalize(a0.nrm_u.xyz * w0 + a1.nrm_u.xyz * bary.x + a2.nrm_u.xyz * bary.y);
+        if (dot(geo_n, ray_dir) > 0.0) {
+            geo_n = -geo_n;
+        }
+        s.geo_n = geo_n;
+        s.n = geo_n;
+
+        vec2 uv0 = vec2(a0.nrm_u.w, uintBitsToFloat(a0.meta.x));
+        vec2 uv1 = vec2(a1.nrm_u.w, uintBitsToFloat(a1.meta.x));
+        vec2 uv2 = vec2(a2.nrm_u.w, uintBitsToFloat(a2.meta.x));
+        vec2 uv = uv0 * w0 + uv1 * bary.x + uv2 * bary.y;
+
+        uint override_mat = d.extra.x & 0xFFFFu;
+        uint invuln_state = (d.extra.x >> 16u) & 0xFFu;
+        uint mat_id = (override_mat != 0u) ? override_mat : (a0.meta.z >> 16u);
+        uint mflags = (override_mat != 0u) ? u_materials[mat_id].fx_slots.w : (a0.meta.z & 0xFFFFu);
+        uint albedo_id = (override_mat != 0u)
+            ? (u_materials[mat_id].fx_slots.z & 0xFFFFu)
+            : (a0.meta.y & 0xFFFFu);
+
+        vec4 albedo = textureLod(
+            sampler2D(u_char_textures[nonuniformEXT(albedo_id)], u_world_sampler),
+            uv,
+            lod
+        );
+        bool has_item_paint = (d.extra.y & 1u) != 0u;
+        uint extra_flags = u_materials[mat_id].tex_slots.z;
+        bool has_item_tint = (extra_flags & 8u) != 0u;
+        bool blend_tint_a = (extra_flags & 16u) != 0u;
+        vec3 mat_col = u_materials[mat_id].fx_color.rgb;
+        vec3 eff_tint = has_item_paint
+            ? ((has_item_tint || blend_tint_a) ? d.tint_uber.rgb : vec3(1.0))
+            : (((has_item_tint || blend_tint_a) ? mat_col : vec3(1.0)) * d.tint_uber.rgb);
+        vec3 base_rgb = blend_tint_a
+            ? mix(albedo.rgb, albedo.rgb * eff_tint, albedo.a)
+            : (albedo.rgb * eff_tint);
+        float m_lum = pt_luma(base_rgb);
+        base_rgb = max(mix(vec3(m_lum), base_rgb, u_scene.st_model_albedo.w), vec3(0.0))
+            * u_scene.st_model_albedo.rgb * u_scene.st_model_misc.z;
+        s.albedo = clamp(base_rgb, vec3(0.008), vec3(0.96));
+
+        bool has_phong = (mflags & 4u) != 0u;
+        bool has_envmap = (mflags & 16u) != 0u;
+        bool is_selfillum = (mflags & 2u) != 0u;
+        float p_exp = max(u_materials[mat_id].phong_params.x, 2.0);
+        if (has_envmap) {
+            s.roughness = 0.16;
+            s.metallic = 0.65;
+        } else if (has_phong) {
+            s.roughness = clamp(sqrt(2.0 / (p_exp + 2.0)), 0.18, 0.68);
+            s.metallic = 0.08;
+        } else {
+            s.roughness = 0.72;
+            s.metallic = 0.0;
+        }
+
+        // Übercharged mercenary: gleaming team-tinted liquid metal chrome + radiant glow!
+        float em_sc = pc.params_a.y;
+        if (invuln_state != 0u) {
+            vec3 etint = u_materials[mat_id].env_rim_tint.rgb;
+            s.albedo = clamp(max(etint, s.albedo), vec3(0.15), vec3(0.98));
+            s.metallic = 0.92;
+            s.roughness = 0.06;
+            s.emissive = etint * (1.35 * em_sc * u_scene.st_model_fx.x);
+        } else {
+            if (is_selfillum) {
+                s.emissive += s.albedo * (clamp(albedo.a, 0.0, 1.0) * 1.8 * em_sc);
+            }
+            if (d.amb_bot_burn.a > 0.05) {
+                s.emissive += vec3(2.2, 0.68, 0.14) * (d.amb_bot_burn.a * 0.95 * em_sc);
+            }
+            if (d.tint_uber.a > 0.05) {
+                s.emissive += vec3(1.4, 1.1, 0.28) * (d.tint_uber.a * 0.65 * em_sc);
+            }
+        }
+    }
+
+    s.roughness = clamp(s.roughness + pc.params_a.z, 0.02, 0.98);
+    return s;
+}
+
+// Evaluate direct NEE lighting (Sun + RIS Map WorldLights + Dynamic Point Lights)
+vec3 pt_eval_direct_nee(PtSurface s, vec3 V, uint bounce, inout uint rng) {
+    vec3 direct = vec3(0.0);
+    float lm_scale = max(u_scene.sky_vscale_1.z, 1.0);
+    vec3 shadow_orig = s.pos + s.geo_n * 0.85;
+
+    // 1. Physical Soft-Disk Directional Sun
+    if (pc.cam_right_sun_int.w > 0.001) {
+        vec3 sun_dir = normalize(u_scene.sun_dir_has_sky.xyz);
+        vec3 sun_rad = u_scene.sun_color_fog_start.rgb * (lm_scale * PI * pc.cam_right_sun_int.w);
+        if (pt_luma(sun_rad) > 1e-4) {
+            vec3 l_dir = sun_dir;
+            float sun_tan = pc.cam_fwd_sun_rad.w;
+            if (sun_tan > 1e-4) {
+                vec3 st, sb;
+                rt_make_onb(sun_dir, st, sb);
+                float r = sqrt(rng_next(rng)) * sun_tan;
+                float a = rng_next(rng) * 6.2831853;
+                l_dir = normalize(sun_dir + (st * cos(a) + sb * sin(a)) * r);
+            }
+            float ndl = dot(s.n, l_dir);
+            if (ndl > 0.005 && dot(s.geo_n, l_dir) > 0.005) {
+                if (!rt_trace_occluded(shadow_orig, l_dir, 0.25, 16000.0, RT_MASK_ALL)) {
+                    direct += pt_eval_brdf(s, V, l_dir) * sun_rad * ndl;
+                }
+            }
+        }
+    }
+
+    // 2. Map `LUMP_WORLDLIGHTS_HDR` via Stratified Resampled Importance Sampling (RIS -> 1 shadow ray!)
+    uint wl_count = pc.counts.w;
+    if (wl_count > 0u && pc.params_a.x > 0.001) {
+        uint max_cand = (bounce == 0u) ? 64u : 32u;
+        uint M = min(wl_count, max_cand);
+        uint sel_idx = 0u;
+        vec3 sel_rad = vec3(0.0);
+        vec3 sel_dir = vec3(0.0, 0.0, 1.0);
+        float sel_dist = 1.0;
+        float sel_w = 0.0;
+        float w_sum = 0.0;
+
+        float stride_f = float(wl_count) / float(M);
+        float start_off = rng_next(rng) * stride_f;
+        for (uint ci = 0u; ci < M; ++ci) {
+            uint li = (wl_count <= max_cand)
+                ? ci
+                : (uint(start_off + float(ci) * stride_f) % wl_count);
+            vec3 ld;
+            float dist;
+            vec3 rad = pt_eval_vrad_light(u_rt_world_lights[li], s.pos, s.n, ld, dist);
+            float w = pt_luma(rad) * max(dot(s.n, ld), 0.0);
+            if (w > 1e-5) {
+                w_sum += w;
+                if (rng_next(rng) * w_sum < w) {
+                    sel_idx = li;
+                    sel_rad = rad;
+                    sel_dir = ld;
+                    sel_dist = dist;
+                    sel_w = w;
+                }
+            }
+        }
+        if (w_sum > 1e-5 && sel_w > 1e-6) {
+            // Stop shadow rays outside TF2 lamp fixture meshes (lanterns/ceiling domes) so map lamps never self-occlude!
+            int sel_type = int(u_rt_world_lights[sel_idx].intensity_type.w + 0.5);
+            vec3 target = u_rt_world_lights[sel_idx].origin_radius.xyz;
+            float j_rad = (sel_type == 0) ? 2.0 : 5.0;
+            vec3 j = normalize(vec3(rng_next(rng) - 0.5, rng_next(rng) - 0.5, rng_next(rng) - 0.5)) * j_rad;
+            vec3 to_t = (target + j) - shadow_orig;
+            float t_dist = length(to_t);
+            vec3 ray_l = to_t / max(t_dist, 1e-4);
+            float fixture_clear = (sel_type == 0) ? min(8.0, t_dist * 0.25) : min(22.0, t_dist * 0.35);
+            if (dot(ray_l, s.geo_n) > 0.005 && !rt_trace_occluded(shadow_orig, ray_l, 0.25, max(t_dist - fixture_clear, 0.5), RT_MASK_ALL)) {
+                float ris_scale = (w_sum / sel_w) * (float(wl_count) / float(M)) * pc.params_a.x;
+                float ndl = max(dot(s.n, sel_dir), 0.0);
+                vec3 contrib = pt_eval_brdf(s, V, sel_dir) * sel_rad * (ndl * ris_scale);
+                direct += pt_clamp_rad(contrib, pc.params_a.w * 2.5);
+            }
+        }
+    }
+
+    // 3. Live Dynamic Point Lights (Rockets, Explosions, Flamethrowers, Medigun Beams!)
+    uint dl_count = min(u_scene.dlight_info.x, 16u);
+    if (dl_count > 0u) {
+        uint sel_di = 0u;
+        vec3 sel_drad = vec3(0.0);
+        vec3 sel_ddir = vec3(0.0, 0.0, 1.0);
+        float sel_ddist = 1.0;
+        float sel_dw = 0.0;
+        float dw_sum = 0.0;
+        for (uint i = 0u; i < dl_count; ++i) {
+            vec3 to_l = u_scene.dlight_pos_rad[i].xyz - s.pos;
+            float inv_r = u_scene.dlight_pos_rad[i].w;
+            float d2 = dot(to_l, to_l);
+            if (d2 * (inv_r * inv_r) < 1.0 && d2 > 1.0) {
+                float dist = sqrt(d2);
+                vec3 ld = to_l / dist;
+                float ndl = dot(s.n, ld);
+                if (ndl > 0.005) {
+                    float atten = 1.0 - dist * inv_r;
+                    atten = atten * atten;
+                    vec3 rad = u_scene.dlight_col[i].rgb * (atten * PI * 1.45);
+                    float w = pt_luma(rad) * ndl;
+                    dw_sum += w;
+                    if (rng_next(rng) * dw_sum < w) {
+                        sel_di = i;
+                        sel_drad = rad;
+                        sel_ddir = ld;
+                        sel_ddist = dist;
+                        sel_dw = w;
+                    }
+                }
+            }
+        }
+        if (dw_sum > 1e-5 && sel_dw > 1e-6) {
+            vec3 target = u_scene.dlight_pos_rad[sel_di].xyz;
+            vec3 j = normalize(vec3(rng_next(rng) - 0.5, rng_next(rng) - 0.5, rng_next(rng) - 0.5)) * 7.0;
+            vec3 to_t = (target + j) - shadow_orig;
+            float t_dist = length(to_t);
+            vec3 ray_l = to_t / max(t_dist, 1e-4);
+            if (dot(ray_l, s.geo_n) > 0.0 && !rt_trace_occluded(shadow_orig, ray_l, 0.5, max(t_dist - 6.0, 0.5), RT_MASK_ALL)) {
+                float ris = dw_sum / sel_dw;
+                float ndl = max(dot(s.n, sel_ddir), 0.0);
+                direct += pt_clamp_rad(pt_eval_brdf(s, V, sel_ddir) * sel_drad * (ndl * ris), pc.params_a.w * 3.0);
+            }
+        }
+    }
+
+    return direct;
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= pc.vp_rect.z || gid.y >= pc.vp_rect.w) {
+        return;
+    }
+    ivec2 px = pc.vp_rect.xy + gid;
+    vec2 inv_vp = 1.0 / max(vec2(pc.vp_rect.zw), vec2(1.0));
+
+    uint start_spp = pc.counts.x;
+    uint spp_batch = max(pc.counts.y, 1u);
+    uint max_bounces = clamp(pc.counts.z, 1u, 6u);
+    uint seed_salt = floatBitsToUint(pc.params_b.z);
+    float firefly_cap = pc.params_a.w;
+
+    vec3 sample_sum = vec3(0.0);
+    vec4 gbuf_out = vec4(0.0);
+    vec4 albedo_out = vec4(1.0, 1.0, 1.0, 0.0);
+    float depth_out = 0.0;
+
+    // R2 quasi-random sub-pixel AA base per pixel
+    vec2 r2_base = vec2(rt_ign(vec2(px)), rt_ign(vec2(px) + vec2(37.0, 17.0)));
+
+    for (uint si = 0u; si < spp_batch; ++si) {
+        uint sample_idx = start_spp + si;
+        uint rng = pcg_hash(uint(px.x) * 1973u ^ uint(px.y) * 9277u ^ sample_idx * 26699u ^ seed_salt);
+
+        vec2 jitter = (sample_idx == 0u)
+            ? vec2(0.5)
+            : fract(r2_base + vec2(0.7548776662, 0.5698402910) * float(sample_idx));
+        vec2 uv = (vec2(gid) + jitter) * inv_vp;
+        vec2 ndc = uv * 2.0 - 1.0;
+
+        vec3 ray_orig = pc.cam_pos_time.xyz;
+        vec3 ray_dir = normalize(
+            pc.cam_fwd_sun_rad.xyz
+            + ndc.x * pc.cam_right_sun_int.xyz
+            - ndc.y * pc.cam_up_sky_int.xyz
+        );
+
+        vec3 rad_acc = vec3(0.0);
+        vec3 throughput = vec3(1.0);
+        float first_hit_t = -1.0;
+        uint opaque_bounces = 0u;
+        uint max_steps = max_bounces + 5u;
+
+        for (uint step = 0u; step < max_steps; ++step) {
+            rayQueryEXT rq;
+            rayQueryInitializeEXT(
+                rq,
+                u_tlas,
+                gl_RayFlagsNoneEXT,
+                RT_MASK_PT,
+                ray_orig,
+                0.25,
+                ray_dir,
+                20000.0
+            );
+            while (rayQueryProceedEXT(rq)) {
+                if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+                    if (rt_candidate_opaque(rq)) {
+                        rayQueryConfirmIntersectionEXT(rq);
+                    }
+                }
+            }
+
+            if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+                vec3 sky = rt_sample_skybox(ray_dir);
+                if (step == 0u) {
+                    rad_acc += throughput * sky;
+                } else {
+                    float lm_scale = max(u_scene.sky_vscale_1.z, 1.0);
+                    vec3 sky_fill = max(
+                        sky * pc.cam_up_sky_int.w,
+                        u_scene.ambient_fog_end.rgb * (0.45 * lm_scale * pc.cam_up_sky_int.w)
+                    );
+                    rad_acc += pt_clamp_rad(throughput * sky_fill, firefly_cap);
+                }
+                break;
+            }
+
+            float hit_t = rayQueryGetIntersectionTEXT(rq, true);
+            PtSurface surf = pt_reconstruct_hit(rq, ray_orig, ray_dir, hit_t, opaque_bounces);
+
+            if (step == 0u) {
+                first_hit_t = hit_t;
+                if (si == 0u) {
+                    float lin_z = max(hit_t * dot(ray_dir, pc.cam_fwd_sun_rad.xyz), pc.params_b.y);
+                    depth_out = clamp((pc.params_b.y * PLAYABLE_MAX_D) / lin_z, SKY3D_MAX_D * 2.0, PLAYABLE_MAX_D - 1e-5);
+                    gbuf_out = vec4(oct_encode(surf.n), lin_z, surf.roughness);
+                    bool can_demod = (surf.kind == 0u)
+                        && (surf.roughness > 0.14)
+                        && (surf.metallic < 0.72)
+                        && (pt_luma(surf.emissive) < 0.35);
+                    albedo_out = can_demod
+                        ? vec4(clamp(surf.albedo, vec3(0.05), vec3(1.0)), 1.0)
+                        : vec4(1.0, 1.0, 1.0, 0.0);
+                }
+            }
+
+            vec3 V = -ray_dir;
+
+            // Transparent / Dielectric Water, Glass, & Additive Decals (don't burn opaque bounce budget!)
+            if (surf.kind == 1u) {
+                // Water: exact Fresnel mirror reflection OR Beer-Lambert refracted pond transmission
+                float ndv = max(dot(surf.n, V), 0.0);
+                float f1 = 1.0 - ndv;
+                float f2 = f1 * f1;
+                float fres = clamp(0.02 + 0.98 * (f2 * f2 * f1), 0.02, 0.98);
+                // Crisp sun specular sparkle on water ripples
+                vec3 sun_d = normalize(u_scene.sun_dir_has_sky.xyz);
+                vec3 hv = normalize(sun_d + V);
+                float wspec = pow(max(dot(surf.n, hv), 0.0), 120.0);
+                if (wspec > 1e-3 && !rt_trace_occluded(surf.pos + surf.geo_n * 0.8, sun_d, 0.25, 14000.0, RT_MASK_ALL)) {
+                    rad_acc += throughput * u_scene.sun_color_fog_start.rgb * (wspec * 1.4 * pc.cam_right_sun_int.w);
+                }
+                if (rng_next(rng) < fres) {
+                    ray_orig = surf.pos + surf.geo_n * 0.65;
+                    ray_dir = reflect(ray_dir, surf.n);
+                    if (dot(ray_dir, surf.geo_n) < 0.02) {
+                        ray_dir = reflect(ray_dir, surf.geo_n);
+                    }
+                } else {
+                    ray_orig = surf.pos + ray_dir * 0.75;
+                    vec3 refr = refract(ray_dir, surf.n, 1.0 / 1.333);
+                    ray_dir = (dot(refr, refr) > 0.1) ? normalize(refr) : ray_dir;
+                    throughput *= mix(vec3(1.0), clamp(surf.albedo * 1.65, vec3(0.28), vec3(1.0)), 0.38);
+                }
+                continue;
+            } else if (surf.kind == 2u) {
+                // Glass pane: crisp Fresnel mirror reflection vs clear transmission
+                float ndv = max(dot(surf.geo_n, V), 0.0);
+                float f1 = 1.0 - ndv;
+                float f2 = f1 * f1;
+                float fres = clamp(0.04 + 0.96 * (f2 * f2 * f1), 0.04, 0.96);
+                if (rng_next(rng) < max(fres * 0.85, 0.06)) {
+                    ray_orig = surf.pos + surf.geo_n * 0.65;
+                    ray_dir = reflect(ray_dir, surf.geo_n);
+                    throughput *= mix(vec3(1.0), max(surf.albedo, vec3(0.65)), 0.18);
+                } else {
+                    ray_orig = surf.pos + ray_dir * 0.75;
+                    throughput *= mix(vec3(1.0), max(surf.albedo, vec3(0.55)), surf.alpha * 0.42);
+                }
+                continue;
+            } else if (surf.kind == 3u) {
+                // Additive decal/glow: emit and pass straight through
+                rad_acc += pt_clamp_rad(throughput * surf.albedo * (surf.alpha * 0.9 * pc.params_a.y), firefly_cap);
+                ray_orig = surf.pos + ray_dir * 0.75;
+                continue;
+            }
+
+            // Opaque PBR surface: accumulate emission + direct NEE lighting
+            vec3 em = throughput * surf.emissive;
+            rad_acc += (opaque_bounces == 0u) ? em : pt_clamp_rad(em, firefly_cap);
+
+            vec3 nee = throughput * pt_eval_direct_nee(surf, V, opaque_bounces, rng);
+            rad_acc += (opaque_bounces == 0u) ? nee : pt_clamp_rad(nee, firefly_cap);
+
+            opaque_bounces += 1u;
+            if (opaque_bounces > max_bounces) {
+                break;
+            }
+
+            // Russian Roulette termination on deep bounces
+            if (opaque_bounces >= 2u) {
+                float p_surv = clamp(max(throughput.r, max(throughput.g, throughput.b)), 0.08, 0.95);
+                if (rng_next(rng) > p_surv) {
+                    break;
+                }
+                throughput /= p_surv;
+            }
+
+            // Importance-sample next bounce: GGX Specular OR Cosine-Weighted Diffuse
+            float ndv = max(dot(surf.n, V), 1e-4);
+            vec3 F0 = mix(vec3(0.04), surf.albedo, surf.metallic);
+            float f1 = 1.0 - ndv;
+            float f2 = f1 * f1;
+            vec3 F = F0 + (vec3(1.0) - F0) * (f2 * f2 * f1);
+            float spec_prob = clamp(mix(max(F.r, max(F.g, F.b)), 1.0, surf.metallic), 0.04, 0.96);
+
+            float u0 = rng_next(rng);
+            float u1 = rng_next(rng);
+            float u2 = rng_next(rng);
+            vec3 next_dir;
+
+            if (u0 < spec_prob) {
+                vec3 H = pt_sample_ggx_h(surf.n, surf.roughness, u1, u2);
+                next_dir = reflect(-V, H);
+                float ndl = dot(surf.n, next_dir);
+                if (ndl <= 0.005 || dot(surf.geo_n, next_dir) <= 0.002) {
+                    break;
+                }
+                float ndh = max(dot(surf.n, H), 1e-4);
+                float vdh = max(dot(V, H), 1e-4);
+                float k = (surf.roughness + 1.0);
+                k = (k * k) * 0.125;
+                float g1_v = ndv / (ndv * (1.0 - k) + k);
+                float g1_l = ndl / (ndl * (1.0 - k) + k);
+                float fh1 = 1.0 - vdh;
+                float fh2 = fh1 * fh1;
+                vec3 Fh = F0 + (vec3(1.0) - F0) * (fh2 * fh2 * fh1);
+                vec3 w_spec = (Fh * (g1_v * g1_l * vdh)) / max(ndh * ndv * spec_prob, 1e-4);
+                throughput *= min(w_spec, vec3(3.5));
+            } else {
+                next_dir = pt_sample_cosine(surf.n, u1, u2);
+                if (dot(surf.geo_n, next_dir) <= 0.002) {
+                    next_dir = pt_sample_cosine(surf.geo_n, u1, u2);
+                }
+                vec3 w_diff = surf.albedo * ((vec3(1.0) - F) * (1.0 - surf.metallic) / max(1.0 - spec_prob, 0.04));
+                throughput *= min(w_diff, vec3(3.5));
+            }
+
+            ray_orig = surf.pos + surf.geo_n * 0.85;
+            ray_dir = next_dir;
+        }
+
+        // Source PS2b range fog on primary world hits so distant vistas match TF2 atmosphere
+        if (first_hit_t > 0.0 && u_scene.st_world_misc.w > 0.5) {
+            float fog_f = clamp(
+                min(u_scene.fog_color_density.w, (first_hit_t - u_scene.sun_color_fog_start.w) * u_scene.ambient_fog_end.w),
+                0.0,
+                1.0
+            );
+            float fog = pow(fog_f, max(u_scene.st_world_misc.z, 0.1));
+            rad_acc = mix(rad_acc, u_scene.fog_color_density.rgb, fog);
+        }
+
+        // Guard against NaN/Inf from degenerate map triangles
+        if (all(greaterThanEqual(rad_acc, vec3(0.0))) && all(lessThan(rad_acc, vec3(1e5)))) {
+            sample_sum += rad_acc;
+        }
+    }
+
+    vec4 prev = (start_spp == 0u) ? vec4(0.0) : imageLoad(u_pt_accum, px);
+    vec4 accum = prev + vec4(sample_sum, float(spp_batch));
+    imageStore(u_pt_accum, px, accum);
+    vec3 out_hdr = accum.rgb / max(accum.a, 1.0);
+    imageStore(u_pt_hdr_a, px, vec4(out_hdr, 1.0));
+    if (start_spp == 0u) {
+        imageStore(u_pt_gbuf, px, gbuf_out);
+        imageStore(u_pt_depth, px, vec4(depth_out, 0.0, 0.0, 0.0));
+        imageStore(u_pt_albedo, px, albedo_out);
+    }
+}

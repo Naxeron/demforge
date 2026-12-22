@@ -31,6 +31,8 @@ pub mod pcf;
 #[cfg(feature = "viewer")]
 pub mod ragdoll;
 #[cfg(feature = "viewer")]
+pub mod rt;
+#[cfg(feature = "viewer")]
 pub mod vgui2;
 #[cfg(feature = "viewer")]
 pub mod visuals;

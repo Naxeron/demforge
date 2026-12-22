@@ -1,0 +1,132 @@
+#version 460
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct GpuModelVertRaw {
+    vec4 a;  // pos.xyz, normal.x
+    vec4 b;  // normal.yz, uv.xy
+    uvec4 c; // tex_id, flags, packed_bone_ids, packed_bone_weights
+};
+
+struct BoneMat {
+    vec4 r0;
+    vec4 r1;
+    vec4 r2;
+};
+
+struct RtDynDrawDesc {
+    mat4 model;
+    vec4 tint_uber;
+    vec4 amb_top_sun;
+    vec4 amb_bot_burn;
+    uvec4 meta;  // x = first_index, y = tri_count, z = dst_tri_offset, w = bone_offset
+    uvec4 extra; // x = override_mat_id | (invuln_state<<16), y = has_item_paint, z = cubemap_id, w = 0
+};
+
+struct RtDynVertAttr {
+    vec4 nrm_u; // xyz = world normal, w = uv.x
+    uvec4 meta; // x = floatBitsToUint(uv.y), y = tex_id, z = flags, w = draw_idx
+};
+
+layout(set = 0, binding = 0, std430) readonly buffer CharVertices {
+    GpuModelVertRaw u_char_vb[];
+};
+layout(set = 0, binding = 1, std430) readonly buffer CharIndices {
+    uint u_char_ib[];
+};
+layout(set = 0, binding = 2, std430) readonly buffer BoneMatrices {
+    BoneMat u_bones[];
+};
+layout(set = 0, binding = 3, std430) readonly buffer DynDraws {
+    RtDynDrawDesc u_dyn_draws[];
+};
+layout(set = 0, binding = 4, std430) writeonly buffer DynPositions {
+    vec4 u_dyn_pos[];
+};
+layout(set = 0, binding = 5, std430) writeonly buffer DynAttrs {
+    RtDynVertAttr u_dyn_attr[];
+};
+
+layout(push_constant) uniform SkinPush {
+    uint total_tris;
+    uint draw_count;
+    uint pad0;
+    uint pad1;
+} pc;
+
+void main() {
+    uint tid = gl_GlobalInvocationID.x;
+    if (tid >= pc.total_tris || pc.draw_count == 0u) {
+        return;
+    }
+
+    // Binary search for the draw whose `[dst_tri_offset, dst_tri_offset + tri_count)` contains `tid`.
+    uint lo = 0u;
+    uint hi = pc.draw_count - 1u;
+    while (lo < hi) {
+        uint mid = (lo + hi + 1u) >> 1u;
+        if (u_dyn_draws[mid].meta.z <= tid) {
+            lo = mid;
+        } else {
+            hi = mid - 1u;
+        }
+    }
+    uint draw_idx = lo;
+    RtDynDrawDesc d = u_dyn_draws[draw_idx];
+    uint local_tri = tid - d.meta.z;
+    if (local_tri >= d.meta.y) {
+        return;
+    }
+
+    uint ib_base = d.meta.x + local_tri * 3u;
+    uint dst_base = tid * 3u;
+    uint bone_off = d.meta.w;
+    mat3 nrm_mat = mat3(d.model);
+
+    for (uint k = 0u; k < 3u; ++k) {
+        uint vi = u_char_ib[ib_base + k];
+        GpuModelVertRaw v = u_char_vb[vi];
+        vec3 local_pos = v.a.xyz;
+        vec3 local_nrm = vec3(v.a.w, v.b.xy);
+
+        if (bone_off != 0xFFFFFFFFu) {
+            uvec4 bids = uvec4(
+                v.c.z & 0xFFu,
+                (v.c.z >> 8u) & 0xFFu,
+                (v.c.z >> 16u) & 0xFFu,
+                (v.c.z >> 24u) & 0xFFu
+            );
+            vec4 bw = unpackUnorm4x8(v.c.w);
+            BoneMat b0 = u_bones[bone_off + bids.x];
+            vec4 r0 = b0.r0 * bw.x;
+            vec4 r1 = b0.r1 * bw.x;
+            vec4 r2 = b0.r2 * bw.x;
+            if (bw.y > 0.0) {
+                BoneMat b1 = u_bones[bone_off + bids.y];
+                r0 += b1.r0 * bw.y;
+                r1 += b1.r1 * bw.y;
+                r2 += b1.r2 * bw.y;
+            }
+            if (bw.z > 0.0) {
+                BoneMat b2 = u_bones[bone_off + bids.z];
+                r0 += b2.r0 * bw.z;
+                r1 += b2.r1 * bw.z;
+                r2 += b2.r2 * bw.z;
+            }
+            vec4 p4 = vec4(local_pos, 1.0);
+            local_pos = vec3(dot(r0, p4), dot(r1, p4), dot(r2, p4));
+            local_nrm = vec3(dot(r0.xyz, local_nrm), dot(r1.xyz, local_nrm), dot(r2.xyz, local_nrm));
+        }
+
+        vec3 wp = (d.model * vec4(local_pos, 1.0)).xyz;
+        vec3 wn = nrm_mat * local_nrm;
+        float nlen2 = dot(wn, wn);
+        wn = (nlen2 > 1e-10) ? (wn * inversesqrt(nlen2)) : vec3(0.0, 0.0, 1.0);
+
+        u_dyn_pos[dst_base + k] = vec4(wp, 1.0);
+        u_dyn_attr[dst_base + k] = RtDynVertAttr(
+            vec4(wn, v.b.z),
+            uvec4(floatBitsToUint(v.b.w), v.c.x, v.c.y, draw_idx)
+        );
+    }
+}

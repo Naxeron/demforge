@@ -293,6 +293,39 @@ pub struct VisualConfig {
     // --- 9. Layer B: Custom Hot-Reloadable GLSL Post Shader ---
     pub custom_post_shader: String,
     pub user_params: [f32; 16],
+
+    // --- 10. Phase 1 Hardware Ray Tracing (VK_KHR_ray_query Hybrid RT) ---
+    pub rt_enabled: bool,
+    pub rt_refl_strength: f32,
+    pub rt_refl_roughness: f32,
+    pub rt_water_refl: f32,
+    pub rt_uber_refl: f32,
+    pub rt_wetness: f32,
+    pub rt_sun_shadows: f32,
+    pub rt_shadow_softness: f32,
+    pub rt_shadow_samples: u32,
+    pub rt_dlight_shadows: f32,
+    pub rt_ao_strength: f32,
+    pub rt_ao_radius: f32,
+    pub rt_ao_samples: u32,
+    pub rt_gi_strength: f32,
+    pub rt_gi_radius: f32,
+    pub rt_dynamic_models: bool,
+
+    // --- 11. Phase 2 Full Path Tracing ("TF2 RTX" + Progressive Accumulator) ---
+    pub pt_enabled: bool,
+    pub pt_bounces: u32,
+    pub pt_spp_per_frame: u32,
+    pub pt_max_accum: u32,
+    pub pt_denoise: bool,
+    pub pt_sun_radius_deg: f32,
+    pub pt_sun_intensity: f32,
+    pub pt_sky_intensity: f32,
+    pub pt_world_light_scale: f32,
+    pub pt_emissive_scale: f32,
+    pub pt_roughness_bias: f32,
+    pub pt_firefly_clamp: f32,
+    pub pt_screenshot_spp: u32,
 }
 
 impl Default for VisualConfig {
@@ -451,6 +484,37 @@ impl VisualConfig {
 
             custom_post_shader: String::new(),
             user_params: [0.0; 16],
+
+            rt_enabled: false,
+            rt_refl_strength: 0.0,
+            rt_refl_roughness: 0.04,
+            rt_water_refl: 0.0,
+            rt_uber_refl: 0.0,
+            rt_wetness: 0.0,
+            rt_sun_shadows: 0.0,
+            rt_shadow_softness: 1.25,
+            rt_shadow_samples: 2,
+            rt_dlight_shadows: 0.0,
+            rt_ao_strength: 0.0,
+            rt_ao_radius: 48.0,
+            rt_ao_samples: 3,
+            rt_gi_strength: 0.0,
+            rt_gi_radius: 260.0,
+            rt_dynamic_models: true,
+
+            pt_enabled: false,
+            pt_bounces: 3,
+            pt_spp_per_frame: 1,
+            pt_max_accum: 256,
+            pt_denoise: true,
+            pt_sun_radius_deg: 1.5,
+            pt_sun_intensity: 1.35,
+            pt_sky_intensity: 1.0,
+            pt_world_light_scale: 1.15,
+            pt_emissive_scale: 1.8,
+            pt_roughness_bias: 0.0,
+            pt_firefly_clamp: 10.0,
+            pt_screenshot_spp: 64,
         }
     }
 
@@ -481,6 +545,10 @@ impl VisualConfig {
         &[
             ("Vanilla Base", Self::vanilla),
             ("Upgraded Base", Self::upgraded),
+            ("Path Traced (TF2 RTX)", Self::template_path_traced),
+            ("Path Traced (Golden Sun RTX)", Self::template_path_traced_golden),
+            ("Ray Traced (Balanced)", Self::template_ray_traced),
+            ("Ray Traced (Rainy Showcase)", Self::template_ray_traced_rainy),
             ("Comic Ink", Self::template_comic_ink),
             ("Sin City (Team Pop)", Self::template_sin_city),
             ("Fragmovie Crisp", Self::template_fragmovie_crisp),
@@ -488,6 +556,113 @@ impl VisualConfig {
             ("Retro PS1", Self::template_retro_ps1),
             ("Clay / Lighting Debug", Self::template_clay_debug),
         ]
+    }
+
+    /// Full multi-bounce hardware Path Tracing ("TF2 RTX"): replaces baked lightmaps with physical
+    /// sun + `LUMP_WORLDLIGHTS_HDR` map lamps + HDR skybox + live explosion/Über light transport,
+    /// Fresnel glass & refractive water, edge-stopping à-trous denoiser, and progressive accumulation!
+    pub fn template_path_traced() -> Self {
+        let mut c = Self::vanilla();
+        c.dlight_intensity = 1.65;
+        c.bloom_mode = BloomMode::Kawase5Mip;
+        c.bloom_strength = 0.22;
+        c.bloom_threshold = 1.25;
+        c.tonemap_mode = TonemapMode::AgX;
+        c.vibrance = 0.08;
+        c.cas_sharpen = 0.20;
+        c.rt_enabled = true;
+        c.rt_refl_strength = 0.85;
+        c.rt_uber_refl = 0.95;
+        c.rt_dynamic_models = true;
+        c.pt_enabled = true;
+        c.pt_bounces = 3;
+        c.pt_spp_per_frame = 1;
+        c.pt_max_accum = 256;
+        c.pt_denoise = true;
+        c.pt_sun_radius_deg = 1.5;
+        c.pt_sun_intensity = 1.45;
+        c.pt_sky_intensity = 1.15;
+        c.pt_world_light_scale = 1.35;
+        c.pt_emissive_scale = 1.8;
+        c.pt_roughness_bias = 0.0;
+        c.pt_firefly_clamp = 10.0;
+        c.pt_screenshot_spp = 64;
+        c
+    }
+
+    /// Dramatic low-angle golden sunset Path Tracing with warm multi-bounce sunbeams & subtle wet puddles.
+    pub fn template_path_traced_golden() -> Self {
+        let mut c = Self::template_path_traced();
+        c.sun_override_dir = true;
+        c.sun_azimuth_deg = 215.0;
+        c.sun_elevation_deg = 18.0;
+        c.sun_intensity = 1.65;
+        c.sun_tint = [1.30, 0.84, 0.52];
+        c.sky_tint = [1.15, 0.88, 0.72];
+        c.rt_wetness = 0.24;
+        c.pt_sun_radius_deg = 2.0;
+        c.pt_sun_intensity = 1.85;
+        c.pt_sky_intensity = 1.05;
+        c.pt_world_light_scale = 1.45;
+        c.tonemap_mode = TonemapMode::AgXPunchy;
+        c.bloom_strength = 0.28;
+        c.bloom_tint = [1.12, 0.92, 0.76];
+        c.temperature = 0.10;
+        c
+    }
+
+    /// Hybrid hardware ray tracing preserving TF2's iconic art style: real-time RT reflections
+    /// on water/metal/Übercharge, soft unlimited-range RT shadows, shadowed explosion/rocket
+    /// dynamic lights, hardware RTAO, and subtle 1-bounce colored GI.
+    pub fn template_ray_traced() -> Self {
+        let mut c = Self::upgraded();
+        c.ao_strength = 0.0; // replaced by hardware RTAO
+        c.ao_power = 1.1;    // gentler gamma so physical RTAO doesn't crush dark indoor rafters
+        c.dlight_intensity = 1.45;
+        c.rt_enabled = true;
+        c.rt_refl_strength = 0.85;
+        c.rt_refl_roughness = 0.035;
+        c.rt_water_refl = 1.0;
+        c.rt_uber_refl = 0.90;
+        c.rt_wetness = 0.0;
+        c.rt_sun_shadows = 1.0;
+        c.rt_shadow_softness = 1.35;
+        c.rt_shadow_samples = 2;
+        c.rt_dlight_shadows = 1.0;
+        c.rt_ao_strength = 0.42;
+        c.rt_ao_radius = 48.0;
+        c.rt_ao_samples = 3;
+        c.rt_gi_strength = 0.48;
+        c.rt_gi_radius = 280.0;
+        c.rt_dynamic_models = true;
+        c
+    }
+
+    /// Eye-catching RT showcase: wet glossy Fresnel world reflections, vivid live map & player
+    /// reflections on water/metal/Über, dramatic explosion shadows, and rich 1-bounce color bleed.
+    pub fn template_ray_traced_rainy() -> Self {
+        let mut c = Self::template_ray_traced();
+        c.rt_refl_strength = 1.0;
+        c.rt_refl_roughness = 0.02;
+        c.rt_water_refl = 1.15;
+        c.rt_uber_refl = 1.0;
+        c.rt_wetness = 0.42;
+        c.rt_sun_shadows = 1.0;
+        c.rt_shadow_softness = 1.1;
+        c.rt_shadow_samples = 3;
+        c.rt_dlight_shadows = 1.0;
+        c.rt_ao_strength = 0.50;
+        c.rt_ao_radius = 52.0;
+        c.rt_ao_samples = 4;
+        c.rt_gi_strength = 0.65;
+        c.rt_gi_radius = 320.0;
+        c.dlight_intensity = 1.65;
+        c.bloom_strength = 0.26;
+        c.bloom_threshold = 1.12;
+        c.tonemap_mode = TonemapMode::AgXPunchy;
+        c.contrast = 1.05;
+        c.vibrance = 0.12;
+        c
     }
 
     pub fn template_comic_ink() -> Self {
@@ -581,10 +756,41 @@ impl VisualConfig {
         c
     }
 
+    /// True if any inline Pass 1 hardware ray-tracing effect is active.
+    #[inline]
+    pub fn rt_inline_enabled(&self) -> bool {
+        self.rt_enabled
+            && (self.rt_refl_strength > 0.001
+                || self.rt_water_refl > 0.001
+                || self.rt_uber_refl > 0.001
+                || self.rt_wetness > 0.001
+                || self.rt_sun_shadows > 0.001
+                || self.rt_dlight_shadows > 0.001)
+    }
+
+    /// True if half-res hardware RTAO or 1-bounce colored RT GI is active.
+    #[inline]
+    pub fn rt_ao_gi_enabled(&self) -> bool {
+        self.rt_enabled && (self.rt_ao_strength > 0.001 || self.rt_gi_strength > 0.001)
+    }
+
+    /// True if full Phase 2 Path Tracing ("TF2 RTX") is enabled.
+    #[inline]
+    pub fn pt_active(&self) -> bool {
+        self.pt_enabled
+    }
+
+    /// True if any hardware ray-tracing feature requires TLAS maintenance this frame.
+    #[inline]
+    pub fn rt_any_enabled(&self) -> bool {
+        self.pt_enabled || self.rt_inline_enabled() || self.rt_ao_gi_enabled()
+    }
+
     /// True if any depth-dependent screen-space pass needs a 1x resolved depth texture.
     #[inline]
     pub fn needs_depth_resolve(&self) -> bool {
         self.ao_strength > 0.001
+            || self.rt_ao_gi_enabled()
             || self.outline_strength > 0.001
             || self.dof_strength > 0.001
             || self.sun_shafts_strength > 0.001
@@ -595,6 +801,9 @@ impl VisualConfig {
     /// True if world/model/sky/fx need the `-DSTYLE_CUSTOM` shader variants (otherwise even in
     /// Custom mode, Pass 1 can stay on the untouched fast Vanilla pipelines!).
     pub fn needs_world_custom_shaders(&self) -> bool {
+        if self.rt_inline_enabled() || self.pt_enabled {
+            return true;
+        }
         let v = Self::vanilla();
         self.fog_enabled != v.fog_enabled
             || (self.fog_power - v.fog_power).abs() > 1e-4
@@ -852,6 +1061,37 @@ impl VisualConfig {
                 out.push_str(&format!("user_param_{i} = {:.5}\n", self.user_params[i]));
             }
         }
+
+        wb!(rt_enabled);
+        wf!(rt_refl_strength);
+        wf!(rt_refl_roughness);
+        wf!(rt_water_refl);
+        wf!(rt_uber_refl);
+        wf!(rt_wetness);
+        wf!(rt_sun_shadows);
+        wf!(rt_shadow_softness);
+        wu!(rt_shadow_samples);
+        wf!(rt_dlight_shadows);
+        wf!(rt_ao_strength);
+        wf!(rt_ao_radius);
+        wu!(rt_ao_samples);
+        wf!(rt_gi_strength);
+        wf!(rt_gi_radius);
+        wb!(rt_dynamic_models);
+
+        wb!(pt_enabled);
+        wu!(pt_bounces);
+        wu!(pt_spp_per_frame);
+        wu!(pt_max_accum);
+        wb!(pt_denoise);
+        wf!(pt_sun_radius_deg);
+        wf!(pt_sun_intensity);
+        wf!(pt_sky_intensity);
+        wf!(pt_world_light_scale);
+        wf!(pt_emissive_scale);
+        wf!(pt_roughness_bias);
+        wf!(pt_firefly_clamp);
+        wu!(pt_screenshot_spp);
         out
     }
 
@@ -1042,6 +1282,35 @@ impl VisualConfig {
                 "scanline_strength" => { if let Some(x) = pf() { c.scanline_strength = x; } }
                 "letterbox_aspect" => { if let Some(x) = pf() { c.letterbox_aspect = x; } }
                 "custom_post_shader" => { c.custom_post_shader = val.to_owned(); }
+                "rt_enabled" => { if let Some(x) = pb() { c.rt_enabled = x; } }
+                "rt_refl_strength" => { if let Some(x) = pf() { c.rt_refl_strength = x; } }
+                "rt_refl_roughness" => { if let Some(x) = pf() { c.rt_refl_roughness = x; } }
+                "rt_water_refl" => { if let Some(x) = pf() { c.rt_water_refl = x; } }
+                "rt_uber_refl" => { if let Some(x) = pf() { c.rt_uber_refl = x; } }
+                "rt_wetness" => { if let Some(x) = pf() { c.rt_wetness = x; } }
+                "rt_sun_shadows" => { if let Some(x) = pf() { c.rt_sun_shadows = x; } }
+                "rt_shadow_softness" => { if let Some(x) = pf() { c.rt_shadow_softness = x; } }
+                "rt_shadow_samples" => { if let Some(x) = pu() { c.rt_shadow_samples = x.clamp(1, 4); } }
+                "rt_dlight_shadows" => { if let Some(x) = pf() { c.rt_dlight_shadows = x; } }
+                "rt_ao_strength" => { if let Some(x) = pf() { c.rt_ao_strength = x; } }
+                "rt_ao_radius" => { if let Some(x) = pf() { c.rt_ao_radius = x; } }
+                "rt_ao_samples" => { if let Some(x) = pu() { c.rt_ao_samples = x.clamp(1, 8); } }
+                "rt_gi_strength" => { if let Some(x) = pf() { c.rt_gi_strength = x; } }
+                "rt_gi_radius" => { if let Some(x) = pf() { c.rt_gi_radius = x; } }
+                "rt_dynamic_models" => { if let Some(x) = pb() { c.rt_dynamic_models = x; } }
+                "pt_enabled" => { if let Some(x) = pb() { c.pt_enabled = x; } }
+                "pt_bounces" => { if let Some(x) = pu() { c.pt_bounces = x.clamp(1, 6); } }
+                "pt_spp_per_frame" => { if let Some(x) = pu() { c.pt_spp_per_frame = x.clamp(1, 16); } }
+                "pt_max_accum" => { if let Some(x) = pu() { c.pt_max_accum = x.min(4096); } }
+                "pt_denoise" => { if let Some(x) = pb() { c.pt_denoise = x; } }
+                "pt_sun_radius_deg" => { if let Some(x) = pf() { c.pt_sun_radius_deg = x.clamp(0.05, 15.0); } }
+                "pt_sun_intensity" => { if let Some(x) = pf() { c.pt_sun_intensity = x.clamp(0.0, 10.0); } }
+                "pt_sky_intensity" => { if let Some(x) = pf() { c.pt_sky_intensity = x.clamp(0.0, 10.0); } }
+                "pt_world_light_scale" => { if let Some(x) = pf() { c.pt_world_light_scale = x.clamp(0.0, 10.0); } }
+                "pt_emissive_scale" => { if let Some(x) = pf() { c.pt_emissive_scale = x.clamp(0.0, 10.0); } }
+                "pt_roughness_bias" => { if let Some(x) = pf() { c.pt_roughness_bias = x.clamp(-0.6, 0.6); } }
+                "pt_firefly_clamp" => { if let Some(x) = pf() { c.pt_firefly_clamp = x.clamp(1.0, 100.0); } }
+                "pt_screenshot_spp" => { if let Some(x) = pu() { c.pt_screenshot_spp = x.clamp(1, 512); } }
                 _ => {}
             }
         }
@@ -1553,9 +1822,28 @@ mod tests {
         let v = VisualConfig::vanilla();
         assert!(!v.needs_depth_resolve());
         assert!(!v.needs_world_custom_shaders());
+        assert!(!v.rt_any_enabled());
         let txt = v.to_cfg_string();
         assert!(txt.lines().all(|l| l.trim().is_empty() || l.starts_with('#')));
         assert_eq!(VisualConfig::from_cfg_string(&txt), v);
+    }
+
+    #[test]
+    fn rt_template_roundtrips_cleanly() {
+        let rt = VisualConfig::template_ray_traced_rainy();
+        assert!(rt.rt_any_enabled());
+        assert!(rt.rt_inline_enabled());
+        assert!(rt.rt_ao_gi_enabled());
+        assert!(rt.needs_depth_resolve());
+        assert!(rt.needs_world_custom_shaders());
+        let txt = rt.to_cfg_string();
+        let parsed = VisualConfig::from_cfg_string(&txt);
+        assert_eq!(parsed, rt);
+
+        let pt = VisualConfig::template_path_traced_golden();
+        assert!(pt.pt_active());
+        assert!(pt.rt_any_enabled());
+        assert_eq!(VisualConfig::from_cfg_string(&pt.to_cfg_string()), pt);
     }
 
     #[test]

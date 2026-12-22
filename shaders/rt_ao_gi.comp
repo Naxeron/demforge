@@ -1,0 +1,256 @@
+#version 460
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_ray_query : require
+#extension GL_GOOGLE_include_directive : require
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+// Set 0: post_desc_layout
+layout(set = 0, binding = 7) uniform sampler2D u_depth;
+layout(set = 0, binding = 6, rg16f) writeonly uniform image2D u_ao_dst;
+layout(set = 0, binding = 12, rgba16f) writeonly uniform image2D u_gi_dst;
+
+layout(set = 0, binding = 10) uniform PostStyleUbo {
+    vec4 bloom_params;
+    vec4 bloom_tint_exp;
+    vec4 exp_ctrl;
+    vec4 ao_params;       // x=strength, y=radius_hu, z=power, w=bias
+    vec4 outline_params;
+    vec4 outline_col_vm;
+    vec4 dof_params;
+    vec4 shafts_params;
+    vec4 shafts_tint_sun;
+    vec4 sun_screen_proj; // xy=sun_uv, z=tan_half_fov_x, w=tan_half_fov_y
+    vec4 depth_fog_col;
+    vec4 depth_fog_range; // x=start, y=end, z=near_plane, w=split_wipe_x
+    vec4 grade_a;
+    vec4 grade_b;
+    vec4 lift_pad;
+    vec4 gamma_pad;
+    vec4 gain_pad;
+    vec4 vig_grain;
+    vec4 fx_retro;
+    uvec4 modes;          // w bit4=has_rt_gi, bits8..15=rt_ao_samples
+    vec4 vp_info;
+    vec4 cam_info;
+    vec4 user_params[4];
+    vec4 cam_fwd_gi;      // xyz = cam_fwd, w = rt_gi_strength
+    vec4 cam_right_ao;    // xyz = cam_right_scaled, w = rt_ao_strength
+    vec4 cam_up_rad;      // xyz = cam_up_scaled, w = rt_ao_radius
+    vec4 cam_pos_gi_rad;  // xyz = cam_pos, w = rt_gi_radius
+} u_post;
+
+// Set 2: world desc_layout
+layout(set = 2, binding = 0) uniform sampler u_world_sampler;
+layout(set = 2, binding = 1) uniform sampler2DArray u_lightmap;
+layout(set = 2, binding = 2) uniform texture2D u_textures[];
+layout(set = 2, binding = 4) uniform sampler u_clamp_sampler;
+layout(set = 2, binding = 3) uniform SceneUniforms {
+    vec4 sun_dir_has_sky;
+    vec4 sun_color_fog_start;
+    vec4 ambient_fog_end;
+    vec4 fog_color_density;
+    uvec4 sky_ids_0;
+    uvec4 sky_ids_1;
+    vec4 sky_vscale_0;
+    vec4 sky_vscale_1;
+    vec4 cam_pos_pad;
+    mat4 view_proj;
+    uvec4 dlight_info;
+    vec4 dlight_pos_rad[16];
+    vec4 dlight_col[16];
+    uvec4 fx_tex_ids;
+    vec4 shadow_col_exposure;
+    vec4 cubemap_probes[16];
+    vec4 st_world_albedo;
+    vec4 st_world_clay;
+    vec4 st_world_lm;
+    vec4 st_world_surf;
+    vec4 st_world_misc;
+    vec4 st_water_params;
+    vec4 st_water_extra;
+    vec4 st_model_albedo;
+    vec4 st_model_light;
+    vec4 st_model_spec;
+    vec4 st_model_rim_tint;
+    vec4 st_model_misc;
+    vec4 st_model_fx;
+    vec4 st_fx_params;
+    vec4 st_sky_params;
+    vec4 st_sky_extra;
+    uvec4 st_flags;
+    vec4 st_rt_refl;
+    vec4 st_rt_shadow;
+    vec4 st_rt_ao_gi;
+    uvec4 st_rt_flags;
+} u_scene;
+
+// Set 3: char_desc_layout (for live skinned mercenaries/Übercharge in 1-bounce GI!)
+layout(set = 3, binding = 0) uniform texture2D u_char_textures[];
+struct GpuModelMaterial {
+    vec4 phong_params;
+    vec4 fresnel_rim;
+    vec4 env_rim_tint;
+    uvec4 tex_slots;
+    vec4 scroll_vel;
+    vec4 fx_params;
+    vec4 fx_color;
+    uvec4 fx_slots;
+};
+layout(set = 3, binding = 2, std430) readonly buffer ModelMaterials {
+    GpuModelMaterial u_materials[];
+};
+layout(set = 3, binding = 3) uniform textureCube u_char_cubemaps[];
+
+// Set 1: rt_desc_layout
+#define RT_SET 1
+#include "rt_common.glsl"
+
+layout(push_constant) uniform AoPush {
+    vec4 uv_bounds;  // xy = vp_uv_min, zw = vp_uv_max
+    vec4 dst_info;   // x = ao_w, y = ao_h, z = inv_ao_w, w = inv_ao_h
+    vec4 src_info;   // x = inv_sw, y = inv_sh, z = 0, w = 0
+} pc;
+
+const float SKY3D_MAX_D = 1.0 / 131072.0;
+const float PLAYABLE_MAX_D = 0.875;
+
+float linear_depth_from_buf(float d) {
+    return (u_post.depth_fog_range.z * PLAYABLE_MAX_D) / max(d, 1e-7);
+}
+
+vec3 world_pos_from_uv(vec2 v_uv, float lin_z) {
+    vec2 ndc = v_uv * 2.0 - 1.0;
+    vec3 ray = u_post.cam_fwd_gi.xyz
+        + ndc.x * u_post.cam_right_ao.xyz
+        - ndc.y * u_post.cam_up_rad.xyz;
+    return u_post.cam_pos_gi_rad.xyz + ray * lin_z;
+}
+
+void main() {
+    ivec2 dim = ivec2(int(pc.dst_info.x), int(pc.dst_info.y));
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= dim.x || gid.y >= dim.y) {
+        return;
+    }
+
+    vec2 v_uv = (vec2(gid) + 0.5) * pc.dst_info.zw;
+    vec2 vp_span = max(pc.uv_bounds.zw - pc.uv_bounds.xy, vec2(1e-4));
+    vec2 uv_min = pc.uv_bounds.xy + pc.src_info.xy * 0.5;
+    vec2 uv_max = pc.uv_bounds.zw - pc.src_info.xy * 0.5;
+    vec2 hdr_uv = clamp(pc.uv_bounds.xy + v_uv * vp_span, uv_min, uv_max);
+
+    float d_c = textureLod(u_depth, hdr_uv, 0.0).r;
+    if (d_c <= SKY3D_MAX_D * 1.1 || d_c >= PLAYABLE_MAX_D - 1e-5) {
+        imageStore(u_ao_dst, gid, vec4(1.0, 0.0, 0.0, 0.0));
+        imageStore(u_gi_dst, gid, vec4(0.0, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    float z_c = linear_depth_from_buf(d_c);
+    if (z_c >= 3400.0) {
+        imageStore(u_ao_dst, gid, vec4(1.0, z_c, 0.0, 0.0));
+        imageStore(u_gi_dst, gid, vec4(0.0, 0.0, 0.0, z_c));
+        return;
+    }
+    vec3 P = world_pos_from_uv(v_uv, z_c);
+
+    // Min-derivative world-space normal reconstruction (crisp corners, zero silhouette halos)
+    vec2 step_uv = pc.dst_info.zw;
+    vec2 uv_r = v_uv + vec2(step_uv.x, 0.0);
+    vec2 uv_l = v_uv - vec2(step_uv.x, 0.0);
+    vec2 uv_d = v_uv + vec2(0.0, step_uv.y);
+    vec2 uv_u = v_uv - vec2(0.0, step_uv.y);
+
+    float dr = textureLod(u_depth, clamp(pc.uv_bounds.xy + uv_r * vp_span, uv_min, uv_max), 0.0).r;
+    float dl = textureLod(u_depth, clamp(pc.uv_bounds.xy + uv_l * vp_span, uv_min, uv_max), 0.0).r;
+    float dd = textureLod(u_depth, clamp(pc.uv_bounds.xy + uv_d * vp_span, uv_min, uv_max), 0.0).r;
+    float du = textureLod(u_depth, clamp(pc.uv_bounds.xy + uv_u * vp_span, uv_min, uv_max), 0.0).r;
+
+    float zr = linear_depth_from_buf(dr);
+    float zl = linear_depth_from_buf(dl);
+    float zd = linear_depth_from_buf(dd);
+    float zu = linear_depth_from_buf(du);
+
+    vec3 Pr = world_pos_from_uv(uv_r, zr);
+    vec3 Pl = world_pos_from_uv(uv_l, zl);
+    vec3 Pd = world_pos_from_uv(uv_d, zd);
+    vec3 Pu = world_pos_from_uv(uv_u, zu);
+
+    vec3 dx_p = (abs(zr - z_c) < abs(z_c - zl)) ? (Pr - P) : (P - Pl);
+    vec3 dy_p = (abs(zd - z_c) < abs(z_c - zu)) ? (Pd - P) : (P - Pu);
+    vec3 N = cross(dx_p, dy_p);
+    float n2 = dot(N, N);
+    if (n2 < 1e-10) {
+        imageStore(u_ao_dst, gid, vec4(1.0, z_c, 0.0, 0.0));
+        imageStore(u_gi_dst, gid, vec4(0.0, 0.0, 0.0, z_c));
+        return;
+    }
+    N *= inversesqrt(n2);
+    vec3 to_cam = normalize(u_post.cam_pos_gi_rad.xyz - P);
+    if (dot(N, to_cam) < 0.0) {
+        N = -N;
+    }
+
+    float ao_str = u_post.cam_right_ao.w;
+    float ao_rad = max(u_post.cam_up_rad.w, 6.0);
+    float gi_str = u_post.cam_fwd_gi.w;
+    float gi_rad = max(u_post.cam_pos_gi_rad.w, 32.0);
+    bool want_gi = gi_str > 0.001;
+    uint n_samples = clamp((u_post.modes.w >> 8u) & 0xFFu, 1u, 8u);
+
+    // Distance-scaled bias prevents half-res depth discretization from self-intersecting flat walls
+    float bias = max(0.85, z_c * 0.0035);
+    vec3 ray_orig = P + N * bias + to_cam * (bias * 0.45);
+    vec3 tang, bitang;
+    rt_make_onb(N, tang, bitang);
+
+    float h0 = rt_ign(vec2(gid));
+    float h1 = rt_ign(vec2(gid) + vec2(43.0, 19.0));
+    const float GOLDEN = 2.39996323;
+
+    float ao_occ = 0.0;
+    vec3 gi_acc = vec3(0.0);
+    float max_t = want_gi ? max(ao_rad, gi_rad) : ao_rad;
+
+    for (uint i = 0u; i < n_samples; ++i) {
+        // Cosine-weighted stratified hemisphere sample rotated by IGN
+        float u1 = fract((float(i) + h0) / float(n_samples));
+        float u2 = float(i) * GOLDEN + h1 * 6.2831853;
+        float r = sqrt(clamp(u1 * 0.92 + 0.04, 0.02, 0.96));
+        float z_h = sqrt(max(1.0 - r * r, 0.04));
+        vec3 dir = normalize(tang * (cos(u2) * r) + bitang * (sin(u2) * r) + N * z_h);
+
+        if (!want_gi) {
+            if (rt_trace_occluded(ray_orig, dir, 0.1, ao_rad, RT_MASK_ALL)) {
+                ao_occ += 1.0;
+            }
+        } else {
+            float hit_t = -1.0;
+            vec3 rad = rt_trace_radiance(ray_orig, dir, 0.1, max_t, RT_MASK_ALL, 2.0, hit_t);
+            if (hit_t > 0.0) {
+                if (hit_t < ao_rad) {
+                    float f = 1.0 - (hit_t / ao_rad);
+                    ao_occ += f * f;
+                }
+                if (hit_t < gi_rad) {
+                    // Pure geometry-to-geometry bounce (skips sky misses since VRAD already has skylight!)
+                    float falloff = 1.0 - smoothstep(gi_rad * 0.35, gi_rad, hit_t);
+                    gi_acc += clamp(rad, vec3(0.0), vec3(4.5)) * falloff;
+                }
+            }
+        }
+    }
+
+    float inv_n = 1.0 / float(n_samples);
+    float ao = 1.0 - clamp(ao_occ * inv_n, 0.0, 1.0);
+    float dist_fade = 1.0 - smoothstep(1600.0, 3400.0, z_c);
+    ao = mix(1.0, pow(clamp(ao, 0.0, 1.0), max(u_post.ao_params.z, 0.35)), dist_fade);
+    if (ao_str <= 0.001) {
+        ao = 1.0;
+    }
+
+    vec3 gi = gi_acc * (inv_n * dist_fade);
+    imageStore(u_ao_dst, gid, vec4(ao, z_c, 0.0, 0.0));
+    imageStore(u_gi_dst, gid, vec4(gi, z_c));
+}

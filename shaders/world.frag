@@ -1,6 +1,10 @@
 #version 460
 #extension GL_EXT_nonuniform_qualifier : require
 #extension GL_KHR_shader_subgroup_vote : require
+#ifdef RT_HYBRID
+#extension GL_EXT_ray_query : require
+#extension GL_GOOGLE_include_directive : require
+#endif
 
 layout(set = 0, binding = 0) uniform sampler u_world_sampler;
 layout(set = 0, binding = 1) uniform sampler2DArray u_lightmap;
@@ -68,8 +72,50 @@ layout(set = 0, binding = 3) uniform SceneUniforms {
     vec4 st_sky_params;
     vec4 st_sky_extra;
     uvec4 st_flags;         // x = bit0: sky_solid, bit1: shadow_9tap
+    vec4 st_rt_refl;        // x = refl_str, y = refl_rough, z = water_refl, w = uber_refl
+    vec4 st_rt_shadow;      // x = sun_shadows, y = cone_tan, z = dlight_shadows, w = wetness
+    vec4 st_rt_ao_gi;       // x = ao_str, y = ao_rad, z = gi_str, w = gi_rad
+    uvec4 st_rt_flags;      // x = bit0: rt_active, bit1: dyn_models; y = shadow_samples, z = ao_samples, w = frame
 #endif
 } u_scene;
+
+#ifdef RT_HYBRID
+layout(set = 3, binding = 0) uniform texture2D u_char_textures[];
+struct GpuModelMaterial {
+    vec4 phong_params;
+    vec4 fresnel_rim;
+    vec4 env_rim_tint;
+    uvec4 tex_slots;
+    vec4 scroll_vel;
+    vec4 fx_params;
+    vec4 fx_color;
+    uvec4 fx_slots;
+};
+layout(set = 3, binding = 2, std430) readonly buffer ModelMaterials {
+    GpuModelMaterial u_materials[];
+};
+layout(set = 3, binding = 3) uniform textureCube u_char_cubemaps[];
+
+#define RT_SET 2
+#include "rt_common.glsl"
+
+vec3 rt_trace_glossy_refl(vec3 wp, vec3 geo_n, vec3 refl_dir, float roughness, vec2 frag_xy) {
+    vec3 rdir = refl_dir;
+    if (roughness > 0.002) {
+        vec3 tang, bitang;
+        rt_make_onb(refl_dir, tang, bitang);
+        float a = rt_ign(frag_xy) * 6.2831853;
+        float r = sqrt(rt_ign(frag_xy + vec2(17.0, 31.0))) * roughness;
+        rdir = normalize(refl_dir + (tang * cos(a) + bitang * sin(a)) * r);
+        if (dot(rdir, geo_n) < 0.02) {
+            rdir = refl_dir;
+        }
+    }
+    float hit_t;
+    float lod = clamp(roughness * 14.0, 0.0, 3.0);
+    return rt_trace_radiance(wp + geo_n * 0.85, rdir, 0.25, 12000.0, RT_MASK_ALL, lod, hit_t);
+}
+#endif
 
 layout(location = 0) in vec3 v_world_pos;
 layout(location = 1) in vec3 v_normal;
@@ -242,6 +288,12 @@ vec3 eval_dlights_masked(vec3 world_pos, vec3 n, uint mask) {
     if (mask == 0u) {
         return vec3(0.0);
     }
+#ifdef RT_HYBRID
+    bool rt_dl_ok = ((u_scene.st_rt_flags.x & 1u) != 0u)
+        && ((u_scene.dlight_info.w & 0x80000000u) == 0u)
+        && (u_scene.st_rt_shadow.z > 0.001);
+    float rt_dl_str = clamp(u_scene.st_rt_shadow.z, 0.0, 1.0);
+#endif
     vec3 acc = vec3(0.0);
     while (mask != 0u) {
         uint i = findLSB(mask);
@@ -255,7 +307,16 @@ vec3 eval_dlights_masked(vec3 world_pos, vec3 n, uint mask) {
         atten = atten * atten;
         vec3 ldir = to_l * inv_d;
         float ndl = clamp(dot(n, ldir) * 0.65 + 0.35, 0.12, 1.0);
+#ifdef RT_HYBRID
+        float vis = 1.0;
+        if (rt_dl_ok && dist > 6.0 && dot(n, ldir) > -0.15) {
+            bool occ = rt_trace_occluded(world_pos + n * 1.1, ldir, 0.5, max(dist - 4.0, 1.0), RT_MASK_ALL);
+            vis = occ ? (1.0 - rt_dl_str) : 1.0;
+        }
+        acc += u_scene.dlight_col[i].rgb * (atten * ndl * vis);
+#else
         acc += u_scene.dlight_col[i].rgb * (atten * ndl);
+#endif
     }
     return acc;
 }
@@ -265,6 +326,52 @@ vec3 eval_dlights_masked(vec3 world_pos, vec3 n, uint mask) {
 // 2. 32x32 XY bitmask grid rejects >95% of remaining pixels in 1 L1-cached uint load.
 // 3. Only pixels directly inside a player's shadow cell run 5-tap hardware 2x2 PCF (20 sub-texels).
 vec3 eval_player_shadows(vec3 wp, vec3 geo_n) {
+#ifdef RT_HYBRID
+    bool rt_sh_ok = ((u_scene.st_rt_flags.x & 1u) != 0u)
+        && ((u_scene.dlight_info.w & 0x80000000u) == 0u)
+        && (u_scene.st_rt_shadow.x > 0.001);
+    if (rt_sh_ok) {
+        vec3 sdir = (dot(u_shadows.shadow_dir_pad.xyz, u_shadows.shadow_dir_pad.xyz) > 0.25)
+            ? normalize(-u_shadows.shadow_dir_pad.xyz)
+            : normalize(u_scene.sun_dir_has_sky.xyz);
+        float ndotl_s = dot(geo_n, sdir);
+        if (ndotl_s > 0.02) {
+            float rt_cov = rt_eval_soft_shadow(
+                wp,
+                geo_n,
+                sdir,
+                u_scene.st_rt_shadow.y,
+                u_scene.st_rt_flags.y,
+                RT_MASK_DYNAMIC | RT_MASK_SUBMODEL,
+                0.85,
+                1000.0,
+                gl_FragCoord.xy
+            );
+            if (rt_cov > 0.001) {
+                // Check if surface sees direct sun; indoors keep a gentle grounded contact shadow
+                bool in_world_shadow = rt_trace_occluded(wp + geo_n * 1.2, sdir, 1.0, 6000.0, RT_MASK_WORLD);
+                float sun_weight = in_world_shadow ? 0.35 : 1.0;
+                float n_fade = smoothstep(0.06, 0.38, ndotl_s);
+                float vert_fade = mix(1.0, smoothstep(-0.05, 0.45, geo_n.z), smoothstep(0.35, 0.75, sdir.z));
+                float sh_cov = clamp(
+                    rt_cov * sun_weight * n_fade * vert_fade * u_scene.st_water_extra.y * u_scene.st_rt_shadow.x,
+                    0.0,
+                    1.0
+                );
+                vec3 scol = u_scene.shadow_col_exposure.rgb;
+                if (u_scene.st_rt_shadow.x >= 0.99) {
+                    return mix(vec3(1.0), scol, sh_cov);
+                }
+                // Blend when partially enabled
+                vec3 rt_mul = mix(vec3(1.0), scol, sh_cov);
+                return rt_mul;
+            }
+        }
+        if (u_scene.st_rt_shadow.x >= 0.99) {
+            return vec3(1.0);
+        }
+    }
+#endif
     if (u_shadows.header.x == 0u) {
         return vec3(1.0);
     }
@@ -515,7 +622,13 @@ void main() {
     vec3 geo_n = normalize(v_normal);
     float dist = 0.0;
     vec3 view_dir = vec3(0.0, 0.0, 1.0);
+#ifdef RT_HYBRID
+    bool rt_world_ok = ((u_scene.st_rt_flags.x & 1u) != 0u)
+        && ((u_scene.dlight_info.w & 0x80000000u) == 0u);
+    if (is_water || has_phong || has_envmap || (rt_world_ok && u_scene.st_rt_shadow.w > 0.001)) {
+#else
     if (is_water || has_phong || has_envmap) {
+#endif
         vec3 to_cam = u_scene.cam_pos_pad.xyz - v_world_pos;
         float cam_d2 = dot(to_cam, to_cam);
         float inv_cam_d = inversesqrt(max(cam_d2, 1e-8));
@@ -624,6 +737,16 @@ void main() {
         vec3 refl_dir = reflect(-view_dir, wn);
         refl_dir.z = max(refl_dir.z, 0.02);
         vec3 env_refl = sample_water_env(v_world_pos, refl_dir, is_sky3d);
+#ifdef RT_HYBRID
+        if (rt_world_ok && u_scene.st_rt_refl.z > 0.001) {
+            float hit_t;
+            vec3 rt_w = rt_trace_radiance(v_world_pos + vec3(0.0, 0.0, 1.0), refl_dir, 0.35, 12000.0, RT_MASK_ALL, 0.5, hit_t);
+            env_refl = mix(env_refl, rt_w, clamp(u_scene.st_rt_refl.z, 0.0, 1.0));
+            if (u_scene.st_rt_refl.z > 1.0) {
+                env_refl *= u_scene.st_rt_refl.z;
+            }
+        }
+#endif
         vec3 half_v = normalize(sun_dir + view_dir);
         float spec = pow(max(dot(wn, half_v), 0.0), 72.0) * (0.35 + 0.65 * ripple_fade);
         // `v_color` carries linearized VMT `$fogcolor`; blend deep water tint with Fresnel-weighted
@@ -634,6 +757,12 @@ void main() {
         deep *= u_scene.st_water_params.rgb;
         env_refl *= u_scene.st_water_params.w;
         float refl_mix = clamp(fresnel * 1.15 * clamp(u_scene.st_water_params.w, 0.0, 2.0), 0.08, 0.95);
+#ifdef RT_HYBRID
+        if (rt_world_ok && u_scene.st_rt_refl.z > 0.001) {
+            float rt_fres = clamp(0.18 + 0.78 * (f0 * f0 * f0), 0.18, 0.96);
+            refl_mix = max(refl_mix, rt_fres * clamp(u_scene.st_rt_refl.z, 0.0, 1.0));
+        }
+#endif
         lit = mix(deep, env_refl, refl_mix)
             + sun_col * (spec * 0.85 * u_scene.st_world_surf.z) + dlight * 0.20;
         float depth_alpha = clamp(mat_alpha + u_scene.st_water_extra.x, 0.04, 1.0);
@@ -739,7 +868,18 @@ void main() {
 #endif
             if (has_envmap) {
                 float env_lod = is_prop ? 1.0 : (is_translucent ? 0.5 : 1.2);
-                vec3 env_refl = sample_local_env(v_world_pos, reflect(-view_dir, n), env_lod);
+                vec3 rdir = reflect(-view_dir, n);
+                vec3 env_refl = sample_local_env(v_world_pos, rdir, env_lod);
+#ifdef RT_HYBRID
+                if (rt_world_ok && u_scene.st_rt_refl.x > 0.001) {
+                    float rough = is_translucent ? (u_scene.st_rt_refl.y * 0.35) : u_scene.st_rt_refl.y;
+                    vec3 rt_r = rt_trace_glossy_refl(v_world_pos, geo_n, rdir, rough, gl_FragCoord.xy);
+                    env_refl = mix(env_refl, rt_r, clamp(u_scene.st_rt_refl.x, 0.0, 1.0));
+                    if (u_scene.st_rt_refl.x > 1.0) {
+                        env_refl *= u_scene.st_rt_refl.x;
+                    }
+                }
+#endif
 #ifdef STYLE_CUSTOM
                 env_refl *= u_scene.st_world_surf.w;
 #endif
@@ -751,6 +891,33 @@ void main() {
                 }
             }
         }
+
+#ifdef RT_HYBRID
+        // Optional Wet / Glossy Fresnel World RT Reflections (puddles on floors/roads + damp sheen)
+        if (rt_world_ok && u_scene.st_rt_shadow.w > 0.001 && !is_overlay && !is_translucent) {
+            float wet = clamp(u_scene.st_rt_shadow.w, 0.0, 1.0);
+            float up_mask = smoothstep(0.28, 0.72, geo_n.z);
+            // Smooth multi-frequency world-space puddle mask on floors/ground
+            vec2 wp_p = v_world_pos.xy * 0.014;
+            float p_wave = sin(wp_p.x * 1.3 + cos(wp_p.y * 0.9)) * cos(wp_p.y * 1.1 - sin(wp_p.x * 0.7));
+            float puddle = smoothstep(-0.35, 0.55, p_wave) * 0.65 + 0.35;
+            float surf_wet = wet * mix(0.16, puddle, up_mask);
+            if (surf_wet > 0.02 && dist < 3400.0) {
+                float dist_fade = 1.0 - smoothstep(2000.0, 3400.0, dist);
+                vec3 wn_wet = normalize(mix(n, geo_n, up_mask * 0.75));
+                float f1w = 1.0 - max(dot(wn_wet, view_dir), 0.0);
+                float fres_w = mix(0.05, 0.28, puddle * up_mask) + 0.72 * (f1w * f1w * f1w);
+                float wet_blend = clamp(surf_wet * fres_w * dist_fade * 1.15, 0.0, 0.88);
+                if (wet_blend > 0.015) {
+                    vec3 rdir_w = reflect(-view_dir, wn_wet);
+                    float rough_w = mix(0.05, 0.004, up_mask * puddle) + u_scene.st_rt_refl.y * 0.20;
+                    vec3 rt_wet = rt_trace_glossy_refl(v_world_pos, geo_n, rdir_w, rough_w, gl_FragCoord.xy);
+                    // Physically accurate wet darkening of porous diffuse + Fresnel mirror overlay
+                    lit = mix(lit * (1.0 - surf_wet * 0.30 * up_mask), rt_wet, wet_blend);
+                }
+            }
+        }
+#endif
 
         if (is_selfillum) {
             // Exact Valve `$selfillum`: use dedicated `$selfillummask` VTF on props when present,
