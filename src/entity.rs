@@ -341,7 +341,7 @@ pub struct MedigunState {
     pub item_def_index: u16,
 }
 
-/// Tracked live weapon world-model index, clip, weapon state, & muzzle flash parity.
+/// Tracked live weapon world-model index, clip, weapon state, muzzle flash, & cosmetic attributes.
 #[derive(Debug, Clone, Copy)]
 pub struct WeaponState {
     pub active: bool,
@@ -349,6 +349,8 @@ pub struct WeaponState {
     pub model_index: u16,
     pub owner_entity: u16,
     pub item_def_index: u16,
+    pub item_id_low: u32,
+    pub item_id_high: u32,
     pub clip1: i16,
     /// `DT_LocalWeaponData::m_iPrimaryAmmoType` (1=primary, 2=secondary, 3=metal, -1=none).
     pub primary_ammo_type: i8,
@@ -370,10 +372,36 @@ pub struct WeaponState {
     pub last_muzzle_tick: i32,
     /// True if `m_AttributeList` / `m_NetworkedDynamicAttributesForDemos` contains `killstreak_tier` (attr 2025) with non-zero tier value.
     pub has_killstreak_tier: bool,
-    /// Per-list (`0=m_AttributeList`, `1=m_NetworkedDynamicAttributesForDemos`) slot index holding attr `2025` (`u8::MAX` = absent).
-    pub ks_slot: [u8; 2],
-    /// Per-list active killstreak flag so shrinking `lengthprop20` or overwriting a baseline slot clears stale state cleanly!
-    pub ks_active: [bool; 2],
+    /// True if weapon carries `is_festivized` (attr 2053).
+    pub is_festivized: bool,
+    /// True if weapon carries `is_australium_item` (attr 2027).
+    pub is_australium: bool,
+    /// `item_style_override` (attr 542).
+    pub item_style: u8,
+    /// War Paint `paintkit_proto_def_index` (attr 834), or `0` if none.
+    pub paintkit_id: u16,
+    /// War Paint wear tier `1..=5` (`set_item_texture_wear` attr 725), or `0` if unset.
+    pub paintkit_wear: u8,
+    /// Custom War Paint seed (`custom_paintkit_seed_lo` 866 / `hi` 867) when explicitly set.
+    pub has_custom_seed: bool,
+    pub custom_seed_lo: u32,
+    pub custom_seed_hi: u32,
+    /// Per-list (`0=m_AttributeList`, `1=m_NetworkedDynamicAttributesForDemos`) slot tracking
+    /// for the 8 tracked attributes `[542, 725, 834, 866, 867, 2025, 2027, 2053]`.
+    pub attr_slot: [[u8; 8]; 2],
+    pub attr_val: [[u32; 8]; 2],
+}
+
+impl WeaponState {
+    /// Resolve the effective 64-bit War Paint RNG seed (`custom_paintkit_seed` if set, else `ItemID`).
+    #[inline]
+    pub fn paintkit_seed(&self) -> u64 {
+        if self.has_custom_seed {
+            ((self.custom_seed_hi as u64) << 32) | (self.custom_seed_lo as u64)
+        } else {
+            ((self.item_id_high as u64) << 32) | (self.item_id_low as u64)
+        }
+    }
 }
 
 impl Default for WeaponState {
@@ -384,6 +412,8 @@ impl Default for WeaponState {
             model_index: 0,
             owner_entity: 0,
             item_def_index: 0,
+            item_id_low: 0,
+            item_id_high: 0,
             clip1: -1,
             primary_ammo_type: -1,
             weapon_hud_flags: 0,
@@ -397,8 +427,16 @@ impl Default for WeaponState {
             muzzle_parity: 0,
             last_muzzle_tick: i32::MIN / 2,
             has_killstreak_tier: false,
-            ks_slot: [u8::MAX; 2],
-            ks_active: [false; 2],
+            is_festivized: false,
+            is_australium: false,
+            item_style: 0,
+            paintkit_id: 0,
+            paintkit_wear: 0,
+            has_custom_seed: false,
+            custom_seed_lo: 0,
+            custom_seed_hi: 0,
+            attr_slot: [[u8::MAX; 8]; 2],
+            attr_val: [[0; 8]; 2],
         }
     }
 }
@@ -1656,14 +1694,24 @@ impl EntityWorld {
         Some((origin, angles, had_player_parent))
     }
 
-    /// Resolve the active primary first-person viewmodel (`vm_index == 0`) and its attached
-    /// `CTFWearableVM` (or active weapon) model index for `pov_entity` (or `obs_target` when
-    /// spectating in `OBS_MODE_IN_EYE`).
-    pub fn resolve_pov_viewmodel(
+    /// Resolve a `WeaponState` directly from a player or viewmodel weapon EHandle.
+    #[inline(always)]
+    pub fn weapon_state_from_ehandle(&self, ehandle: u32) -> Option<&WeaponState> {
+        if ehandle == 0 || ehandle == 0x1F_FFFF {
+            return None;
+        }
+        let weid = (ehandle & 0x7FF) as usize;
+        self.weapons.get(weid)
+    }
+
+    /// Resolve the active primary first-person viewmodel (`vm_index == 0`), its attached
+    /// `CTFWearableVM` (or active weapon) model index, AND the underlying weapon edict index
+    /// for `pov_entity` (or `obs_target` when spectating in `OBS_MODE_IN_EYE`).
+    pub fn resolve_pov_viewmodel_ex(
         &self,
         pov_entity: u16,
         obs_target: Option<u16>,
-    ) -> Option<(usize, &ViewModelState, u16)> {
+    ) -> Option<(usize, &ViewModelState, u16, usize)> {
         const EF_NODRAW: u16 = 0x0020;
         let preferred_owner = obs_target.unwrap_or(pov_entity);
         let mut best: Option<(usize, &ViewModelState)> = None;
@@ -1684,6 +1732,24 @@ impl EntityWorld {
         }
         let (vm_eid, vm) = best?;
 
+        let mut weapon_eid = 0usize;
+        if vm.weapon_ehandle != 0 && vm.weapon_ehandle != 0x1F_FFFF {
+            let weid = (vm.weapon_ehandle & 0x7FF) as usize;
+            if weid < self.weapons.len() {
+                weapon_eid = weid;
+            }
+        }
+        if weapon_eid == 0 {
+            if let Some(p) = self.players.get(preferred_owner as usize) {
+                if p.active_weapon_ehandle != 0 && p.active_weapon_ehandle != 0x1F_FFFF {
+                    let weid = (p.active_weapon_ehandle & 0x7FF) as usize;
+                    if weid < self.weapons.len() {
+                        weapon_eid = weid;
+                    }
+                }
+            }
+        }
+
         // 1. Prefer live `CTFWearableVM` parented directly to this `CTFViewModel` (exact c_model weapon!)
         let mut weapon_mi = 0u16;
         for eid in self.active_wearable_vms.iter_ones() {
@@ -1698,10 +1764,9 @@ impl EntityWorld {
                 break;
             }
         }
-        // 2. Fallback: look up weapon entity from `vm.weapon_ehandle` or player's `active_weapon_ehandle`
-        if weapon_mi == 0 && vm.weapon_ehandle != 0 && vm.weapon_ehandle != 0x1F_FFFF {
-            let weid = (vm.weapon_ehandle & 0x7FF) as usize;
-            if let Some(w) = self.weapons.get(weid) {
+        // 2. Fallback: look up weapon entity from `weapon_eid` or player's `active_weapon_ehandle`
+        if weapon_mi == 0 && weapon_eid != 0 {
+            if let Some(w) = self.weapons.get(weapon_eid) {
                 weapon_mi = if w.world_model_index != 0 {
                     w.world_model_index
                 } else {
@@ -1712,7 +1777,19 @@ impl EntityWorld {
         if weapon_mi == 0 {
             weapon_mi = self.player_weapon_model_index(preferred_owner as usize);
         }
-        Some((vm_eid, vm, weapon_mi))
+        Some((vm_eid, vm, weapon_mi, weapon_eid))
+    }
+
+    /// Resolve the active primary first-person viewmodel (`vm_index == 0`) and its attached
+    /// `CTFWearableVM` (or active weapon) model index for `pov_entity` (or `obs_target` when
+    /// spectating in `OBS_MODE_IN_EYE`).
+    pub fn resolve_pov_viewmodel(
+        &self,
+        pov_entity: u16,
+        obs_target: Option<u16>,
+    ) -> Option<(usize, &ViewModelState, u16)> {
+        self.resolve_pov_viewmodel_ex(pov_entity, obs_target)
+            .map(|(eid, vm, wmi, _)| (eid, vm, wmi))
     }
 
     /// Look up the live clip ammo (`m_iClip1`, `-1` if melee/infinite/unknown) for a player's active weapon.
@@ -2310,7 +2387,11 @@ impl EntityWorld {
             }
         } else if class.kind == ClassKind::ViewModel {
             let vm = &mut self.viewmodels[eid];
-            if was_in_pvs {
+            let same_vm_entity = was_in_pvs
+                || (prev_slot.active
+                    && prev_slot.class_id == class_id
+                    && prev_slot.serial == serial);
+            if same_vm_entity {
                 if let Some((seq, nsp, ap, start_t, change_t, prev_mfp, prev_mft)) = prev_vm_timing
                 {
                     if vm.sequence == seq {
@@ -2319,13 +2400,16 @@ impl EntityWorld {
                             vm.seq_start_tick = start_t;
                         }
                     }
-                    if vm.muzzle_parity != prev_mfp {
+                    if was_in_pvs && vm.muzzle_parity != prev_mfp {
                         vm.last_muzzle_tick = tick;
                     } else {
                         vm.last_muzzle_tick = prev_mft;
                     }
                 }
             } else {
+                // Brand-new ViewModel entering PVS (`DATA_UPDATE_CREATED`): start its sequence
+                // at `tick` (matching `C_BaseAnimating::PostDataUpdate`), while suppressing any
+                // stale `m_nMuzzleFlashParity` from before PVS entry.
                 vm.last_muzzle_tick = i32::MIN / 2;
             }
         } else if class.kind == ClassKind::Projectile {
@@ -3650,10 +3734,20 @@ impl EntityWorld {
                     (TrackSlot::MedigunHealing, DecodedValue::Int(b)) => m.healing = b != 0,
                     (TrackSlot::MedigunHolstered, DecodedValue::Int(b)) => m.holstered = b != 0,
                     (TrackSlot::ItemDefIndex, DecodedValue::Int(id)) => {
-                        m.item_def_index = id.clamp(0, u16::MAX as i32) as u16;
+                        let d = id.clamp(0, u16::MAX as i32) as u16;
+                        m.item_def_index = d;
+                        self.weapons[eid].item_def_index = d;
+                    }
+                    (TrackSlot::ItemIdLow, DecodedValue::Int(v)) => {
+                        self.weapons[eid].item_id_low = v as u32;
+                    }
+                    (TrackSlot::ItemIdHigh, DecodedValue::Int(v)) => {
+                        self.weapons[eid].item_id_high = v as u32;
                     }
                     (TrackSlot::OwnerEntity, DecodedValue::Int(h)) => {
-                        m.owner_entity = (h as u32 & 0x7FF) as u16;
+                        let own = (h as u32 & 0x7FF) as u16;
+                        m.owner_entity = own;
+                        self.weapons[eid].owner_entity = own;
                     }
                     (TrackSlot::HealingTarget, DecodedValue::Int(h)) => {
                         m.healing_target = (h as u32 & 0x7FF) as u16;
@@ -3690,6 +3784,12 @@ impl EntityWorld {
                     }
                     (TrackSlot::ItemDefIndex, DecodedValue::Int(id)) => {
                         w.item_def_index = id.clamp(0, u16::MAX as i32) as u16;
+                    }
+                    (TrackSlot::ItemIdLow, DecodedValue::Int(v)) => {
+                        w.item_id_low = v as u32;
+                    }
+                    (TrackSlot::ItemIdHigh, DecodedValue::Int(v)) => {
+                        w.item_id_high = v as u32;
                     }
                     (TrackSlot::WeaponClip1, DecodedValue::Int(c)) => {
                         w.clip1 = (c - 1).clamp(-1, 999) as i16;
@@ -5184,14 +5284,116 @@ fn apply_player_f32(p: &mut PlayerEntityState, track: TrackSlot, v: f32) {
     }
 }
 
+// Indices into `WeaponState::attr_slot` / `attr_val`:
+// 0=542(style), 1=725(wear), 2=834(paintkit), 3=866(seed_lo), 4=867(seed_hi),
+// 5=2025(killstreak), 6=2027(australium), 7=2053(festivized)
+#[inline]
+fn weapon_attr_idx(def_id: i32) -> Option<usize> {
+    match def_id {
+        542 => Some(0),
+        725 => Some(1),
+        834 => Some(2),
+        866 => Some(3),
+        867 => Some(4),
+        2025 => Some(5),
+        2027 => Some(6),
+        2053 => Some(7),
+        _ => None,
+    }
+}
+
+#[inline]
+fn decode_attr_u32_or_f32(raw: u32) -> u32 {
+    if raw == 0 {
+        return 0;
+    }
+    // TF2 `stored_as_integer` attributes store plain small integers (`< 0x0100_0000`),
+    // while float attributes store IEEE-754 f32 bits (`>= 0x3800_0000`).
+    if raw < 0x0100_0000 {
+        raw
+    } else {
+        let f = f32::from_bits(raw);
+        if f.is_finite() && f >= 0.0 && f <= 1_000_000.0 {
+            f.round() as u32
+        } else {
+            raw
+        }
+    }
+}
+
+#[inline]
+fn recompute_weapon_attrs(w: &mut WeaponState) {
+    let pick = |ai: usize| -> Option<u32> {
+        if w.attr_slot[1][ai] != u8::MAX {
+            Some(w.attr_val[1][ai])
+        } else if w.attr_slot[0][ai] != u8::MAX {
+            Some(w.attr_val[0][ai])
+        } else {
+            None
+        }
+    };
+    w.item_style = pick(0)
+        .map(|r| decode_attr_u32_or_f32(r).min(63) as u8)
+        .unwrap_or(0);
+    w.paintkit_wear = pick(1)
+        .map(|r| {
+            let f = f32::from_bits(r);
+            if f.is_finite() && f > 0.0 && f <= 1.05 {
+                // Exact Valve `EconWear_ToIntCategory`: 0.2 FN(1), 0.4 MW(2), 0.6 FT(3), 0.8 WW(4), 1.0 BS(5)
+                if f < 0.3 {
+                    1
+                } else if f < 0.5 {
+                    2
+                } else if f < 0.7 {
+                    3
+                } else if f < 0.9 {
+                    4
+                } else {
+                    5
+                }
+            } else {
+                0
+            }
+        })
+        .unwrap_or(0);
+    w.paintkit_id = pick(2)
+        .map(|r| decode_attr_u32_or_f32(r).min(u16::MAX as u32) as u16)
+        .unwrap_or(0);
+    let slo = pick(3);
+    let shi = pick(4);
+    w.has_custom_seed = slo.is_some() && shi.is_some();
+    w.custom_seed_lo = slo.unwrap_or(0);
+    w.custom_seed_hi = shi.unwrap_or(0);
+    w.has_killstreak_tier = [0usize, 1].iter().any(|&li| {
+        if w.attr_slot[li][5] == u8::MAX {
+            return false;
+        }
+        let raw = w.attr_val[li][5];
+        let f = f32::from_bits(raw);
+        (f.is_finite() && (0.5..=10.0).contains(&f)) || (1..=3).contains(&raw)
+    });
+    w.is_australium = [0usize, 1].iter().any(|&li| {
+        w.attr_slot[li][6] != u8::MAX && decode_attr_u32_or_f32(w.attr_val[li][6]) > 0
+    });
+    w.is_festivized = [0usize, 1].iter().any(|&li| {
+        w.attr_slot[li][7] != u8::MAX && decode_attr_u32_or_f32(w.attr_val[li][7]) > 0
+    });
+}
+
 #[inline]
 fn apply_weapon_attr_len(w: &mut WeaponState, list: u8, len: i32) {
     let li = (list as usize).min(1);
     let n = len.clamp(0, 255) as u8;
-    if w.ks_slot[li] != u8::MAX && w.ks_slot[li] >= n {
-        w.ks_slot[li] = u8::MAX;
-        w.ks_active[li] = false;
-        w.has_killstreak_tier = w.ks_active[0] || w.ks_active[1];
+    let mut dirty = false;
+    for ai in 0..8 {
+        if w.attr_slot[li][ai] != u8::MAX && w.attr_slot[li][ai] >= n {
+            w.attr_slot[li][ai] = u8::MAX;
+            w.attr_val[li][ai] = 0;
+            dirty = true;
+        }
+    }
+    if dirty {
+        recompute_weapon_attrs(w);
     }
 }
 
@@ -5199,14 +5401,28 @@ fn apply_weapon_attr_len(w: &mut WeaponState, list: u8, len: i32) {
 fn apply_weapon_attr_def(w: &mut WeaponState, packed: u8, def_id: i32) {
     let li = ((packed >> 5) as usize).min(1);
     let slot = packed & 31;
-    if def_id == 2025 {
-        w.ks_slot[li] = slot;
-        w.ks_active[li] = true;
-        w.has_killstreak_tier = true;
-    } else if w.ks_slot[li] == slot {
-        w.ks_slot[li] = u8::MAX;
-        w.ks_active[li] = false;
-        w.has_killstreak_tier = w.ks_active[0] || w.ks_active[1];
+    let mut dirty = false;
+    let target = weapon_attr_idx(def_id);
+    for ai in 0..8 {
+        if w.attr_slot[li][ai] == slot && target != Some(ai) {
+            w.attr_slot[li][ai] = u8::MAX;
+            w.attr_val[li][ai] = 0;
+            dirty = true;
+        }
+    }
+    if let Some(ai) = target {
+        if w.attr_slot[li][ai] != slot {
+            w.attr_slot[li][ai] = slot;
+            // Default to `1` for presence-flag attrs (`2025`, `2027`, `2053`) in case `m_iRawValue32`
+            // wasn't re-transmitted on a delta matching the baseline value.
+            if matches!(ai, 5 | 6 | 7) && w.attr_val[li][ai] == 0 {
+                w.attr_val[li][ai] = 1;
+            }
+            dirty = true;
+        }
+    }
+    if dirty {
+        recompute_weapon_attrs(w);
     }
 }
 
@@ -5214,10 +5430,15 @@ fn apply_weapon_attr_def(w: &mut WeaponState, packed: u8, def_id: i32) {
 fn apply_weapon_attr_val(w: &mut WeaponState, packed: u8, raw: u32) {
     let li = ((packed >> 5) as usize).min(1);
     let slot = packed & 31;
-    if w.ks_slot[li] == slot {
-        let f = f32::from_bits(raw);
-        w.ks_active[li] = (f.is_finite() && f >= 0.5 && f <= 10.0) || (1..=3).contains(&raw);
-        w.has_killstreak_tier = w.ks_active[0] || w.ks_active[1];
+    let mut dirty = false;
+    for ai in 0..8 {
+        if w.attr_slot[li][ai] == slot {
+            w.attr_val[li][ai] = raw;
+            dirty = true;
+        }
+    }
+    if dirty {
+        recompute_weapon_attrs(w);
     }
 }
 
@@ -5236,6 +5457,8 @@ fn apply_weapon_i32(
         TrackSlot::WorldModelIndex => w.world_model_index = encode_model_index(v),
         TrackSlot::ModelIndex => w.model_index = encode_model_index(v),
         TrackSlot::ItemDefIndex => w.item_def_index = v.clamp(0, u16::MAX as i32) as u16,
+        TrackSlot::ItemIdLow => w.item_id_low = v as u32,
+        TrackSlot::ItemIdHigh => w.item_id_high = v as u32,
         TrackSlot::OwnerEntity => {
             let h = v as u32;
             w.owner_entity = if h == 0 || h == 0x1F_FFFF || (h & 0x7FF) == 0x7FF {
@@ -7068,5 +7291,51 @@ mod tests {
         apply_dynprop_i32(&mut dp, TrackSlot::ModelIndexOverride0, 0, 101, &mut changed, &mut parent_changed);
         assert!(changed);
         assert_eq!(dp.effective_model_index(), 913);
+    }
+
+    #[test]
+    fn weapon_attr_tracks_festivizer_australium_paintkit_wear_seed_and_clears_on_truncate() {
+        use super::{apply_weapon_attr_def, apply_weapon_attr_len, apply_weapon_attr_val, WeaponState};
+
+        let mut w = WeaponState {
+            active: true,
+            item_def_index: 1151,
+            item_id_low: 0x5743_E149,
+            item_id_high: 0x0000_0002,
+            ..Default::default()
+        };
+        assert_eq!(w.paintkit_seed(), 0x0000_0002_5743_E149);
+
+        // Static list 0 slots 0..3: paintkit (834)=253, wear (725)=0.6 (Field-Tested=3),
+        // festivized (2053)=1, australium (2027)=1
+        apply_weapon_attr_def(&mut w, 0, 834);
+        apply_weapon_attr_val(&mut w, 0, (253.0f32).to_bits());
+        apply_weapon_attr_def(&mut w, 1, 725);
+        apply_weapon_attr_val(&mut w, 1, (0.6f32).to_bits());
+        apply_weapon_attr_def(&mut w, 2, 2053);
+        apply_weapon_attr_val(&mut w, 2, (1.0f32).to_bits());
+        apply_weapon_attr_def(&mut w, 3, 2027);
+        apply_weapon_attr_val(&mut w, 3, (1.0f32).to_bits());
+
+        assert_eq!(w.paintkit_id, 253);
+        assert_eq!(w.paintkit_wear, 3);
+        assert!(w.is_festivized);
+        assert!(w.is_australium);
+
+        // Dynamic list 1 slots 0..1 (`packed = 32, 33`): custom texture seed (866 / 867) overrides ItemID!
+        apply_weapon_attr_def(&mut w, 32, 866);
+        apply_weapon_attr_val(&mut w, 32, 0x1122_3344);
+        apply_weapon_attr_def(&mut w, 33, 867);
+        apply_weapon_attr_val(&mut w, 33, 0x0000_00AA);
+        assert_eq!(w.paintkit_seed(), 0x0000_00AA_1122_3344);
+
+        // Truncating list 1 back to 0 restores ItemID seed; truncating list 0 clears paintkit/festivizer/aussie
+        apply_weapon_attr_len(&mut w, 1, 0);
+        assert_eq!(w.paintkit_seed(), 0x0000_0002_5743_E149);
+        apply_weapon_attr_len(&mut w, 0, 0);
+        assert_eq!(w.paintkit_id, 0);
+        assert_eq!(w.paintkit_wear, 0);
+        assert!(!w.is_festivized);
+        assert!(!w.is_australium);
     }
 }

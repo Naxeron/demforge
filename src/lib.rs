@@ -23,6 +23,8 @@ pub mod hud_assets;
 #[cfg(feature = "viewer")]
 pub mod items_game;
 #[cfg(feature = "viewer")]
+pub mod paintkit;
+#[cfg(feature = "viewer")]
 pub mod math;
 #[cfg(feature = "viewer")]
 pub mod mdl;

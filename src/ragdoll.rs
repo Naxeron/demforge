@@ -1367,6 +1367,9 @@ pub struct RagdollSpawnParams<'a> {
     pub fixed_constraints: bool,
     /// Optional delay before locking constraints (Spy-cicle ice freeze mid-fall, `0.0` = immediate).
     pub freeze_after_s: f32,
+    /// `true` when `DT_TFRagdoll::m_bOnGround` is set (prevents ramp-climbing `dz/dt` from
+    /// vaulting grounded zero-force corpses airborne and damps planted-foot collapse momentum).
+    pub on_ground: bool,
 }
 
 /// Compact baked deterministic ragdoll trajectory for O(1) playback, scrubbing, pause & reverse.
@@ -1480,6 +1483,19 @@ pub fn bake_ragdoll(
                     }
                 }
             }
+        }
+
+        // Grounded zero-force deaths (afterburn, bleed, Dead Ringer feign on ramps/floors):
+        // never let slope-climbing `dz/dt` from `prev_bones -> curr_bones` vault a grounded body
+        // into free flight, and match Havok's planted-foot collapse damping so corpses skid
+        // naturally along the ground instead of sailing airborne across the room.
+        if params.on_ground && len3_sq(params.force) < 1e-4 {
+            let max_vz = params.init_vel[2].clamp(-80.0, 12.0);
+            if v[2] > max_vz {
+                v[2] = max_vz;
+            }
+            v[0] *= 0.48;
+            v[1] *= 0.48;
         }
 
         // Statue ragdolls (`m_bFixedConstraints`) behave as solid heavy statues
@@ -3009,6 +3025,7 @@ mod tests {
                 force_bone: 2,
                 fixed_constraints: false,
                 freeze_after_s: 0.0,
+                on_ground: false,
             };
             let baked1 = bake_ragdoll(&rig, &floor, &params);
             let baked2 = bake_ragdoll(&rig, &floor, &params);
@@ -3110,6 +3127,7 @@ mod tests {
                 force_bone: 2,
                 fixed_constraints: true,
                 freeze_after_s: 0.0,
+                on_ground: false,
             },
         );
         let n = baked.num_bodies;
@@ -3226,6 +3244,98 @@ mod tests {
         assert!(
             max_spread > 60.0,
             "expected explosive gib scatter > 60 HU, got {max_spread:.1}"
+        );
+    }
+
+    #[test]
+    fn grounded_zero_force_slope_death_does_not_launch_airborne() {
+        let Some(tf_dir) = local_tf_dir() else {
+            return;
+        };
+        let assets = AssetStore::open_tf2(&tf_dir, None);
+        let mdl_bytes = assets.read_file("models/player/spy.mdl").expect("read spy.mdl");
+        let phy_bytes = assets.read_file("models/player/spy.phy").expect("read spy.phy");
+        let bones = parse_mdl_bones(&mdl_bytes);
+        let anim = ClassAnimSet::load(&assets, "spy", bones).expect("load spy anim");
+        let rig = RagdollRig::parse(&phy_bytes, &anim).expect("parse spy rig");
+        let floor = BspTree::test_floor_plane(0.0);
+
+        let mut st = PlayerAnimState::default();
+        st.update(
+            10.0,
+            SIM_DT,
+            [0.0, 0.0, 0.0],
+            [260.0, 0.0, 0.0],
+            0.0,
+            8,
+            WeaponStance::Secondary,
+            AirMode::Ground,
+            false,
+            false,
+            anim.stance_cps(WeaponStance::Secondary),
+            PlayerGestureInput::default(),
+        );
+        let mut gpu = Vec::new();
+        let mut curr_globals = Vec::new();
+        anim.evaluate_pose(&st, 0.0, 0.0, &mut gpu, &mut curr_globals);
+
+        // Simulate running up a steep ramp: previous bones 0.05s earlier were 12 HU lower in Z
+        // (`dz/dt = +240 HU/s`!) and 13 HU behind in X (`dx/dt = +260 HU/s`).
+        let mut prev_globals = curr_globals.clone();
+        for m in &mut prev_globals {
+            m[0][3] -= 13.0;
+            m[2][3] -= 12.0;
+        }
+
+        let grounded = bake_ragdoll(
+            &rig,
+            &floor,
+            &RagdollSpawnParams {
+                curr_bones_world: &curr_globals,
+                prev_bones_world: Some(&prev_globals),
+                bone_dt: 0.05,
+                init_vel: [260.0, 0.0, 0.0],
+                force: [0.0; 3],
+                force_bone: -1,
+                fixed_constraints: false,
+                freeze_after_s: 0.0,
+                on_ground: true,
+            },
+        );
+        let airborne = bake_ragdoll(
+            &rig,
+            &floor,
+            &RagdollSpawnParams {
+                curr_bones_world: &curr_globals,
+                prev_bones_world: Some(&prev_globals),
+                bone_dt: 0.05,
+                init_vel: [260.0, 0.0, 0.0],
+                force: [0.0; 3],
+                force_bone: -1,
+                fixed_constraints: false,
+                freeze_after_s: 0.0,
+                on_ground: false,
+            },
+        );
+
+        let peak_z = |b: &BakedRagdoll| -> f32 {
+            let mut mx = f32::NEG_INFINITY;
+            for k in 0..b.times.len() {
+                mx = mx.max(b.poses[k * b.num_bodies].0[2]);
+            }
+            mx
+        };
+        let gz = peak_z(&grounded);
+        let az = peak_z(&airborne);
+        assert!(
+            gz + 15.0 < az,
+            "grounded zero-force ramp death must not vault airborne (grounded peak_z={gz:.1}, airborne peak_z={az:.1})"
+        );
+        assert!(
+            grounded.settled_pos[0] + 15.0 < airborne.settled_pos[0],
+            "grounded collapse should skid less far than airborne vault (grounded x={:.1}, airborne x={:.1})",
+            grounded.settled_pos[0],
+            airborne.settled_pos[0]
         );
     }
 }

@@ -497,6 +497,8 @@ pub enum TrackSlot {
     AttrLen(u8),          // _LPT_m_Attributes_20::lengthprop20 (list 0=m_AttributeList, 1=m_NetworkedDynamicAttributesForDemos)
     AttrDefIndex(u8),     // DT_ScriptCreatedAttribute::m_iAttributeDefinitionIndex (packed: (list << 5) | slot)
     AttrRawVal(u8),       // DT_ScriptCreatedAttribute::m_iRawValue32 (packed: (list << 5) | slot)
+    ItemIdLow,            // DT_ScriptCreatedItem::m_iItemIDLow (War Paint seed low 32 bits)
+    ItemIdHigh,           // DT_ScriptCreatedItem::m_iItemIDHigh (War Paint seed high 32 bits)
     // TempEntity fields (`CTEPlayerAnimEvent` / `CTEFireBullets` / `CTETFExplosion` / `CTETFParticleEffect`)
     TePlayer,         // m_hPlayer (EHandle) or m_iPlayer (0-based slot)
     TeEvent,          // m_iEvent (`PlayerAnimEvent_t`)
@@ -1863,6 +1865,8 @@ fn classify_track_slot(
             "m_bHealing" if track_scene => TrackSlot::MedigunHealing,
             "m_bHolstered" if track_scene => TrackSlot::MedigunHolstered,
             "m_iItemDefinitionIndex" if track_scene => TrackSlot::ItemDefIndex,
+            "m_iItemIDLow" if track_scene => TrackSlot::ItemIdLow,
+            "m_iItemIDHigh" if track_scene => TrackSlot::ItemIdHigh,
             "m_hOwnerEntity" | "m_hOwner" => TrackSlot::OwnerEntity,
             "m_hHealingTarget" if track_scene => TrackSlot::HealingTarget,
             "m_iWorldModelIndex" if track_scene => TrackSlot::WorldModelIndex,
@@ -1882,6 +1886,8 @@ fn classify_track_slot(
             "m_nModelIndex" => TrackSlot::ModelIndex,
             "m_hOwnerEntity" | "m_hOwner" => TrackSlot::OwnerEntity,
             "m_iItemDefinitionIndex" if track_scene => TrackSlot::ItemDefIndex,
+            "m_iItemIDLow" if track_scene => TrackSlot::ItemIdLow,
+            "m_iItemIDHigh" if track_scene => TrackSlot::ItemIdHigh,
             "m_iClip1" if track_scene => TrackSlot::WeaponClip1,
             "m_iPrimaryAmmoType" if track_scene => TrackSlot::PrimaryAmmoType,
             "m_iPipebombCount" if track_scene => TrackSlot::PipebombCount,

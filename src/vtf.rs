@@ -56,6 +56,67 @@ impl DecodedVtf {
             }],
         }
     }
+
+    /// Build a full 2x2 box-filtered RGBA8 mipmap chain from mip-0 pixels (`width * height * 4` bytes).
+    pub fn rgba8_with_mips(width: u32, height: u32, mip0: Vec<u8>, srgb: bool) -> Self {
+        let mut data = Vec::with_capacity((mip0.len() * 4) / 3 + 16);
+        let mut mips = Vec::with_capacity(12);
+        let mut w = width.max(1);
+        let mut h = height.max(1);
+        let mut cur = mip0;
+        loop {
+            let offset = data.len();
+            let size = cur.len();
+            data.extend_from_slice(&cur);
+            mips.push(DecodedMip {
+                width: w,
+                height: h,
+                offset,
+                size,
+            });
+            if w == 1 && h == 1 {
+                break;
+            }
+            let nw = (w / 2).max(1);
+            let nh = (h / 2).max(1);
+            let mut next = vec![0u8; (nw * nh * 4) as usize];
+            for ny in 0..nh {
+                let sy0 = (ny * 2).min(h - 1);
+                let sy1 = (sy0 + 1).min(h - 1);
+                for nx in 0..nw {
+                    let sx0 = (nx * 2).min(w - 1);
+                    let sx1 = (sx0 + 1).min(w - 1);
+                    let i00 = ((sy0 * w + sx0) * 4) as usize;
+                    let i10 = ((sy0 * w + sx1) * 4) as usize;
+                    let i01 = ((sy1 * w + sx0) * 4) as usize;
+                    let i11 = ((sy1 * w + sx1) * 4) as usize;
+                    let o = ((ny * nw + nx) * 4) as usize;
+                    for c in 0..4 {
+                        let sum = cur[i00 + c] as u32
+                            + cur[i10 + c] as u32
+                            + cur[i01 + c] as u32
+                            + cur[i11 + c] as u32
+                            + 2;
+                        next[o + c] = (sum >> 2) as u8;
+                    }
+                }
+            }
+            w = nw;
+            h = nh;
+            cur = next;
+        }
+        Self {
+            width,
+            height,
+            format: if srgb {
+                GpuTexFormat::Rgba8Srgb
+            } else {
+                GpuTexFormat::Rgba8Unorm
+            },
+            data,
+            mips,
+        }
+    }
 }
 
 /// Single frame inside a Source Engine embedded VTF sprite sheet (`VTF_RSRC_SHEET` = `0x10 0x00 0x00`).

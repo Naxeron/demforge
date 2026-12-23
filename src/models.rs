@@ -10,11 +10,12 @@ use crate::anim::{
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::items_game::{player_bodygroup_bit, ItemSchema};
 use crate::mdl::{load_mdl, MdlAttachment, MdlBone, MdlHitbox, MdlSubmesh, ParsedMdl};
+use crate::paintkit::{remap_paintkit_item_def, PaintKitCatalog};
 use crate::ragdoll::{
     fit_gib_piece_proxy, parse_phy_gib_props, GibPieceProxy, RagdollRig,
 };
 use crate::stringtable::resolve_model_path;
-use crate::timeline::{DemoTimeline, ModelStreamBatch, UsedDemoModels};
+use crate::timeline::{DemoTimeline, ModelStreamBatch, UsedDemoModels, WeaponCosmeticSpec};
 use crate::vpk::{AssetStore, VmtInfo, ZipPak};
 use crate::vtf::{
     decode_vtf, decode_vtf_animated_atlas, decode_vtf_cubemap, decode_vtf_linear,
@@ -417,6 +418,15 @@ pub struct ClassModelPack {
     pub path_props: FxHashMap<String, Vec<(i32, DynamicModelEntry)>>,
     /// Session-cached TF2 `scripts/items/items_game.txt` bodygroup/style/skin schema.
     pub item_schema: Arc<ItemSchema>,
+    /// Session-cached TF2 `scripts/protodefs/proto_defs.vpd` War Paint catalog.
+    pub paintkit_catalog: Arc<PaintKitCatalog>,
+    /// Weapon cosmetic attachments (`attached_models` / `attached_models_festive`, e.g. Festivizers & pilot lights)
+    /// keyed by normalized lowercase model path.
+    pub weapon_attachments: FxHashMap<String, WearableMesh>,
+    /// Extra weapon skins (`skin >= 2`, e.g. Australium gold skins 8/9) keyed by `(weapon_mi, skin_idx)`.
+    pub weapon_extra_skins: FxHashMap<(u16, usize), ModelSlices>,
+    /// War Painted weapon geometry slices keyed by `(cosmetic_id, weapon_mi, team_2_or_3)`.
+    pub paintkit_weapons: FxHashMap<(u16, u16, u8), ModelSlices>,
     /// Fallback rocket mesh when `model_index == 0`.
     pub rocket_mesh: MeshSlice,
     pub loaded_dynamic_models: usize,
@@ -625,6 +635,7 @@ struct BaseModelCache {
     invuln_overlay_tint: Option<Arc<DecodedVtf>>,
     class_default_weapons: [Option<WeaponMesh>; 10],
     item_schema: Arc<ItemSchema>,
+    paintkit_catalog: Arc<PaintKitCatalog>,
     rocket_mesh: MeshSlice,
 }
 
@@ -659,6 +670,7 @@ impl BaseModelCache {
             StockWeap(usize, &'static str),
             Rocket,
             ItemSchema,
+            PaintKitCatalog,
         }
 
         struct ClassLoaded {
@@ -683,8 +695,9 @@ impl BaseModelCache {
             skin0_mats: Vec<Option<String>>,
         }
 
-        let mut jobs: Vec<BaseJob> = Vec::with_capacity(20);
+        let mut jobs: Vec<BaseJob> = Vec::with_capacity(21);
         jobs.push(BaseJob::ItemSchema);
+        jobs.push(BaseJob::PaintKitCatalog);
         for &(cls_id, slug, _) in &CLASS_INFO {
             jobs.push(BaseJob::Class(cls_id, slug));
         }
@@ -697,6 +710,7 @@ impl BaseModelCache {
         let weap_out: [Mutex<Option<WeaponLoaded>>; 10] = std::array::from_fn(|_| Mutex::new(None));
         let rocket_out: Mutex<Option<RocketLoaded>> = Mutex::new(None);
         let schema_out: Mutex<Option<ItemSchema>> = Mutex::new(None);
+        let pk_out: Mutex<Option<PaintKitCatalog>> = Mutex::new(None);
         let next_job = AtomicUsize::new(0);
 
         std::thread::scope(|s| {
@@ -706,6 +720,7 @@ impl BaseModelCache {
             let weap_out_ref = &weap_out;
             let rocket_out_ref = &rocket_out;
             let schema_out_ref = &schema_out;
+            let pk_out_ref = &pk_out;
             let next_ref = &next_job;
             let workers = n_threads.min(jobs_ref.len()).max(1);
             for _ in 0..workers {
@@ -787,6 +802,10 @@ impl BaseModelCache {
                             *schema_out_ref.lock().unwrap() =
                                 Some(ItemSchema::load_from_tf_dir(tf_dir));
                         }
+                        BaseJob::PaintKitCatalog => {
+                            *pk_out_ref.lock().unwrap() =
+                                Some(PaintKitCatalog::load_from_tf_dir(tf_dir));
+                        }
                         BaseJob::Rocket => {
                             if let Some(mut rocket) =
                                 load_mdl(assets_ref, "models/weapons/w_models/w_rocket.mdl")
@@ -815,6 +834,7 @@ impl BaseModelCache {
             std::array::from_fn(|i| weap_out[i].lock().unwrap().take());
         let rocket_loaded = rocket_out.into_inner().unwrap();
         let item_schema = Arc::new(schema_out.into_inner().unwrap().unwrap_or_default());
+        let paintkit_catalog = Arc::new(pk_out.into_inner().unwrap().unwrap_or_default());
 
         // Stage A2: Deduplicate & load all player gib models referenced by class `.phy` `break` blocks IN PARALLEL!
         struct GibLoaded {
@@ -1274,6 +1294,7 @@ impl BaseModelCache {
             invuln_overlay_tint,
             class_default_weapons,
             item_schema,
+            paintkit_catalog,
             rocket_mesh,
         }
     }
@@ -1303,6 +1324,7 @@ impl BaseModelCache {
             invuln_overlay_tint: None,
             class_default_weapons: std::array::from_fn(|_| None),
             item_schema: Arc::new(ItemSchema::default()),
+            paintkit_catalog: Arc::new(PaintKitCatalog::default()),
             rocket_mesh: MeshSlice::default(),
         }
     }
@@ -1342,6 +1364,10 @@ impl BaseModelCache {
             precache_props: FxHashMap::default(),
             path_props: FxHashMap::default(),
             item_schema: Arc::clone(&self.item_schema),
+            paintkit_catalog: Arc::clone(&self.paintkit_catalog),
+            weapon_attachments: FxHashMap::default(),
+            weapon_extra_skins: FxHashMap::default(),
+            paintkit_weapons: FxHashMap::default(),
             rocket_mesh: self.rocket_mesh,
             loaded_dynamic_models: 0,
             loaded_wearables: 0,
@@ -1385,6 +1411,10 @@ impl ClassModelPack {
             precache_props: FxHashMap::default(),
             path_props: FxHashMap::default(),
             item_schema: Arc::new(ItemSchema::default()),
+            paintkit_catalog: Arc::new(PaintKitCatalog::default()),
+            weapon_attachments: FxHashMap::default(),
+            weapon_extra_skins: FxHashMap::default(),
+            paintkit_weapons: FxHashMap::default(),
             rocket_mesh: MeshSlice::default(),
             loaded_dynamic_models: 0,
             loaded_wearables: 0,
@@ -1650,6 +1680,18 @@ impl ClassModelPack {
             true,
             None,
         );
+        finalize_weapon_cosmetics(
+            &assets,
+            &stock_cache,
+            model_precache,
+            dynamic_models,
+            &used_models.weapon_cosmetics,
+            &mut pack,
+            &mut vtf_cache,
+            &mut mat_cache,
+            n_threads,
+            None,
+        );
         pack
     }
 
@@ -1722,6 +1764,8 @@ impl ClassModelPack {
         let mut vm_seqs_by_arm_mi: FxHashMap<u16, Vec<u16>> = FxHashMap::default();
         let mut vm_arm_order: Vec<u16> = Vec::new();
         let mut pov_classes = [false; 10];
+        let mut collected_weapon_cosmetics: Vec<(u16, u16, u8, WeaponCosmeticSpec)> = Vec::new();
+        let mut seen_weap_cos: FxHashSet<(u16, u16, u8)> = FxHashSet::default();
         let mut batch_jobs: Vec<DemoModelJob> = Vec::with_capacity(128);
 
         let mut ingest_batch = |b: ModelStreamBatch,
@@ -1734,7 +1778,13 @@ impl ClassModelPack {
                                 seed_batch_idx: &mut FxHashMap<String, usize>,
                                 vm_seqs_by_arm_mi: &mut FxHashMap<u16, Vec<u16>>,
                                 vm_arm_order: &mut Vec<u16>,
-                                pov_classes: &mut [bool; 10]| {
+                                pov_classes: &mut [bool; 10],
+                                collected_weapon_cosmetics: &mut Vec<(u16, u16, u8, WeaponCosmeticSpec)>| {
+            for wc in b.weapon_cosmetics {
+                if seen_weap_cos.insert((wc.0, wc.1, wc.2)) {
+                    collected_weapon_cosmetics.push(wc);
+                }
+            }
             if let Some(mp) = b.model_precache {
                 *model_precache = mp;
             }
@@ -1993,6 +2043,7 @@ impl ClassModelPack {
                 &mut vm_seqs_by_arm_mi,
                 &mut vm_arm_order,
                 &mut pov_classes,
+                &mut collected_weapon_cosmetics,
             );
             loop {
                 match batch_rx.try_recv() {
@@ -2009,6 +2060,7 @@ impl ClassModelPack {
                             &mut vm_seqs_by_arm_mi,
                             &mut vm_arm_order,
                             &mut pov_classes,
+                            &mut collected_weapon_cosmetics,
                         );
                     }
                     Err(TryRecvError::Empty) => break,
@@ -2061,6 +2113,7 @@ impl ClassModelPack {
                                     &mut vm_seqs_by_arm_mi,
                                     &mut vm_arm_order,
                                     &mut pov_classes,
+                                    &mut collected_weapon_cosmetics,
                                 );
                             }
                             Err(TryRecvError::Empty) => break,
@@ -2185,6 +2238,26 @@ impl ClassModelPack {
                 );
             }
         }
+        if !collected_weapon_cosmetics.is_empty() {
+            crate::sched::refresh_worker_live();
+            let n_threads = model_worker_threads();
+            let mut stream_ctx = on_tex_chunk.as_mut().map(|cb| TexStreamCtx {
+                cb: cb as &mut (dyn FnMut(Vec<Arc<DecodedVtf>>) + Send),
+                sent_tex: &mut sent_tex,
+            });
+            finalize_weapon_cosmetics(
+                &assets,
+                &stock_cache,
+                &model_precache,
+                &dynamic_models,
+                &collected_weapon_cosmetics,
+                &mut pack,
+                &mut vtf_cache,
+                &mut mat_cache,
+                n_threads,
+                stream_ctx.as_mut(),
+            );
+        }
         if let Some(ref mut cb) = on_tex_chunk {
             if pack.textures.len() > sent_tex {
                 cb(pack.textures[sent_tex..].to_vec());
@@ -2209,6 +2282,9 @@ enum DemoModelJob {
     },
     Wearable {
         mi: u16,
+        path: String,
+    },
+    WeaponAttachment {
         path: String,
     },
     ProjOrProp {
@@ -2248,6 +2324,12 @@ enum LoadedDemoModel {
         /// Resolved material paths per skin (`0..num_skins`, up to 16).
         skin_mats: Vec<Vec<Option<String>>>,
         /// Optional multi-variant bodypart materials `[skin][bp][var][sub]`.
+        bp_mats: Option<Vec<Vec<Vec<Vec<Option<String>>>>>>,
+    },
+    WeaponAttachment {
+        path_lower: String,
+        parsed: Arc<ParsedMdl>,
+        skin_mats: Vec<Vec<Option<String>>>,
         bp_mats: Option<Vec<Vec<Vec<Vec<Option<String>>>>>>,
     },
     ProjOrProp {
@@ -2371,6 +2453,29 @@ fn stage_a_load_demo_models(
                                 parsed,
                                 skin_mats,
                                 bp_mats,
+                            })
+                        })
+                    }
+                    DemoModelJob::WeaponAttachment { path } => {
+                        stock_cache.load_mdl_cached(assets, path).and_then(|parsed| {
+                            if parsed.bones.is_empty() {
+                                return None;
+                            }
+                            let num_skins = parsed.num_skinfamilies.clamp(1, 16);
+                            let mut skin_mats = Vec::with_capacity(num_skins);
+                            for sk in 0..num_skins {
+                                skin_mats.push(resolve_submesh_mats(
+                                    assets,
+                                    &parsed,
+                                    &parsed.submeshes,
+                                    sk as i32,
+                                ));
+                            }
+                            Some(LoadedDemoModel::WeaponAttachment {
+                                path_lower: path.clone(),
+                                parsed,
+                                skin_mats,
+                                bp_mats: None,
                             })
                         })
                     }
@@ -2525,6 +2630,11 @@ fn finish_demo_models_stage_bc(
                 skin_mats,
                 bp_mats,
                 ..
+            }
+            | LoadedDemoModel::WeaponAttachment {
+                skin_mats,
+                bp_mats,
+                ..
             } => {
                 for sm in skin_mats {
                     collect_mats(sm);
@@ -2585,6 +2695,10 @@ fn finish_demo_models_stage_bc(
         },
         Wearable {
             mi: u16,
+            wm: WearableMesh,
+        },
+        WeaponAttachment {
+            path_lower: String,
             wm: WearableMesh,
         },
         ProjOrProp {
@@ -2688,6 +2802,56 @@ fn finish_demo_models_stage_bc(
                             &mut remap,
                         )
                         .map(|wm| PackedModelMeta::Weapon { mi, wm }),
+                        LoadedDemoModel::WeaponAttachment {
+                            path_lower,
+                            parsed,
+                            skin_mats,
+                            bp_mats: _,
+                        } => {
+                            let num_skins = skin_mats.len().max(1);
+                            let mut skins: Vec<ModelSlices> = Vec::with_capacity(num_skins);
+                            let mut emitted_skins: Vec<(&[Option<String>], ModelSlices)> =
+                                Vec::with_capacity(num_skins);
+                            for sm in &skin_mats {
+                                let sl = if let Some((_, existing)) =
+                                    emitted_skins.iter().find(|(m, _)| *m == sm.as_slice())
+                                {
+                                    *existing
+                                } else {
+                                    let built = append_submeshes_by_pass(
+                                        &parsed,
+                                        &parsed.submeshes,
+                                        sm,
+                                        mat_cache_ref,
+                                        &mut lv,
+                                        &mut li,
+                                        &mut remap,
+                                    );
+                                    emitted_skins.push((sm.as_slice(), built));
+                                    built
+                                };
+                                skins.push(sl);
+                            }
+                            if !skins.iter().any(|s| !s.is_empty()) {
+                                None
+                            } else {
+                                let local_binds = build_child_local_binds(&parsed.bones);
+                                Some(PackedModelMeta::WeaponAttachment {
+                                    path_lower,
+                                    wm: WearableMesh {
+                                        skins,
+                                        bodyparts: Vec::new(),
+                                        bones: parsed.bones.clone(),
+                                        local_binds,
+                                        class_bone_maps: Arc::new(std::array::from_fn(|_| {
+                                            OnceLock::new()
+                                        })),
+                                        local_com: [0.0; 3],
+                                        local_radius: 16.0,
+                                    },
+                                })
+                            }
+                        }
                         LoadedDemoModel::Wearable {
                             mi,
                             parsed,
@@ -3044,6 +3208,13 @@ fn finish_demo_models_stage_bc(
                 pack.precache_wearables.insert(mi, wm);
                 pack.loaded_wearables += 1;
             }
+            PackedModelMeta::WeaponAttachment { path_lower, mut wm } => {
+                for sk in &mut wm.skins {
+                    *sk = sk.shifted(idx_off);
+                }
+                pack.weapon_attachments.insert(path_lower, wm);
+                pack.loaded_wearables += 1;
+            }
             PackedModelMeta::ProjOrProp {
                 mi,
                 path_lower,
@@ -3077,6 +3248,350 @@ fn finish_demo_models_stage_bc(
     if log_prof {
         crate::prof::mark("models.demo_stageC_pack_merge", t_dm_c);
     }
+}
+
+/// Load & synthesize weapon cosmetic attachments (Festivizers, Flamethrower pilot lights),
+/// Australium / styled weapon skins (`skin >= 2`), and TF2 War Paint (`proto_defs.vpd`) weapon
+/// albedos for all `(cosmetic_id, weapon_mi, team, spec)` entries referenced in a demo.
+#[allow(clippy::too_many_arguments)]
+fn finalize_weapon_cosmetics(
+    assets: &AssetStore,
+    stock_cache: &StockAssetCache,
+    model_precache: &[String],
+    dynamic_models: &[String],
+    weapon_cosmetics: &[(u16, u16, u8, WeaponCosmeticSpec)],
+    pack: &mut ClassModelPack,
+    vtf_cache: &mut FxHashMap<String, u32>,
+    mat_cache: &mut FxHashMap<String, MatCacheEntry>,
+    n_threads: usize,
+    mut tex_stream: Option<&mut TexStreamCtx<'_>>,
+) {
+    if weapon_cosmetics.is_empty() {
+        return;
+    }
+    let t_wc = std::time::Instant::now();
+
+    // 1. Collect & load weapon attachments (`attached_models` + `attached_models_festive`)
+    let mut att_jobs: Vec<DemoModelJob> = Vec::new();
+    let mut seen_atts: FxHashSet<String> = FxHashSet::default();
+    for &(_, _, _, spec) in weapon_cosmetics {
+        for att in pack
+            .item_schema
+            .weapon_attached_models(spec.item_def_index, spec.is_festivized())
+        {
+            if !pack.weapon_attachments.contains_key(att) && seen_atts.insert(att.to_owned()) {
+                att_jobs.push(DemoModelJob::WeaponAttachment {
+                    path: att.to_owned(),
+                });
+            }
+        }
+    }
+    if !att_jobs.is_empty() {
+        process_demo_model_jobs(
+            assets,
+            stock_cache,
+            &att_jobs,
+            pack,
+            vtf_cache,
+            mat_cache,
+            n_threads,
+            false,
+            tex_stream.as_deref_mut(),
+        );
+    }
+
+    // 2. Load extra weapon skins (`skin >= 2`, e.g. Australium gold skins 8/9)
+    let mut extra_skins_todo: Vec<(u16, usize, Arc<ParsedMdl>, Vec<Option<String>>)> = Vec::new();
+    let mut seen_extra_skins: FxHashSet<(u16, usize)> = FxHashSet::default();
+    let mut new_extra_mats: Vec<String> = Vec::new();
+    let mut seen_new_mats: FxHashSet<String> = FxHashSet::default();
+    for &(_, wmi, team, spec) in weapon_cosmetics {
+        let Some(path) = resolve_model_path(model_precache, dynamic_models, wmi) else {
+            continue;
+        };
+        for is_vm in [false, true] {
+            let Some(sk) = pack.item_schema.resolve_weapon_skin(
+                spec.item_def_index,
+                spec.item_style,
+                spec.is_australium(),
+                team,
+                is_vm,
+            ) else {
+                continue;
+            };
+            if sk < 2 || pack.weapon_extra_skins.contains_key(&(wmi, sk)) {
+                continue;
+            }
+            if !seen_extra_skins.insert((wmi, sk)) {
+                continue;
+            }
+            let Some(parsed) = stock_cache.load_mdl_cached(assets, path) else {
+                continue;
+            };
+            if sk >= parsed.num_skinfamilies {
+                continue;
+            }
+            let mats = resolve_submesh_mats(assets, &parsed, &parsed.submeshes, sk as i32);
+            for mp in mats.iter().flatten() {
+                if !mat_cache.contains_key(mp) && seen_new_mats.insert(mp.clone()) {
+                    new_extra_mats.push(mp.clone());
+                }
+            }
+            extra_skins_todo.push((wmi, sk, parsed, mats));
+        }
+    }
+    if !new_extra_mats.is_empty() {
+        resolve_and_load_materials_parallel(
+            assets,
+            stock_cache,
+            &new_extra_mats,
+            pack.special_mat_assets,
+            &mut pack.textures,
+            &mut pack.materials,
+            vtf_cache,
+            mat_cache,
+            n_threads,
+            tex_stream.as_deref_mut(),
+        );
+    }
+    if !extra_skins_todo.is_empty() {
+        let mut remap = ModelRemapScratch::new();
+        for (wmi, sk, parsed, mats) in extra_skins_todo {
+            let sl = append_submeshes_by_pass(
+                &parsed,
+                &parsed.submeshes,
+                &mats,
+                mat_cache,
+                &mut pack.vertices,
+                &mut pack.indices,
+                &mut remap,
+            );
+            if !sl.is_empty() {
+                pack.weapon_extra_skins.insert((wmi, sk), sl);
+            }
+        }
+    }
+
+    // 3. Synthesize TF2 War Paint (`proto_defs.vpd`) weapon albedos in parallel!
+    if !pack.paintkit_catalog.is_empty() {
+        #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+        struct SynthKey {
+            pk_id: u16,
+            remapped_def: u16,
+            wear: u8,
+            seed: u64,
+            eff_team: u8,
+        }
+        struct PkTarget {
+            cos_id: u16,
+            wmi: u16,
+            team: u8,
+            synth_idx: usize,
+            path: String,
+        }
+
+        let mut unique_keys: Vec<(SynthKey, u16)> = Vec::new();
+        let mut key_to_idx: FxHashMap<SynthKey, usize> = FxHashMap::default();
+        let mut targets: Vec<PkTarget> = Vec::new();
+        for &(cos_id, wmi, team, spec) in weapon_cosmetics {
+            if pack.paintkit_weapons.contains_key(&(cos_id, wmi, team)) {
+                continue;
+            }
+            let pk_id = if spec.paintkit_id > 0 {
+                spec.paintkit_id
+            } else {
+                pack.item_schema
+                    .static_paintkit_id(spec.item_def_index)
+                    .unwrap_or(0)
+            };
+            if pk_id == 0 {
+                continue;
+            }
+            let Some(path) = resolve_model_path(model_precache, dynamic_models, wmi) else {
+                continue;
+            };
+            let eff_team = if pack.paintkit_catalog.has_team_textures(pk_id) {
+                team
+            } else {
+                2
+            };
+            let skey = SynthKey {
+                pk_id,
+                remapped_def: remap_paintkit_item_def(spec.item_def_index),
+                wear: spec.paintkit_wear,
+                seed: spec.paintkit_seed,
+                eff_team,
+            };
+            let sidx = if let Some(&idx) = key_to_idx.get(&skey) {
+                idx
+            } else {
+                let idx = unique_keys.len();
+                key_to_idx.insert(skey, idx);
+                unique_keys.push((skey, spec.item_def_index));
+                idx
+            };
+            targets.push(PkTarget {
+                cos_id,
+                wmi,
+                team,
+                synth_idx: sidx,
+                path: path.to_owned(),
+            });
+        }
+
+        if !unique_keys.is_empty() {
+            let synth_out: Vec<Mutex<Option<DecodedVtf>>> =
+                (0..unique_keys.len()).map(|_| Mutex::new(None)).collect();
+            let next_pk = AtomicUsize::new(0);
+            let cat_ref = &pack.paintkit_catalog;
+            std::thread::scope(|s| {
+                let workers = n_threads.min(unique_keys.len()).max(1);
+                let keys_ref = &unique_keys;
+                let out_ref = &synth_out;
+                let next_ref = &next_pk;
+                for _ in 0..workers {
+                    s.spawn(move || loop {
+                        let i = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if i >= keys_ref.len() {
+                            break;
+                        }
+                        let (k, orig_def) = keys_ref[i];
+                        if let Some(vtf) = cat_ref.synthesize_weapon_albedo(
+                            assets,
+                            k.pk_id,
+                            orig_def,
+                            k.wear,
+                            k.seed,
+                            k.eff_team,
+                        ) {
+                            *out_ref[i].lock().unwrap() = Some(vtf);
+                        }
+                    });
+                }
+            });
+
+            // Upload synthesized War Paint textures into `pack.textures`
+            let mut synth_slots: Vec<Option<u32>> = vec![None; unique_keys.len()];
+            for (i, cell) in synth_out.into_iter().enumerate() {
+                if let Some(vtf) = cell.into_inner().unwrap() {
+                    if pack.textures.len() < MAX_CHAR_TEXTURES {
+                        let slot = pack.textures.len() as u32;
+                        pack.textures.push(Arc::new(vtf));
+                        synth_slots[i] = Some(slot);
+                    }
+                }
+            }
+
+            // Pack War Painted weapon slices, preserving non-painted submeshes (grenades, scopes, etc.)!
+            let mut remap = ModelRemapScratch::new();
+            for tgt in targets {
+                let Some(synth_slot) = synth_slots[tgt.synth_idx] else {
+                    continue;
+                };
+                let Some(parsed) = stock_cache.load_mdl_cached(assets, &tgt.path) else {
+                    continue;
+                };
+                let skin = if tgt.team == 3 && parsed.num_skinfamilies > 1 {
+                    1
+                } else {
+                    0
+                };
+                let mats = resolve_submesh_mats(assets, &parsed, &parsed.submeshes, skin);
+                // Match Valve `CWeaponSkinProxy`: override ONLY submeshes whose VMT declares
+                // `"WeaponSkin"` proxy (falling back to submesh 0 if none declares it).
+                let mut proxy_mask: Vec<bool> = mats
+                    .iter()
+                    .map(|mp| {
+                        mp.as_ref().is_some_and(|p| {
+                            stock_cache.resolve_vmt_cached(assets, p).has_weapon_skin_proxy
+                        })
+                    })
+                    .collect();
+                if !proxy_mask.iter().any(|&b| b) && !proxy_mask.is_empty() {
+                    proxy_mask[0] = true;
+                }
+                let sl = append_submeshes_by_pass_albedo_override(
+                    &parsed,
+                    &parsed.submeshes,
+                    &mats,
+                    &proxy_mask,
+                    synth_slot,
+                    mat_cache,
+                    &mut pack.vertices,
+                    &mut pack.indices,
+                    &mut remap,
+                );
+                if !sl.is_empty() {
+                    pack.paintkit_weapons
+                        .insert((tgt.cos_id, tgt.wmi, tgt.team), sl);
+                }
+            }
+        }
+    }
+
+    crate::prof::mark("models.weapon_cosmetics", t_wc);
+}
+
+fn append_submeshes_by_pass_albedo_override(
+    parsed: &ParsedMdl,
+    submeshes: &[MdlSubmesh],
+    mat_paths: &[Option<String>],
+    override_mask: &[bool],
+    override_albedo_slot: u32,
+    mat_cache: &FxHashMap<String, MatCacheEntry>,
+    vertices: &mut Vec<ModelVertex>,
+    indices: &mut Vec<u32>,
+    remap: &mut ModelRemapScratch,
+) -> ModelSlices {
+    let mut out = ModelSlices::default();
+    let mut has_pass = [false; 5];
+    for sub_i in 0..submeshes.len() {
+        let pass = mat_paths
+            .get(sub_i)
+            .and_then(|o| o.as_ref())
+            .and_then(|mp| mat_cache.get(mp).map(|e| e.2))
+            .unwrap_or(ModelBlendPass::Opaque);
+        has_pass[pass as usize] = true;
+    }
+    let passes = [
+        ModelBlendPass::Opaque,
+        ModelBlendPass::OpaqueNoCull,
+        ModelBlendPass::Translucent,
+        ModelBlendPass::Additive,
+        ModelBlendPass::Mod2x,
+    ];
+    for target_pass in passes {
+        if !has_pass[target_pass as usize] {
+            continue;
+        }
+        let first_index = indices.len() as u32;
+        for (sub_i, sub) in submeshes.iter().enumerate() {
+            let (mut tex_id, flags, pass) = mat_paths
+                .get(sub_i)
+                .and_then(|o| o.as_ref())
+                .and_then(|mp| mat_cache.get(mp).copied())
+                .unwrap_or((0, 0, ModelBlendPass::Opaque));
+            if pass != target_pass {
+                continue;
+            }
+            if override_mask.get(sub_i).copied().unwrap_or(false) {
+                tex_id = (tex_id & 0xFFFF_0000) | (override_albedo_slot & 0xFFFF);
+            }
+            append_submesh_one(parsed, sub, tex_id, flags, vertices, indices, remap);
+        }
+        let slice = MeshSlice {
+            first_index,
+            index_count: (indices.len() as u32) - first_index,
+        };
+        match target_pass {
+            ModelBlendPass::Opaque => out.opaque = slice,
+            ModelBlendPass::OpaqueNoCull => out.opaque_nocull = slice,
+            ModelBlendPass::Translucent => out.translucent = slice,
+            ModelBlendPass::Additive => out.additive = slice,
+            ModelBlendPass::Mod2x => out.mod2x = slice,
+        }
+    }
+    out
 }
 
 #[inline]

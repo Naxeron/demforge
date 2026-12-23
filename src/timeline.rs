@@ -9,6 +9,7 @@ use crate::entity::{
     decode_temp_entities, iter_u128_ones, read_usercmd_buttons, DecodedTempEvent, EntityWorld,
     MatchHudState, ObjectiveResourceState, PovHudSnapshot, ProjectileState, PropAnimOverlay,
 };
+use crate::fxhash::FxHashMap;
 use crate::gameevent::{
     parse_building_healed, parse_capture_blocked, parse_cp_touch, parse_flag_event, parse_npc_hurt,
     parse_object_destroyed, parse_player_death, parse_player_healed, parse_player_hurt,
@@ -29,6 +30,58 @@ pub const PROJ_FLAG_NO_MODEL: u8 = 1 << 0; // `kRenderNone` (e.g. Dragon's Fury 
 pub const PROJ_FLAG_FIREBALL: u8 = 1 << 1; // `CTFProjectile_BallOfFire` (`projectile_fireball` PCF)
 
 /// Compact per-player snapshot stored contiguously in a single flat buffer.
+/// Deduplicated weapon cosmetic/attachment/War Paint specification referenced by
+/// `PlayerSnapshot::weapon_cosmetic_id` and `PovViewModelSnapshot::weapon_cosmetic_id`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct WeaponCosmeticSpec {
+    pub item_def_index: u16,
+    pub paintkit_id: u16,
+    pub paintkit_wear: u8,
+    pub item_style: u8,
+    /// bit 0 = `is_festivized` (attr 2053), bit 1 = `is_australium_item` (attr 2027).
+    pub flags: u8,
+    pub paintkit_seed: u64,
+}
+
+impl WeaponCosmeticSpec {
+    #[inline]
+    pub fn is_festivized(self) -> bool {
+        (self.flags & 1) != 0
+    }
+
+    #[inline]
+    pub fn is_australium(self) -> bool {
+        (self.flags & 2) != 0
+    }
+
+    #[inline]
+    pub fn from_weapon(w: &crate::entity::WeaponState) -> Option<Self> {
+        if w.item_def_index == 0
+            && !w.is_festivized
+            && !w.is_australium
+            && w.paintkit_id == 0
+            && w.item_style == 0
+        {
+            return None;
+        }
+        let mut flags = 0u8;
+        if w.is_festivized {
+            flags |= 1;
+        }
+        if w.is_australium {
+            flags |= 2;
+        }
+        Some(Self {
+            item_def_index: w.item_def_index,
+            paintkit_id: w.paintkit_id,
+            paintkit_wear: w.paintkit_wear,
+            item_style: w.item_style,
+            flags,
+            paintkit_seed: w.paintkit_seed(),
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct PlayerSnapshot {
     pub entity_id: u8,
@@ -40,6 +93,8 @@ pub struct PlayerSnapshot {
     /// Valve `CTFPlayerShared::m_flInvisibility` quantized to `0..=255` (`0.0..=1.0`).
     pub invis_pct: u8,
     pub weapon_model_index: u16,
+    /// Index into `DemoTimeline::weapon_cosmetics` (`0` = stock / no item def).
+    pub weapon_cosmetic_id: u16,
     pub body: u16,
     pub clip1: i16,
     pub cond: u32,    // TF_COND_* bitmask (bits 0..31)
@@ -305,6 +360,8 @@ impl MediBeamSnapshot {
 pub struct PovViewModelSnapshot {
     pub arms_model_index: u16,
     pub weapon_model_index: u16,
+    /// Index into `DemoTimeline::weapon_cosmetics` (`0` = stock / no item def).
+    pub weapon_cosmetic_id: u16,
     pub sequence: u16,
     pub skin: i8,
     pub visible: bool,
@@ -921,6 +978,8 @@ pub struct ModelStreamBatch {
     /// BSP-seeded dynamic prop models (`(model_path_lower, skin)`) streamed from `LUMP_ENTITIES`.
     pub seed_props: Vec<(String, i32)>,
     pub vm_seqs: Vec<(u16, u16)>,
+    /// Newly discovered weapon cosmetic combinations: `(cosmetic_id, weapon_model_index, team, spec)`.
+    pub weapon_cosmetics: Vec<(u16, u16, u8, WeaponCosmeticSpec)>,
     pub pov_classes: [bool; 10],
 }
 
@@ -935,6 +994,7 @@ impl ModelStreamBatch {
             && self.props.is_empty()
             && self.seed_props.is_empty()
             && self.vm_seqs.is_empty()
+            && self.weapon_cosmetics.is_empty()
             && !self.pov_classes.iter().any(|&b| b)
     }
 }
@@ -948,6 +1008,7 @@ pub struct UsedDemoModels {
     pub projs: Vec<(u16, i32)>,
     pub props: Vec<(u16, i32)>,
     pub vm_seqs_by_arm_mi: Vec<(u16, Vec<u16>)>,
+    pub weapon_cosmetics: Vec<(u16, u16, u8, WeaponCosmeticSpec)>,
     pub pov_classes: [bool; 10],
 }
 
@@ -996,6 +1057,8 @@ pub struct DemoTimeline {
     pub kills: Vec<KillMarker>,
     pub feed_events: Vec<HudFeedEvent>,
     pub damage_indicators: Vec<DamageIndicatorEvent>,
+    /// Deduplicated weapon cosmetic/festivizer/australium/War Paint specs (`[0]` = stock/none).
+    pub weapon_cosmetics: Vec<WeaponCosmeticSpec>,
     /// `(tick, cp_index)` transitions from `controlpoint_starttouch`/`controlpoint_endtouch` (`-1` = none).
     pub pov_cp_touch: Vec<(i32, i8)>,
     pub anim_events: Vec<PlayerAnimEvent>,
@@ -1277,6 +1340,9 @@ impl DemoTimeline {
         let mut uber_by_owner = [0u8; 128];
         let mut last_wearable_slice: (u32, u16) = (0, 0);
         let mut has_wearable_slice = false;
+        let mut weapon_cosmetics: Vec<WeaponCosmeticSpec> = vec![WeaponCosmeticSpec::default()];
+        let mut weapon_cosmetic_intern: FxHashMap<WeaponCosmeticSpec, u16> = FxHashMap::default();
+        let mut weapon_cosmetic_used_seen: FxHashMap<(u16, u16, u8), ()> = FxHashMap::default();
 
         while let Some(frame) = iter.next_frame()? {
             match frame {
@@ -2804,6 +2870,44 @@ impl DemoTimeline {
                             } else {
                                 0
                             };
+                            let weapon_cosmetic_id = world
+                                .weapon_state_from_ehandle(p.active_weapon_ehandle)
+                                .and_then(WeaponCosmeticSpec::from_weapon)
+                                .map(|spec| {
+                                    let cid = if let Some(&id) = weapon_cosmetic_intern.get(&spec) {
+                                        id
+                                    } else if weapon_cosmetics.len() < u16::MAX as usize {
+                                        let id = weapon_cosmetics.len() as u16;
+                                        weapon_cosmetics.push(spec);
+                                        weapon_cosmetic_intern.insert(spec, id);
+                                        id
+                                    } else {
+                                        0
+                                    };
+                                    if cid != 0 && weapon_model_index != 0 {
+                                        let tm = if p.team == 3 { 3u8 } else { 2u8 };
+                                        if weapon_cosmetic_used_seen
+                                            .insert((cid, weapon_model_index, tm), ())
+                                            .is_none()
+                                        {
+                                            used_models.weapon_cosmetics.push((
+                                                cid,
+                                                weapon_model_index,
+                                                tm,
+                                                spec,
+                                            ));
+                                            pending_batch.weapon_cosmetics.push((
+                                                cid,
+                                                weapon_model_index,
+                                                tm,
+                                                spec,
+                                            ));
+                                            pending_has_new = true;
+                                        }
+                                    }
+                                    cid
+                                })
+                                .unwrap_or(0);
                             p_builders[eid].push(
                                 tick,
                                 if p.has_sim_tick { p.sim_tick } else { i32::MIN },
@@ -2816,6 +2920,7 @@ impl DemoTimeline {
                                     uber_pct: uber,
                                     invis_pct,
                                     weapon_model_index,
+                                    weapon_cosmetic_id,
                                     body: p.body,
                                     clip1,
                                     cond: eff_cond,
@@ -3255,9 +3360,53 @@ impl DemoTimeline {
                                         pending_has_new = true;
                                     }
                                 }
-                                if let Some((_, vm, wmi)) =
-                                    world.resolve_pov_viewmodel(pov_eid, obs_in_eye_target)
+                                if let Some((_, vm, wmi, weid)) =
+                                    world.resolve_pov_viewmodel_ex(pov_eid, obs_in_eye_target)
                                 {
+                                    let actor_team = world
+                                        .players
+                                        .get(actor_eid as usize)
+                                        .map(|p| if p.team == 3 { 3u8 } else { 2u8 })
+                                        .unwrap_or(2u8);
+                                    let vm_cosmetic_id = world
+                                        .weapons
+                                        .get(weid)
+                                        .and_then(WeaponCosmeticSpec::from_weapon)
+                                        .map(|spec| {
+                                            let cid = if let Some(&id) =
+                                                weapon_cosmetic_intern.get(&spec)
+                                            {
+                                                id
+                                            } else if weapon_cosmetics.len() < u16::MAX as usize {
+                                                let id = weapon_cosmetics.len() as u16;
+                                                weapon_cosmetics.push(spec);
+                                                weapon_cosmetic_intern.insert(spec, id);
+                                                id
+                                            } else {
+                                                0
+                                            };
+                                            if cid != 0 && wmi != 0
+                                                && weapon_cosmetic_used_seen
+                                                    .insert((cid, wmi, actor_team), ())
+                                                    .is_none()
+                                            {
+                                                used_models.weapon_cosmetics.push((
+                                                    cid,
+                                                    wmi,
+                                                    actor_team,
+                                                    spec,
+                                                ));
+                                                pending_batch.weapon_cosmetics.push((
+                                                    cid,
+                                                    wmi,
+                                                    actor_team,
+                                                    spec,
+                                                ));
+                                                pending_has_new = true;
+                                            }
+                                            cid
+                                        })
+                                        .unwrap_or(0);
                                     if vm.last_muzzle_tick == tick {
                                         let mut style =
                                             world.weapon_muzzle_style_from_ehandle(vm.weapon_ehandle);
@@ -3318,6 +3467,7 @@ impl DemoTimeline {
                                     vm_snap = PovViewModelSnapshot {
                                         arms_model_index: vm.model_index,
                                         weapon_model_index: wmi,
+                                        weapon_cosmetic_id: vm_cosmetic_id,
                                         sequence: vm.sequence,
                                         skin: vm.skin,
                                         visible: true,
@@ -3328,9 +3478,21 @@ impl DemoTimeline {
                                 } else {
                                     let wmi = world.player_weapon_model_index(actor_eid as usize);
                                     if wmi != 0 {
+                                        let fallback_cid = world
+                                            .players
+                                            .get(actor_eid as usize)
+                                            .and_then(|p| {
+                                                world.weapon_state_from_ehandle(
+                                                    p.active_weapon_ehandle,
+                                                )
+                                            })
+                                            .and_then(WeaponCosmeticSpec::from_weapon)
+                                            .and_then(|spec| weapon_cosmetic_intern.get(&spec).copied())
+                                            .unwrap_or(0);
                                         vm_snap = PovViewModelSnapshot {
                                             arms_model_index: 0,
                                             weapon_model_index: wmi,
+                                            weapon_cosmetic_id: fallback_cid,
                                             sequence: 0,
                                             skin: 0,
                                             visible: true,
@@ -3927,6 +4089,7 @@ impl DemoTimeline {
             kills,
             feed_events,
             damage_indicators,
+            weapon_cosmetics,
             pov_cp_touch,
             anim_events,
             highlights,
@@ -6424,6 +6587,7 @@ mod tests {
             uber_pct: 0,
             invis_pct: 0,
             weapon_model_index: 0,
+            weapon_cosmetic_id: 0,
             body: 0,
             clip1: 4,
             cond: 0,
@@ -6844,6 +7008,7 @@ mod tests {
             kills: Vec::new(),
             feed_events: Vec::new(),
             damage_indicators: Vec::new(),
+            weapon_cosmetics: Vec::new(),
             pov_cp_touch: Vec::new(),
             anim_events: Vec::new(),
             highlights: Vec::new(),
@@ -7064,6 +7229,7 @@ mod tests {
             kills: Vec::new(),
             feed_events: Vec::new(),
             damage_indicators: Vec::new(),
+            weapon_cosmetics: Vec::new(),
             pov_cp_touch: Vec::new(),
             anim_events: Vec::new(),
             highlights: Vec::new(),
@@ -7302,6 +7468,7 @@ mod tests {
             kills: Vec::new(),
             feed_events: Vec::new(),
             damage_indicators: Vec::new(),
+            weapon_cosmetics: Vec::new(),
             pov_cp_touch: Vec::new(),
             anim_events: Vec::new(),
             highlights: Vec::new(),
@@ -7378,8 +7545,8 @@ mod tests {
             Some(PlayerAnimEventKind::AttackPrimarySuper)
         );
 
-        // `PlayerSnapshot::flags` widening to `u16` fits in existing alignment padding (still 52 B)
-        assert_eq!(std::mem::size_of::<PlayerSnapshot>(), 52);
+        // `PlayerSnapshot` stays comfortably within a single 64-byte cache line (56 B)
+        assert_eq!(std::mem::size_of::<PlayerSnapshot>(), 56);
         let mut s = mk_snap(9, [0.0; 3], [0.0; 3], 0.0, 0.0);
         assert!(!s.is_carrying_object());
         s.flags |= 256;
@@ -7392,7 +7559,7 @@ mod tests {
         use crate::entity::PlayerEntityState;
         use crate::stringtable::DYNAMIC_MODEL_INDEX_BASE;
 
-        assert_eq!(std::mem::size_of::<PlayerSnapshot>(), 52);
+        assert_eq!(std::mem::size_of::<PlayerSnapshot>(), 56);
         let mut s = mk_snap(7, [0.0; 3], [0.0; 3], 0.0, 0.0);
         assert!(!s.is_phlogistinator());
         assert!(!s.is_flamethrower_crit());
@@ -7477,6 +7644,7 @@ mod tests {
             kills: Vec::new(),
             feed_events: Vec::new(),
             damage_indicators: Vec::new(),
+            weapon_cosmetics: Vec::new(),
             pov_cp_touch: Vec::new(),
             anim_events: Vec::new(),
             highlights: Vec::new(),
@@ -7598,6 +7766,7 @@ mod tests {
             kills: Vec::new(),
             feed_events: Vec::new(),
             damage_indicators: Vec::new(),
+            weapon_cosmetics: Vec::new(),
             pov_cp_touch: Vec::new(),
             anim_events: Vec::new(),
             highlights: Vec::new(),
@@ -7798,6 +7967,7 @@ mod tests {
             kills: Vec::new(),
             feed_events: Vec::new(),
             damage_indicators: Vec::new(),
+            weapon_cosmetics: Vec::new(),
             pov_cp_touch: Vec::new(),
             anim_events: Vec::new(),
             highlights: Vec::new(),
@@ -7906,6 +8076,7 @@ mod tests {
             kills: Vec::new(),
             feed_events: Vec::new(),
             damage_indicators: Vec::new(),
+            weapon_cosmetics: Vec::new(),
             pov_cp_touch: Vec::new(),
             anim_events: Vec::new(),
             highlights: Vec::new(),
@@ -8282,6 +8453,7 @@ mod cloak_tests {
             uber_pct: 0,
             invis_pct: 0,
             weapon_model_index: 0,
+            weapon_cosmetic_id: 0,
             body: 0,
             clip1: 4,
             cond: 0,
@@ -8396,6 +8568,7 @@ mod cloak_tests {
             kills: Vec::new(),
             feed_events: Vec::new(),
             damage_indicators: Vec::new(),
+            weapon_cosmetics: Vec::new(),
             pov_cp_touch: Vec::new(),
             anim_events: Vec::new(),
             highlights: Vec::new(),
@@ -8541,6 +8714,7 @@ mod cloak_tests {
                     uber_pct: 0,
                     invis_pct: 0,
                     weapon_model_index: 0,
+                    weapon_cosmetic_id: 0,
                     body: 0,
                     clip1: 25,
                     cond: if t >= 104 { 1 << 1 } else { 0 },

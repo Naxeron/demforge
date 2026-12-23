@@ -11,8 +11,8 @@ Top Casual Match HUD (`CTFMatchSummary` class portraits, health bars, respawn ti
 
 ![pl_pier match hud and targetid comparison](comparisons/pl_pier_targetid.jpg)
 
-### `cp_outpost` — Match HUD, PCHIP `OBS_MODE_IN_EYE` Spectator POV & X-Ray Outlines
-Post-death first-person spectating anchored to PCHIP-smoothed player tracks at exact per-class standing eye height, `CSpectatorTargetID` with killstreak chevron (`Kyoko Kirigiri`), `ReinforcementsLabel` respawn timer, occluded team X-Ray glow outlines & floating health labels, and Match HUD portrait bar.
+### `cp_outpost` — Match HUD, PCHIP `OBS_MODE_IN_EYE` Spectator POV, Festivizers & X-Ray Outlines
+Post-death first-person spectating anchored to PCHIP-smoothed player tracks at exact per-class standing eye height, bone-merged weapon Festivizer lights (`is_festivized` / `attached_models_festive`), `CSpectatorTargetID` with killstreak chevron (`Kyoko Kirigiri`), `ReinforcementsLabel` respawn timer, occluded team X-Ray glow outlines & floating health labels, and Match HUD portrait bar.
 
 ![cp_outpost spectate and match hud comparison](comparisons/cp_outpost_spectate.jpg)
 
@@ -46,13 +46,13 @@ Simultaneous `HudDamageIndicator` arcs, static `move_rope` catenary cables, 3D s
 
 ![cp_snakewater mid comparison](comparisons/cp_snakewater_mid.jpg)
 
-### `pl_barnblitz` — Indoor Barn Lighting, Volumetrics, Healer TargetID & 3D Class Portrait
-4-layer VRAD `$ssbump` concrete, volumetric `point_spotlight` beams, `env_sprite` halos, live 3D HUD class portrait (`CTFPlayerModelPanel`), Healer `CSecondaryTargetID` box, payload `x2` cart bar, and killstreak killfeed.
+### `pl_barnblitz` — War Paints, Indoor Barn Lighting, Volumetrics & 3D Class Portrait
+Native `proto_defs.vpd` War Paint synthesis (Field-Tested BLU Gift Wrapped Iron Bomber with preserved alpha phong mask), 4-layer VRAD `$ssbump` concrete, volumetric `point_spotlight` beams, `env_sprite` halos, live 3D HUD class portrait (`CTFPlayerModelPanel`), Healer `CSecondaryTargetID` box, payload `x2` cart bar, and killstreak killfeed.
 
 ![pl_barnblitz indoor comparison](comparisons/pl_barnblitz_barn.jpg)
 
-### `pl_barnblitz` — Entity Glow Outlines, Spectator X-Ray Labels & World Blood/Scorch Decals
-Valve `CGlowObjectManager` 2-pass occluded entity outlines (including friendly cloaked Spies), `CTFHudSpectatorExtras` floating team-colored names & health bars, `CTETFBlood` projected blood splatters on concrete, `CTETFExplosion` snow blast scorches, and class-filtered dropped-weapon highlights.
+### `pl_barnblitz` — Entity Glow Outlines, War Paints, Spectator X-Ray Labels & Decals
+Valve `CGlowObjectManager` 2-pass soft occluded entity outlines (including friendly cloaked Spies), synthesized Secretly Serviced Stickybomb Launcher War Paint, `CTFHudSpectatorExtras` floating team-colored names & health bars, `CTETFBlood` projected blood splatters on concrete, `CTETFExplosion` snow blast scorches, and class-filtered dropped-weapon highlights.
 
 ![pl_barnblitz xray comparison](comparisons/pl_barnblitz_xray.jpg)
 
@@ -87,7 +87,7 @@ Spectated POV viewmodel, glowing lanterns, health/ammo pickups, and Source PS2b 
 
 These differences are expected given `.dem` format limits and current viewer scope:
 
-- **War Paints & Unusual Effects**: Steam Item Schema War Paint textures and Unusual particle effects are not embedded in `.dem` files; weapons render with their stock models/materials and cosmetic Unusual particles are omitted.
+- **Weapon Cosmetics & Unusual Effects**: War Paints (synthesized directly from TF2's `scripts/protodefs/proto_defs.vpd` using per-item wear, seed, and team variables), Festivizer Christmas lights (`attached_models_festive`), Flamethrower pilot lights (`attached_models`), and Australium gold weapon skins (`is_australium_item`) are all rendered on both first-person viewmodels and third-person mercenaries. Cosmetic hat/weapon Unusual particle effects remain omitted.
 - **`cl_interp`, `m_flSimulationTime` & Camera Parity**: `--cl-interp <sec>` reproduces Source's split clock (`C_BaseEntity::Interpolate`: un-delayed POV camera/HUD/viewmodel vs. remote players & projectiles interpolated by `TIME_TO_TICKS(cl_interp) + 1 + sim_lead`), `DT_Local::m_vecPunchAngle` recoil, exact `GetChaseCamViewOffset` (`72/45 HU`), and `m_bDuckJumpInterp` mid-air crouch-jump bone Z smoothing (`±20 HU` over `0.15 s`). Client-side transient FX (e.g., individual particle turbulence and gib/ragdoll physics) may still show minor per-frame variance.
 - **Spy Cloak**: Cloaked (`TF_COND_STEALTHED`) Spies render through a dedicated Valve `VertexLitGeneric` cloak pass (`m_flInvisibility` refraction/Fresnel shimmer, team tint, bump-blended damage/bump flicker, and Dead Ringer flame/smoke hiding) for friendly, spectated, and fading enemy Spies, while fully cloaked enemy Spies are hidden in POV mode.
 - **Combat Particles, Decals & Ragdolls**: `demforge-view` simulates 13 whitelisted TF2 PCF packs (explosions, flamethrowers, Phlogistinator, burning players, rocket trails, Dragon's Fury, crits, muzzle flashes, bullet tracers, Medigun beams, and teleporter rings), projects `CTETFBlood` splatters & `CTETFExplosion` scorch marks onto BSP surfaces, and settles non-gib `CTFRagdoll` corpses onto floors/slopes. Ambient map particles and hat Unusual particles are not simulated.

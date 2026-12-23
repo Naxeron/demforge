@@ -59,9 +59,25 @@ pub fn player_bodygroup_bit(name: &str) -> u32 {
 pub struct ItemStyleInfo {
     pub skin_red: Option<i8>,
     pub skin_blu: Option<i8>,
+    pub v_skin_red: Option<i8>,
+    pub v_skin_blu: Option<i8>,
     pub extra_hide_bg: u32,
     pub bodygroup_name: Option<String>,
     pub bodygroup_submodel: u16,
+}
+
+/// Per-item weapon visual attachments & static weapon cosmetic flags from `items_game.txt`.
+#[derive(Debug, Clone, Default)]
+pub struct ItemWeaponVisuals {
+    /// `visuals.attached_models` (e.g. Flamethrower pilot light).
+    pub attached_models: Vec<String>,
+    /// `visuals.attached_models_festive` (e.g. `c_rocketlauncher_festivizer.mdl`).
+    pub attached_models_festive: Vec<String>,
+    /// Static `paintkit_proto_def_index` on legacy Gun Mettle / Tough Break weapon item defs.
+    pub static_paintkit_id: Option<u16>,
+    /// Static `is_festivized` or `is australium item` flags.
+    pub static_is_festivized: bool,
+    pub static_is_australium: bool,
 }
 
 /// Per-item weapon soundscript overrides from `items_game.txt` `visuals`.
@@ -87,6 +103,8 @@ pub struct ItemCosmeticInfo {
     pub styles: Vec<ItemStyleInfo>,
     /// Optional weapon soundscript overrides (`sound_single_shot`, `sound_burst`, `sound_special1`, ...).
     pub sounds: Option<Box<ItemSoundOverrides>>,
+    /// Optional weapon attachments (`attached_models`, `attached_models_festive`) & static paintkit/australium info.
+    pub weapon_visuals: Option<Box<ItemWeaponVisuals>>,
 }
 
 /// Session-cached cosmetic bodygroup/skin/style schema parsed from `tf/scripts/items/items_game.txt`.
@@ -165,6 +183,7 @@ impl ItemSchema {
                 || acc.skin_blu.is_some()
                 || !acc.styles.is_empty()
                 || acc.sounds.is_some()
+                || acc.weapon_visuals.is_some()
             {
                 items.insert(
                     def_id,
@@ -175,6 +194,7 @@ impl ItemSchema {
                         skin_blu: acc.skin_blu,
                         styles: acc.styles,
                         sounds: acc.sounds,
+                        weapon_visuals: acc.weapon_visuals,
                     },
                 );
             }
@@ -187,6 +207,90 @@ impl ItemSchema {
     #[inline]
     pub fn weapon_sounds(&self, item_def_index: u16) -> Option<&ItemSoundOverrides> {
         self.items.get(&item_def_index)?.sounds.as_deref()
+    }
+
+    /// Return weapon visuals (`attached_models`, `attached_models_festive`, static paintkit/australium).
+    #[inline]
+    pub fn weapon_visuals(&self, item_def_index: u16) -> Option<&ItemWeaponVisuals> {
+        self.items.get(&item_def_index)?.weapon_visuals.as_deref()
+    }
+
+    /// Resolve weapon attached models (always-on `attached_models` + `attached_models_festive`
+    /// when `is_festivized` or static festivized flag is set).
+    pub fn weapon_attached_models(&self, item_def_index: u16, is_festivized: bool) -> Vec<&str> {
+        let mut out = Vec::new();
+        let Some(wv) = self.weapon_visuals(item_def_index) else {
+            return out;
+        };
+        for m in &wv.attached_models {
+            if !out.contains(&m.as_str()) {
+                out.push(m.as_str());
+            }
+        }
+        if is_festivized || wv.static_is_festivized {
+            for m in &wv.attached_models_festive {
+                if !out.contains(&m.as_str()) {
+                    out.push(m.as_str());
+                }
+            }
+        }
+        out
+    }
+
+    /// Resolve weapon skin override for `(item_def_index, style, is_australium, team, is_viewmodel)`.
+    #[inline]
+    pub fn resolve_weapon_skin(
+        &self,
+        item_def_index: u16,
+        style: u8,
+        is_australium: bool,
+        team: u8,
+        is_viewmodel: bool,
+    ) -> Option<usize> {
+        let info = self.items.get(&item_def_index)?;
+        let is_aus = is_australium
+            || info
+                .weapon_visuals
+                .as_deref()
+                .is_some_and(|w| w.static_is_australium);
+        let eff_style = if style > 0 {
+            style as usize
+        } else if is_aus && info.styles.len() > 1 {
+            1
+        } else {
+            0
+        };
+        let is_blu = team == 3;
+        if let Some(st) = info.styles.get(eff_style) {
+            let sk = if is_viewmodel {
+                if is_blu {
+                    st.v_skin_blu.or(st.v_skin_red).or(st.skin_blu).or(st.skin_red)
+                } else {
+                    st.v_skin_red.or(st.skin_red)
+                }
+            } else if is_blu {
+                st.skin_blu.or(st.skin_red)
+            } else {
+                st.skin_red
+            };
+            if let Some(s) = sk {
+                if s >= 0 {
+                    return Some(s as usize);
+                }
+            }
+        }
+        let sk = if is_blu {
+            info.skin_blu.or(info.skin_red)
+        } else {
+            info.skin_red
+        };
+        sk.filter(|&s| s >= 0).map(|s| s as usize)
+    }
+
+    /// Resolve static `paintkit_proto_def_index` on legacy decorated weapons (e.g. Gun Mettle / Tough Break).
+    #[inline]
+    pub fn static_paintkit_id(&self, item_def_index: u16) -> Option<u16> {
+        self.weapon_visuals(item_def_index)?.static_paintkit_id
     }
 
     /// Bitmask of player StudioMDL bodygroups hidden by `(item_def_index, style)`.
@@ -271,6 +375,7 @@ struct RawItemEntry {
     skin_blu: Option<i8>,
     styles: Vec<ItemStyleInfo>,
     sounds: Option<Box<ItemSoundOverrides>>,
+    weapon_visuals: Option<Box<ItemWeaponVisuals>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -282,6 +387,32 @@ struct ResolvedRaw {
     skin_blu: Option<i8>,
     styles: Vec<ItemStyleInfo>,
     sounds: Option<Box<ItemSoundOverrides>>,
+    weapon_visuals: Option<Box<ItemWeaponVisuals>>,
+}
+
+fn merge_weapon_visuals(
+    dst: &mut Option<Box<ItemWeaponVisuals>>,
+    src: &Option<Box<ItemWeaponVisuals>>,
+) {
+    let Some(s) = src.as_deref() else {
+        return;
+    };
+    let d = dst.get_or_insert_with(|| Box::new(ItemWeaponVisuals::default()));
+    for m in &s.attached_models {
+        if !d.attached_models.contains(m) {
+            d.attached_models.push(m.clone());
+        }
+    }
+    for m in &s.attached_models_festive {
+        if !d.attached_models_festive.contains(m) {
+            d.attached_models_festive.push(m.clone());
+        }
+    }
+    if s.static_paintkit_id.is_some() {
+        d.static_paintkit_id = s.static_paintkit_id;
+    }
+    d.static_is_festivized |= s.static_is_festivized;
+    d.static_is_australium |= s.static_is_australium;
 }
 
 fn merge_sounds(dst: &mut Option<Box<ItemSoundOverrides>>, src: &Option<Box<ItemSoundOverrides>>) {
@@ -321,6 +452,7 @@ impl ResolvedRaw {
             self.styles = parent.styles.clone();
         }
         merge_sounds(&mut self.sounds, &parent.sounds);
+        merge_weapon_visuals(&mut self.weapon_visuals, &parent.weapon_visuals);
     }
 
     fn apply_raw(&mut self, raw: &RawItemEntry) {
@@ -337,6 +469,7 @@ impl ResolvedRaw {
             self.styles = raw.styles.clone();
         }
         merge_sounds(&mut self.sounds, &raw.sounds);
+        merge_weapon_visuals(&mut self.weapon_visuals, &raw.weapon_visuals);
     }
 }
 
@@ -418,6 +551,35 @@ fn parse_item_body(p: &mut KvCursor<'_>, out: &mut RawItemEntry) {
                         }
                     }
                 }
+            } else if key.eq_ignore_ascii_case("static_attrs") {
+                while let Some(ak) = p.next_token_or_close() {
+                    if p.peek_is_open_brace() {
+                        p.expect_open_brace();
+                        p.skip_rest_of_block();
+                    } else if let Some(av) = p.next_token() {
+                        if ak.eq_ignore_ascii_case("paintkit_proto_def_index") {
+                            if let Ok(pk) = av.trim().parse::<u16>() {
+                                if pk > 0 {
+                                    out.weapon_visuals
+                                        .get_or_insert_with(|| Box::new(ItemWeaponVisuals::default()))
+                                        .static_paintkit_id = Some(pk);
+                                }
+                            }
+                        } else if ak.eq_ignore_ascii_case("is_festivized") {
+                            if av.trim().parse::<f32>().is_ok_and(|x| x > 0.0) {
+                                out.weapon_visuals
+                                    .get_or_insert_with(|| Box::new(ItemWeaponVisuals::default()))
+                                    .static_is_festivized = true;
+                            }
+                        } else if ak.eq_ignore_ascii_case("is australium item") {
+                            if av.trim().parse::<f32>().is_ok_and(|x| x > 0.0) {
+                                out.weapon_visuals
+                                    .get_or_insert_with(|| Box::new(ItemWeaponVisuals::default()))
+                                    .static_is_australium = true;
+                            }
+                        }
+                    }
+                }
             } else {
                 p.skip_rest_of_block();
             }
@@ -460,6 +622,22 @@ fn parse_visuals_block(p: &mut KvCursor<'_>, out: &mut RawItemEntry, team: Visua
                 }
             } else if key.eq_ignore_ascii_case("styles") {
                 parse_styles_block(p, &mut out.styles);
+            } else if key.eq_ignore_ascii_case("attached_models") {
+                parse_attached_models_block(
+                    p,
+                    &mut out
+                        .weapon_visuals
+                        .get_or_insert_with(|| Box::new(ItemWeaponVisuals::default()))
+                        .attached_models,
+                );
+            } else if key.eq_ignore_ascii_case("attached_models_festive") {
+                parse_attached_models_block(
+                    p,
+                    &mut out
+                        .weapon_visuals
+                        .get_or_insert_with(|| Box::new(ItemWeaponVisuals::default()))
+                        .attached_models_festive,
+                );
             } else {
                 p.skip_rest_of_block();
             }
@@ -550,6 +728,14 @@ fn parse_styles_block(p: &mut KvCursor<'_>, styles: &mut Vec<ItemStyleInfo>) {
                     if let Ok(sk) = val.trim().parse::<i32>() {
                         st.skin_blu = Some(sk.clamp(-1, 127) as i8);
                     }
+                } else if key.eq_ignore_ascii_case("v_skin_red") {
+                    if let Ok(sk) = val.trim().parse::<i32>() {
+                        st.v_skin_red = Some(sk.clamp(-1, 127) as i8);
+                    }
+                } else if key.eq_ignore_ascii_case("v_skin_blu") {
+                    if let Ok(sk) = val.trim().parse::<i32>() {
+                        st.v_skin_blu = Some(sk.clamp(-1, 127) as i8);
+                    }
                 } else if key.eq_ignore_ascii_case("bodygroup_name") {
                     st.bodygroup_name = Some(val.to_string());
                 } else if key.eq_ignore_ascii_case("bodygroup_submodel_index") {
@@ -557,6 +743,43 @@ fn parse_styles_block(p: &mut KvCursor<'_>, styles: &mut Vec<ItemStyleInfo>) {
                         st.bodygroup_submodel = idx;
                     }
                 }
+            }
+        }
+    }
+}
+
+fn parse_attached_models_block(p: &mut KvCursor<'_>, out: &mut Vec<String>) {
+    while let Some(_idx_tok) = p.next_token_or_close() {
+        if !p.expect_open_brace() {
+            continue;
+        }
+        let mut model_path: Option<String> = None;
+        let mut display_flags: u32 = 0;
+        while let Some(k) = p.next_token_or_close() {
+            if p.peek_is_open_brace() {
+                p.expect_open_brace();
+                p.skip_rest_of_block();
+            } else if let Some(v) = p.next_token() {
+                if k.eq_ignore_ascii_case("model") {
+                    let norm = v
+                        .trim()
+                        .replace('\\', "/")
+                        .trim_start_matches('/')
+                        .to_ascii_lowercase();
+                    if !norm.is_empty() {
+                        model_path = Some(norm);
+                    }
+                } else if k.eq_ignore_ascii_case("model_display_flags") {
+                    display_flags = v.trim().parse::<u32>().unwrap_or(0);
+                }
+            }
+        }
+        // `model_display_flags` bit 0 = standard/always, bit 1 = viewmodel-only, bit 2 = world-only.
+        // Skip only inspect-only/hidden flags; include standard & viewmodel/world attachments.
+        let _ = display_flags;
+        if let Some(mp) = model_path {
+            if !out.contains(&mp) {
+                out.push(mp);
             }
         }
     }
@@ -841,5 +1064,99 @@ mod tests {
         // Invalid class or unknown item
         assert!(!schema.can_class_equip(154, 0));
         assert!(!schema.can_class_equip(9999, 3));
+    }
+
+    #[test]
+    fn resolves_weapon_attached_models_australium_skins_and_static_paintkits() {
+        let sample = r#"
+        "items_game"
+        {
+            "prefabs"
+            {
+                "weapon_rocketlauncher"
+                {
+                    "visuals"
+                    {
+                        "attached_models_festive"
+                        {
+                            "0"
+                            {
+                                "model" "models/weapons/c_models/c_rocketlauncher/c_rocketlauncher_festivizer.mdl"
+                            }
+                        }
+                        "styles"
+                        {
+                            "0"
+                            {
+                                "skin_red" "0"
+                                "skin_blu" "0"
+                            }
+                            "1"
+                            {
+                                "skin_red" "8"
+                                "skin_blu" "8"
+                                "v_skin_red" "8"
+                                "v_skin_blu" "8"
+                            }
+                        }
+                    }
+                }
+                "weapon_flamethrower"
+                {
+                    "visuals"
+                    {
+                        "attached_models"
+                        {
+                            "0"
+                            {
+                                "model" "models/weapons/c_models/c_flamethrower/c_pilotlight.mdl"
+                            }
+                        }
+                    }
+                }
+            }
+            "items"
+            {
+                "205"
+                {
+                    "prefab" "weapon_rocketlauncher"
+                }
+                "21"
+                {
+                    "prefab" "weapon_flamethrower"
+                }
+                "15006"
+                {
+                    "prefab" "weapon_rocketlauncher"
+                    "static_attrs"
+                    {
+                        "paintkit_proto_def_index" "1"
+                    }
+                }
+            }
+        }
+        "#;
+        let schema = ItemSchema::parse_str(sample);
+        // Stock Rocket Launcher: festivizer only when is_festivized=true
+        let rl_plain = schema.weapon_attached_models(205, false);
+        assert!(rl_plain.is_empty());
+        let rl_fest = schema.weapon_attached_models(205, true);
+        assert_eq!(
+            rl_fest,
+            vec!["models/weapons/c_models/c_rocketlauncher/c_rocketlauncher_festivizer.mdl"]
+        );
+        // Flamethrower pilot light is always attached even when not festivized
+        let ft_plain = schema.weapon_attached_models(21, false);
+        assert_eq!(
+            ft_plain,
+            vec!["models/weapons/c_models/c_flamethrower/c_pilotlight.mdl"]
+        );
+        // Australium Rocket Launcher resolves style 1 (`skin = 8`) for both world & viewmodel
+        assert_eq!(schema.resolve_weapon_skin(205, 0, false, 2, true), Some(0));
+        assert_eq!(schema.resolve_weapon_skin(205, 0, true, 2, true), Some(8));
+        assert_eq!(schema.resolve_weapon_skin(205, 0, true, 3, false), Some(8));
+        // Decorated legacy weapon exposes static paintkit_proto_def_index
+        assert_eq!(schema.static_paintkit_id(15006), Some(1));
+        assert_eq!(schema.static_paintkit_id(205), None);
     }
 }

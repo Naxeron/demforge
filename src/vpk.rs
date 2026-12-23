@@ -1067,6 +1067,8 @@ pub struct VmtInfo {
     /// True when the VMT's `Proxies` block uses Valve's `InvulnLevel` material proxy
     /// (drives steady `[0 18 13]` vs wearing-off 0.3s `[-31..18]` / `[1..13]` / `[0..1]` flashing).
     pub has_invuln_proxy: bool,
+    /// True when the VMT's `Proxies` block uses Valve's `WeaponSkin` proxy (War Paints).
+    pub has_weapon_skin_proxy: bool,
     /// `AnimatedTexture` framerate (FPS) when targeting `$bumpmap` / `$bumpframe` (e.g. `70.0` on uber water normal).
     pub animated_bump_fps: f32,
     pub unlit: bool,
@@ -1456,6 +1458,8 @@ fn parse_vmt_text_into(text: &str, out: &mut VmtInfo) -> Option<String> {
                         out.has_invuln_proxy = true;
                     } else if tok == "itemtintcolor" {
                         out.has_item_tint_proxy = true;
+                    } else if tok == "weaponskin" {
+                        out.has_weapon_skin_proxy = true;
                     }
                     pending_proxy = ProxyKind::None;
                 }
@@ -1532,6 +1536,8 @@ fn parse_vmt_text_into(text: &str, out: &mut VmtInfo) -> Option<String> {
                     out.has_invuln_proxy = true;
                 } else if tok == "itemtintcolor" {
                     out.has_item_tint_proxy = true;
+                } else if tok == "weaponskin" {
+                    out.has_weapon_skin_proxy = true;
                 }
             }
             depth_braces = (depth_braces + opens - closes).max(0);

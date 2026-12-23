@@ -1234,6 +1234,7 @@ fn bake_ragdoll_from_timeline(
             force_bone: rg.force_bone,
             fixed_constraints,
             freeze_after_s,
+            on_ground,
         },
     );
 
@@ -3681,7 +3682,42 @@ impl ViewerApp {
 
                             // Bone-merge the player's active TF2 weapon (or stock primary) into their animated hand!
                             if let Some(wm) = weap_opt {
-                                let weap_slice = wm.skins[team_slot];
+                                let weap_cos = self
+                                    .timeline
+                                    .as_ref()
+                                    .and_then(|tl| {
+                                        tl.weapon_cosmetics
+                                            .get(p.weapon_cosmetic_id as usize)
+                                            .copied()
+                                    });
+                                let p_team_u8 = if p.team == 3 { 3u8 } else { 2u8 };
+                                let weap_slice = if p.weapon_cosmetic_id != 0 && p.weapon_model_index != 0 {
+                                    self.model_pack
+                                        .paintkit_weapons
+                                        .get(&(p.weapon_cosmetic_id, p.weapon_model_index, p_team_u8))
+                                        .copied()
+                                        .or_else(|| {
+                                            let spec = weap_cos?;
+                                            let sk = self.model_pack.item_schema.resolve_weapon_skin(
+                                                spec.item_def_index,
+                                                spec.item_style,
+                                                spec.is_australium(),
+                                                p_team_u8,
+                                                false,
+                                            )?;
+                                            if sk >= 2 {
+                                                self.model_pack
+                                                    .weapon_extra_skins
+                                                    .get(&(p.weapon_model_index, sk))
+                                                    .copied()
+                                            } else {
+                                                Some(wm.skins[sk.min(1)])
+                                            }
+                                        })
+                                        .unwrap_or(wm.skins[team_slot])
+                                } else {
+                                    wm.skins[team_slot]
+                                };
                                 if !weap_slice.is_empty() {
                                     let fb_hand = if wm.use_left_hand {
                                         anim.weapon_bone_l_idx.or(anim.weapon_bone_idx)
@@ -3741,6 +3777,85 @@ impl ViewerApp {
                                                 has_item_paint: false,
                                             });
                                         });
+                                        // Bone-merge weapon attachments (Festivizer lights, Flamethrower pilot light)
+                                        if let Some(spec) = weap_cos {
+                                            for att_path in self.model_pack.item_schema.weapon_attached_models(
+                                                spec.item_def_index,
+                                                spec.is_festivized(),
+                                            ) {
+                                                if let Some(att_mesh) =
+                                                    self.model_pack.weapon_attachments.get(att_path)
+                                                {
+                                                    if !att_mesh.skins.is_empty() {
+                                                        let ask = team_slot.min(att_mesh.skins.len() - 1);
+                                                        let asl = att_mesh.skins[ask];
+                                                        if !asl.is_empty() {
+                                                            let apmap = att_mesh.bonemerge_map_for_class(
+                                                                cid,
+                                                                &anim.bone_name_to_idx,
+                                                            );
+                                                            if let Some((abm, _)) =
+                                                                bonemerge_onto_skeleton_mapped(
+                                                                    &self.player_globals,
+                                                                    apmap,
+                                                                    fb_hand,
+                                                                    &att_mesh.bones,
+                                                                    &att_mesh.local_binds,
+                                                                    None,
+                                                                    MAX_BONE_MATRICES,
+                                                                    0.0,
+                                                                    None,
+                                                                    &mut self.bone_mats,
+                                                                )
+                                                            {
+                                                                let (am4, aboff) = match abm {
+                                                                    BoneMergeResult::Rigid(local_m) => (
+                                                                        mat3x4_to_col_major_mat4(
+                                                                            mul_mat3x4(
+                                                                                world_p_3x4,
+                                                                                local_m,
+                                                                            ),
+                                                                        ),
+                                                                        u32::MAX,
+                                                                    ),
+                                                                    BoneMergeResult::Skinned(bo) => {
+                                                                        (world_p_mat4, bo)
+                                                                    }
+                                                                };
+                                                                asl.for_each_non_empty(|slice, blend| {
+                                                                    self.model_draws.push(ModelDraw {
+                                                                        slice,
+                                                                        blend: if invuln_override_mat != 0 {
+                                                                            ModelBlendPass::Opaque
+                                                                        } else {
+                                                                            blend
+                                                                        },
+                                                                        model_mat: am4,
+                                                                        bound_center: [
+                                                                            p.origin[0],
+                                                                            p.origin[1],
+                                                                            p.origin[2] + 44.0,
+                                                                        ],
+                                                                        bound_radius: 120.0,
+                                                                        tint: [1.0, 1.0, 1.0],
+                                                                        uber_glow,
+                                                                        burn_level: 0.0,
+                                                                        amb_top,
+                                                                        sun_vis,
+                                                                        amb_bot,
+                                                                        bone_offset: aboff,
+                                                                        cubemap_id: p_cubemap_id,
+                                                                        override_mat_id: invuln_override_mat,
+                                                                        invuln_state: attach_invuln_state,
+                                                                        has_item_paint: false,
+                                                                    });
+                                                                });
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
                                         if let Some(m_local) = att_local {
                                             let idx = p.entity_id as usize;
                                             if idx < self.player_muzzle_cp0.len() {
@@ -4955,7 +5070,43 @@ impl ViewerApp {
 
                         let mut pov_muzzle_cp0: Option<ControlPoint0> = None;
                         if let Some(wm) = weap_opt {
-                            let weap_slice = wm.skins[pov_team_slot];
+                            let pov_cos_id = if vm.weapon_cosmetic_id != 0 {
+                                vm.weapon_cosmetic_id
+                            } else {
+                                pov_player.map(|p| p.weapon_cosmetic_id).unwrap_or(0)
+                            };
+                            let pov_weap_cos = self
+                                .timeline
+                                .as_ref()
+                                .and_then(|tl| tl.weapon_cosmetics.get(pov_cos_id as usize).copied());
+                            let pov_team_u8 = if pov_team_slot == 1 { 3u8 } else { 2u8 };
+                            let weap_slice = if pov_cos_id != 0 && pov_wmi != 0 {
+                                self.model_pack
+                                    .paintkit_weapons
+                                    .get(&(pov_cos_id, pov_wmi, pov_team_u8))
+                                    .copied()
+                                    .or_else(|| {
+                                        let spec = pov_weap_cos?;
+                                        let sk = self.model_pack.item_schema.resolve_weapon_skin(
+                                            spec.item_def_index,
+                                            spec.item_style,
+                                            spec.is_australium(),
+                                            pov_team_u8,
+                                            true,
+                                        )?;
+                                        if sk >= 2 {
+                                            self.model_pack
+                                                .weapon_extra_skins
+                                                .get(&(pov_wmi, sk))
+                                                .copied()
+                                        } else {
+                                            Some(wm.skins[sk.min(1)])
+                                        }
+                                    })
+                                    .unwrap_or(wm.skins[pov_team_slot])
+                            } else {
+                                wm.skins[pov_team_slot]
+                            };
                             let fb_hand = if wm.use_left_hand {
                                 arms.anim.weapon_bone_l_idx.or(arms.anim.weapon_bone_idx)
                             } else {
@@ -5007,6 +5158,80 @@ impl ViewerApp {
                                             has_item_paint: false,
                                         });
                                     });
+                                    // Bone-merge first-person weapon attachments (Festivizer lights, Flamethrower pilot light)
+                                    if let Some(spec) = pov_weap_cos {
+                                        for att_path in self.model_pack.item_schema.weapon_attached_models(
+                                            spec.item_def_index,
+                                            spec.is_festivized(),
+                                        ) {
+                                            if let Some(att_mesh) =
+                                                self.model_pack.weapon_attachments.get(att_path)
+                                            {
+                                                if !att_mesh.skins.is_empty() {
+                                                    let ask =
+                                                        pov_team_slot.min(att_mesh.skins.len() - 1);
+                                                    let asl = att_mesh.skins[ask];
+                                                    if !asl.is_empty() {
+                                                        if let Some((abm, _)) =
+                                                            bonemerge_onto_skeleton_with_att(
+                                                                &self.vm_globals,
+                                                                &arms.anim.bone_name_to_idx,
+                                                                fb_hand,
+                                                                &att_mesh.bones,
+                                                                MAX_BONE_MATRICES,
+                                                                0.0,
+                                                                None,
+                                                                &mut self.bone_mats,
+                                                            )
+                                                        {
+                                                            let (am4, aboff) = match abm {
+                                                                BoneMergeResult::Rigid(local_m) => (
+                                                                    mat3x4_to_col_major_mat4(
+                                                                        mul_mat3x4(
+                                                                            world_vm_3x4,
+                                                                            local_m,
+                                                                        ),
+                                                                    ),
+                                                                    u32::MAX,
+                                                                ),
+                                                                BoneMergeResult::Skinned(bo) => {
+                                                                    (world_vm_mat4, bo)
+                                                                }
+                                                            };
+                                                            asl.for_each_non_empty(
+                                                                |slice, blend| {
+                                                                    self.viewmodel_draws.push(
+                                                                        ModelDraw {
+                                                                            slice,
+                                                                            blend: if pov_invuln_override != 0 {
+                                                                                ModelBlendPass::Opaque
+                                                                            } else {
+                                                                                blend
+                                                                            },
+                                                                            model_mat: am4,
+                                                                            bound_center: [0.0; 3],
+                                                                            bound_radius: 0.0,
+                                                                            tint: [1.0, 1.0, 1.0],
+                                                                            uber_glow: pov_uber_glow,
+                                                                            burn_level: 0.0,
+                                                                            amb_top: vm_amb_top,
+                                                                            sun_vis: vm_sun_vis,
+                                                                            amb_bot: vm_amb_bot,
+                                                                            bone_offset: aboff,
+                                                                            cubemap_id: vm_cubemap_id,
+                                                                            override_mat_id: pov_invuln_override,
+                                                                            invuln_state: pov_invuln_state,
+                                                                            has_item_paint: false,
+                                                                        },
+                                                                    );
+                                                                },
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                     if let Some(m_local) = att_local {
                                         pov_muzzle_cp0 = Some(ControlPoint0::from_matrix3x4(
                                             mul_mat3x4(world_vm_3x4, m_local),
@@ -5537,10 +5762,12 @@ impl ViewerApp {
                                                 || (de.prop_flags & DYN_PROP_FLAG_CART) != 0)
                                     });
                                     let dp_glow_col = if is_payload_cart {
+                                        // Exact Valve `C_TeamTrainWatcher::UpdateGlowEffect` (`c_team_train_watcher.cpp:90`):
+                                        // `new CGlowObject(m_hGlowEnt, rgb, 1.0, true)` (`bRenderWhenOccluded=true, bRenderWhenUnoccluded=false`!).
                                         let ct = esc
                                             .map(|e| if e.team == 2 || e.team == 3 { e.team } else { 3 })
                                             .unwrap_or(3);
-                                        Some((team_glow_rgb(ct), 2u8))
+                                        Some((team_glow_rgb(ct), 0u8))
                                     } else if dp.obj_kind == 5 {
                                         // CTF Intelligence briefcase (`CCaptureFlag`)
                                         Some((

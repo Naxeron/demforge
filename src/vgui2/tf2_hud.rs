@@ -5937,8 +5937,9 @@ impl Tf2VguiHud {
             } else {
                 1.0 - ((pct - cfg.fade_out_pct) / (1.0 - cfg.fade_out_pct).max(0.01)).clamp(0.0, 1.0)
             };
-            // Match live TF2's vivid additive red directional damage arcs (`tf_hud_damageindicator.cpp`).
-            let alpha = (alpha_f.powf(1.15) * 220.0).round() as u8;
+            // Exact Valve `CHudDamageIndicator::DrawDamageIndicator` (`tf_hud_damageindicator.cpp:209`):
+            // `int iAlpha = alpha * 255;` (linear fade-out over the final 30% of lifetime).
+            let alpha = (alpha_f * 255.0).round() as u8;
             if alpha == 0 {
                 continue;
             }
