@@ -63,6 +63,9 @@ pub const MAT_EXTRA_REFRACT_GLASS: u32 = 1 << 18;
 pub const MAT_EXTRA_ITEM_TINT: u32 = 1 << 19;
 /// Material uses a dedicated `$selfillummask` VTF stored in `fx_slots.x` (instead of `$basetexture` alpha).
 pub const MAT_EXTRA_SELFILLUM_MASK: u32 = 1 << 20;
+/// Material `$basetexture` is an animated multi-frame atlas (`AnimatedTexture` on `$basetexture` / `$frame`,
+/// e.g. 3-frame 1 FPS blinking Festivizer bulbs); `fx_slots.x` packs `(frames & 0xFF) | ((cols & 0xFF) << 8) | ((fps_q4 & 0xFFFF) << 16)`.
+pub const MAT_EXTRA_ANIM_BASE: u32 = 1 << 21;
 
 #[inline]
 pub fn srgb_to_linear_ch(c: f32) -> f32 {
@@ -475,6 +478,7 @@ struct StockAssetCache {
     mdls: RwLock<FxHashMap<String, Option<Arc<ParsedMdl>>>>,
     vmts: RwLock<FxHashMap<String, VmtInfo>>,
     vtfs: RwLock<FxHashMap<String, Option<Arc<DecodedVtf>>>>,
+    anim_vtfs: RwLock<FxHashMap<String, Option<(Arc<DecodedVtf>, u16)>>>,
 }
 
 impl StockAssetCache {
@@ -487,6 +491,7 @@ impl StockAssetCache {
                 mdls: RwLock::new(FxHashMap::default()),
                 vmts: RwLock::new(FxHashMap::default()),
                 vtfs: RwLock::new(FxHashMap::default()),
+                anim_vtfs: RwLock::new(FxHashMap::default()),
             })
         }))
     }
@@ -573,6 +578,42 @@ impl StockAssetCache {
         });
         if stock {
             self.vtfs
+                .write()
+                .unwrap()
+                .insert(cache_key.to_string(), dec.clone());
+        }
+        dec
+    }
+
+    fn decode_vtf_anim_cached(
+        &self,
+        assets: &AssetStore,
+        cache_key: &str,
+        vtf_path: &str,
+        linear: bool,
+    ) -> Option<(Arc<DecodedVtf>, u16)> {
+        let stock = Self::is_stock_path(assets, vtf_path);
+        if stock {
+            if let Some(hit) = self.anim_vtfs.read().unwrap().get(cache_key) {
+                return hit.clone();
+            }
+        }
+        let dec = assets.read_file(vtf_path).and_then(|bytes| {
+            if let Some(atlas) = decode_vtf_animated_atlas(&bytes, !linear, 2) {
+                if atlas.frame_count > 1 && atlas.frame_count <= 255 && atlas.cols <= 255 {
+                    let meta = ((atlas.frame_count & 0xFF) | ((atlas.cols & 0xFF) << 8)) as u16;
+                    return Some((Arc::new(atlas.vtf), meta));
+                }
+            }
+            let d = if linear {
+                decode_vtf_linear(&bytes)
+            } else {
+                decode_vtf(&bytes)
+            };
+            d.map(|v| (Arc::new(v), 0u16))
+        });
+        if stock {
+            self.anim_vtfs
                 .write()
                 .unwrap()
                 .insert(cache_key.to_string(), dec.clone());
@@ -3648,28 +3689,33 @@ fn resolve_and_load_materials_parallel(
         .map(|m| m.into_inner().unwrap().unwrap())
         .collect();
 
-    // 2. Collect unique `(vtf_path, linear)` not already in `vtf_cache`!
-    let mut vtf_jobs: Vec<(String, String, bool)> = Vec::with_capacity(resolved_vmts.len() * 2);
+    // 2. Collect unique `(key, vtf_path, linear, anim_atlas)` not already in `vtf_cache`!
+    let mut vtf_jobs: Vec<(String, String, bool, bool)> = Vec::with_capacity(resolved_vmts.len() * 2);
     let mut queued_vtfs: FxHashSet<String> = FxHashSet::default();
     queued_vtfs.reserve(resolved_vmts.len() * 2);
-    let mut enqueue_vtf = |opt_path: Option<&str>, linear: bool| {
+    let mut enqueue_vtf_ex = |opt_path: Option<&str>, linear: bool, anim_atlas: bool| {
         let Some(p) = opt_path else {
             return;
         };
-        let key = if linear {
-            format!("L:{p}")
-        } else {
-            p.to_string()
+        let key = match (anim_atlas, linear) {
+            (true, true) => format!("AL:{p}"),
+            (true, false) => format!("A:{p}"),
+            (false, true) => format!("L:{p}"),
+            (false, false) => p.to_string(),
         };
         if !vtf_cache.contains_key(&key) && queued_vtfs.insert(key.clone()) {
-            vtf_jobs.push((key, p.to_string(), linear));
+            vtf_jobs.push((key, p.to_string(), linear, anim_atlas));
         }
     };
     for vmt in &resolved_vmts {
         // Valve `modulate_dx9.cpp:104` calls `LoadTexture(BASETEXTURE)` WITHOUT `TEXTUREFLAGS_SRGB`
         // (raw UNORM fetch), whereas `UnLitTwoTexture`/`UnlitGeneric`/`VertexLitGeneric` read sRGB!
-        enqueue_vtf(vmt.basetexture.as_deref(), vmt.is_modulate);
-        enqueue_vtf(vmt.texture2.as_deref(), false);
+        enqueue_vtf_ex(
+            vmt.basetexture.as_deref(),
+            vmt.is_modulate,
+            vmt.animated_base_fps > 0.1,
+        );
+        enqueue_vtf_ex(vmt.texture2.as_deref(), false, false);
         let uses_water_anim_bump = special.water_bump_tex_id != 0
             && vmt.animated_bump_fps > 0.1
             && vmt
@@ -3677,17 +3723,17 @@ fn resolve_and_load_materials_parallel(
                 .as_deref()
                 .is_some_and(|b| b.ends_with("water/tfwater001_normal.vtf"));
         if !uses_water_anim_bump {
-            enqueue_vtf(vmt.bumpmap.as_deref(), true);
+            enqueue_vtf_ex(vmt.bumpmap.as_deref(), true, false);
         }
-        enqueue_vtf(vmt.lightwarptexture.as_deref(), true);
-        enqueue_vtf(vmt.phongexponenttexture.as_deref(), true);
+        enqueue_vtf_ex(vmt.lightwarptexture.as_deref(), true, false);
+        enqueue_vtf_ex(vmt.phongexponenttexture.as_deref(), true, false);
         if vmt.selfillum {
-            enqueue_vtf(vmt.selfillummask.as_deref(), true);
+            enqueue_vtf_ex(vmt.selfillummask.as_deref(), true, false);
         }
         // Load `$detail` sRGB texture for `$detailblendmode 5` (`TCOMBINE_RGB_ADDITIVE_SELFILLUM`,
         // e.g. glowing yellow Ubercharge `eyeball_invun.vmt`!).
         if vmt.detail_blend_mode == 5 {
-            enqueue_vtf(vmt.detail.as_deref(), false);
+            enqueue_vtf_ex(vmt.detail.as_deref(), false, false);
         }
     }
 
@@ -3699,7 +3745,7 @@ fn resolve_and_load_materials_parallel(
         let mut order: Vec<(usize, usize)> = vtf_jobs
             .iter()
             .enumerate()
-            .map(|(i, (_, path, _))| (assets.est_read_cost(path), i))
+            .map(|(i, (_, path, _, _))| (assets.est_read_cost(path), i))
             .collect();
         order.sort_unstable_by(|a, b| b.0.cmp(&a.0));
 
@@ -3725,15 +3771,22 @@ fn resolve_and_load_materials_parallel(
                             break;
                         }
                         let i = order_ref[wi].1;
-                        let (ref key, ref path, linear) = jobs_ref[i];
-                        if let Some(d) = stock_cache.decode_vtf_cached(assets, key, path, linear) {
+                        let (ref key, ref path, linear, anim_atlas) = jobs_ref[i];
+                        let dec_res = if anim_atlas {
+                            stock_cache.decode_vtf_anim_cached(assets, key, path, linear)
+                        } else {
+                            stock_cache
+                                .decode_vtf_cached(assets, key, path, linear)
+                                .map(|d| (d, 0u16))
+                        };
+                        if let Some((d, meta)) = dec_res {
                             let mut guard = sink_ref.lock().unwrap();
                             let (texs, cache, st, pending_bytes) = &mut *guard;
                             if texs.len() < MAX_CHAR_TEXTURES - 1 {
                                 let id = texs.len() as u32;
                                 *pending_bytes += d.data.len();
                                 texs.push(d);
-                                cache.insert(key.clone(), id);
+                                cache.insert(key.clone(), (id & 0xFFFF) | ((meta as u32) << 16));
                                 let unsent = texs.len() - *st.sent_tex;
                                 if *pending_bytes >= STREAM_BYTES || unsent >= STREAM_COUNT {
                                     let chunk = texs[*st.sent_tex..].to_vec();
@@ -3754,7 +3807,7 @@ fn resolve_and_load_materials_parallel(
                 (st.cb)(chunk);
             }
         } else {
-            let dec_slots: Vec<Mutex<Option<Arc<DecodedVtf>>>> =
+            let dec_slots: Vec<Mutex<Option<(Arc<DecodedVtf>, u16)>>> =
                 (0..vtf_jobs.len()).map(|_| Mutex::new(None)).collect();
             let next_vtf = AtomicUsize::new(0);
             std::thread::scope(|s| {
@@ -3770,21 +3823,28 @@ fn resolve_and_load_materials_parallel(
                             break;
                         }
                         let i = order_ref[wi].1;
-                        let (ref key, ref path, linear) = jobs_ref[i];
-                        if let Some(d) = stock_cache.decode_vtf_cached(assets, key, path, linear) {
-                            *slots_ref[i].lock().unwrap() = Some(d);
+                        let (ref key, ref path, linear, anim_atlas) = jobs_ref[i];
+                        let dec_res = if anim_atlas {
+                            stock_cache.decode_vtf_anim_cached(assets, key, path, linear)
+                        } else {
+                            stock_cache
+                                .decode_vtf_cached(assets, key, path, linear)
+                                .map(|d| (d, 0u16))
+                        };
+                        if let Some(pair) = dec_res {
+                            *slots_ref[i].lock().unwrap() = Some(pair);
                         }
                     });
                 }
             });
-            for ((key, _, _), slot) in vtf_jobs.into_iter().zip(dec_slots.into_iter()) {
+            for ((key, _, _, _), slot) in vtf_jobs.into_iter().zip(dec_slots.into_iter()) {
                 if textures.len() >= MAX_CHAR_TEXTURES - 1 {
                     break;
                 }
-                if let Some(dec) = slot.into_inner().unwrap() {
+                if let Some((dec, meta)) = slot.into_inner().unwrap() {
                     let id = textures.len() as u32;
                     textures.push(dec);
-                    vtf_cache.insert(key, id);
+                    vtf_cache.insert(key, (id & 0xFFFF) | ((meta as u32) << 16));
                 }
             }
         }
@@ -3795,16 +3855,33 @@ fn resolve_and_load_materials_parallel(
         let Some(p) = opt_path else {
             return 0;
         };
-        if linear {
+        let raw = if linear {
             let key = format!("L:{p}");
             vtf_cache.get(&key).copied().unwrap_or(0)
         } else {
             vtf_cache.get(p).copied().unwrap_or(0)
-        }
+        };
+        raw & 0xFFFF
+    };
+    let lookup_vtf_anim = |vtf_cache: &FxHashMap<String, u32>, opt_path: Option<&str>, linear: bool| -> (u32, u16) {
+        let Some(p) = opt_path else {
+            return (0, 0);
+        };
+        let key = if linear {
+            format!("AL:{p}")
+        } else {
+            format!("A:{p}")
+        };
+        let raw = vtf_cache.get(&key).copied().unwrap_or(0);
+        (raw & 0xFFFF, (raw >> 16) as u16)
     };
 
     for (mat_path, vmt) in new_mats.iter().zip(resolved_vmts.into_iter()) {
-        let albedo_slot = lookup_vtf(vtf_cache, vmt.basetexture.as_deref(), vmt.is_modulate);
+        let (albedo_slot, anim_base_meta) = if vmt.animated_base_fps > 0.1 {
+            lookup_vtf_anim(vtf_cache, vmt.basetexture.as_deref(), vmt.is_modulate)
+        } else {
+            (lookup_vtf(vtf_cache, vmt.basetexture.as_deref(), vmt.is_modulate), 0)
+        };
         let tex2_slot = lookup_vtf(vtf_cache, vmt.texture2.as_deref(), false);
         let uses_water_anim_bump = special.water_bump_tex_id != 0
             && vmt.animated_bump_fps > 0.1
@@ -3960,6 +4037,10 @@ fn resolve_and_load_materials_parallel(
         } else if selfillum_mask_slot != 0 && !vmt.is_two_texture {
             extra |= MAT_EXTRA_SELFILLUM_MASK;
             selfillum_mask_slot
+        } else if anim_base_meta != 0 && !vmt.is_two_texture {
+            extra |= MAT_EXTRA_ANIM_BASE;
+            let fps_q4 = (vmt.animated_base_fps * 16.0).round().clamp(1.0, 65535.0) as u32;
+            (anim_base_meta as u32) | (fps_q4 << 16)
         } else {
             tex2_slot
         };

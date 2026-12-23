@@ -469,6 +469,7 @@ void main() {
     bool clamp_uv              = (extra_flags & 131072u) != 0u;
     bool has_item_tint         = (extra_flags & 524288u) != 0u;
     bool has_selfillum_mask    = (extra_flags & 1048576u) != 0u;
+    bool has_anim_base         = (extra_flags & 2097152u) != 0u;
     bool has_item_paint        = (burn_packed & 0x04000000u) != 0u;
 
 #if !defined(OPAQUE_ONLY) && !defined(MODEL_NOCULL)
@@ -612,15 +613,32 @@ void main() {
     bool need_albedo = !cloak_full_refract || (is_alphatest && !blend_tint_a);
     if (need_albedo) {
 #endif
-    albedo = is_refract_glass
-        ? vec4(mat_col, 1.0)
-        : (clamp_uv
-            ? texture(sampler2D(u_char_textures[nonuniformEXT(albedo_id)], u_clamp_sampler), uv1)
+    if (is_refract_glass) {
+        albedo = vec4(mat_col, 1.0);
+    } else if (has_anim_base) {
+        uint ab_meta = u_materials[mat_id].fx_slots.x;
+        uint n_frames = max(ab_meta & 0xFFu, 1u);
+        uint cols = max((ab_meta >> 8u) & 0xFFu, 1u);
+        float fps = float(max((ab_meta >> 16u) & 0xFFFFu, 1u)) * (1.0 / 16.0);
+        uint rows = (n_frames + cols - 1u) / cols;
+        uint fi = uint(mod(floor(cur_time * fps), float(n_frames)));
+        uint col = fi % cols;
+        uint row = fi / cols;
+        vec2 tex_sz = vec2(textureSize(sampler2D(u_char_textures[nonuniformEXT(albedo_id)], u_clamp_sampler), 0));
+        vec2 cell_px = tex_sz / vec2(float(cols), float(rows));
+        vec2 tile_px = max(cell_px - vec2(4.0), vec2(1.0));
+        vec2 tile_uv = fract(uv1);
+        vec2 atlas_uv = (vec2(float(col), float(row)) * cell_px + vec2(2.0) + tile_uv * tile_px) / tex_sz;
+        albedo = textureLod(sampler2D(u_char_textures[nonuniformEXT(albedo_id)], u_clamp_sampler), atlas_uv, 0.0);
+    } else if (clamp_uv) {
+        albedo = texture(sampler2D(u_char_textures[nonuniformEXT(albedo_id)], u_clamp_sampler), uv1);
+    } else {
 #ifdef STYLE_CUSTOM
-            : texture(sampler2D(u_char_textures[nonuniformEXT(albedo_id)], u_world_sampler), uv1, u_scene.st_model_misc.y));
+        albedo = texture(sampler2D(u_char_textures[nonuniformEXT(albedo_id)], u_world_sampler), uv1, u_scene.st_model_misc.y);
 #else
-            : texture(sampler2D(u_char_textures[nonuniformEXT(albedo_id)], u_world_sampler), uv1));
+        albedo = texture(sampler2D(u_char_textures[nonuniformEXT(albedo_id)], u_world_sampler), uv1);
 #endif
+    }
 
 #ifndef OPAQUE_ONLY
     if (is_alphatest && !blend_tint_a && albedo.a < 0.35) {

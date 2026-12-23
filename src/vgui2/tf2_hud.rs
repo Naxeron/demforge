@@ -1205,9 +1205,9 @@ impl Tf2VguiHud {
                             input.sampled.pov_hud.item_def_index,
                         );
                     }
-                    // 2b. Crosshair + Custom HUDLayout elements (TF2 draws crosshair inside scope too
-                    // unless `tf_hud_no_crosshair_on_scope_zoom 1`!)
-                    if input.show_crosshair {
+                    // 2b. Crosshair + Custom HUDLayout elements (when scoped, `CHudScope` hairlines +
+                    // `CSniperDot` provide the exact reticle without an overlapping unzoomed `+`!)
+                    if input.show_crosshair && !pov.is_zoomed() {
                         self.paint_crosshair(vw, vh, input.sampled.pov_hud.weapon_hud_flags);
                     }
                     if !pov.is_zoomed() {

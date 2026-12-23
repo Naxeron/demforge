@@ -681,7 +681,7 @@ pub struct RagdollEvent {
     pub head_scale: f32,
     pub hand_scale: f32,
     /// Bit 0 = burning, bit 1 = gold (Australium/Saxxy), bit 2 = ice (Spy-cicle),
-    /// bit 3 = on_ground, bit 4 = gib (`m_bGib`).
+    /// bit 3 = on_ground, bit 4 = gib (`m_bGib`), bit 5 = become_ash (`m_bBecomeAsh`).
     pub flags: u8,
 }
 
@@ -689,6 +689,17 @@ impl RagdollEvent {
     #[inline]
     pub fn is_gib(self) -> bool {
         (self.flags & 16) != 0
+    }
+
+    #[inline]
+    pub fn is_become_ash(self) -> bool {
+        (self.flags & 32) != 0
+    }
+
+    /// Exact Valve `C_TFRagdoll::ClientThink` plasma dissolve (`TF_DMG_CUSTOM_PLASMA*`, `tf_shareddefs.h:1223`).
+    #[inline]
+    pub fn is_plasma_dissolve(self) -> bool {
+        matches!(self.damage_custom, 46 | 47 | 48)
     }
 
     /// Exact Valve `C_TFRagdoll::IsDecapitation` (`c_tf_player.cpp:1300-1308`).
@@ -1305,6 +1316,7 @@ impl DemoTimeline {
         let mut kills: Vec<KillMarker> = Vec::with_capacity(256);
         let mut feed_events: Vec<HudFeedEvent> = Vec::with_capacity(512);
         let mut damage_indicators: Vec<DamageIndicatorEvent> = Vec::with_capacity(128);
+        let mut damage_ind_is_fallback: Vec<bool> = Vec::with_capacity(128);
         let mut pov_cp_touch: Vec<(i32, i8)> = Vec::with_capacity(64);
         let mut anim_events: Vec<PlayerAnimEvent> = Vec::with_capacity(2048);
         let mut te_scratch: Vec<DecodedTempEvent> = Vec::with_capacity(16);
@@ -1900,6 +1912,7 @@ impl DemoTimeline {
                                                                             damage: ev.damage,
                                                                             dir: [d[0] / len, d[1] / len, d[2] / len],
                                                                         });
+                                                                        damage_ind_is_fallback.push(true);
                                                                     }
                                                                 }
                                                             }
@@ -2431,11 +2444,27 @@ impl DemoTimeline {
                                                 ];
                                                 let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
                                                 if len > 1e-3 {
+                                                    // Exact Valve `Damage` UserMessage supersedes any
+                                                    // `player_hurt` fallback pushed earlier in this
+                                                    // packet (or within 2 ticks), eliminating 2x
+                                                    // stacked additive arcs (`koth_harvest_combat`!).
+                                                    while let (Some(last_d), Some(&is_fb)) = (
+                                                        damage_indicators.last(),
+                                                        damage_ind_is_fallback.last(),
+                                                    ) {
+                                                        if is_fb && (tick - last_d.tick).abs() <= 2 {
+                                                            damage_indicators.pop();
+                                                            damage_ind_is_fallback.pop();
+                                                        } else {
+                                                            break;
+                                                        }
+                                                    }
                                                     damage_indicators.push(DamageIndicatorEvent {
                                                         tick,
                                                         damage: scale.clamp(1, 32767) as i16,
                                                         dir: [d[0] / len, d[1] / len, d[2] / len],
                                                     });
+                                                    damage_ind_is_fallback.push(false);
                                                 }
                                             }
                                         }
@@ -3689,7 +3718,8 @@ impl DemoTimeline {
                                     | ((rs.gold as u8) << 1)
                                     | ((rs.ice as u8) << 2)
                                     | ((rs.on_ground as u8) << 3)
-                                    | ((rs.gib as u8) << 4);
+                                    | ((rs.gib as u8) << 4)
+                                    | ((rs.become_ash as u8) << 5);
                                 ragdolls.push(RagdollEvent {
                                     tick,
                                     origin: rs.origin,

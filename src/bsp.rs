@@ -5807,13 +5807,17 @@ where
             if let Some(depth) = vmt.water_depth {
                 let fs = vmt.water_fog_start.unwrap_or(0.0);
                 let fe = vmt.water_fog_end.unwrap_or(300.0).max(fs + 16.0);
-                ((depth - fs) / (fe - fs)).clamp(0.14, 0.88)
+                ((depth - fs) / (fe - fs)).clamp(0.14, 1.0)
             } else {
-                let fe = vmt.water_fog_end.unwrap_or(300.0);
+                let fs = vmt.water_fog_start.unwrap_or(0.0);
+                let fe = vmt.water_fog_end.unwrap_or(300.0).max(fs + 16.0);
                 if fe >= 250.0 {
                     0.28
                 } else {
-                    0.52
+                    // Murky deep ocean/canal water (`$fogend <= 120`, e.g. `water_sawmill` `$fogend 100`)
+                    // saturates to 100% opaque well above typical 160..256 HU seafloors (`WaterCheap_ps2x.fxc:126`),
+                    // preventing underwater terrain from bleeding through playable-world ocean brushes.
+                    ((160.0 - fs) / (fe - fs)).clamp(0.52, 1.0)
                 }
             }
         } else if vmt.decal_modulate {

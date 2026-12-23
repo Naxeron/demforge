@@ -1071,6 +1071,8 @@ pub struct VmtInfo {
     pub has_weapon_skin_proxy: bool,
     /// `AnimatedTexture` framerate (FPS) when targeting `$bumpmap` / `$bumpframe` (e.g. `70.0` on uber water normal).
     pub animated_bump_fps: f32,
+    /// `AnimatedTexture` framerate (FPS) when targeting `$basetexture` / `$frame` (e.g. `1.0` on Festivizer lights).
+    pub animated_base_fps: f32,
     pub unlit: bool,
     pub is_water: bool,
     pub is_refract: bool,
@@ -1291,6 +1293,7 @@ fn parse_vmt_text_into(text: &str, out: &mut VmtInfo) -> Option<String> {
     let mut sine_max: f32 = 1.0;
     let mut sine_target: u8 = 0; // 1 = $color, 2 = $alpha
     let mut anim_is_bump = false;
+    let mut anim_is_base = false;
     let mut anim_fps: f32 = 0.0;
 
     let flush_proxy = |kind: ProxyKind,
@@ -1302,6 +1305,7 @@ fn parse_vmt_text_into(text: &str, out: &mut VmtInfo) -> Option<String> {
                        sine_max: f32,
                        sine_target: u8,
                        anim_is_bump: bool,
+                       anim_is_base: bool,
                        anim_fps: f32,
                        out: &mut VmtInfo| {
         match kind {
@@ -1336,6 +1340,9 @@ fn parse_vmt_text_into(text: &str, out: &mut VmtInfo) -> Option<String> {
             ProxyKind::AnimatedTexture => {
                 if anim_is_bump && anim_fps.is_finite() && anim_fps > 0.1 {
                     out.animated_bump_fps = anim_fps.clamp(1.0, 240.0);
+                }
+                if anim_is_base && anim_fps.is_finite() && anim_fps > 0.1 {
+                    out.animated_base_fps = anim_fps.clamp(0.25, 240.0);
                 }
             }
             ProxyKind::None => {}
@@ -1397,6 +1404,7 @@ fn parse_vmt_text_into(text: &str, out: &mut VmtInfo) -> Option<String> {
                 sine_max = 1.0;
                 sine_target = 0;
                 anim_is_bump = false;
+                anim_is_base = false;
                 anim_fps = 0.0;
             }
             continue;
@@ -1416,6 +1424,7 @@ fn parse_vmt_text_into(text: &str, out: &mut VmtInfo) -> Option<String> {
                     sine_max,
                     sine_target,
                     anim_is_bump,
+                    anim_is_base,
                     anim_fps,
                     out,
                 );
@@ -1530,6 +1539,7 @@ fn parse_vmt_text_into(text: &str, out: &mut VmtInfo) -> Option<String> {
                     active_proxy = ProxyKind::AnimatedTexture;
                     active_proxy_depth = Some(depth_braces);
                     anim_is_bump = false;
+                    anim_is_base = false;
                     anim_fps = 0.0;
                     continue;
                 } else if tok == "invulnlevel" {
@@ -1553,6 +1563,7 @@ fn parse_vmt_text_into(text: &str, out: &mut VmtInfo) -> Option<String> {
                         sine_max,
                         sine_target,
                         anim_is_bump,
+                        anim_is_base,
                         anim_fps,
                         out,
                     );
@@ -1618,6 +1629,8 @@ fn parse_vmt_text_into(text: &str, out: &mut VmtInfo) -> Option<String> {
                         let vl = v.trim().to_ascii_lowercase();
                         if vl == "$bumpmap" || vl == "$bumpframe" {
                             anim_is_bump = true;
+                        } else if vl == "$basetexture" || vl == "$frame" {
+                            anim_is_base = true;
                         }
                     } else if k.eq_ignore_ascii_case("animatedtextureframerate") {
                         if let Ok(fps) = v.trim().parse::<f32>() {
@@ -2335,6 +2348,42 @@ mod tests {
         assert_eq!(info.rimlight_boost, 5.0);
         assert_eq!(info.sine_color, None);
         assert_eq!(info.sine_alpha, None);
+    }
+
+    #[test]
+    fn parses_festivizer_animated_basetexture_proxy() {
+        let vmt = r#"
+"VertexlitGeneric"
+{
+	"$baseTexture" "models/weapons/c_items/festive_lights_red"
+	">=DX90"
+	{
+		"$selfillum" 1
+	}
+	"$selfIllumFresnel" "1"
+	"$selfIllumFresnelMinMaxExp" "[10 1 1]"
+	"Proxies"
+	{
+		"AnimatedTexture"
+		{
+			"animatedtexturevar" "$detail"
+			"animatedtextureframenumvar" "$detailframe"
+			"animatedtextureframerate" 30
+		}
+		"AnimatedTexture"
+		{
+			"animatedtexturevar" "$basetexture"
+			"animatedtextureframenumvar" "$frame"
+			"animatedtextureframerate" 1
+		}
+	}
+}
+"#;
+        let info = parse_vmt(vmt);
+        assert!(info.selfillum && info.selfillum_fresnel);
+        assert_eq!(info.selfillum_fresnel_minmaxexp, [10.0, 1.0, 1.0]);
+        assert!((info.animated_base_fps - 1.0).abs() < 1e-4);
+        assert_eq!(info.animated_bump_fps, 0.0);
     }
 
     #[test]

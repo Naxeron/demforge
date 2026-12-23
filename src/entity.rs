@@ -460,6 +460,7 @@ pub struct RagdollState {
     pub gold: bool,
     pub ice: bool,
     pub cloaked: bool,
+    pub become_ash: bool,
 }
 
 impl Default for RagdollState {
@@ -481,6 +482,7 @@ impl Default for RagdollState {
             gold: false,
             ice: false,
             cloaked: false,
+            become_ash: false,
         }
     }
 }
@@ -3899,6 +3901,7 @@ impl EntityWorld {
                     (TrackSlot::RagdollGold, DecodedValue::Int(v)) => rs.gold = v != 0,
                     (TrackSlot::RagdollIce, DecodedValue::Int(v)) => rs.ice = v != 0,
                     (TrackSlot::RagdollCloaked, DecodedValue::Int(v)) => rs.cloaked = v != 0,
+                    (TrackSlot::RagdollBecomeAsh, DecodedValue::Int(v)) => rs.become_ash = v != 0,
                     _ => {}
                 }
             }

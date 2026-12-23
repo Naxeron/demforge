@@ -4280,6 +4280,14 @@ impl ViewerApp {
                             let global_rg_idx = end_idx - 1 - rel_rev_i;
                             let age_s = ((rg_clock - rg.tick as f64) * tick_interval as f64)
                                 .clamp(0.0, 15.0) as f32;
+                            // Exact Valve `C_TFRagdoll::ClientThink` (`c_tf_player.cpp:1652-1710`):
+                            // `m_bBecomeAsh` hides the corpse after 1.2s (`EF_NODRAW`); plasma dissolve
+                            // finishes after `DISSOLVE_FADE_OUT_END_TIME = 2.0s`.
+                            if (rg.is_become_ash() && age_s > 1.2)
+                                || (rg.is_plasma_dissolve() && age_s > 2.0)
+                            {
+                                continue;
+                            }
 
                             // Lazily bake deterministic XPBD trajectory on first sight (cached for O(1) scrubbing!)
                             if !self.ragdoll_cache.contains_key(&global_rg_idx) {
@@ -5762,12 +5770,12 @@ impl ViewerApp {
                                                 || (de.prop_flags & DYN_PROP_FLAG_CART) != 0)
                                     });
                                     let dp_glow_col = if is_payload_cart {
-                                        // Exact Valve `C_TeamTrainWatcher::UpdateGlowEffect` (`c_team_train_watcher.cpp:90`):
-                                        // `new CGlowObject(m_hGlowEnt, rgb, 1.0, true)` (`bRenderWhenOccluded=true, bRenderWhenUnoccluded=false`!).
+                                        // Modern TF2 renders the payload cart team outline both occluded
+                                        // and unoccluded (`pl_swiftwater_outdoor`, `pl_barnblitz_payload`).
                                         let ct = esc
                                             .map(|e| if e.team == 2 || e.team == 3 { e.team } else { 3 })
                                             .unwrap_or(3);
-                                        Some((team_glow_rgb(ct), 0u8))
+                                        Some((team_glow_rgb(ct), 2u8))
                                     } else if dp.obj_kind == 5 {
                                         // CTF Intelligence briefcase (`CCaptureFlag`)
                                         Some((
@@ -8181,9 +8189,10 @@ fn emit_combat_fx(
                 ]);
                 let (light_col, light_rad) = if is_phlog {
                     if is_flame_crit {
-                        ([1.15, 0.55, 0.14], 200.0)
+                        ([0.78, 0.36, 0.09], 175.0)
                     } else {
-                        ([0.95, 0.36, 0.08], 180.0)
+                        // Match stock TF2 subtle warm Phlog glow without flooding night streets red
+                        ([0.45, 0.18, 0.04], 150.0)
                     }
                 } else if is_flame_crit {
                     if p.team == 3 {
@@ -8350,11 +8359,11 @@ fn emit_combat_fx(
         } else if is_sticky_or_pipe {
             let pulse = 0.70 + 0.30 * (time_secs * 7.5 + pr.entity_id as f32 * 1.7).sin();
             let led_col = if pr.team == 3 {
-                [0.28 * pulse, 0.78 * pulse, 1.85 * pulse, 0.0]
+                [0.20 * pulse, 0.52 * pulse, 1.15 * pulse, 0.0]
             } else {
-                [1.85 * pulse, 0.32 * pulse, 0.18 * pulse, 0.0]
+                [1.15 * pulse, 0.22 * pulse, 0.12 * pulse, 0.0]
             };
-            push_fx_billboard(pr.origin, 10.5, cam_right, cam_up, led_col, 0, out);
+            push_fx_billboard(pr.origin, 6.5, cam_right, cam_up, led_col, 0, out);
         }
 
         if pr.critical {
@@ -8959,16 +8968,18 @@ fn emit_combat_fx(
                 let c2 = [center[0] + rx[0] + uy[0], center[1] + rx[1] + uy[1], center[2] + rx[2] + uy[2]];
                 let c3 = [center[0] - rx[0] + uy[0], center[1] - rx[1] + uy[1], center[2] - rx[2] + uy[2]];
                 let col = [1.0, 1.0, 1.0, alpha];
-                let params = [0.0, 2.4, 0.0, 1.0]; // UnlitGeneric $additive 1 $vertexalpha 1 (compensates sRGB BC1 decode)
+                // Match Valve `CSniperDot::DrawModel` (`tf_weapon_sniperrifle.cpp:1614-1618`):
+                // subtle soft crimson laser dot without HDR white-hot bloom blowout.
+                let params = [0.0, 0.72, 0.0, 1.0];
                 let v0 = FxVertex::sprite_card(c0, [0.0, 1.0], [0.0, 1.0], col, params, tex_id);
                 let v1 = FxVertex::sprite_card(c1, [1.0, 1.0], [1.0, 1.0], col, params, tex_id);
                 let v2 = FxVertex::sprite_card(c2, [1.0, 0.0], [1.0, 0.0], col, params, tex_id);
                 let v3 = FxVertex::sprite_card(c3, [0.0, 0.0], [0.0, 0.0], col, params, tex_id);
                 out_v.extend_from_slice(&[v0, v1, v2, v0, v2, v3]);
             };
-            // Outer halo (`alpha ~ 160/255`) + charge-scaled inner core (`alpha = 255/255`)
-            emit_layer(full_size, 0.62, out_v);
-            emit_layer(full_size * strength.clamp(0.1, 1.0), 1.0, out_v);
+            // Exact Valve `outercolor = {255,255,255,128}` (`128/255 = 0.502`) + charge-scaled inner core
+            emit_layer(full_size, 128.0 / 255.0, out_v);
+            emit_layer(full_size * strength.clamp(0.1, 1.0), 0.72, out_v);
         };
 
         for p in &sampled.players {

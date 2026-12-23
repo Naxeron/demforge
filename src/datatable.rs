@@ -545,6 +545,7 @@ pub enum TrackSlot {
     RagdollGold,         // m_bGoldRagdoll
     RagdollIce,          // m_bIceRagdoll
     RagdollCloaked,      // m_bCloaked
+    RagdollBecomeAsh,    // m_bBecomeAsh
 }
 
 /// Pre-decoded float encoding strategy (3 separate `CoordMp*` variants avoid runtime bool branches).
@@ -2220,6 +2221,7 @@ fn classify_track_slot(
             "m_bGoldRagdoll" => TrackSlot::RagdollGold,
             "m_bIceRagdoll" => TrackSlot::RagdollIce,
             "m_bCloaked" => TrackSlot::RagdollCloaked,
+            "m_bBecomeAsh" => TrackSlot::RagdollBecomeAsh,
             _ => TrackSlot::None,
         },
         ClassKind::TempParticleEffect => match prop {

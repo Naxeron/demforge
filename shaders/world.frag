@@ -192,15 +192,22 @@ vec3 sample_local_env(vec3 world_pos, vec3 refl_dir, float lod) {
 }
 
 // Seamless water reflection: smoothly blends the 2 nearest local cubemaps (eliminating hard
-// Voronoi seams across ponds/rivers) and transitions to the true skybox on open/distant ocean
-// and 3D skybox water.
-vec3 sample_water_env(vec3 world_pos, vec3 refl_dir, bool is_sky3d) {
+// Voronoi seams across ponds/rivers) and transitions seamlessly to `$reflecttint`-attenuated
+// skybox reflection on open/distant ocean and 3D skybox water (zero cliff at the world/sky3d seam!).
+vec3 sample_water_env(vec3 world_pos, vec3 refl_dir, float cam_dist, bool is_sky3d) {
+    // Open & 3D-skybox ocean surfaces reflect the skybox directly (matching Valve's `WaterCheap`
+    // cubemap reflection with default `$reflecttint [1 1 1]`), while nearby ponds/rivers smoothly
+    // blend the 2 nearest baked `env_cubemap` probes. Transitioning to `sky_refl` by both probe
+    // distance AND camera distance eliminates the warm/dark polygon seam where playable-world
+    // ocean meets 3D-skybox ocean (e.g. `pl_citadel_scope`) while keeping shallow courtyard ponds
+    // (`koth_suijin`) 100% locally reflected.
+    vec3 sky_refl = sample_skybox(refl_dir) * 0.94;
     if (is_sky3d || u_scene.dlight_info.z == 0u) {
-        return sample_skybox(refl_dir);
+        return sky_refl;
     }
     uint count = min(u_scene.dlight_info.y, 16u);
     if (count == 0u) {
-        return sample_skybox(refl_dir);
+        return sky_refl;
     }
     uint best_slot = u_scene.dlight_info.w & 0x3FFFFFFFu;
     uint second_slot = best_slot;
@@ -221,9 +228,9 @@ vec3 sample_water_env(vec3 world_pos, vec3 refl_dir, bool is_sky3d) {
         }
     }
     float d1 = sqrt(best_d2);
-    float sky_mix = smoothstep(650.0, 1750.0, d1);
+    float sky_mix = max(smoothstep(500.0, 1250.0, d1), smoothstep(1000.0, 2100.0, cam_dist));
     if (sky_mix >= 0.999) {
-        return sample_skybox(refl_dir);
+        return sky_refl;
     }
     vec3 local_refl = min(
         textureLod(samplerCube(u_cubemaps[nonuniformEXT(best_slot)], u_clamp_sampler), refl_dir, 0.65).rgb,
@@ -241,7 +248,7 @@ vec3 sample_water_env(vec3 world_pos, vec3 refl_dir, bool is_sky3d) {
         }
     }
     if (sky_mix > 0.001) {
-        return mix(local_refl, sample_skybox(refl_dir), sky_mix);
+        return mix(local_refl, sky_refl, sky_mix);
     }
     return local_refl;
 }
@@ -707,41 +714,39 @@ void main() {
     if (is_water) {
 #if !defined(OPAQUE_ONLY) && !defined(WORLD_NOCULL)
         bool is_sky3d = (u_scene.dlight_info.w & 0x80000000u) != 0u;
-        // Scale world-space water ripple UVs consistently between playable world and 16x 3D skybox
-        // and attenuate ripple amplitude with distance to eliminate far-field checkerboard moire!
+        // Match Valve `WaterCheap_vs20.fxc:67-75` + `water_sawmill.vmt` (`uv_scale 0.25..0.50` on
+        // 256x256 `tfwater001_normal` => 512..1024 HU per tile) identically across playable world
+        // and 16x 3D skybox so distant & sniper-scoped ocean keeps crisp horizontal Fresnel wave
+        // bands instead of mipmapping to flat grey!
         float ripple_world_scale = is_sky3d ? 16.0 : 1.0;
-        vec2 wpos_uv = v_world_pos.xy * (ripple_world_scale / 192.0);
+        vec2 wpos_uv = v_world_pos.xy * (ripple_world_scale / 512.0);
         float ripple_dist = dist * ripple_world_scale;
-        float ripple_fade_raw = 1.0 - smoothstep(1400.0, 5200.0, ripple_dist);
-        float ripple_fade = is_sky3d ? mix(0.32, 1.0, ripple_fade_raw) : ripple_fade_raw;
+        float ripple_fade = mix(0.76, 1.0, 1.0 - smoothstep(2400.0, 10000.0, ripple_dist));
 
         vec3 wn = geo_n;
-        if (bump_id != 0u && ripple_fade > 0.01) {
-            vec2 uv_a = wpos_uv + vec2(t_sec * 0.045, t_sec * 0.028);
-            vec2 uv_b = vec2(wpos_uv.x * 0.63 - wpos_uv.y * 0.37, wpos_uv.x * 0.37 + wpos_uv.y * 0.63)
-                - vec2(t_sec * 0.031, t_sec * 0.042);
+        if (bump_id != 0u) {
+            vec2 uv_a = wpos_uv + vec2(t_sec * 0.032, t_sec * 0.018);
+            vec2 uv_b = vec2(wpos_uv.x * 0.44 - wpos_uv.y * 0.20, wpos_uv.x * 0.20 + wpos_uv.y * 0.44)
+                - vec2(t_sec * 0.015, t_sec * 0.022);
             vec3 n_a = texture(sampler2D(u_textures[nonuniformEXT(bump_id)], u_world_sampler), uv_a).xyz * 2.0 - 1.0;
             vec3 n_b = texture(sampler2D(u_textures[nonuniformEXT(bump_id)], u_world_sampler), uv_b).xyz * 2.0 - 1.0;
-            vec2 pert = (n_a.xy + n_b.xy) * (0.125 * ripple_fade);
+            vec2 pert = (n_a.xy * 0.50 + n_b.xy * 0.65) * (0.46 * ripple_fade);
             wn = normalize(geo_n + vec3(pert.x, pert.y, 0.0));
-        } else if (ripple_fade > 0.01) {
+        } else {
             vec2 wp = v_world_pos.xy * ripple_world_scale;
-            float w1 = sin(wp.x * 0.037 + wp.y * 0.023 + t_sec * 1.45) * 0.022;
-            float w2 = cos(wp.y * 0.051 - wp.x * 0.019 - t_sec * 1.15) * 0.018;
-            float w3 = sin((wp.x * 0.6 - wp.y * 0.8) * 0.073 + t_sec * 1.95) * 0.012;
+            float w1 = sin(wp.x * 0.037 + wp.y * 0.023 + t_sec * 1.45) * 0.026;
+            float w2 = cos(wp.y * 0.051 - wp.x * 0.019 - t_sec * 1.15) * 0.022;
+            float w3 = sin((wp.x * 0.6 - wp.y * 0.8) * 0.073 + t_sec * 1.95) * 0.016;
             wn = normalize(geo_n + vec3((w1 + w3) * ripple_fade, (w2 - w3 * 0.7) * ripple_fade, 0.0));
         }
 
+        // Exact Valve `WaterCheap_ps2x.fxc:104-110` Schlick-5 Fresnel (`pow(1 - NdotV, 5)`)
         float f0 = 1.0 - max(dot(wn, view_dir), 0.0);
         float f2 = f0 * f0;
-        float fresnel = clamp(0.04 + 0.90 * (f2 * f2), 0.04, 0.95);
+        float fresnel = clamp(0.04 + 0.92 * (f2 * f2 * f0), 0.04, 0.96);
         vec3 refl_dir = reflect(-view_dir, wn);
         refl_dir.z = max(refl_dir.z, 0.02);
-        vec3 env_refl = sample_water_env(v_world_pos, refl_dir, is_sky3d);
-        if (is_sky3d) {
-            // Source 3D skybox cheap ocean water attenuates raw HDR sky reflection by `$reflecttint` (~0.62)
-            env_refl *= 0.62;
-        }
+        vec3 env_refl = sample_water_env(v_world_pos, refl_dir, dist, is_sky3d);
 #ifdef RT_HYBRID
         if (rt_world_ok && u_scene.st_rt_refl.z > 0.001) {
             float hit_t;
@@ -774,9 +779,10 @@ void main() {
 #else
         float refl_mix = clamp(fresnel * 1.15, 0.08, 0.92);
         lit = mix(deep, env_refl, refl_mix)
-            + sun_col * (spec * 0.85) + dlight * 0.20;
-        // Deep 3D skybox ocean & distant world ocean become opaque; shallow courtyard ponds stay clear!
-        float depth_alpha = clamp(mat_alpha, 0.14, 0.92);
+            + sun_col * (spec * 0.28) + dlight * 0.20;
+        // Deep 3D skybox ocean & deep world water (`$waterdepth >= $fogend`) are 100% opaque
+        // (`WaterCheap_ps2x.fxc:126`); shallow courtyard ponds (`koth_suijin`) stay clear!
+        float depth_alpha = clamp(mat_alpha, 0.14, 1.0);
 #endif
         out_alpha = is_sky3d
             ? 1.0
