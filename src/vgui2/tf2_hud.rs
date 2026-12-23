@@ -5600,7 +5600,9 @@ impl Tf2VguiHud {
                 self.surface.draw_text(&fspec, cx, ty, left_primary, team_c(left_team));
                 cx += atk_w;
                 if !left_assister.is_empty() {
-                    self.surface.draw_text(&fspec, cx, ty, plus_str, neutral_c);
+                    // Exact Valve `CTFDeathNotice::FireGameEvent` (`tf_hud_deathnotice.cpp:873`):
+                    // formats `"%s + %s"` in a single team-colored killer string (`team_c(left_team)`).
+                    self.surface.draw_text(&fspec, cx, ty, plus_str, team_c(left_team));
                     cx += plus_w;
                     self.surface
                         .draw_text(&fspec, cx, ty, left_assister, team_c(ev.assister_team));

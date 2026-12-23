@@ -47,9 +47,11 @@ void main() {
     }
 
     if ((pc.mode_flags & 2u) != 0u) {
-        // Hardware multiplicative tint (Valve `refract_dx9_helper.cpp:152` `EnableSRGBRead(SAMPLER5, true)`
-        // + `refract_ps2x.fxc:106`: `float3 refractTintColor = 2.0 * g_RefractTint * tex2D(RefractTintSampler, uv);`).
-        vec3 tint = clamp(2.0 * srgb_to_linear(tex.rgb) * srgb_to_linear(v_color.rgb), 0.0, 1.0);
+        // Hardware multiplicative tint (Valve `refract_dx9_helper.cpp:124-155` + `refract_ps2x.fxc:106,246`):
+        // `$refracttinttexture` uses `2.0 * srgb_to_linear(tex.rgb)` blended over the framebuffer by
+        // `$normalmap`'s alpha channel (`tex.a = vNormal.a`), yielding `dst * mix(1.0, raw_tint, tex.a)`.
+        vec3 raw_tint = 2.0 * srgb_to_linear(tex.rgb) * srgb_to_linear(v_color.rgb);
+        vec3 tint = clamp(mix(vec3(1.0), raw_tint, tex.a), 0.0, 1.0);
         out_color = vec4(tint, 1.0);
         return;
     }

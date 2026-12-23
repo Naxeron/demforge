@@ -1035,6 +1035,7 @@ impl SceneUniforms {
         env: &BspEnvironment,
         sc: &SkyCameraInfo,
         sky3d_cam_pos: [f32; 3],
+        cam_fwd: [f32; 3],
         sky3d_vp: Mat4,
         time_secs: f32,
     ) -> Self {
@@ -1047,14 +1048,16 @@ impl SceneUniforms {
         if sc.fog_enable {
             let fog_start = sc.fog_start * inv_scale;
             let fog_end = sc.fog_end * inv_scale;
+            let fog_col = crate::bsp::eval_valve_fog_color(
+                sc.fog_color,
+                sc.fog_color2,
+                sc.fog_dir,
+                sc.fog_blend,
+                cam_fwd,
+            );
             u.sun_color_fog_start[3] = fog_start;
             u.ambient_fog_end[3] = 1.0 / (fog_end - fog_start).max(500.0 * inv_scale);
-            u.fog_color_density = [
-                sc.fog_color[0],
-                sc.fog_color[1],
-                sc.fog_color[2],
-                sc.fog_max_density,
-            ];
+            u.fog_color_density = [fog_col[0], fog_col[1], fog_col[2], sc.fog_max_density];
         } else {
             u.fog_color_density[3] = 0.0;
         }
@@ -4724,6 +4727,7 @@ impl VkRenderer {
         fi: usize,
         view_proj: Mat4,
         cam_pos: [f32; 3],
+        cam_fwd: [f32; 3],
         time_secs: f32,
         sky3d_view: Option<Sky3dView>,
         vm_view_proj: Option<Mat4>,
@@ -4855,7 +4859,7 @@ impl VkRenderer {
             let is_vanilla = visuals.is_vanilla();
             let vcfg = visuals.config;
             let use_custom_world = !is_vanilla && vcfg.needs_world_custom_shaders();
-            let eff_env = if is_vanilla {
+            let mut eff_env = if is_vanilla {
                 self.bsp_env
             } else {
                 apply_env_overrides(&self.bsp_env, vcfg)
@@ -4911,6 +4915,15 @@ impl VkRenderer {
                 None
             };
 
+            // Apply Valve directional dual-color fog blend (`fogblend` / `fogcolor2`) for this view angle!
+            eff_env.fog_color = crate::bsp::eval_valve_fog_color(
+                eff_env.fog_color,
+                eff_env.fog_color2,
+                eff_env.fog_dir,
+                eff_env.fog_blend,
+                cam_fwd,
+            );
+
             // Direct host write into per-frame ReBAR `scene_ubo` slots:
             // slot 0 = main camera, slot 1 = 16x 3D skybox, slot 2 = POV viewmodel, slot 3 = 3D HUD portrait
             let base_slot = fi * SCENE_UBO_SLOTS_PER_FRAME;
@@ -4939,8 +4952,14 @@ impl VkRenderer {
             }
 
             if let (Some(sc), Some(sv)) = (self.sky_camera.as_ref(), sky3d_view) {
-                let sky_ubo =
-                    SceneUniforms::for_sky3d(&eff_env, sc, sv.cam_pos, sv.view_proj, time_secs);
+                let sky_ubo = SceneUniforms::for_sky3d(
+                    &eff_env,
+                    sc,
+                    sv.cam_pos,
+                    cam_fwd,
+                    sv.view_proj,
+                    time_secs,
+                );
                 let sky_ptr = self
                     .scene_ubo
                     .mapped
@@ -5415,10 +5434,9 @@ impl VkRenderer {
             let half_z_caster = hx * fwd[0].abs() + hy * fwd[1].abs() + hz * fwd[2].abs();
 
             let d_feet = -center_z * fwd[2];
-            // Keep `half_z_caster.max(d_feet + 20 HU)` so airborne jumpers (`koth_harvest`) cast
-            // grounded shadows cleanly; vertical-wall smearing on ledges (`cp_sunshine`) is handled
-            // smoothly by `vert_fade` in `world.frag`.
-            let falloff_start_rel = half_z_caster.max(d_feet + 20.0);
+            // Start falloff smoothly just below the caster's feet so standing shadows soften
+            // naturally over `shadow_max_dist` without projecting a hard full-body silhouette.
+            let falloff_start_rel = half_z_caster.max(d_feet + 6.0);
             let falloff_end_rel = falloff_start_rel + eff_dist;
             let z_near_rel = -half_z_caster - 8.0;
             let z_far_rel = falloff_end_rel + 4.0;
@@ -5491,7 +5509,7 @@ impl VkRenderer {
                     -z_near_abs * inv_zs,
                 ],
                 tile_falloff: [0.0, 0.0, falloff_start_z, inv_falloff_span_z],
-                params: [0.85 * inv_zs, dist_fade * 0.86, vol_mins[2], vol_maxs[2]],
+                params: [0.85 * inv_zs, dist_fade * 0.72, vol_mins[2], vol_maxs[2]],
             };
 
             self.shadow_cands.push(ShadowCandidate {
@@ -5696,6 +5714,7 @@ impl VkRenderer {
                 fi,
                 view_proj,
                 cam_pos,
+                sky_basis.fwd,
                 time_secs,
                 sky3d_view,
                 vm_view_proj,
@@ -9839,6 +9858,7 @@ impl VkRenderer {
                 fi,
                 view_proj,
                 cam_pos,
+                sky_basis.fwd,
                 time_secs,
                 sky3d_view,
                 vm_view_proj,

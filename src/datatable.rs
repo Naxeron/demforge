@@ -400,6 +400,7 @@ pub enum TrackSlot {
     Deflected,       // m_iDeflected (Pyro airblast deflection counter)
     RenderMode,      // m_nRenderMode (kRenderNone = 10 for BallOfFire / EnergyRing)
     ModelIndex,      // m_nModelIndex
+    ModelIndexOverride0, // DT_BaseEntity::m_nModelIndexOverrides["000"] (`VISION_MODE_NONE`)
     Angles,          // m_angRotation (Vector / QAngle)
     Skin,            // m_nSkin
     ModelScale,      // m_flModelScale
@@ -1927,6 +1928,7 @@ fn classify_track_slot(
             (_, "m_vecOrigin[2]", SendPropType::Float) => TrackSlot::OriginZ,
             (_, "m_angRotation", SendPropType::Vector) => TrackSlot::Angles,
             (_, "m_nModelIndex", _) => TrackSlot::ModelIndex,
+            ("m_nModelIndexOverrides", "000", _) => TrackSlot::ModelIndexOverride0,
             (_, "m_nSkin", _) => TrackSlot::Skin,
             (_, "m_nBody", _) => TrackSlot::Body,
             (_, "m_flModelScale", _) => TrackSlot::ModelScale,

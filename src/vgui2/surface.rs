@@ -1037,7 +1037,19 @@ fn resolve_vgui_material_image(
                 if let Some(rt) = &parsed.refract_tint_tex {
                     let p = vtf_material_path(rt);
                     if let Some(loaded_vtf) = fs.read_file(&p) {
-                        if let Some((w, h, rgba)) = decode_vtf_to_rgba8(&loaded_vtf.bytes) {
+                        if let Some((w, h, mut rgba)) = decode_vtf_to_rgba8(&loaded_vtf.bytes) {
+                            // Exact Valve `refract_dx9_helper.cpp:124-127` + `refract_ps2x.fxc:246`:
+                            // when `$normalmap` is present without `$envmap`, its alpha channel drives
+                            // translucent blending (`resultAlpha = vNormal.a`), e.g. `scope_normal_ul.vtf`
+                            // has `a=128/255` across the clear scope glass and `255/255` on the outer mask.
+                            if let Some(nm) = &parsed.normal_tex {
+                                let np = vtf_material_path(nm);
+                                if let Some(nm_vtf) = fs.read_file(&np) {
+                                    if let Some((nw, nh, nm_rgba)) = decode_vtf_to_rgba8(&nm_vtf.bytes) {
+                                        apply_refract_normal_alpha(w, h, &mut rgba, nw, nh, &nm_rgba);
+                                    }
+                                }
+                            }
                             return Some((w, h, rgba, false, true));
                         }
                     }
@@ -1146,6 +1158,7 @@ struct ParsedVguiVmt {
     basetex: Option<String>,
     detail_tex: Option<String>,
     refract_tint_tex: Option<String>,
+    normal_tex: Option<String>,
     additive: bool,
     is_refract: bool,
     distance_alpha: bool,
@@ -1157,6 +1170,7 @@ fn parse_vgui_vmt(txt: &str) -> ParsedVguiVmt {
         basetex: None,
         detail_tex: None,
         refract_tint_tex: None,
+        normal_tex: None,
         additive: false,
         is_refract: false,
         distance_alpha: false,
@@ -1215,6 +1229,7 @@ fn parse_vgui_vmt(txt: &str) -> ParsedVguiVmt {
             "$basetexture" => out.basetex = Some(v),
             "$detail" => out.detail_tex = Some(v),
             "$refracttinttexture" => out.refract_tint_tex = Some(v),
+            "$normalmap" => out.normal_tex = Some(v),
             "$additive" => out.additive = pb(vt),
             "$distancealpha" => out.distance_alpha = pb(vt),
             "$distancealphafromdetail" => out.sdf.distance_alpha_from_detail = pb(vt),
@@ -1460,6 +1475,32 @@ pub fn evaluate_valve_distance_alpha(
     (out_w, out_h, out)
 }
 
+fn apply_refract_normal_alpha(
+    w: u32,
+    h: u32,
+    rgba: &mut [u8],
+    nw: u32,
+    nh: u32,
+    nm_rgba: &[u8],
+) {
+    if w == 0 || h == 0 || nw == 0 || nh == 0 {
+        return;
+    }
+    let inv_w = 1.0 / w as f32;
+    let inv_h = 1.0 / h as f32;
+    for y in 0..h {
+        let v = (y as f32 + 0.5) * inv_h;
+        for x in 0..w {
+            let u = (x as f32 + 0.5) * inv_w;
+            let a = sample_rgba_bilinear(nw, nh, nm_rgba, u, v)[3];
+            let dst = ((y * w + x) * 4 + 3) as usize;
+            if dst < rgba.len() {
+                rgba[dst] = (a.clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
+        }
+    }
+}
+
 fn vtf_material_path(tex: &str) -> String {
     let mut s = tex.trim().replace('\\', "/").to_ascii_lowercase();
     if let Some(stripped) = s.strip_prefix("materials/") {
@@ -1509,5 +1550,39 @@ fn split_two_vmt_tokens(line: &str) -> Option<(String, String)> {
         Some((toks.remove(0), toks.remove(0)))
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{apply_refract_normal_alpha, parse_vgui_vmt};
+
+    #[test]
+    fn refract_vmt_parses_normalmap_and_transfers_alpha_mask() {
+        let vmt = r#"
+"Refract"
+{
+    <dx90
+    {
+        "$fallbackmaterial" "HUD/scope_sniper_ul_dx80"
+    }
+    "$normalmap" "HUD\scope_normal_ul"
+    "$refracttinttexture" "HUD\scope_sniper_ul"
+    "$translucent" "1"
+}
+"#;
+        let parsed = parse_vgui_vmt(vmt);
+        assert!(parsed.is_refract);
+        assert_eq!(parsed.refract_tint_tex.as_deref(), Some("HUD\\scope_sniper_ul"));
+        assert_eq!(parsed.normal_tex.as_deref(), Some("HUD\\scope_normal_ul"));
+
+        // 2x2 tint texture starts with opaque alpha=255; 1x1 normalmap has alpha=128 (scope glass)
+        let mut rgba = vec![152, 136, 103, 255, 189, 154, 90, 255, 127, 127, 127, 255, 0, 0, 0, 255];
+        let nm_rgba = vec![128, 128, 254, 128];
+        apply_refract_normal_alpha(2, 2, &mut rgba, 1, 1, &nm_rgba);
+        for px in rgba.chunks_exact(4) {
+            assert_eq!(px[3], 128, "normalmap alpha must replace tint alpha");
+        }
+        assert_eq!(&rgba[0..3], &[152, 136, 103], "RGB channels must remain untouched");
     }
 }

@@ -421,7 +421,7 @@ vec3 eval_player_shadows(vec3 wp, vec3 geo_n) {
             continue;
         }
         float ref_z = z_ndc - sp.x * slope_bias;
-        float r = mix(1.75, 0.85, falloff) * inv_tile;
+        float r = mix(2.60, 1.25, falloff) * inv_tile;
         vec2 t0 = tf.xy;
         vec2 auv = t0 + vec2(u, v) * tile_scale;
         vec2 lo = t0 + vec2(0.006) * tile_scale;
@@ -712,7 +712,8 @@ void main() {
         float ripple_world_scale = is_sky3d ? 16.0 : 1.0;
         vec2 wpos_uv = v_world_pos.xy * (ripple_world_scale / 192.0);
         float ripple_dist = dist * ripple_world_scale;
-        float ripple_fade = 1.0 - smoothstep(1400.0, 5200.0, ripple_dist);
+        float ripple_fade_raw = 1.0 - smoothstep(1400.0, 5200.0, ripple_dist);
+        float ripple_fade = is_sky3d ? mix(0.32, 1.0, ripple_fade_raw) : ripple_fade_raw;
 
         vec3 wn = geo_n;
         if (bump_id != 0u && ripple_fade > 0.01) {
@@ -737,6 +738,10 @@ void main() {
         vec3 refl_dir = reflect(-view_dir, wn);
         refl_dir.z = max(refl_dir.z, 0.02);
         vec3 env_refl = sample_water_env(v_world_pos, refl_dir, is_sky3d);
+        if (is_sky3d) {
+            // Source 3D skybox cheap ocean water attenuates raw HDR sky reflection by `$reflecttint` (~0.62)
+            env_refl *= 0.62;
+        }
 #ifdef RT_HYBRID
         if (rt_world_ok && u_scene.st_rt_refl.z > 0.001) {
             float hit_t;

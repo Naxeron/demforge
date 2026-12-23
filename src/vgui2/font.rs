@@ -157,16 +157,24 @@ impl VguiFontManager {
 
         // 3. Load clean Linux system sans/bold/mono fallback fonts for Windows UI faces
         //    (`Verdana`, `Tahoma`, `Arial`, `Trebuchet MS`, `Courier New`, `Times New Roman`).
+        //    Prefer metric-compatible `LiberationSans` or `DejaVuSansCondensed` before extra-wide
+        //    `DejaVuSans` so killfeed pills and VGUI labels match TF2's compact horizontal width.
         let sys_reg = mgr.load_first_system_font(&[
-            "/usr/share/fonts/dejavu/DejaVuSans.ttf",
             "/usr/share/fonts/liberation-fonts/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/TTF/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/dejavu/DejaVuSansCondensed.ttf",
+            "/usr/share/fonts/TTF/DejaVuSansCondensed.ttf",
             "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/dejavu/DejaVuSans.ttf",
             "/usr/share/fonts/TTF/DejaVuSans.ttf",
         ]);
         let sys_bold = mgr.load_first_system_font(&[
-            "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf",
             "/usr/share/fonts/liberation-fonts/LiberationSans-Bold.ttf",
+            "/usr/share/fonts/TTF/LiberationSans-Bold.ttf",
+            "/usr/share/fonts/dejavu/DejaVuSansCondensed-Bold.ttf",
+            "/usr/share/fonts/TTF/DejaVuSansCondensed-Bold.ttf",
             "/usr/share/fonts/noto/NotoSans-Bold.ttf",
+            "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf",
             "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
         ]);
         let sys_mono = mgr.load_first_system_font(&[

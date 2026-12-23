@@ -213,6 +213,9 @@ pub struct SkyCameraInfo {
     pub origin: [f32; 3],
     pub scale: f32,
     pub fog_color: [f32; 3],
+    pub fog_color2: [f32; 3],
+    pub fog_dir: [f32; 3],
+    pub fog_blend: bool,
     pub fog_start: f32,
     pub fog_end: f32,
     pub fog_max_density: f32,
@@ -225,12 +228,44 @@ impl Default for SkyCameraInfo {
             origin: [0.0; 3],
             scale: 16.0,
             fog_color: [0.32, 0.44, 0.58],
+            fog_color2: [0.32, 0.44, 0.58],
+            fog_dir: [1.0, 0.0, 0.0],
+            fog_blend: false,
             fog_start: 500.0,
             fog_end: 10000.0,
             fog_max_density: 0.75,
             fog_enable: true,
         }
     }
+}
+
+/// Exact Valve `CViewRender::GetFogColor` directional dual-color fog blend (`viewrender.cpp:1563-1584`):
+/// blends `fogcolor` (looking along `dir_primary`) and `fogcolor2` (looking opposite) in sRGB space
+/// via `0.5 * dot(cam_fwd, dir_primary) + 0.5`, then returns linear HDR radiance.
+#[inline]
+pub fn eval_valve_fog_color(
+    primary_lin: [f32; 3],
+    secondary_lin: [f32; 3],
+    dir_primary: [f32; 3],
+    blend: bool,
+    cam_fwd: [f32; 3],
+) -> [f32; 3] {
+    if !blend {
+        return primary_lin;
+    }
+    let dot = cam_fwd[0] * dir_primary[0] + cam_fwd[1] * dir_primary[1] + cam_fwd[2] * dir_primary[2];
+    let t = (0.5 * dot + 0.5).clamp(0.0, 1.0);
+    let inv_t = 1.0 - t;
+    let mix_ch = |a_lin: f32, b_lin: f32| -> f32 {
+        let a_s = a_lin.max(0.0).powf(1.0 / 2.2);
+        let b_s = b_lin.max(0.0).powf(1.0 / 2.2);
+        (a_s * t + b_s * inv_t).clamp(0.0, 1.0).powf(2.2)
+    };
+    [
+        mix_ch(primary_lin[0], secondary_lin[0]),
+        mix_ch(primary_lin[1], secondary_lin[1]),
+        mix_ch(primary_lin[2], secondary_lin[2]),
+    ]
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2762,6 +2797,9 @@ pub struct BspEnvironment {
     pub sun_color: [f32; 3],
     pub ambient_color: [f32; 3],
     pub fog_color: [f32; 3],
+    pub fog_color2: [f32; 3],
+    pub fog_dir: [f32; 3],
+    pub fog_blend: bool,
     pub fog_start: f32,
     pub fog_end: f32,
     pub fog_max_density: f32,
@@ -2801,6 +2839,9 @@ impl Default for BspEnvironment {
             sun_color: [1.0, 0.95, 0.85],
             ambient_color: [0.36, 0.42, 0.56],
             fog_color: [0.32, 0.44, 0.58],
+            fog_color2: [0.32, 0.44, 0.58],
+            fog_dir: [1.0, 0.0, 0.0],
+            fog_blend: false,
             fog_start: 1800.0,
             fog_end: 11000.0,
             fog_max_density: 0.45,
@@ -2815,7 +2856,9 @@ impl Default for BspEnvironment {
             tonemap_bloom_scale: 0.50,
             lm_scale: 1.0,
             color_lut_weight: 0.0,
-            shadow_color: [0.16, 0.18, 0.24],
+            // Soft default linear shadow tint when a map omits `shadow_control` (e.g. `cp_hadal`),
+            // matching Valve's soft ~50% RTT projected shadow darkening rather than 84% black.
+            shadow_color: [0.34, 0.36, 0.42],
             // Exact Valve `CClientShadowMgr::Init()` defaults (`clientshadowmgr.cpp:1287-1289`)
             shadow_dir: norm3([0.1, 0.1, -1.0]),
             shadow_max_dist: 50.0,
@@ -9197,6 +9240,15 @@ fn parse_entities(raw: &[u8]) -> ParsedEntities {
                         .get("fogcolor")
                         .and_then(|v| parse_rgb255(v))
                         .unwrap_or(env.fog_color);
+                    let fog_color2 = cur
+                        .get("fogcolor2")
+                        .and_then(|v| parse_rgb255(v))
+                        .unwrap_or(fog_color);
+                    let fog_blend = cur
+                        .get("fogblend")
+                        .map(|v| v.trim() != "0")
+                        .unwrap_or(false);
+                    let fog_dir = parse_fog_primary_dir(&cur);
                     let fog_start = cur
                         .get("fogstart")
                         .and_then(|v| v.trim().parse::<f32>().ok())
@@ -9224,6 +9276,9 @@ fn parse_entities(raw: &[u8]) -> ParsedEntities {
                             origin,
                             scale,
                             fog_color,
+                            fog_color2,
+                            fog_dir,
+                            fog_blend,
                             fog_start,
                             fog_end,
                             fog_max_density,
@@ -9304,6 +9359,15 @@ fn parse_entities(raw: &[u8]) -> ParsedEntities {
                     if let Some(rgb) = cur.get("fogcolor").and_then(|v| parse_rgb255(v)) {
                         env.fog_color = rgb;
                     }
+                    env.fog_color2 = cur
+                        .get("fogcolor2")
+                        .and_then(|v| parse_rgb255(v))
+                        .unwrap_or(env.fog_color);
+                    env.fog_blend = cur
+                        .get("fogblend")
+                        .map(|v| v.trim() != "0")
+                        .unwrap_or(false);
+                    env.fog_dir = parse_fog_primary_dir(&cur);
                     if let Some(fs) = cur.get("fogstart").and_then(|v| v.trim().parse::<f32>().ok())
                     {
                         env.fog_start = fs;
@@ -10322,6 +10386,30 @@ fn parse_rgb255(s: &str) -> Option<[f32; 3]> {
     ])
 }
 
+/// Exact Valve `CFogController` / `CSkyCamera` primary fog direction:
+/// when `use_angles` is `1`, converts `angles` `(pitch, yaw, roll)` via `AngleVectors`;
+/// otherwise normalizes `fogdir` (defaulting to `[1, 0, 0]`).
+fn parse_fog_primary_dir(cur: &FxHashMap<String, String>) -> [f32; 3] {
+    let use_angles = cur
+        .get("use_angles")
+        .map(|v| v.trim() != "0")
+        .unwrap_or(false);
+    if use_angles {
+        if let Some(ang) = cur.get("angles").and_then(|v| parse_vec3(v)) {
+            let p = ang[0].to_radians();
+            let y = ang[1].to_radians();
+            return norm3([p.cos() * y.cos(), p.cos() * y.sin(), -p.sin()]);
+        }
+    }
+    if let Some(dir) = cur.get("fogdir").and_then(|v| parse_vec3(v)) {
+        let len_sq = dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2];
+        if len_sq > 1e-6 {
+            return norm3(dir);
+        }
+    }
+    [1.0, 0.0, 0.0]
+}
+
 fn parse_light_rgba(s: &str) -> Option<([f32; 3], f32)> {
     let mut it = s.split_whitespace().filter_map(|p| p.parse::<f32>().ok());
     let r = (it.next()? / 255.0).clamp(0.0, 1.0).powf(2.2);
@@ -11214,5 +11302,53 @@ mod tests {
         assert_eq!(contacts.len(), 1);
         assert!((contacts[0].normal[2] - 1.0).abs() < 1e-4, "must push upward out of one-sided disp");
         assert!((contacts[0].depth - 5.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn parse_entities_and_eval_valve_fogblend_direction() {
+        let ents = r#"
+{
+"classname" "env_fog_controller"
+"fogenable" "1"
+"fogblend" "1"
+"use_angles" "1"
+"angles" "-90 0 0"
+"fogcolor" "188 196 216"
+"fogcolor2" "66 73 96"
+"fogstart" "-500"
+"fogend" "7500"
+"fogmaxdensity" ".65"
+}
+{
+"classname" "sky_camera"
+"origin" "9363.5 -9393 480"
+"scale" "16"
+"fogenable" "1"
+"fogblend" "1"
+"use_angles" "1"
+"angles" "-90 0 0"
+"fogcolor" "188 196 216"
+"fogcolor2" "66 73 96"
+"fogstart" "-500"
+"fogend" "7500"
+"fogmaxdensity" ".65"
+}
+"#;
+        let parsed = parse_entities(ents.as_bytes());
+        assert!(parsed.env.fog_blend);
+        assert!((parsed.env.fog_dir[2] - 1.0).abs() < 1e-4, "pitch -90 must point +Z");
+        let sc = parsed.sky_cameras.first().expect("sky_camera").1;
+        assert!(sc.fog_blend);
+        assert!((sc.fog_dir[2] - 1.0).abs() < 1e-4);
+
+        // Looking straight up (+Z) -> primary fogcolor; straight down (-Z) -> secondary fogcolor2;
+        // horizontal (0 Z) -> exact sRGB midpoint!
+        let up = eval_valve_fog_color(sc.fog_color, sc.fog_color2, sc.fog_dir, true, [0.0, 0.0, 1.0]);
+        let dn = eval_valve_fog_color(sc.fog_color, sc.fog_color2, sc.fog_dir, true, [0.0, 0.0, -1.0]);
+        let hz = eval_valve_fog_color(sc.fog_color, sc.fog_color2, sc.fog_dir, true, [1.0, 0.0, 0.0]);
+        assert!((up[0] - sc.fog_color[0]).abs() < 1e-4);
+        assert!((dn[0] - sc.fog_color2[0]).abs() < 1e-4);
+        let mid_srgb: f32 = (188.0 + 66.0) * 0.5 / 255.0;
+        assert!((hz[0] - mid_srgb.powf(2.2)).abs() < 1e-3);
     }
 }

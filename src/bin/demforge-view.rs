@@ -6398,6 +6398,13 @@ impl ViewerApp {
                 self.gui.compare_split_x
             },
         };
+        // Valve TF2's client (`source-sdk-2013/src/game/client/tf/`) allocates zero dynamic point
+        // lights (`CL_AllocDlight`) for explosions, rockets, muzzle flashes, or flamethrowers.
+        // Suppress fabricated combat dlights in Vanilla parity mode (and Vanilla compare) so
+        // nearby rocket jumps don't wash walls/viewmodels orange, while keeping them in Upgraded/Custom!
+        if visuals.preset == VisualPreset::Vanilla || visuals.compare_vanilla {
+            self.dlights.clear();
+        }
         let draw_t0 = Instant::now();
         if self.bench_frames.is_none() && self.fps_frames >= 2 {
             if let Some(shot_path) = self.screenshot.take() {

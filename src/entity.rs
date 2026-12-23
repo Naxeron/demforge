@@ -522,6 +522,9 @@ pub struct DynamicPropState {
     pub flag_status: u8,
     pub owner_entity: u16,
     pub model_index: u16,
+    /// `DT_BaseEntity::m_nModelIndexOverrides[VISION_MODE_NONE]` (`c_baseentity.cpp:2524`):
+    /// when non-zero, overrides `model_index` (e.g. TF2 Birthday `medkit_medium_bday.mdl`).
+    pub model_index_override0: u16,
     pub origin: [f32; 3],
     pub angles: [f32; 3],
     pub skin: i8,
@@ -549,6 +552,17 @@ pub struct DynamicPropState {
 }
 
 impl DynamicPropState {
+    /// Exact Valve `C_BaseEntity::ValidateModelIndex` (`c_baseentity.cpp:2524`):
+    /// `m_nModelIndexOverrides[VISION_MODE_NONE]` overrides `m_nModelIndex` when `> 0`.
+    #[inline]
+    pub fn effective_model_index(&self) -> u16 {
+        if self.model_index_override0 != 0 {
+            self.model_index_override0
+        } else {
+            self.model_index
+        }
+    }
+
     /// Canonicalized active server overlay slots (`>= overlay_len` or inactive zeroed to `INACTIVE`).
     #[inline]
     pub fn active_overlays(&self) -> [PropAnimOverlay; 4] {
@@ -591,6 +605,7 @@ impl Default for DynamicPropState {
             flag_status: 0,
             owner_entity: 0,
             model_index: 0,
+            model_index_override0: 0,
             origin: [0.0; 3],
             angles: [0.0; 3],
             skin: 0,
@@ -3867,6 +3882,13 @@ impl EntityWorld {
                             changed = true;
                         }
                     }
+                    (TrackSlot::ModelIndexOverride0, DecodedValue::Int(mi)) => {
+                        let v = if mi > 0 { encode_model_index(mi) } else { 0 };
+                        if dp.model_index_override0 != v {
+                            dp.model_index_override0 = v;
+                            changed = true;
+                        }
+                    }
                     (TrackSlot::Skin, DecodedValue::Int(s)) => {
                         let v = s.clamp(-128, 127) as i8;
                         if dp.skin != v {
@@ -5258,6 +5280,13 @@ fn apply_dynprop_i32(
             let m = encode_model_index(v);
             if dp.model_index != m {
                 dp.model_index = m;
+                *changed = true;
+            }
+        }
+        TrackSlot::ModelIndexOverride0 => {
+            let m = if v > 0 { encode_model_index(v) } else { 0 };
+            if dp.model_index_override0 != m {
+                dp.model_index_override0 = m;
                 *changed = true;
             }
         }
@@ -7012,5 +7041,32 @@ mod tests {
         apply_wearable_attr_def(&mut wr, 0, 500, &mut changed);
         assert!(changed);
         assert_eq!(wr.paint_rgb, 0);
+    }
+
+    #[test]
+    fn dynprop_model_index_override0_takes_precedence_and_clears_on_zero() {
+        use super::{apply_dynprop_i32, DynamicPropState};
+        use crate::datatable::TrackSlot;
+
+        let mut dp = DynamicPropState::default();
+        let mut changed = false;
+        let mut parent_changed = false;
+
+        apply_dynprop_i32(&mut dp, TrackSlot::ModelIndex, 913, 100, &mut changed, &mut parent_changed);
+        assert!(changed);
+        assert_eq!(dp.effective_model_index(), 913);
+
+        // Valve `C_BaseEntity::ValidateModelIndex` (`c_baseentity.cpp:2524`):
+        // `m_nModelIndexOverrides[VISION_MODE_NONE]` > 0 overrides `m_nModelIndex` (e.g. bday medkit 914).
+        changed = false;
+        apply_dynprop_i32(&mut dp, TrackSlot::ModelIndexOverride0, 914, 100, &mut changed, &mut parent_changed);
+        assert!(changed);
+        assert_eq!(dp.effective_model_index(), 914);
+
+        // Clearing override back to 0 restores base `m_nModelIndex`.
+        changed = false;
+        apply_dynprop_i32(&mut dp, TrackSlot::ModelIndexOverride0, 0, 101, &mut changed, &mut parent_changed);
+        assert!(changed);
+        assert_eq!(dp.effective_model_index(), 913);
     }
 }

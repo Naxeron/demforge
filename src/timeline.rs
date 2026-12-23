@@ -2941,23 +2941,24 @@ impl DemoTimeline {
                                     }
                                 }
                                 const RENDER_MODE_NONE: u8 = 10; // Source Engine `kRenderNone` ("Don't Render")
-                                let resolved_world = if dp.active && dp.model_index != 0 {
+                                let eff_mi = dp.effective_model_index();
+                                let resolved_world = if dp.active && eff_mi != 0 {
                                     world.resolve_dynamic_prop_world_ex(eid)
                                 } else {
                                     None
                                 };
-                                if !prop_ever_observed[eid] && dp.active && dp.model_index != 0 {
+                                if !prop_ever_observed[eid] && dp.active && eff_mi != 0 {
                                     let obs_orig = resolved_world
                                         .map(|(o, _, _)| o)
                                         .unwrap_or(dp.origin);
                                     if obs_orig != [0.0; 3] {
                                         prop_ever_observed[eid] = true;
-                                        observed_prop_seeds.push((dp.model_index, tick, obs_orig));
+                                        observed_prop_seeds.push((eff_mi, tick, obs_orig));
                                     }
                                 }
                                 let new_state = if !dp.active
                                     || dp.carried
-                                    || dp.model_index == 0
+                                    || eff_mi == 0
                                     || (dp.effects & (EF_NODRAW | EF_BONEMERGE)) != 0
                                     || dp.render_mode == RENDER_MODE_NONE
                                 {
@@ -2968,7 +2969,7 @@ impl DemoTimeline {
                                     } else {
                                         Some(DynamicPropSnapshot {
                                             entity_id: eid as u16,
-                                            model_index: dp.model_index,
+                                            model_index: eff_mi,
                                             skin: dp.skin,
                                             body: dp.body,
                                             team: dp.team,

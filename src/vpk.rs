@@ -1931,12 +1931,17 @@ fn parse_vmt_text_into(text: &str, out: &mut VmtInfo) -> Option<String> {
     }
 
     if out.is_eye {
-        // Subtle glossy cornea reflection on TF2 `EyeRefract` eyeballs without chrome washout
+        // Subtle glossy cornea reflection on TF2 `EyeRefract` eyeballs without chrome washout,
+        // plus approximate `$AmbientOcclTexture` (`eye-extra`) socket darkening so the sclera
+        // doesn't glow pure white inside shadowed eye sockets (e.g. Demoman on dark maps).
         out.phong = true;
         out.phong_exponent = 64.0;
-        out.phong_boost = 0.55;
+        out.phong_boost = 0.22;
         if out.envmap {
-            out.envmap_tint = [0.18, 0.18, 0.22];
+            out.envmap_tint = [0.08, 0.08, 0.10];
+        }
+        if out.colortint_base.is_none() {
+            out.colortint_base = Some([0.52, 0.49, 0.47]);
         }
     }
     if out.is_water {
@@ -2379,6 +2384,11 @@ mod tests {
             Some("materials/models/player/shared/eye-iris-blue.vtf")
         );
         assert!(eye.phong);
+        assert!(eye.phong_boost <= 0.30, "EyeRefract sclera glare must stay subdued");
+        assert!(
+            eye.colortint_base.is_some_and(|c| c[0] < 0.6 && c[2] < 0.6),
+            "EyeRefract should carry approximate socket ambient occlusion tint"
+        );
 
         let lens = parse_vmt(
             r#"
