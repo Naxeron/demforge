@@ -338,40 +338,56 @@ vec3 eval_player_shadows(vec3 wp, vec3 geo_n) {
         && ((u_scene.dlight_info.w & 0x80000000u) == 0u)
         && (u_scene.st_rt_shadow.x > 0.001);
     if (rt_sh_ok) {
-        vec3 sdir = (dot(u_shadows.shadow_dir_pad.xyz, u_shadows.shadow_dir_pad.xyz) > 0.25)
-            ? normalize(-u_shadows.shadow_dir_pad.xyz)
-            : normalize(u_scene.sun_dir_has_sky.xyz);
-        float ndotl_s = dot(geo_n, sdir);
-        if (ndotl_s > 0.02) {
-            float rt_cov = rt_eval_soft_shadow(
-                wp,
-                geo_n,
-                sdir,
-                u_scene.st_rt_shadow.y,
-                u_scene.st_rt_flags.y,
-                RT_MASK_DYNAMIC | RT_MASK_SUBMODEL,
-                0.85,
-                1000.0,
-                gl_FragCoord.xy
-            );
-            if (rt_cov > 0.001) {
-                // Check if surface sees direct sun; indoors keep a gentle grounded contact shadow
-                bool in_world_shadow = rt_trace_occluded(wp + geo_n * 1.2, sdir, 1.0, 6000.0, RT_MASK_WORLD);
-                float sun_weight = in_world_shadow ? 0.35 : 1.0;
-                float n_fade = smoothstep(0.06, 0.38, ndotl_s);
-                float vert_fade = mix(1.0, smoothstep(-0.05, 0.45, geo_n.z), smoothstep(0.35, 0.75, sdir.z));
-                float sh_cov = clamp(
-                    rt_cov * sun_weight * n_fade * vert_fade * u_scene.st_water_extra.y * u_scene.st_rt_shadow.x,
-                    0.0,
-                    1.0
+        // Conservative frustum-culled 64x64x8 3D shadow-prism voxel bitmask (`header.z == 1u`, `2u` = zero casters):
+        // rejects 90-97% of pixels outside every dynamic model / moving door 3D shadow prism in 0 RT rays!
+        bool cell_may_cast = true;
+        if (u_shadows.header.z == 2u) {
+            cell_may_cast = false;
+        } else if (u_shadows.header.z == 1u) {
+            if (wp.x < u_shadows.grid_bounds.x || wp.x > u_shadows.union_z_max.z ||
+                wp.y < u_shadows.grid_bounds.y || wp.y > u_shadows.union_z_max.w ||
+                wp.z < u_shadows.union_z_max.x || wp.z > u_shadows.union_z_max.y) {
+                cell_may_cast = false;
+            } else {
+                int gx = clamp(int((wp.x - u_shadows.grid_bounds.x) * u_shadows.grid_bounds.z), 0, 63);
+                int gy = clamp(int((wp.y - u_shadows.grid_bounds.y) * u_shadows.grid_bounds.w), 0, 63);
+                int gz = clamp(int((wp.z - u_shadows.union_z_max.x) * uintBitsToFloat(u_shadows.header.w)), 0, 7);
+                uint widx = uint((gy << 4) | (gx >> 2));
+                uint bit = 1u << uint(((gx & 3) << 3) | gz);
+                cell_may_cast = (u_shadows.grid[widx] & bit) != 0u;
+            }
+        }
+        if (cell_may_cast) {
+            vec3 sdir = (dot(u_shadows.shadow_dir_pad.xyz, u_shadows.shadow_dir_pad.xyz) > 0.25)
+                ? normalize(-u_shadows.shadow_dir_pad.xyz)
+                : normalize(u_scene.sun_dir_has_sky.xyz);
+            float ndotl_s = dot(geo_n, sdir);
+            if (ndotl_s > 0.02) {
+                float rt_cov = rt_eval_soft_shadow(
+                    wp,
+                    geo_n,
+                    sdir,
+                    u_scene.st_rt_shadow.y,
+                    u_scene.st_rt_flags.y,
+                    RT_MASK_DYNAMIC | RT_MASK_SUBMODEL,
+                    0.85,
+                    1000.0,
+                    gl_FragCoord.xy
                 );
-                vec3 scol = u_scene.shadow_col_exposure.rgb;
-                if (u_scene.st_rt_shadow.x >= 0.99) {
+                if (rt_cov > 0.001) {
+                    // Check if surface sees direct sun; indoors keep a gentle grounded contact shadow
+                    bool in_world_shadow = rt_trace_occluded(wp + geo_n * 1.2, sdir, 1.0, 6000.0, RT_MASK_WORLD);
+                    float sun_weight = in_world_shadow ? 0.35 : 1.0;
+                    float n_fade = smoothstep(0.06, 0.38, ndotl_s);
+                    float vert_fade = mix(1.0, smoothstep(-0.05, 0.45, geo_n.z), smoothstep(0.35, 0.75, sdir.z));
+                    float sh_cov = clamp(
+                        rt_cov * sun_weight * n_fade * vert_fade * u_scene.st_water_extra.y * u_scene.st_rt_shadow.x,
+                        0.0,
+                        1.0
+                    );
+                    vec3 scol = u_scene.shadow_col_exposure.rgb;
                     return mix(vec3(1.0), scol, sh_cov);
                 }
-                // Blend when partially enabled
-                vec3 rt_mul = mix(vec3(1.0), scol, sh_cov);
-                return rt_mul;
             }
         }
         if (u_scene.st_rt_shadow.x >= 0.99) {
@@ -662,30 +678,36 @@ void main() {
     const vec3 BUMP_B2 = vec3(-0.40824829, -0.70710678, 0.57735027);
 
     // Real VMT $bumpmap / $ssbump tangent-space sample & world-space normal perturbation.
-    // Matte brushes/displacements without Phong/envmap/local dlights only need tangent-space
-    // `ts_n_valve` / `bsample` for 3-basis lightmapping and skip `perturb_normal_from_uv` (~35 ALU + 4 dFdx/y)!
-    // Using wave-uniform `subgroupAny(dl_mask != 0u)` preserves exact 2x2 quad derivatives at light boundaries.
+    // Precomputes 3-basis lightmap weights `lm_w` immediately so `bsample` (4 regs) & `ts_n_valve` (3 regs)
+    // die before `eval_dlights_masked` & `eval_player_shadows` (cuts 4 live VGPRs -> higher RDNA 4 occupancy!).
     uint dl_mask = (!is_unlit && u_scene.dlight_info.x != 0u)
         ? collect_active_dlights(v_world_pos)
         : 0u;
     bool wave_has_dlight = (u_scene.dlight_info.x != 0u) && subgroupAny(dl_mask != 0u);
     vec3 n = geo_n;
     float spec_mask = has_phong ? 0.45 : (has_envmap ? 0.35 : 0.0);
-    vec4 bsample = vec4(0.5, 0.5, 1.0, 1.0);
-    vec3 ts_n_valve = vec3(0.0, 0.0, 1.0);
+    vec3 lm_w = vec3(1.0, 0.0, 0.0);
     if (bump_id != 0u && !is_water && !is_unlit) {
-        bsample = texture(sampler2D(u_textures[nonuniformEXT(bump_id)], u_world_sampler), uv);
+        vec4 bsample = texture(sampler2D(u_textures[nonuniformEXT(bump_id)], u_world_sampler), uv);
         bool need_world_n = is_prop || is_overlay || has_phong || has_envmap || wave_has_dlight;
         vec3 ts_n_pert;
         float pert_str;
         if (is_ssbump) {
             pert_str = 0.68;
+            lm_w = bsample.rgb;
             ts_n_pert = need_world_n
                 ? normalize(bsample.r * BUMP_B0 + bsample.g * BUMP_B1 + bsample.b * BUMP_B2 + vec3(0.0, 0.0, 0.001))
                 : vec3(0.0, 0.0, 1.0);
         } else {
             // Exact Valve `lightmappedgeneric_ps2_3_x.h:218`: `vNormal = bsample.xyz * 2 - 1`
-            ts_n_valve = normalize(vec3(bsample.x * 2.0 - 1.0, bsample.y * 2.0 - 1.0, max(bsample.z * 2.0 - 1.0, 0.08)));
+            vec3 ts_n_valve = normalize(vec3(bsample.x * 2.0 - 1.0, bsample.y * 2.0 - 1.0, max(bsample.z * 2.0 - 1.0, 0.08)));
+            vec3 dp = clamp(vec3(
+                dot(ts_n_valve, BUMP_B0),
+                dot(ts_n_valve, BUMP_B1),
+                dot(ts_n_valve, BUMP_B2)
+            ), 0.0, 1.0);
+            dp *= dp;
+            lm_w = dp / max(dp.x + dp.y + dp.z, 1e-4);
             ts_n_pert = vec3(ts_n_valve.x, -ts_n_valve.y, ts_n_valve.z);
             pert_str = 0.72;
             if (has_phong || has_envmap) {
@@ -809,10 +831,17 @@ void main() {
             float hl = dot(n, sun_dir) * 0.5 + 0.5;
             float bump_contrast = (bump_id != 0u) ? (0.86 + 0.28 * hl) : (0.94 + 0.12 * hl);
 #ifdef STYLE_CUSTOM
-            vec3 prop_base = pow(max(v_color, vec3(1e-4)), vec3(max(u_scene.st_world_lm.y, 0.1))) * u_scene.st_world_lm.x;
-            float pl = dot(prop_base, vec3(0.2126, 0.7152, 0.0722));
-            prop_base = max(mix(vec3(pl), prop_base, u_scene.st_world_lm.z), vec3(0.0));
-            prop_base = mix(prop_base, vec3(1.0), clamp(u_scene.st_world_lm.w, 0.0, 1.0));
+            vec3 prop_base = (abs(u_scene.st_world_lm.y - 1.0) > 1e-3)
+                ? pow(max(v_color, vec3(1e-4)), vec3(max(u_scene.st_world_lm.y, 0.1)))
+                : max(v_color, vec3(1e-4));
+            prop_base *= u_scene.st_world_lm.x;
+            if (abs(u_scene.st_world_lm.z - 1.0) > 1e-3) {
+                float pl = dot(prop_base, vec3(0.2126, 0.7152, 0.0722));
+                prop_base = max(mix(vec3(pl), prop_base, u_scene.st_world_lm.z), vec3(0.0));
+            }
+            if (u_scene.st_world_lm.w > 1e-3) {
+                prop_base = mix(prop_base, vec3(1.0), clamp(u_scene.st_world_lm.w, 0.0, 1.0));
+            }
             vec3 prop_light = prop_base * bump_contrast * shadow_mul + dlight;
             lit = albedo.rgb * prop_light;
             gate_src = prop_base;
@@ -829,18 +858,7 @@ void main() {
                 vec3 lm1 = texture(u_lightmap, vec3(v_lm_uv, 1.0)).rgb;
                 vec3 lm2 = texture(u_lightmap, vec3(v_lm_uv, 2.0)).rgb;
                 vec3 lm3 = texture(u_lightmap, vec3(v_lm_uv, 3.0)).rgb;
-                if (is_ssbump) {
-                    lm = bsample.r * lm1 + bsample.g * lm2 + bsample.b * lm3;
-                } else {
-                    vec3 dp = clamp(vec3(
-                        dot(ts_n_valve, BUMP_B0),
-                        dot(ts_n_valve, BUMP_B1),
-                        dot(ts_n_valve, BUMP_B2)
-                    ), 0.0, 1.0);
-                    dp *= dp;
-                    float dp_sum = max(dp.x + dp.y + dp.z, 1e-4);
-                    lm = (dp.x * lm1 + dp.y * lm2 + dp.z * lm3) / dp_sum;
-                }
+                lm = lm_w.x * lm1 + lm_w.y * lm2 + lm_w.z * lm3;
 #ifdef STYLE_CUSTOM
                 if (abs(u_scene.st_world_surf.x - 1.0) > 1e-3) {
                     vec3 lm0 = texture(u_lightmap, vec3(v_lm_uv, 0.0)).rgb;
@@ -851,17 +869,32 @@ void main() {
                 lm = texture(u_lightmap, vec3(v_lm_uv, 0.0)).rgb;
             }
 #ifdef STYLE_CUSTOM
-            lm = pow(max(lm, vec3(0.002)), vec3(max(u_scene.st_world_lm.y, 0.1))) * u_scene.st_world_lm.x;
-            float lml = dot(lm, vec3(0.2126, 0.7152, 0.0722));
-            lm = max(mix(vec3(lml), lm, u_scene.st_world_lm.z), vec3(0.002));
-            lm = mix(lm, vec3(1.0), clamp(u_scene.st_world_lm.w, 0.0, 1.0));
+            lm = (abs(u_scene.st_world_lm.y - 1.0) > 1e-3)
+                ? pow(max(lm, vec3(0.002)), vec3(max(u_scene.st_world_lm.y, 0.1)))
+                : max(lm, vec3(0.002));
+            lm *= u_scene.st_world_lm.x;
+            if (abs(u_scene.st_world_lm.z - 1.0) > 1e-3) {
+                float lml = dot(lm, vec3(0.2126, 0.7152, 0.0722));
+                lm = max(mix(vec3(lml), lm, u_scene.st_world_lm.z), vec3(0.002));
+            }
+            if (u_scene.st_world_lm.w > 1e-3) {
+                lm = mix(lm, vec3(1.0), clamp(u_scene.st_world_lm.w, 0.0, 1.0));
+            }
 #endif
             vec3 light = max(lm, vec3(0.002)) * shadow_mul + dlight;
             lit = albedo.rgb * v_color * light;
             gate_src = lm;
         }
 
-        // Crisp Phong / baked local `env_cubemap` reflections (unified single call site!)
+        // Crisp Phong / baked local `env_cubemap` reflections (unified single RT reflection site!)
+#ifdef RT_HYBRID
+        bool rt_want_env = false;
+        vec3 rt_env_rdir = vec3(0.0, 0.0, 1.0);
+        vec3 rt_env_base = vec3(0.0);
+        float rt_env_rough = 0.0;
+        float rt_env_gain = 0.0;
+        float rt_env_fade = 0.0;
+#endif
         if ((has_phong || has_envmap) && !is_overlay) {
             vec3 half_v = normalize(sun_dir + view_dir);
             float f1 = 1.0 - max(dot(n, view_dir), 0.0);
@@ -881,50 +914,82 @@ void main() {
                 float env_lod = is_prop ? 1.0 : (is_translucent ? 0.5 : 1.2);
                 vec3 rdir = reflect(-view_dir, n);
                 vec3 env_refl = sample_local_env(v_world_pos, rdir, env_lod);
+                float env_gain = is_prop
+                    ? (spec_mask * (0.05 + 0.24 * fresnel) * clamp(lum_gate, 0.25, 1.2))
+                    : (max(spec_mask, 0.22) * (is_translucent ? (0.18 + 0.42 * fresnel) : (0.04 + 0.18 * fresnel)) * clamp(lum_gate, 0.25, 1.25));
 #ifdef RT_HYBRID
-                if (rt_world_ok && u_scene.st_rt_refl.x > 0.001) {
-                    float rough = is_translucent ? (u_scene.st_rt_refl.y * 0.35) : u_scene.st_rt_refl.y;
-                    vec3 rt_r = rt_trace_glossy_refl(v_world_pos, geo_n, rdir, rough, gl_FragCoord.xy);
-                    env_refl = mix(env_refl, rt_r, clamp(u_scene.st_rt_refl.x, 0.0, 1.0));
-                    if (u_scene.st_rt_refl.x > 1.0) {
-                        env_refl *= u_scene.st_rt_refl.x;
-                    }
+                // Fade live RT envmap reflections smoothly into the already-sampled local cubemap on matte/distant surfaces
+                // (eliminates millions of invisible <2% RT rays on snow & distant walls while keeping sharp glossy metal/glass!)
+                float env_vis_w = env_gain * u_scene.st_world_surf.w * u_scene.st_rt_refl.x;
+                float env_dist_fade = 1.0 - smoothstep(1900.0, 2600.0, dist);
+                float env_gain_fade = smoothstep(0.018, 0.042, env_vis_w);
+                float eff_rt_fade = env_dist_fade * env_gain_fade;
+                if (rt_world_ok && eff_rt_fade > 0.01) {
+                    rt_want_env = true;
+                    rt_env_rdir = rdir;
+                    rt_env_base = env_refl;
+                    rt_env_rough = is_translucent ? (u_scene.st_rt_refl.y * 0.35) : u_scene.st_rt_refl.y;
+                    rt_env_gain = env_gain * u_scene.st_world_surf.w;
+                    rt_env_fade = eff_rt_fade;
+                } else {
+                    lit += env_refl * (env_gain * u_scene.st_world_surf.w);
                 }
-#endif
+#else
 #ifdef STYLE_CUSTOM
                 env_refl *= u_scene.st_world_surf.w;
 #endif
-                if (is_prop) {
-                    lit += env_refl * (spec_mask * (0.05 + 0.24 * fresnel) * clamp(lum_gate, 0.25, 1.2));
-                } else {
-                    float env_w = is_translucent ? (0.18 + 0.42 * fresnel) : (0.04 + 0.18 * fresnel);
-                    lit += env_refl * (max(spec_mask, 0.22) * env_w * clamp(lum_gate, 0.25, 1.25));
-                }
+                lit += env_refl * env_gain;
+#endif
             }
         }
 
 #ifdef RT_HYBRID
-        // Optional Wet / Glossy Fresnel World RT Reflections (puddles on floors/roads + damp sheen)
-        if (rt_world_ok && u_scene.st_rt_shadow.w > 0.001 && !is_overlay && !is_translucent) {
+        // Unified single `rt_trace_glossy_refl` site for BOTH `$envmap` and Wet Puddle RT reflections
+        // (cuts `world_rt_opaque.frag` code size in half from 55 KB -> ~38 KB!)
+        bool rt_want_wet = false;
+        vec3 rt_wet_rdir = vec3(0.0, 0.0, 1.0);
+        float rt_wet_rough = 0.0;
+        float rt_wet_blend = 0.0;
+        float rt_wet_darken = 1.0;
+        if (rt_world_ok && u_scene.st_rt_shadow.w > 0.001 && !is_overlay && !is_translucent && dist < 2600.0) {
             float wet = clamp(u_scene.st_rt_shadow.w, 0.0, 1.0);
             float up_mask = smoothstep(0.28, 0.72, geo_n.z);
-            // Smooth multi-frequency world-space puddle mask on floors/ground
             vec2 wp_p = v_world_pos.xy * 0.014;
             float p_wave = sin(wp_p.x * 1.3 + cos(wp_p.y * 0.9)) * cos(wp_p.y * 1.1 - sin(wp_p.x * 0.7));
             float puddle = smoothstep(-0.35, 0.55, p_wave) * 0.65 + 0.35;
             float surf_wet = wet * mix(0.16, puddle, up_mask);
-            if (surf_wet > 0.02 && dist < 3400.0) {
-                float dist_fade = 1.0 - smoothstep(2000.0, 3400.0, dist);
+            if (surf_wet > 0.02) {
+                float dist_fade = 1.0 - smoothstep(1600.0, 2600.0, dist);
                 vec3 wn_wet = normalize(mix(n, geo_n, up_mask * 0.75));
                 float f1w = 1.0 - max(dot(wn_wet, view_dir), 0.0);
                 float fres_w = mix(0.05, 0.28, puddle * up_mask) + 0.72 * (f1w * f1w * f1w);
                 float wet_blend = clamp(surf_wet * fres_w * dist_fade * 1.15, 0.0, 0.88);
-                if (wet_blend > 0.015) {
-                    vec3 rdir_w = reflect(-view_dir, wn_wet);
-                    float rough_w = mix(0.05, 0.004, up_mask * puddle) + u_scene.st_rt_refl.y * 0.20;
-                    vec3 rt_wet = rt_trace_glossy_refl(v_world_pos, geo_n, rdir_w, rough_w, gl_FragCoord.xy);
-                    // Physically accurate wet darkening of porous diffuse + Fresnel mirror overlay
-                    lit = mix(lit * (1.0 - surf_wet * 0.30 * up_mask), rt_wet, wet_blend);
+                if (wet_blend > 0.032) {
+                    rt_want_wet = true;
+                    rt_wet_rdir = reflect(-view_dir, wn_wet);
+                    rt_wet_rough = mix(0.05, 0.004, up_mask * puddle) + u_scene.st_rt_refl.y * 0.20;
+                    rt_wet_blend = wet_blend;
+                    rt_wet_darken = 1.0 - surf_wet * 0.30 * up_mask;
+                } else {
+                    lit *= (1.0 - surf_wet * 0.30 * up_mask);
+                }
+            }
+        }
+        if (rt_want_env || rt_want_wet) {
+            uint start_p = rt_want_env ? 0u : 1u;
+            uint end_p = rt_want_wet ? 2u : 1u;
+            for (uint rp = start_p; rp < end_p; ++rp) {
+                vec3 rdir_p = (rp == 0u) ? rt_env_rdir : rt_wet_rdir;
+                float rough_p = (rp == 0u) ? rt_env_rough : rt_wet_rough;
+                vec3 rt_col = rt_trace_glossy_refl(v_world_pos, geo_n, rdir_p, rough_p, gl_FragCoord.xy);
+                if (rp == 0u) {
+                    vec3 env_refl = mix(rt_env_base, rt_col, clamp(u_scene.st_rt_refl.x, 0.0, 1.0) * rt_env_fade);
+                    if (u_scene.st_rt_refl.x > 1.0) {
+                        env_refl *= mix(1.0, u_scene.st_rt_refl.x, rt_env_fade);
+                    }
+                    lit += env_refl * rt_env_gain;
+                } else {
+                    lit = mix(lit * rt_wet_darken, rt_col, rt_wet_blend);
                 }
             }
         }

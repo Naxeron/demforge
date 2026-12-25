@@ -1,9 +1,14 @@
 #version 460
 #extension GL_EXT_nonuniform_qualifier : require
 #extension GL_EXT_ray_query : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_GOOGLE_include_directive : require
 
-layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+// Native RDNA 4 Wave32 single-wave workgroup (8x4 = 32 threads):
+// - ZERO sibling-wave tail latency when sky tiles early-out
+// - Single pure-hardware opaque rayQueryEXT stack (1024 B LDS -> ZERO LDS occupancy limit!)
+// - Skips 100% of skybox & out-of-range shading on misses
+layout(local_size_x = 8, local_size_y = 4, local_size_z = 1) in;
 
 // Set 0: post_desc_layout
 layout(set = 0, binding = 7) uniform sampler2D u_depth;
@@ -134,7 +139,8 @@ void main() {
         return;
     }
 
-    vec2 v_uv = (vec2(gid) + 0.5) * pc.dst_info.zw;
+    vec2 step_uv = pc.dst_info.zw;
+    vec2 v_uv = (vec2(gid) + 0.5) * step_uv;
     vec2 vp_span = max(pc.uv_bounds.zw - pc.uv_bounds.xy, vec2(1e-4));
     vec2 uv_min = pc.uv_bounds.xy + pc.src_info.xy * 0.5;
     vec2 uv_max = pc.uv_bounds.zw - pc.src_info.xy * 0.5;
@@ -155,30 +161,18 @@ void main() {
     }
     vec3 P = world_pos_from_uv(v_uv, z_c);
 
-    // Min-derivative world-space normal reconstruction (crisp corners, zero silhouette halos)
-    vec2 step_uv = pc.dst_info.zw;
-    vec2 uv_r = v_uv + vec2(step_uv.x, 0.0);
-    vec2 uv_l = v_uv - vec2(step_uv.x, 0.0);
-    vec2 uv_d = v_uv + vec2(0.0, step_uv.y);
-    vec2 uv_u = v_uv - vec2(0.0, step_uv.y);
+    vec2 uv_step_hdr = step_uv * vp_span;
+    float zr = linear_depth_from_buf(textureLod(u_depth, clamp(hdr_uv + vec2(uv_step_hdr.x, 0.0), uv_min, uv_max), 0.0).r);
+    float zl = linear_depth_from_buf(textureLod(u_depth, clamp(hdr_uv - vec2(uv_step_hdr.x, 0.0), uv_min, uv_max), 0.0).r);
+    float zd = linear_depth_from_buf(textureLod(u_depth, clamp(hdr_uv + vec2(0.0, uv_step_hdr.y), uv_min, uv_max), 0.0).r);
+    float zu = linear_depth_from_buf(textureLod(u_depth, clamp(hdr_uv - vec2(0.0, uv_step_hdr.y), uv_min, uv_max), 0.0).r);
 
-    float dr = textureLod(u_depth, clamp(pc.uv_bounds.xy + uv_r * vp_span, uv_min, uv_max), 0.0).r;
-    float dl = textureLod(u_depth, clamp(pc.uv_bounds.xy + uv_l * vp_span, uv_min, uv_max), 0.0).r;
-    float dd = textureLod(u_depth, clamp(pc.uv_bounds.xy + uv_d * vp_span, uv_min, uv_max), 0.0).r;
-    float du = textureLod(u_depth, clamp(pc.uv_bounds.xy + uv_u * vp_span, uv_min, uv_max), 0.0).r;
-
-    float zr = linear_depth_from_buf(dr);
-    float zl = linear_depth_from_buf(dl);
-    float zd = linear_depth_from_buf(dd);
-    float zu = linear_depth_from_buf(du);
-
-    vec3 Pr = world_pos_from_uv(uv_r, zr);
-    vec3 Pl = world_pos_from_uv(uv_l, zl);
-    vec3 Pd = world_pos_from_uv(uv_d, zd);
-    vec3 Pu = world_pos_from_uv(uv_u, zu);
-
-    vec3 dx_p = (abs(zr - z_c) < abs(z_c - zl)) ? (Pr - P) : (P - Pl);
-    vec3 dy_p = (abs(zd - z_c) < abs(z_c - zu)) ? (Pd - P) : (P - Pu);
+    vec3 dx_p = (abs(zr - z_c) < abs(z_c - zl))
+        ? (world_pos_from_uv(v_uv + vec2(step_uv.x, 0.0), zr) - P)
+        : (P - world_pos_from_uv(v_uv - vec2(step_uv.x, 0.0), zl));
+    vec3 dy_p = (abs(zd - z_c) < abs(z_c - zu))
+        ? (world_pos_from_uv(v_uv + vec2(0.0, step_uv.y), zd) - P)
+        : (P - world_pos_from_uv(v_uv - vec2(0.0, step_uv.y), zu));
     vec3 N = cross(dx_p, dy_p);
     float n2 = dot(N, N);
     if (n2 < 1e-10) {
@@ -199,7 +193,6 @@ void main() {
     bool want_gi = gi_str > 0.001;
     uint n_samples = clamp((u_post.modes.w >> 8u) & 0xFFu, 1u, 8u);
 
-    // Distance-scaled bias prevents half-res depth discretization from self-intersecting flat walls
     float bias = max(0.85, z_c * 0.0035);
     vec3 ray_orig = P + N * bias + to_cam * (bias * 0.45);
     vec3 tang, bitang;
@@ -209,48 +202,52 @@ void main() {
     float h1 = rt_ign(vec2(gid) + vec2(43.0, 19.0));
     const float GOLDEN = 2.39996323;
 
-    float ao_occ = 0.0;
-    vec3 gi_acc = vec3(0.0);
+    float16_t ao_occ = 0.0hf;
+    f16vec3 gi_acc = f16vec3(0.0hf);
     float max_t = want_gi ? max(ao_rad, gi_rad) : ao_rad;
+    float inv_ao_rad = 1.0 / ao_rad;
+    // Pure hardware BVH8 opaque traversal for half-res blurred 1-bounce RTAO/GI (zero candidate loop!)
+    uint rflags = want_gi
+        ? gl_RayFlagsOpaqueEXT
+        : (gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT);
 
     for (uint i = 0u; i < n_samples; ++i) {
-        // Cosine-weighted stratified hemisphere sample rotated by IGN
         float u1 = fract((float(i) + h0) / float(n_samples));
         float u2 = float(i) * GOLDEN + h1 * 6.2831853;
         float r = sqrt(clamp(u1 * 0.92 + 0.04, 0.02, 0.96));
         float z_h = sqrt(max(1.0 - r * r, 0.04));
         vec3 dir = normalize(tang * (cos(u2) * r) + bitang * (sin(u2) * r) + N * z_h);
 
-        if (!want_gi) {
-            if (rt_trace_occluded(ray_orig, dir, 0.1, ao_rad, RT_MASK_ALL)) {
-                ao_occ += 1.0;
-            }
-        } else {
-            float hit_t = -1.0;
-            vec3 rad = rt_trace_radiance(ray_orig, dir, 0.1, max_t, RT_MASK_ALL, 2.0, hit_t);
-            if (hit_t > 0.0) {
+        rayQueryEXT rq;
+        rayQueryInitializeEXT(rq, u_tlas, rflags, RT_MASK_ALL, ray_orig, 0.1, dir, max_t);
+        rayQueryProceedEXT(rq);
+        if (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
+            if (!want_gi) {
+                ao_occ += 1.0hf;
+            } else {
+                float hit_t = rayQueryGetIntersectionTEXT(rq, true);
                 if (hit_t < ao_rad) {
-                    float f = 1.0 - (hit_t / ao_rad);
-                    ao_occ += f * f;
+                    float f = 1.0 - (hit_t * inv_ao_rad);
+                    ao_occ += float16_t(f * f);
                 }
                 if (hit_t < gi_rad) {
-                    // Pure geometry-to-geometry bounce (skips sky misses since VRAD already has skylight!)
+                    vec3 rad = rt_shade_committed_hit(rq, ray_orig, dir, hit_t, 2.0);
                     float falloff = 1.0 - smoothstep(gi_rad * 0.35, gi_rad, hit_t);
-                    gi_acc += clamp(rad, vec3(0.0), vec3(4.5)) * falloff;
+                    gi_acc += f16vec3(clamp(rad, vec3(0.0), vec3(4.5)) * falloff);
                 }
             }
         }
     }
 
     float inv_n = 1.0 / float(n_samples);
-    float ao = 1.0 - clamp(ao_occ * inv_n, 0.0, 1.0);
+    float ao = 1.0 - clamp(float(ao_occ) * inv_n, 0.0, 1.0);
     float dist_fade = 1.0 - smoothstep(1600.0, 3400.0, z_c);
     ao = mix(1.0, pow(clamp(ao, 0.0, 1.0), max(u_post.ao_params.z, 0.35)), dist_fade);
     if (ao_str <= 0.001) {
         ao = 1.0;
     }
 
-    vec3 gi = gi_acc * (inv_n * dist_fade);
+    vec3 gi = vec3(gi_acc) * (inv_n * dist_fade);
     imageStore(u_ao_dst, gid, vec4(ao, z_c, 0.0, 0.0));
     imageStore(u_gi_dst, gid, vec4(gi, z_c));
 }

@@ -733,33 +733,13 @@ void main() {
 
     float phong_mask = basemap_phong ? albedo.a : (bump_id != 0u ? bump_alpha : 1.0);
 
-    // Exact Valve `InvulnLevel` + `LessOrEqual` + `Sine(period=0.3)` + `Equals` proxy chain
-    // (`c_tf_player.cpp:1771-1819`, `*_invun.vmt`, `models/effects/invulnfx_{red,blue}.vmt`):
-    // - Steady full Uber (`invuln_state != 2`): `$selfIllumFresnelMinMaxExp = [0, 18, 13]`, `$phongboost = 1.0`
-    // - Wearing off (`TF_COND_INVULNERABLE_WEARINGOFF`, `invuln_state == 2`):
-    //   0.3s sine pulses `fmax` in `[-31..18]` (driving diffuse black on troughs!), `exp` in `[1..13]`, `phongboost` in `[0..1]`.
+    // Exact Valve `InvulnLevel` + `Sine(period=0.3)` phong boost (selfillum Fresnel params
+    // deferred to Step 6 so 3 VGPRs aren't held live across shadows/dlights/Phong/rim/envmap!)
     float eff_phong_boost = has_phong ? u_materials[mat_id].phong_params.y : 0.0;
-    float sif_min = 0.0;
-    float sif_max = 0.0;
-    float sif_exp = 1.0;
     if (has_invuln_proxy) {
-        if (invuln_state == 2u) {
-            float s01 = sin(6.28318530718 * (cur_time / 0.3)) * 0.5 + 0.5;
-            sif_min = 0.0;
-            sif_max = mix(-31.0, 18.0, s01);
-            sif_exp = mix(1.0, 13.0, s01);
-            eff_phong_boost = mix(0.0, 1.0, s01);
-        } else {
-            sif_min = 0.0;
-            sif_max = 18.0;
-            sif_exp = 13.0;
-            eff_phong_boost = 1.0;
-        }
-    } else if (is_selfillum && has_selfillum_fresnel) {
-        vec3 fp = u_materials[mat_id].fx_params.xyz;
-        sif_min = fp.x;
-        sif_max = fp.y;
-        sif_exp = fp.z;
+        eff_phong_boost = (invuln_state == 2u)
+            ? (sin(6.28318530718 * (cur_time / 0.3)) * 0.5 + 0.5)
+            : 1.0;
     }
 
     // Exact Valve `ItemTintColor` + `SelectFirstIfNonZero` + `$blendtintbybasealpha` +
@@ -806,35 +786,9 @@ void main() {
     float k_ndotl_raw = dot(n, local_key_dir);
     float k_ndotl_pos = max(k_ndotl_raw, 0.0);
 
-    // 1. Per-entity linear HDR VRAD Leaf Ambient Hemisphere (exact 1.0x Valve HDR scale!)
-    float lm_scale = max(u_scene.sky_vscale_1.z, 1.0);
+    // Evaluate dlights & player/RT shadows BEFORE lightwarp/ambient terms to cut ~9 live VGPRs
+    // across shadow PCF & ray traversal (100% identical floating-point results in Vanilla!)
     float sun_vis = pc.amb_top_sun.a;
-    vec3 vrad_amb = mix(pc.amb_bot_burn.rgb, pc.amb_top_sun.rgb, n.z * 0.5 + 0.5);
-
-    // Derive local key lamp tint softly from room upper ambient chroma (warm indoor lamps, neutral outdoor)
-    vec3 top_c = max(pc.amb_top_sun.rgb, vec3(0.02));
-    float top_y = max(dot(top_c, vec3(0.299, 0.587, 0.114)), 0.02);
-    vec3 key_tint = mix(vec3(1.0, 0.96, 0.90), clamp(top_c / top_y, vec3(0.65), vec3(1.35)), 0.55);
-    vec3 local_key_col = key_tint * local_key_luma;
-
-    // 2. Exact Valve TF2 Illustrative Rendering (`$lightwarptexture` VTF sampled linearly at LOD 0 * 2.0!)
-    vec3 diffuse_warp = (sun_vis > 0.0)
-        ? eval_lightwarp(lightwarp_id, use_halflambert, ndotl_raw)
-        : vec3(0.0);
-    vec3 local_warp = (local_key_luma > 0.004)
-        ? eval_lightwarp(lightwarp_id, use_halflambert, k_ndotl_raw)
-        : vec3(0.0);
-#ifdef STYLE_CUSTOM
-    if (u_scene.st_model_light.w < 0.999) {
-        float lw_mix = clamp(u_scene.st_model_light.w, 0.0, 1.0);
-        diffuse_warp = mix(vec3(ndotl_pos), diffuse_warp, lw_mix);
-        local_warp = mix(vec3(k_ndotl_pos), local_warp, lw_mix);
-    }
-#endif
-
-    // Exact VRAD `emit_skylight` linear HDR radiance (`lm_scale = 1.0` on HDR maps):
-    // combined with TF2's `2.0 * lightwarp` (peaking ~1.5x on lit side), matches Valve `skin_ps20b.fxc`!
-    vec3 sun_col = u_scene.sun_color_fog_start.rgb * lm_scale;
     vec3 dlight = eval_dlights(v_world_pos, n);
 #ifdef RT_HYBRID
     bool rt_model_ok = (u_scene.st_rt_flags.x & 1u) != 0u;
@@ -866,6 +820,35 @@ void main() {
         ? eval_player_shadows(v_world_pos, geo_n, shadow_slot)
         : vec3(1.0);
 #endif
+
+    // 1. Per-entity linear HDR VRAD Leaf Ambient Hemisphere (exact 1.0x Valve HDR scale!)
+    float lm_scale = max(u_scene.sky_vscale_1.z, 1.0);
+    vec3 vrad_amb = mix(pc.amb_bot_burn.rgb, pc.amb_top_sun.rgb, n.z * 0.5 + 0.5);
+
+    // Derive local key lamp tint softly from room upper ambient chroma (warm indoor lamps, neutral outdoor)
+    vec3 top_c = max(pc.amb_top_sun.rgb, vec3(0.02));
+    float top_y = max(dot(top_c, vec3(0.299, 0.587, 0.114)), 0.02);
+    vec3 key_tint = mix(vec3(1.0, 0.96, 0.90), clamp(top_c / top_y, vec3(0.65), vec3(1.35)), 0.55);
+    vec3 local_key_col = key_tint * local_key_luma;
+
+    // 2. Exact Valve TF2 Illustrative Rendering (`$lightwarptexture` VTF sampled linearly at LOD 0 * 2.0!)
+    vec3 diffuse_warp = (sun_vis > 0.0)
+        ? eval_lightwarp(lightwarp_id, use_halflambert, ndotl_raw)
+        : vec3(0.0);
+    vec3 local_warp = (local_key_luma > 0.004)
+        ? eval_lightwarp(lightwarp_id, use_halflambert, k_ndotl_raw)
+        : vec3(0.0);
+#ifdef STYLE_CUSTOM
+    if (u_scene.st_model_light.w < 0.999) {
+        float lw_mix = clamp(u_scene.st_model_light.w, 0.0, 1.0);
+        diffuse_warp = mix(vec3(ndotl_pos), diffuse_warp, lw_mix);
+        local_warp = mix(vec3(k_ndotl_pos), local_warp, lw_mix);
+    }
+#endif
+
+    // Exact VRAD `emit_skylight` linear HDR radiance (`lm_scale = 1.0` on HDR maps):
+    // combined with TF2's `2.0 * lightwarp` (peaking ~1.5x on lit side), matches Valve `skin_ps20b.fxc`!
+    vec3 sun_col = u_scene.sun_color_fog_start.rgb * lm_scale;
 #ifdef STYLE_CUSTOM
     vec3 diffuse_light = (
         vrad_amb * u_scene.st_model_light.x
@@ -995,31 +978,46 @@ void main() {
     }
 
     // 5. Real baked BSP `env_cubemap` OR dedicated Uber studio cubemap (`effects/invun_red`, `effects/cubemapper`)
+    //    Merged into ONE single `rt_trace_radiance` call site in `RT_HYBRID` (halves code size & VRAM scratch!)
     vec3 env_spec = vec3(0.0);
     if (has_envmap) {
         vec3 env_tint = u_materials[mat_id].env_rim_tint.rgb;
-        if (char_cm_slot != 0u) {
-            // Exact Valve `skin_ps20b.fxc:231-242`: crisp LOD 0 reflection, full view-angle chrome
-            // (`$envmapfresnel 0`), masked by `baseColor.a` when `SELFILLUMFRESNEL == 1`!
-            vec3 env_refl = textureLod(
+        vec3 env_refl = (char_cm_slot != 0u)
+            ? textureLod(
                 samplerCube(u_char_cubemaps[nonuniformEXT(char_cm_slot)], u_clamp_sampler),
                 refl_v,
                 0.0
-            ).rgb;
+            ).rgb
+            : sample_entity_env(refl_v, 1.0);
 #ifdef RT_HYBRID
-            if (rt_model_ok && u_scene.st_rt_refl.w > 0.001) {
-                // Live ray-traced map, skybox, explosion, & player chrome reflections on Übercharged mercenaries!
-                float hit_t;
-                vec3 rt_orig = is_vm_pass ? v_world_pos : (v_world_pos + geo_n * 1.8);
-                vec3 rt_uber = rt_trace_radiance(rt_orig, refl_v, is_vm_pass ? 10.0 : 0.75, 8000.0, RT_MASK_ALL, 0.5, hit_t);
-                // Keep Uber chrome bright & readable even in shadowed interiors
-                rt_uber = rt_uber * 1.45 + vec3(0.12);
-                env_refl = mix(env_refl, rt_uber, clamp(u_scene.st_rt_refl.w, 0.0, 1.0));
-                if (u_scene.st_rt_refl.w > 1.0) {
-                    env_refl *= u_scene.st_rt_refl.w;
+        float rt_str = (char_cm_slot != 0u) ? u_scene.st_rt_refl.w : u_scene.st_rt_refl.x;
+        if (rt_model_ok && rt_str > 0.001) {
+            vec3 rdir = refl_v;
+            float rt_lod = 0.5;
+            if (char_cm_slot == 0u) {
+                rt_lod = 1.0;
+                float rough = u_scene.st_rt_refl.y;
+                if (rough > 0.002) {
+                    vec3 tang, bitang;
+                    rt_make_onb(refl_v, tang, bitang);
+                    float a = rt_ign(gl_FragCoord.xy) * 6.2831853;
+                    float r = sqrt(rt_ign(gl_FragCoord.xy + vec2(17.0, 31.0))) * rough;
+                    rdir = normalize(refl_v + (tang * cos(a) + bitang * sin(a)) * r);
                 }
             }
+            float hit_t;
+            vec3 rt_orig = is_vm_pass ? v_world_pos : (v_world_pos + geo_n * 1.8);
+            vec3 rt_r = rt_trace_radiance(rt_orig, rdir, is_vm_pass ? 10.0 : 0.75, 8000.0, RT_MASK_ALL, rt_lod, hit_t);
+            if (char_cm_slot != 0u) {
+                rt_r = rt_r * 1.45 + vec3(0.12);
+            }
+            env_refl = mix(env_refl, rt_r, clamp(rt_str, 0.0, 1.0));
+            if (rt_str > 1.0) {
+                env_refl *= rt_str;
+            }
+        }
 #endif
+        if (char_cm_slot != 0u) {
             float env_mask = has_selfillum_fresnel
                 ? (norm_alpha_envmask ? 0.0 : albedo.a)
                 : (norm_alpha_envmask && bump_id != 0u ? bump_alpha : (base_alpha_envmask ? albedo.a : 1.0));
@@ -1029,27 +1027,6 @@ void main() {
             env_spec = env_refl * env_tint * env_mask;
 #endif
         } else {
-            vec3 env_refl = sample_entity_env(refl_v, 1.0);
-#ifdef RT_HYBRID
-            if (rt_model_ok && u_scene.st_rt_refl.x > 0.001) {
-                vec3 rdir = refl_v;
-                float rough = u_scene.st_rt_refl.y;
-                if (rough > 0.002) {
-                    vec3 tang, bitang;
-                    rt_make_onb(refl_v, tang, bitang);
-                    float a = rt_ign(gl_FragCoord.xy) * 6.2831853;
-                    float r = sqrt(rt_ign(gl_FragCoord.xy + vec2(17.0, 31.0))) * rough;
-                    rdir = normalize(refl_v + (tang * cos(a) + bitang * sin(a)) * r);
-                }
-                float hit_t;
-                vec3 rt_orig = is_vm_pass ? v_world_pos : (v_world_pos + geo_n * 1.8);
-                vec3 rt_m = rt_trace_radiance(rt_orig, rdir, is_vm_pass ? 10.0 : 0.75, 8000.0, RT_MASK_ALL, 1.0, hit_t);
-                env_refl = mix(env_refl, rt_m, clamp(u_scene.st_rt_refl.x, 0.0, 1.0));
-                if (u_scene.st_rt_refl.x > 1.0) {
-                    env_refl *= u_scene.st_rt_refl.x;
-                }
-            }
-#endif
             float env_mask = 1.0;
             if (norm_alpha_envmask && bump_id != 0u) {
                 env_mask = bump_alpha;
@@ -1080,6 +1057,26 @@ void main() {
         uint sip = tex_slots.w;
         vec3 si_tint = vec3(float(sip & 0xFFu), float((sip >> 8u) & 0xFFu), float((sip >> 16u) & 0xFFu)) / 127.0;
         if (has_selfillum_fresnel) {
+            float sif_min;
+            float sif_max;
+            float sif_exp;
+            if (has_invuln_proxy) {
+                if (invuln_state == 2u) {
+                    float s01 = sin(6.28318530718 * (cur_time / 0.3)) * 0.5 + 0.5;
+                    sif_min = 0.0;
+                    sif_max = mix(-31.0, 18.0, s01);
+                    sif_exp = mix(1.0, 13.0, s01);
+                } else {
+                    sif_min = 0.0;
+                    sif_max = 18.0;
+                    sif_exp = 13.0;
+                }
+            } else {
+                vec3 fp = u_materials[mat_id].fx_params.xyz;
+                sif_min = fp.x;
+                sif_max = fp.y;
+                sif_exp = fp.z;
+            }
             // Uses UNBUMPED smooth vertex normal `geo_n` (`skin_ps20b.fxc:318`)!
             float fl_bias = (abs(sif_max) > 1e-5) ? (sif_min / sif_max) : 0.0;
             float fl_scale = 1.0 - fl_bias;

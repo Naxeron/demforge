@@ -3738,39 +3738,59 @@ impl EntityWorld {
                     (TrackSlot::ItemDefIndex, DecodedValue::Int(id)) => {
                         let d = id.clamp(0, u16::MAX as i32) as u16;
                         m.item_def_index = d;
-                        self.weapons[eid].item_def_index = d;
+                        if let Some(w) = self.weapons.get_mut(eid) {
+                            w.item_def_index = d;
+                        }
                     }
                     (TrackSlot::ItemIdLow, DecodedValue::Int(v)) => {
-                        self.weapons[eid].item_id_low = v as u32;
+                        if let Some(w) = self.weapons.get_mut(eid) {
+                            w.item_id_low = v as u32;
+                        }
                     }
                     (TrackSlot::ItemIdHigh, DecodedValue::Int(v)) => {
-                        self.weapons[eid].item_id_high = v as u32;
+                        if let Some(w) = self.weapons.get_mut(eid) {
+                            w.item_id_high = v as u32;
+                        }
                     }
                     (TrackSlot::OwnerEntity, DecodedValue::Int(h)) => {
                         let own = (h as u32 & 0x7FF) as u16;
                         m.owner_entity = own;
-                        self.weapons[eid].owner_entity = own;
+                        if let Some(w) = self.weapons.get_mut(eid) {
+                            w.owner_entity = own;
+                        }
                     }
                     (TrackSlot::HealingTarget, DecodedValue::Int(h)) => {
                         m.healing_target = (h as u32 & 0x7FF) as u16;
                     }
                     (TrackSlot::WorldModelIndex, DecodedValue::Int(mi)) => {
-                        self.weapons[eid].world_model_index = encode_model_index(mi);
+                        if let Some(w) = self.weapons.get_mut(eid) {
+                            w.world_model_index = encode_model_index(mi);
+                        }
                     }
                     (TrackSlot::ModelIndex, DecodedValue::Int(mi)) => {
-                        self.weapons[eid].model_index = encode_model_index(mi);
+                        if let Some(w) = self.weapons.get_mut(eid) {
+                            w.model_index = encode_model_index(mi);
+                        }
                     }
                     (TrackSlot::WeaponClip1, DecodedValue::Int(c)) => {
-                        self.weapons[eid].clip1 = (c - 1).clamp(-1, 999) as i16;
+                        if let Some(w) = self.weapons.get_mut(eid) {
+                            w.clip1 = (c - 1).clamp(-1, 999) as i16;
+                        }
                     }
                     (TrackSlot::AttrLen(list), DecodedValue::Int(len)) => {
-                        apply_weapon_attr_len(&mut self.weapons[eid], list, len);
+                        if let Some(w) = self.weapons.get_mut(eid) {
+                            apply_weapon_attr_len(w, list, len);
+                        }
                     }
                     (TrackSlot::AttrDefIndex(packed), DecodedValue::Int(def_id)) => {
-                        apply_weapon_attr_def(&mut self.weapons[eid], packed, def_id);
+                        if let Some(w) = self.weapons.get_mut(eid) {
+                            apply_weapon_attr_def(w, packed, def_id);
+                        }
                     }
                     (TrackSlot::AttrRawVal(packed), DecodedValue::Int(raw_i)) => {
-                        apply_weapon_attr_val(&mut self.weapons[eid], packed, raw_i as u32);
+                        if let Some(w) = self.weapons.get_mut(eid) {
+                            apply_weapon_attr_val(w, packed, raw_i as u32);
+                        }
                     }
                     _ => {}
                 }

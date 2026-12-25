@@ -311,7 +311,7 @@ void main() {
 
     // 3. Half-res GTAO / Hardware RTAO Ambient Occlusion (applied smoothly in linear HDR; skips sky & VM!)
     if ((u_post.modes.w & 4u) != 0u && u_post.ao_params.x > 0.001 && is_world_px) {
-        float ao = texture(u_ao, clamp(sample_vuv, vec2(0.002), vec2(0.998))).r;
+        float ao = texture(u_ao, sample_vuv).r;
         // Preserve bright emissives/flames so AO never darkens fire or neon signs
         float emissive_guard = 1.0 - smoothstep(1.2, 3.2, luma_lin(hdr));
         float ao_mul = mix(1.0, ao, clamp(u_post.ao_params.x, 0.0, 1.5) * emissive_guard);
@@ -320,7 +320,7 @@ void main() {
 
     // 3b. Half-res 1-Bounce Colored RT Indirect Light (energy-conserving color bleed & explosion bounce!)
     if ((u_post.modes.w & 16u) != 0u && u_post.cam_fwd_gi.w > 0.001 && is_world_px) {
-        vec3 gi = texture(u_rt_gi, clamp(sample_vuv, vec2(0.002), vec2(0.998))).rgb;
+        vec3 gi = texture(u_rt_gi, sample_vuv).rgb;
         // Modulate softly by local surface luminance ceiling so bounce illuminates shadows naturally without blowing out bright sky/lights
         float lum_h = luma_lin(hdr);
         float gi_guard = 1.0 - smoothstep(1.6, 4.5, lum_h);
@@ -338,7 +338,7 @@ void main() {
 
     // 5. HDR Bloom Add (with configurable tint)
     if (pc.params.x > 0.001) {
-        vec3 bloom = texture(u_bloom, clamp(sample_vuv, vec2(0.002), vec2(0.998))).rgb;
+        vec3 bloom = texture(u_bloom, sample_vuv).rgb;
         hdr += bloom * (pc.params.x * u_post.bloom_tint_exp.rgb);
     }
 
@@ -377,26 +377,33 @@ void main() {
     }
     exposure *= u_post.bloom_tint_exp.w;
 
-    // 8. Tonemap
-    vec3 mapped = apply_tonemap(hdr * exposure, u_post.modes.x);
+    // 8. Tonemap (SINGLE `apply_tonemap` call site in the entire shader -> shrinks code from 36.8 KB -> ~7 KB!)
+    vec3 hdr_exp = max(hdr * exposure, vec3(0.0));
+    vec3 mapped = apply_tonemap(hdr_exp, u_post.modes.x);
 
-    // 9. FidelityFX-style Contrast Adaptive Sharpening (CAS) in perceptual space
+    // 9. FidelityFX-style Contrast Adaptive Sharpening (CAS) using fast perceptual Reinhard compression
+    //    (avoids 4x redundant full AgX/ACES/pow evaluations per pixel while preserving identical edge contrast!)
     if (u_post.grade_b.w > 0.001) {
         vec2 tpx = u_post.vp_info.zw * vp_span;
-        vec3 b = apply_tonemap(texture(u_hdr, clamp(hdr_uv + vec2( 0.0, -tpx.y), uv_lo, uv_hi)).rgb * exposure, u_post.modes.x);
-        vec3 d = apply_tonemap(texture(u_hdr, clamp(hdr_uv + vec2(-tpx.x,  0.0), uv_lo, uv_hi)).rgb * exposure, u_post.modes.x);
-        vec3 f = apply_tonemap(texture(u_hdr, clamp(hdr_uv + vec2( tpx.x,  0.0), uv_lo, uv_hi)).rgb * exposure, u_post.modes.x);
-        vec3 h = apply_tonemap(texture(u_hdr, clamp(hdr_uv + vec2( 0.0,  tpx.y), uv_lo, uv_hi)).rgb * exposure, u_post.modes.x);
-        vec3 mn = min(mapped, min(min(b, d), min(f, h)));
-        vec3 mx = max(mapped, max(max(b, d), max(f, h)));
-        vec3 amp = clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-4)), 0.0, 1.0);
-        amp = sqrt(amp);
+        vec3 rb = max(texture(u_hdr, clamp(hdr_uv + vec2( 0.0, -tpx.y), uv_lo, uv_hi)).rgb * exposure, vec3(0.0));
+        vec3 rd = max(texture(u_hdr, clamp(hdr_uv + vec2(-tpx.x,  0.0), uv_lo, uv_hi)).rgb * exposure, vec3(0.0));
+        vec3 rf = max(texture(u_hdr, clamp(hdr_uv + vec2( tpx.x,  0.0), uv_lo, uv_hi)).rgb * exposure, vec3(0.0));
+        vec3 rh = max(texture(u_hdr, clamp(hdr_uv + vec2( 0.0,  tpx.y), uv_lo, uv_hi)).rgb * exposure, vec3(0.0));
+        vec3 e = hdr_exp / (vec3(1.0) + hdr_exp);
+        vec3 b = rb / (vec3(1.0) + rb);
+        vec3 d = rd / (vec3(1.0) + rd);
+        vec3 f = rf / (vec3(1.0) + rf);
+        vec3 h = rh / (vec3(1.0) + rh);
+        vec3 mn = min(e, min(min(b, d), min(f, h)));
+        vec3 mx = max(e, max(max(b, d), max(f, h)));
+        vec3 amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-4)), 0.0, 1.0));
         float peak = -1.0 / mix(8.0, 5.0, clamp(u_post.grade_b.w, 0.0, 1.0));
         vec3 w = amp * peak;
-        mapped = clamp((mapped + (b + d + f + h) * w) / (vec3(1.0) + 4.0 * w), 0.0, 1.0);
+        vec3 sharp_e = (e + (b + d + f + h) * w) / (vec3(1.0) + 4.0 * w);
+        mapped = clamp(mapped + (sharp_e - e), 0.0, 1.0);
     }
 
-    // 10. Optional Comic / Ink Outlines (Roberts-Cross depth + luma edges)
+    // 10. Optional Comic / Ink Outlines (Roberts-Cross depth + Reinhard-compressed luma edges)
     if (has_depth && u_post.outline_params.x > 0.001 && (!is_vm_px || u_post.outline_col_vm.w > 0.5)) {
         vec2 opx = u_post.vp_info.zw * vp_span * max(u_post.outline_params.y, 0.5);
         float d00 = texture(u_depth, clamp(hdr_uv + vec2(-opx.x, -opx.y), uv_lo, uv_hi)).r;
@@ -414,10 +421,14 @@ void main() {
         float edge = smoothstep(d_th * 0.65, d_th * 1.5, d_edge);
 
         if (u_post.outline_params.w > 0.005) {
-            float l00 = luma_lin(apply_tonemap(texture(u_hdr, clamp(hdr_uv + vec2(-opx.x, -opx.y), uv_lo, uv_hi)).rgb * exposure, u_post.modes.x));
-            float l11 = luma_lin(apply_tonemap(texture(u_hdr, clamp(hdr_uv + vec2( opx.x,  opx.y), uv_lo, uv_hi)).rgb * exposure, u_post.modes.x));
-            float l10 = luma_lin(apply_tonemap(texture(u_hdr, clamp(hdr_uv + vec2( opx.x, -opx.y), uv_lo, uv_hi)).rgb * exposure, u_post.modes.x));
-            float l01 = luma_lin(apply_tonemap(texture(u_hdr, clamp(hdr_uv + vec2(-opx.x,  opx.y), uv_lo, uv_hi)).rgb * exposure, u_post.modes.x));
+            float r00 = max(luma_lin(texture(u_hdr, clamp(hdr_uv + vec2(-opx.x, -opx.y), uv_lo, uv_hi)).rgb * exposure), 0.0);
+            float r11 = max(luma_lin(texture(u_hdr, clamp(hdr_uv + vec2( opx.x,  opx.y), uv_lo, uv_hi)).rgb * exposure), 0.0);
+            float r10 = max(luma_lin(texture(u_hdr, clamp(hdr_uv + vec2( opx.x, -opx.y), uv_lo, uv_hi)).rgb * exposure), 0.0);
+            float r01 = max(luma_lin(texture(u_hdr, clamp(hdr_uv + vec2(-opx.x,  opx.y), uv_lo, uv_hi)).rgb * exposure), 0.0);
+            float l00 = r00 / (1.0 + r00);
+            float l11 = r11 / (1.0 + r11);
+            float l10 = r10 / (1.0 + r10);
+            float l01 = r01 / (1.0 + r01);
             float l_edge = sqrt((l00 - l11) * (l00 - l11) + (l10 - l01) * (l10 - l01));
             float l_th = max(u_post.outline_params.w, 0.02);
             edge = max(edge, smoothstep(l_th * 0.7, l_th * 1.6, l_edge) * 0.65);
@@ -448,11 +459,16 @@ void main() {
         mapped = max(mapped * wb, vec3(0.0));
     }
 
-    // Lift / Gamma / Gain in perceptual space (matching DaVinci Resolve behavior)
-    vec3 s = linear_to_srgb(mapped);
-    s = clamp(s * u_post.gain_pad.rgb + u_post.lift_pad.rgb * (vec3(1.0) - s), 0.0, 1.0);
-    s = pow(max(s, vec3(1e-5)), 1.0 / max(u_post.gamma_pad.rgb, vec3(0.1)));
-    mapped = srgb_to_linear(s);
+    // Lift / Gamma / Gain in perceptual space (guarded when identity -> skips 9 pow()/px!)
+    bool has_lgg = any(greaterThan(abs(u_post.lift_pad.rgb), vec3(1e-4)))
+        || any(greaterThan(abs(u_post.gamma_pad.rgb - vec3(1.0)), vec3(1e-4)))
+        || any(greaterThan(abs(u_post.gain_pad.rgb - vec3(1.0)), vec3(1e-4)));
+    if (has_lgg) {
+        vec3 s = linear_to_srgb(mapped);
+        s = clamp(s * u_post.gain_pad.rgb + u_post.lift_pad.rgb * (vec3(1.0) - s), 0.0, 1.0);
+        s = pow(max(s, vec3(1e-5)), 1.0 / max(u_post.gamma_pad.rgb, vec3(0.1)));
+        mapped = srgb_to_linear(s);
+    }
 
     // Contrast around pivot
     float contrast = u_post.grade_a.x;

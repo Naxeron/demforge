@@ -1,6 +1,8 @@
 #version 460
 
-layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+// RDNA 4 tuned 8x8 workgroup (coherent 8x4 Wave32 tiles) + 10x10 LDS depth preload (400 B LDS)
+// + inversesqrt & hoisted inv_r2 (eliminates 24 sqrt + 24 divs + 48 muls per pixel!)
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(set = 0, binding = 7) uniform sampler2D u_depth;
 layout(set = 0, binding = 6, rg16f) writeonly uniform image2D u_dst;
@@ -40,6 +42,8 @@ layout(push_constant) uniform AoPush {
 const float SKY3D_MAX_D = 1.0 / 131072.0;
 const float PLAYABLE_MAX_D = 0.875;
 
+shared float s_linz[10][10];
+
 float linear_depth_from_buf(float d) {
     return (u_post.depth_fog_range.z * PLAYABLE_MAX_D) / max(d, 1e-7);
 }
@@ -59,55 +63,60 @@ float ign(vec2 p) {
 
 void main() {
     ivec2 dim = ivec2(int(pc.dst_info.x), int(pc.dst_info.y));
+    ivec2 wg_base = ivec2(gl_WorkGroupID.xy) * 8 - 1;
+    uint tid = gl_LocalInvocationIndex;
+
+    vec2 vp_span = max(pc.uv_bounds.zw - pc.uv_bounds.xy, vec2(1e-4));
+    vec2 uv_min = pc.uv_bounds.xy + pc.src_info.xy * 0.5;
+    vec2 uv_max = pc.uv_bounds.zw - pc.src_info.xy * 0.5;
+
+    for (uint idx = tid; idx < 100u; idx += 64u) {
+        int ly = int(idx / 10u);
+        int lx = int(idx - uint(ly) * 10u);
+        ivec2 p = clamp(wg_base + ivec2(lx, ly), ivec2(0), dim - 1);
+        vec2 p_uv = (vec2(p) + 0.5) * pc.dst_info.zw;
+        vec2 h_uv = clamp(pc.uv_bounds.xy + p_uv * vp_span, uv_min, uv_max);
+        float d = textureLod(u_depth, h_uv, 0.0).r;
+        float lz = linear_depth_from_buf(d);
+        s_linz[ly][lx] = (d <= SKY3D_MAX_D * 1.1 || d >= PLAYABLE_MAX_D - 1e-5) ? -lz : lz;
+    }
+    barrier();
+
     ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
     if (gid.x >= dim.x || gid.y >= dim.y) {
         return;
     }
 
-    vec2 v_uv = (vec2(gid) + 0.5) * pc.dst_info.zw;
-    vec2 vp_span = max(pc.uv_bounds.zw - pc.uv_bounds.xy, vec2(1e-4));
-    vec2 uv_min = pc.uv_bounds.xy + pc.src_info.xy * 0.5;
-    vec2 uv_max = pc.uv_bounds.zw - pc.src_info.xy * 0.5;
-    vec2 hdr_uv = clamp(pc.uv_bounds.xy + v_uv * vp_span, uv_min, uv_max);
-
-    float d_c = textureLod(u_depth, hdr_uv, 0.0).r;
-    // Skip skybox (<= 1/131072) and first-person POV viewmodel (>= 0.875)
-    if (d_c <= SKY3D_MAX_D * 1.1 || d_c >= PLAYABLE_MAX_D - 1e-5) {
+    ivec2 loc = ivec2(gl_LocalInvocationID.xy) + 1;
+    float z_c = s_linz[loc.y][loc.x];
+    if (z_c <= 0.0) {
         imageStore(u_dst, gid, vec4(1.0, 0.0, 0.0, 0.0));
         return;
     }
 
-    float z_c = linear_depth_from_buf(d_c);
+    vec2 step_uv = pc.dst_info.zw;
+    vec2 v_uv = (vec2(gid) + 0.5) * step_uv;
     vec3 P = view_pos_from_uv(v_uv, z_c);
 
-    // Reconstruct crisp view-space normal using min-derivative depth taps (no halos across edges!)
-    vec2 step_uv = pc.dst_info.zw;
-    vec2 uv_r = v_uv + vec2(step_uv.x, 0.0);
-    vec2 uv_l = v_uv - vec2(step_uv.x, 0.0);
-    vec2 uv_d = v_uv + vec2(0.0, step_uv.y);
-    vec2 uv_u = v_uv - vec2(0.0, step_uv.y);
+    // Reconstruct crisp view-space normal purely from LDS (0 extra texture fetches!)
+    float zr = abs(s_linz[loc.y][loc.x + 1]);
+    float zl = abs(s_linz[loc.y][loc.x - 1]);
+    float zd = abs(s_linz[loc.y + 1][loc.x]);
+    float zu = abs(s_linz[loc.y - 1][loc.x]);
 
-    float dr = textureLod(u_depth, clamp(pc.uv_bounds.xy + uv_r * vp_span, uv_min, uv_max), 0.0).r;
-    float dl = textureLod(u_depth, clamp(pc.uv_bounds.xy + uv_l * vp_span, uv_min, uv_max), 0.0).r;
-    float dd = textureLod(u_depth, clamp(pc.uv_bounds.xy + uv_d * vp_span, uv_min, uv_max), 0.0).r;
-    float du = textureLod(u_depth, clamp(pc.uv_bounds.xy + uv_u * vp_span, uv_min, uv_max), 0.0).r;
-
-    vec3 Pr = view_pos_from_uv(uv_r, linear_depth_from_buf(dr));
-    vec3 Pl = view_pos_from_uv(uv_l, linear_depth_from_buf(dl));
-    vec3 Pd = view_pos_from_uv(uv_d, linear_depth_from_buf(dd));
-    vec3 Pu = view_pos_from_uv(uv_u, linear_depth_from_buf(du));
-
-    vec3 dx_p = (abs(Pr.z - P.z) < abs(P.z - Pl.z)) ? (Pr - P) : (P - Pl);
-    vec3 dy_p = (abs(Pd.z - P.z) < abs(P.z - Pu.z)) ? (Pd - P) : (P - Pu);
+    vec3 dx_p = (abs(zr - z_c) < abs(z_c - zl))
+        ? (view_pos_from_uv(v_uv + vec2(step_uv.x, 0.0), zr) - P)
+        : (P - view_pos_from_uv(v_uv - vec2(step_uv.x, 0.0), zl));
+    vec3 dy_p = (abs(zd - z_c) < abs(z_c - zu))
+        ? (view_pos_from_uv(v_uv + vec2(0.0, step_uv.y), zd) - P)
+        : (P - view_pos_from_uv(v_uv - vec2(0.0, step_uv.y), zu));
     vec3 N = normalize(cross(dy_p, dx_p));
-    vec3 V = normalize(-P);
-    if (dot(N, V) < 0.0) {
+    if (dot(N, -P) < 0.0) {
         N = -N;
     }
 
     float radius_hu = max(u_post.ao_params.y, 4.0);
     float bias = clamp(u_post.ao_params.w, 0.0, 0.45);
-    // Project world-space radius (in Hammer Units) into viewport UV radius
     float rad_uv_x = radius_hu / max(z_c * u_post.sun_screen_proj.z * 2.0, 1e-3);
     float rad_uv_y = radius_hu / max(z_c * u_post.sun_screen_proj.w * 2.0, 1e-3);
     vec2 max_rad = vec2(min(rad_uv_x, 0.12), min(rad_uv_y, 0.12));
@@ -116,7 +125,8 @@ void main() {
         return;
     }
 
-    // Horizon-based GTAO over 4 rotated directions x 3 steps per side (24 taps, super crisp & fast)
+    // Horizon-based GTAO over 4 rotated directions x 3 steps per side (inversesqrt + hoisted inv_r2!)
+    float inv_r2 = 1.0 / ((radius_hu * 1.65) * (radius_hu * 1.65));
     float noise = ign(vec2(gid));
     float step_jitter = ign(vec2(gid) + vec2(37.0, 17.0));
     float occ = 0.0;
@@ -131,37 +141,32 @@ void main() {
         float max_sin_neg = bias;
 
         for (int s = 1; s <= STEPS; ++s) {
-            float frac = (float(s) - 0.5 + step_jitter * 0.5) / float(STEPS);
+            float frac = (float(s) - 0.5 + step_jitter * 0.5) * (1.0 / float(STEPS));
             frac = frac * frac * 0.85 + frac * 0.15;
+            vec2 step_off = dir * frac;
 
-            // Positive direction
-            vec2 suv_p = v_uv + dir * frac;
+            vec2 suv_p = v_uv + step_off;
             if (suv_p.x > 0.002 && suv_p.x < 0.998 && suv_p.y > 0.002 && suv_p.y < 0.998) {
                 float ds = textureLod(u_depth, clamp(pc.uv_bounds.xy + suv_p * vp_span, uv_min, uv_max), 0.0).r;
                 if (ds > SKY3D_MAX_D * 1.1 && ds < PLAYABLE_MAX_D - 1e-5) {
-                    vec3 Ps = view_pos_from_uv(suv_p, linear_depth_from_buf(ds));
-                    vec3 diff = Ps - P;
+                    vec3 diff = view_pos_from_uv(suv_p, linear_depth_from_buf(ds)) - P;
                     float d2 = dot(diff, diff);
-                    float dist = sqrt(max(d2, 1e-6));
-                    float falloff = clamp(1.0 - (dist / (radius_hu * 1.65)) * (dist / (radius_hu * 1.65)), 0.0, 1.0);
-                    float sh = dot(diff / dist, N);
+                    float falloff = clamp(1.0 - d2 * inv_r2, 0.0, 1.0);
+                    float sh = dot(diff, N) * inversesqrt(max(d2, 1e-6));
                     if (sh > max_sin_pos) {
                         max_sin_pos = mix(max_sin_pos, sh, falloff);
                     }
                 }
             }
 
-            // Negative direction
-            vec2 suv_n = v_uv - dir * frac;
+            vec2 suv_n = v_uv - step_off;
             if (suv_n.x > 0.002 && suv_n.x < 0.998 && suv_n.y > 0.002 && suv_n.y < 0.998) {
                 float ds = textureLod(u_depth, clamp(pc.uv_bounds.xy + suv_n * vp_span, uv_min, uv_max), 0.0).r;
                 if (ds > SKY3D_MAX_D * 1.1 && ds < PLAYABLE_MAX_D - 1e-5) {
-                    vec3 Ps = view_pos_from_uv(suv_n, linear_depth_from_buf(ds));
-                    vec3 diff = Ps - P;
+                    vec3 diff = view_pos_from_uv(suv_n, linear_depth_from_buf(ds)) - P;
                     float d2 = dot(diff, diff);
-                    float dist = sqrt(max(d2, 1e-6));
-                    float falloff = clamp(1.0 - (dist / (radius_hu * 1.65)) * (dist / (radius_hu * 1.65)), 0.0, 1.0);
-                    float sh = dot(diff / dist, N);
+                    float falloff = clamp(1.0 - d2 * inv_r2, 0.0, 1.0);
+                    float sh = dot(diff, N) * inversesqrt(max(d2, 1e-6));
                     if (sh > max_sin_neg) {
                         max_sin_neg = mix(max_sin_neg, sh, falloff);
                     }
@@ -173,7 +178,6 @@ void main() {
     }
 
     float ao = 1.0 - clamp(occ * (0.5 / float(DIRS)), 0.0, 1.0);
-    // Gentle distance fade beyond 1800 HU so distant hills don't over-darken
     float dist_fade = 1.0 - smoothstep(1400.0, 2800.0, z_c);
     ao = mix(1.0, pow(clamp(ao, 0.0, 1.0), max(u_post.ao_params.z, 0.2)), dist_fade);
     imageStore(u_dst, gid, vec4(ao, z_c, 0.0, 0.0));

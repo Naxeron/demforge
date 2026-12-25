@@ -1,4 +1,5 @@
 #version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 
 #ifdef BLUR_H
 layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
@@ -14,6 +15,8 @@ layout(push_constant) uniform GiBlurPush {
     vec4 dst_info; // x = w, y = h, z = inv_w, w = inv_h
     vec4 src_info;
 } pc;
+
+const float LOG2E = 1.44269504089;
 
 void main() {
     ivec2 dim = ivec2(int(pc.dst_info.x), int(pc.dst_info.y));
@@ -37,23 +40,23 @@ void main() {
     vec2 dir = vec2(0.0, texel.y * 1.5);
 #endif
 
-    // Wide 11-tap depth-preserving bilateral filter (smooth indirect light, razor-sharp silhouettes)
-    const float w_sp[6] = float[6](0.20, 0.17, 0.13, 0.09, 0.05, 0.025);
-    vec3 sum_gi = center.rgb * w_sp[0];
-    float sum_w = w_sp[0];
-    float z_scale = 1.0 / max(c_z * 0.075, 3.0);
+    // Wide 11-tap depth-preserving bilateral filter (native RDNA 4 exp2 + FP16 accumulation)
+    const float16_t w_sp[6] = float16_t[6](0.20hf, 0.17hf, 0.13hf, 0.09hf, 0.05hf, 0.025hf);
+    f16vec3 sum_gi = f16vec3(center.rgb) * w_sp[0];
+    float16_t sum_w = w_sp[0];
+    float z_scale_l2 = -LOG2E / max(c_z * 0.075, 3.0);
 
     for (int i = 1; i <= 5; ++i) {
         vec2 off = dir * float(i);
-        vec4 sp = textureLod(u_tex0, clamp(uv + off, vec2(0.001), vec2(0.999)), 0.0);
-        vec4 sn = textureLod(u_tex0, clamp(uv - off, vec2(0.001), vec2(0.999)), 0.0);
-        float wz_p = (sp.a > 0.01) ? exp(-abs(sp.a - c_z) * z_scale) : 0.0;
-        float wz_n = (sn.a > 0.01) ? exp(-abs(sn.a - c_z) * z_scale) : 0.0;
-        float wp = w_sp[i] * wz_p;
-        float wn = w_sp[i] * wz_n;
-        sum_gi += sp.rgb * wp + sn.rgb * wn;
+        vec4 sp = textureLod(u_tex0, uv + off, 0.0);
+        vec4 sn = textureLod(u_tex0, uv - off, 0.0);
+        float16_t wz_p = (sp.a > 0.01) ? float16_t(exp2(abs(sp.a - c_z) * z_scale_l2)) : 0.0hf;
+        float16_t wz_n = (sn.a > 0.01) ? float16_t(exp2(abs(sn.a - c_z) * z_scale_l2)) : 0.0hf;
+        float16_t wp = w_sp[i] * wz_p;
+        float16_t wn = w_sp[i] * wz_n;
+        sum_gi += f16vec3(sp.rgb) * wp + f16vec3(sn.rgb) * wn;
         sum_w += wp + wn;
     }
 
-    imageStore(u_dst, gid, vec4(sum_gi / max(sum_w, 1e-4), c_z));
+    imageStore(u_dst, gid, vec4(vec3(sum_gi) / max(float(sum_w), 1e-4), c_z));
 }

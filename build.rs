@@ -80,7 +80,6 @@ fn main() {
         "shaders/rt_skin.comp",
         "shaders/rt_ao_gi.comp",
         "shaders/rt_pathtrace.comp",
-        "shaders/rt_pt_denoise.comp",
         "shaders/pt_blit.frag",
         "shaders/egui.vert",
         "shaders/egui.frag",
@@ -128,7 +127,9 @@ fn main() {
         ("shaders/kawase_bloom.comp", "kawase_up.comp.spv", &["-DKAWASE_UP"]),
         ("shaders/gtao_blur.comp", "gtao_blur_h.comp.spv", &["-DBLUR_H"]),
         ("shaders/gtao_blur.comp", "gtao_blur_v.comp.spv", &["-DBLUR_V"]),
-        // Hardware Ray Tracing (VK_KHR_ray_query) Hybrid variants — Vanilla & non-RT SPIR-V untouched!
+        // Hardware Ray Tracing (VK_KHR_ray_query) Hybrid & Path Tracing variants — Vanilla & non-RT SPIR-V untouched!
+        ("shaders/rt_pt_denoise.comp", "rt_pt_denoise_lds.comp.spv", &["-DPT_DENOISE_LDS"]),
+        ("shaders/rt_pt_denoise.comp", "rt_pt_denoise_wide.comp.spv", &[]),
         ("shaders/rt_gi_blur.comp", "rt_gi_blur_h.comp.spv", &["-DBLUR_H"]),
         ("shaders/rt_gi_blur.comp", "rt_gi_blur_v.comp.spv", &["-DBLUR_V"]),
         ("shaders/world.frag", "world_rt_opaque.frag.spv", &["-DOPAQUE_ONLY", "-DSTYLE_CUSTOM", "-DRT_HYBRID"]),

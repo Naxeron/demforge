@@ -1,4 +1,5 @@
 #version 460
+#extension GL_KHR_shader_subgroup_ballot : require
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -50,17 +51,11 @@ layout(set = 0, binding = 5, std430) writeonly buffer DynAttrs {
 layout(push_constant) uniform SkinPush {
     uint total_tris;
     uint draw_count;
-    uint pad0;
+    uint bone_count;
     uint pad1;
 } pc;
 
-void main() {
-    uint tid = gl_GlobalInvocationID.x;
-    if (tid >= pc.total_tris || pc.draw_count == 0u) {
-        return;
-    }
-
-    // Binary search for the draw whose `[dst_tri_offset, dst_tri_offset + tri_count)` contains `tid`.
+uint find_draw_for_tri(uint tid) {
     uint lo = 0u;
     uint hi = pc.draw_count - 1u;
     while (lo < hi) {
@@ -71,44 +66,66 @@ void main() {
             hi = mid - 1u;
         }
     }
-    uint draw_idx = lo;
-    RtDynDrawDesc d = u_dyn_draws[draw_idx];
-    uint local_tri = tid - d.meta.z;
-    if (local_tri >= d.meta.y) {
+    return lo;
+}
+
+void main() {
+    uint tid = gl_GlobalInvocationID.x;
+    if (tid >= pc.total_tris || pc.draw_count == 0u) {
         return;
     }
 
-    uint ib_base = d.meta.x + local_tri * 3u;
-    uint dst_base = tid * 3u;
-    uint bone_off = d.meta.w;
-    mat3 nrm_mat = mat3(d.model);
+    // Subgroup-coherent draw lookup: 1 binary search per Wave32 instead of 32 identical searches!
+    uint first_tid = subgroupBroadcastFirst(tid);
+    uint first_draw = 0u;
+    if (subgroupElect()) {
+        first_draw = find_draw_for_tri(first_tid);
+    }
+    first_draw = subgroupBroadcastFirst(first_draw);
+    uvec4 first_meta = u_dyn_draws[first_draw].meta;
+    uint draw_idx = (tid - first_meta.z < first_meta.y) ? first_draw : find_draw_for_tri(tid);
 
+    uvec4 meta = (draw_idx == first_draw) ? first_meta : u_dyn_draws[draw_idx].meta;
+    uint local_tri = tid - meta.z;
+    if (local_tri >= meta.y) {
+        return;
+    }
+
+    mat4 model = u_dyn_draws[draw_idx].model;
+    mat3 nrm_mat = mat3(model);
+    uint ib_base = meta.x + local_tri * 3u;
+    uint dst_base = tid * 3u;
+    uint bone_off = meta.w;
+
+    vec3 fallback_pos = clamp(model[3].xyz, vec3(-65536.0), vec3(65536.0));
+    if (any(isnan(fallback_pos)) || any(isinf(fallback_pos))) {
+        fallback_pos = vec3(0.0);
+    }
+
+    vec3 tri_wp[3];
+    bool tri_bad = false;
     for (uint k = 0u; k < 3u; ++k) {
         uint vi = u_char_ib[ib_base + k];
         GpuModelVertRaw v = u_char_vb[vi];
         vec3 local_pos = v.a.xyz;
         vec3 local_nrm = vec3(v.a.w, v.b.xy);
 
-        if (bone_off != 0xFFFFFFFFu) {
-            uvec4 bids = uvec4(
-                v.c.z & 0xFFu,
-                (v.c.z >> 8u) & 0xFFu,
-                (v.c.z >> 16u) & 0xFFu,
-                (v.c.z >> 24u) & 0xFFu
-            );
+        if (bone_off != 0xFFFFFFFFu && pc.bone_count > 0u) {
+            uint bp = v.c.z;
             vec4 bw = unpackUnorm4x8(v.c.w);
-            BoneMat b0 = u_bones[bone_off + bids.x];
+            uint max_b = pc.bone_count - 1u;
+            BoneMat b0 = u_bones[min(bone_off + (bp & 0xFFu), max_b)];
             vec4 r0 = b0.r0 * bw.x;
             vec4 r1 = b0.r1 * bw.x;
             vec4 r2 = b0.r2 * bw.x;
             if (bw.y > 0.0) {
-                BoneMat b1 = u_bones[bone_off + bids.y];
+                BoneMat b1 = u_bones[min(bone_off + ((bp >> 8u) & 0xFFu), max_b)];
                 r0 += b1.r0 * bw.y;
                 r1 += b1.r1 * bw.y;
                 r2 += b1.r2 * bw.y;
             }
             if (bw.z > 0.0) {
-                BoneMat b2 = u_bones[bone_off + bids.z];
+                BoneMat b2 = u_bones[min(bone_off + ((bp >> 16u) & 0xFFu), max_b)];
                 r0 += b2.r0 * bw.z;
                 r1 += b2.r1 * bw.z;
                 r2 += b2.r2 * bw.z;
@@ -118,15 +135,29 @@ void main() {
             local_nrm = vec3(dot(r0.xyz, local_nrm), dot(r1.xyz, local_nrm), dot(r2.xyz, local_nrm));
         }
 
-        vec3 wp = (d.model * vec4(local_pos, 1.0)).xyz;
+        vec3 wp = (model * vec4(local_pos, 1.0)).xyz;
+        if (any(isnan(wp)) || any(isinf(wp))) {
+            tri_bad = true;
+            tri_wp[k] = fallback_pos;
+        } else {
+            tri_wp[k] = clamp(wp, vec3(-65536.0), vec3(65536.0));
+        }
         vec3 wn = nrm_mat * local_nrm;
         float nlen2 = dot(wn, wn);
-        wn = (nlen2 > 1e-10) ? (wn * inversesqrt(nlen2)) : vec3(0.0, 0.0, 1.0);
+        wn = (nlen2 > 1e-10 && !isnan(nlen2) && !isinf(nlen2)) ? (wn * inversesqrt(nlen2)) : vec3(0.0, 0.0, 1.0);
 
-        u_dyn_pos[dst_base + k] = vec4(wp, 1.0);
         u_dyn_attr[dst_base + k] = RtDynVertAttr(
             vec4(wn, v.b.z),
             uvec4(floatBitsToUint(v.b.w), v.c.x, v.c.y, draw_idx)
         );
     }
+
+    if (tri_bad) {
+        tri_wp[0] = fallback_pos;
+        tri_wp[1] = fallback_pos;
+        tri_wp[2] = fallback_pos;
+    }
+    u_dyn_pos[dst_base + 0u] = vec4(tri_wp[0], 1.0);
+    u_dyn_pos[dst_base + 1u] = vec4(tri_wp[1], 1.0);
+    u_dyn_pos[dst_base + 2u] = vec4(tri_wp[2], 1.0);
 }

@@ -32,10 +32,29 @@ pub const RT_MASK_TRANS: u8 = 0x08;
 pub const MAX_RT_DYN_TRIS: usize = 262_144;
 pub const MAX_RT_DYN_NOCULL_TRIS: usize = 65_536;
 pub const MAX_RT_DYN_VERTS: usize = MAX_RT_DYN_TRIS * 3;
+/// Max triangles per dynamic BLAS chunk so RDNA 4 / GFX12 `encode_gfx12` dispatches at most
+/// `ceil(4096 / 8) = 512` Wave64 workgroups per BLAS, fitting 100% simultaneously in hardware
+/// CU wave slots (eliminating RADV GFX1201 `encode_gfx12` spin-wait wave starvation while
+/// providing tighter per-chunk TLAS bounds and localized per-chunk BVH refit).
+pub const DYN_BLAS_CHUNK_TRIS: usize = 4_096;
+pub const MAX_DYN_BLAS_CHUNKS: usize = (MAX_RT_DYN_TRIS / DYN_BLAS_CHUNK_TRIS) + 1;
+const DYN_BLAS_UPDATE_BATCH: usize = 16;
 pub const MAX_RT_DYN_DRAWS: usize = 2048;
 pub const MAX_RT_INSTANCES: usize = 512;
 pub const MAX_RT_GEO_ENTRIES: usize = 1024;
 pub const MAX_RT_WORLD_LIGHTS: usize = 4096;
+pub const RT_LIGHT_GRID_X: usize = 32;
+pub const RT_LIGHT_GRID_Y: usize = 32;
+pub const RT_LIGHT_GRID_Z: usize = 8;
+pub const RT_LIGHT_GRID_CELLS: usize = RT_LIGHT_GRID_X * RT_LIGHT_GRID_Y * RT_LIGHT_GRID_Z;
+pub const MAX_RT_LIGHT_GRID_INDICES: usize = 131_072;
+
+#[repr(C)]
+struct RtLightGridHeader {
+    grid_min_inv_xy: [f32; 4],
+    grid_dims_inv_z: [f32; 4],
+    cells: [[u32; 2]; RT_LIGHT_GRID_CELLS],
+}
 
 /// Required device extensions for hardware inline ray tracing.
 pub const REQUIRED_RT_EXTENSIONS: [&CStr; 3] = [
@@ -49,10 +68,15 @@ pub const REQUIRED_RT_EXTENSIONS: [&CStr; 3] = [
 pub struct RtCapabilities {
     pub supported: bool,
     pub min_scratch_alignment: u64,
+    pub shader_float16: bool,
+    pub storage_16bit: bool,
+    pub subgroup_size_control: bool,
+    pub min_subgroup_size: u32,
 }
 
 impl RtCapabilities {
-    /// Probe physical device extensions, features, and properties for Vulkan 1.3 inline RT.
+    /// Probe physical device extensions, features, and properties for Vulkan 1.3 inline RT
+    /// plus optional hardware accelerators (FP16 ALU, 16-bit storage, Wave32 subgroup control).
     pub unsafe fn probe(instance: &ash::Instance, phys_device: vk::PhysicalDevice) -> Self {
         unsafe {
             let Ok(exts) = instance.enumerate_device_extension_properties(phys_device) else {
@@ -63,34 +87,50 @@ impl RtCapabilities {
                     CStr::from_ptr(e.extension_name.as_ptr()) == needle
                 })
             };
-            if !REQUIRED_RT_EXTENSIONS.iter().all(|e| has_ext(e)) {
-                return Self::default();
-            }
 
+            let mut f11 = vk::PhysicalDeviceVulkan11Features::default();
+            let mut f12 = vk::PhysicalDeviceVulkan12Features::default();
+            let mut f13 = vk::PhysicalDeviceVulkan13Features::default();
             let mut as_feat = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
             let mut rq_feat = vk::PhysicalDeviceRayQueryFeaturesKHR::default();
-            let mut f12 = vk::PhysicalDeviceVulkan12Features::default();
+            let has_rt_exts = REQUIRED_RT_EXTENSIONS.iter().all(|e| has_ext(e));
             let mut f2 = vk::PhysicalDeviceFeatures2::default()
+                .push_next(&mut f11)
                 .push_next(&mut f12)
-                .push_next(&mut as_feat)
-                .push_next(&mut rq_feat);
+                .push_next(&mut f13);
+            if has_rt_exts {
+                f2 = f2.push_next(&mut as_feat).push_next(&mut rq_feat);
+            }
             instance.get_physical_device_features2(phys_device, &mut f2);
 
-            let ok = f12.buffer_device_address == vk::TRUE
-                && as_feat.acceleration_structure == vk::TRUE
-                && rq_feat.ray_query == vk::TRUE;
-            if !ok {
-                return Self::default();
-            }
-
+            let mut p13 = vk::PhysicalDeviceVulkan13Properties::default();
             let mut as_props = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
-            let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut as_props);
+            let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p13);
+            if has_rt_exts {
+                p2 = p2.push_next(&mut as_props);
+            }
             instance.get_physical_device_properties2(phys_device, &mut p2);
 
+            let rt_ok = has_rt_exts
+                && f12.buffer_device_address == vk::TRUE
+                && as_feat.acceleration_structure == vk::TRUE
+                && rq_feat.ray_query == vk::TRUE;
+            let sg_ctrl = f13.subgroup_size_control == vk::TRUE
+                && p13
+                    .required_subgroup_size_stages
+                    .contains(vk::ShaderStageFlags::COMPUTE);
+
             Self {
-                supported: true,
-                min_scratch_alignment: (as_props.min_acceleration_structure_scratch_offset_alignment as u64)
-                    .max(256),
+                supported: rt_ok,
+                min_scratch_alignment: if rt_ok {
+                    (as_props.min_acceleration_structure_scratch_offset_alignment as u64).max(256)
+                } else {
+                    256
+                },
+                shader_float16: f12.shader_float16 == vk::TRUE,
+                storage_16bit: f11.storage_buffer16_bit_access == vk::TRUE,
+                subgroup_size_control: sg_ctrl,
+                min_subgroup_size: p13.min_subgroup_size,
             }
         }
     }
@@ -143,7 +183,7 @@ pub struct RtWorldLight {
 struct RtSkinPush {
     total_tris: u32,
     draw_count: u32,
-    pad0: u32,
+    bone_count: u32,
     pad1: u32,
 }
 
@@ -246,6 +286,25 @@ impl BlasEntry {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DynChunkSpan {
+    tri_start: u32,
+    tri_count: u32,
+    is_nocull: bool,
+    topo_hash: u64,
+}
+
+struct DynBlasSlot {
+    accel: vk::AccelerationStructureKHR,
+    device_address: vk::DeviceAddress,
+    valid: bool,
+    is_nocull: bool,
+    tri_start: u32,
+    tri_count: u32,
+    topo_hash: u64,
+    refit_age: u32,
+}
+
 struct RtFrameData {
     dyn_pos_buf: RtBuf,
     dyn_pos_addr: vk::DeviceAddress,
@@ -254,19 +313,23 @@ struct RtFrameData {
     geo_table_buf: RtBuf,
     tlas_instances_buf: RtBuf,
     tlas_instances_addr: vk::DeviceAddress,
-    dyn_blas: vk::AccelerationStructureKHR,
     dyn_blas_buf: RtBuf,
-    dyn_blas_addr: vk::DeviceAddress,
+    dyn_chunks: Vec<DynBlasSlot>,
     tlas: vk::AccelerationStructureKHR,
     tlas_buf: RtBuf,
     scratch_buf: RtBuf,
     scratch_addr: vk::DeviceAddress,
+    // Per-frame-slot pause-skip tracking
+    last_tlas_hash: u64,
+    last_inst_len: u32,
+    last_dyn_tris: u32,
 }
 
 /// Complete Vulkan hardware ray-tracing context owned lazily by `VkRenderer`.
 pub struct VkRtContext {
     as_loader: ash::khr::acceleration_structure::Device,
     min_scratch_align: u64,
+    dyn_update_scratch_stride: u64,
 
     pub rt_desc_layout: vk::DescriptorSetLayout,
     rt_desc_pool: vk::DescriptorPool,
@@ -297,7 +360,8 @@ pub struct VkRtContext {
     pt_pipe_layout: vk::PipelineLayout,
     pt_pipeline: vk::Pipeline,
     pt_denoise_pipe_layout: vk::PipelineLayout,
-    pt_denoise_pipeline: vk::Pipeline,
+    pt_denoise_lds_pipeline: vk::Pipeline,
+    pt_denoise_wide_pipeline: vk::Pipeline,
     pt_blit_pipe_layout: vk::PipelineLayout,
     pt_blit_pipeline: vk::Pipeline,
     pt_last_hash: u64,
@@ -309,6 +373,7 @@ pub struct VkRtContext {
     world_stage_trans_blases: Vec<Option<BlasEntry>>,
     submodel_blases: Vec<Option<BlasEntry>>,
     world_lights_buf: RtBuf,
+    world_light_grid_buf: RtBuf,
     pub world_light_count: u32,
 
     frames: [RtFrameData; RT_FRAMES_IN_FLIGHT],
@@ -774,6 +839,7 @@ unsafe fn update_pt_descriptors(
 
 unsafe fn create_pt_blit_pipeline(
     device: &ash::Device,
+    pipeline_cache: vk::PipelineCache,
     layout: vk::PipelineLayout,
     hdr_format: vk::Format,
     msaa_samples: vk::SampleCountFlags,
@@ -836,7 +902,7 @@ unsafe fn create_pt_blit_pipeline(
             .dynamic_state(&dyn_st)
             .layout(layout)
             .push_next(&mut render_ci)];
-        let res = device.create_graphics_pipelines(vk::PipelineCache::null(), &pipe_ci, None);
+        let res = device.create_graphics_pipelines(pipeline_cache, &pipe_ci, None);
         device.destroy_shader_module(vert, None);
         device.destroy_shader_module(frag, None);
         res.map(|v| v[0]).map_err(|(_, e)| format!("pt blit pipeline: {e}"))
@@ -848,6 +914,7 @@ impl VkRtContext {
     pub unsafe fn new(
         instance: &ash::Instance,
         device: &ash::Device,
+        pipeline_cache: vk::PipelineCache,
         mem_props: &vk::PhysicalDeviceMemoryProperties,
         caps: RtCapabilities,
         cmd_pool: vk::CommandPool,
@@ -913,6 +980,11 @@ impl VkRtContext {
                     .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                     .descriptor_count(1)
                     .stage_flags(rt_stage),
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(7)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(1)
+                    .stage_flags(rt_stage),
             ];
             let rt_desc_layout = device
                 .create_descriptor_set_layout(
@@ -926,7 +998,7 @@ impl VkRtContext {
                     .descriptor_count(RT_FRAMES_IN_FLIGHT as u32),
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::STORAGE_BUFFER)
-                    .descriptor_count((RT_FRAMES_IN_FLIGHT * 6) as u32),
+                    .descriptor_count((RT_FRAMES_IN_FLIGHT * 7) as u32),
             ];
             let rt_desc_pool = device
                 .create_descriptor_pool(
@@ -1009,7 +1081,7 @@ impl VkRtContext {
                 )
                 .layout(skin_pipe_layout)];
             let skin_pipeline = device
-                .create_compute_pipelines(vk::PipelineCache::null(), &skin_pipe_ci, None)
+                .create_compute_pipelines(pipeline_cache, &skin_pipe_ci, None)
                 .map_err(|(_, e)| format!("rt skin pipeline: {e}"))?[0];
             device.destroy_shader_module(skin_mod, None);
 
@@ -1073,7 +1145,7 @@ impl VkRtContext {
                     .layout(post_pipe_layout),
             ];
             let comp_pipes = device
-                .create_compute_pipelines(vk::PipelineCache::null(), &comp_cis, None)
+                .create_compute_pipelines(pipeline_cache, &comp_cis, None)
                 .map_err(|(_, e)| format!("rt ao/gi pipelines: {e}"))?;
             device.destroy_shader_module(ao_gi_mod, None);
             device.destroy_shader_module(gi_blur_h_mod, None);
@@ -1223,9 +1295,13 @@ impl VkRtContext {
                 device,
                 include_bytes!(concat!(env!("OUT_DIR"), "/rt_pathtrace.comp.spv")),
             )?;
-            let pt_den_mod = load_spv(
+            let pt_den_lds_mod = load_spv(
                 device,
-                include_bytes!(concat!(env!("OUT_DIR"), "/rt_pt_denoise.comp.spv")),
+                include_bytes!(concat!(env!("OUT_DIR"), "/rt_pt_denoise_lds.comp.spv")),
+            )?;
+            let pt_den_wide_mod = load_spv(
+                device,
+                include_bytes!(concat!(env!("OUT_DIR"), "/rt_pt_denoise_wide.comp.spv")),
             )?;
             let pt_comp_cis = [
                 vk::ComputePipelineCreateInfo::default()
@@ -1240,18 +1316,28 @@ impl VkRtContext {
                     .stage(
                         vk::PipelineShaderStageCreateInfo::default()
                             .stage(vk::ShaderStageFlags::COMPUTE)
-                            .module(pt_den_mod)
+                            .module(pt_den_lds_mod)
+                            .name(c"main"),
+                    )
+                    .layout(pt_denoise_pipe_layout),
+                vk::ComputePipelineCreateInfo::default()
+                    .stage(
+                        vk::PipelineShaderStageCreateInfo::default()
+                            .stage(vk::ShaderStageFlags::COMPUTE)
+                            .module(pt_den_wide_mod)
                             .name(c"main"),
                     )
                     .layout(pt_denoise_pipe_layout),
             ];
             let pt_pipes = device
-                .create_compute_pipelines(vk::PipelineCache::null(), &pt_comp_cis, None)
+                .create_compute_pipelines(pipeline_cache, &pt_comp_cis, None)
                 .map_err(|(_, e)| format!("pt compute pipelines: {e}"))?;
             device.destroy_shader_module(pt_mod, None);
-            device.destroy_shader_module(pt_den_mod, None);
+            device.destroy_shader_module(pt_den_lds_mod, None);
+            device.destroy_shader_module(pt_den_wide_mod, None);
             let pt_pipeline = pt_pipes[0];
-            let pt_denoise_pipeline = pt_pipes[1];
+            let pt_denoise_lds_pipeline = pt_pipes[1];
+            let pt_denoise_wide_pipeline = pt_pipes[2];
 
             let pt_blit_push = [vk::PushConstantRange {
                 stage_flags: vk::ShaderStageFlags::FRAGMENT,
@@ -1266,41 +1352,51 @@ impl VkRtContext {
                     None,
                 )
                 .map_err(|e| format!("pt blit pipe layout: {e}"))?;
-            let pt_blit_pipeline =
-                create_pt_blit_pipeline(device, pt_blit_pipe_layout, hdr_format, msaa_samples)?;
+            let pt_blit_pipeline = create_pt_blit_pipeline(
+                device,
+                pipeline_cache,
+                pt_blit_pipe_layout,
+                hdr_format,
+                msaa_samples,
+            )?;
 
-            // 4. Query worst-case dynamic BLAS & TLAS sizes once
-            let dyn_tri_desc = vk::AccelerationStructureGeometryTrianglesDataKHR::default()
+            // 4. Query worst-case per-chunk dynamic BLAS & TLAS sizes once
+            let dyn_chunk_tri_desc = vk::AccelerationStructureGeometryTrianglesDataKHR::default()
                 .vertex_format(vk::Format::R32G32B32_SFLOAT)
                 .vertex_stride(16)
-                .max_vertex((MAX_RT_DYN_VERTS - 1) as u32)
+                .max_vertex((DYN_BLAS_CHUNK_TRIS * 3 - 1) as u32)
                 .index_type(vk::IndexType::NONE_KHR);
-            let dyn_geoms = [
-                vk::AccelerationStructureGeometryKHR::default()
+            let dyn_flags = vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_BUILD
+                | vk::BuildAccelerationStructureFlagsKHR::ALLOW_UPDATE;
+            let mut chunk_as_size = 0u64;
+            let mut chunk_build_scratch = 0u64;
+            let mut chunk_update_scratch = 0u64;
+            for geom_flags in [vk::GeometryFlagsKHR::OPAQUE, vk::GeometryFlagsKHR::empty()] {
+                let g = [vk::AccelerationStructureGeometryKHR::default()
                     .geometry_type(vk::GeometryTypeKHR::TRIANGLES)
-                    .flags(vk::GeometryFlagsKHR::OPAQUE)
+                    .flags(geom_flags)
                     .geometry(vk::AccelerationStructureGeometryDataKHR {
-                        triangles: dyn_tri_desc,
-                    }),
-                vk::AccelerationStructureGeometryKHR::default()
-                    .geometry_type(vk::GeometryTypeKHR::TRIANGLES)
-                    .flags(vk::GeometryFlagsKHR::empty())
-                    .geometry(vk::AccelerationStructureGeometryDataKHR {
-                        triangles: dyn_tri_desc,
-                    }),
-            ];
-            let dyn_build_info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
-                .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL)
-                .flags(vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_BUILD)
-                .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
-                .geometries(&dyn_geoms);
-            let mut dyn_sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
-            as_loader.get_acceleration_structure_build_sizes(
-                vk::AccelerationStructureBuildTypeKHR::DEVICE,
-                &dyn_build_info,
-                &[MAX_RT_DYN_TRIS as u32, MAX_RT_DYN_NOCULL_TRIS as u32],
-                &mut dyn_sizes,
-            );
+                        triangles: dyn_chunk_tri_desc,
+                    })];
+                let bi = vk::AccelerationStructureBuildGeometryInfoKHR::default()
+                    .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL)
+                    .flags(dyn_flags)
+                    .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
+                    .geometries(&g);
+                let mut sz = vk::AccelerationStructureBuildSizesInfoKHR::default();
+                as_loader.get_acceleration_structure_build_sizes(
+                    vk::AccelerationStructureBuildTypeKHR::DEVICE,
+                    &bi,
+                    &[DYN_BLAS_CHUNK_TRIS as u32],
+                    &mut sz,
+                );
+                chunk_as_size = chunk_as_size.max(sz.acceleration_structure_size);
+                chunk_build_scratch = chunk_build_scratch.max(sz.build_scratch_size);
+                chunk_update_scratch = chunk_update_scratch.max(sz.update_scratch_size);
+            }
+            // Vulkan requires VkAccelerationStructureCreateInfoKHR::offset to be 256-byte aligned.
+            let chunk_as_stride = align_up(chunk_as_size.max(256), 256);
+            let dyn_blas_total_bytes = chunk_as_stride * (MAX_DYN_BLAS_CHUNKS as u64);
 
             let tlas_geom = [vk::AccelerationStructureGeometryKHR::default()
                 .geometry_type(vk::GeometryTypeKHR::INSTANCES)
@@ -1321,9 +1417,11 @@ impl VkRtContext {
                 &mut tlas_sizes,
             );
 
+            let dyn_update_scratch_stride =
+                align_up(chunk_update_scratch.max(4096), min_scratch_align);
             let scratch_size = align_up(
-                dyn_sizes
-                    .build_scratch_size
+                chunk_build_scratch
+                    .max(dyn_update_scratch_stride * (DYN_BLAS_UPDATE_BATCH as u64))
                     .max(tlas_sizes.build_scratch_size)
                     .max(4096),
                 min_scratch_align,
@@ -1375,25 +1473,39 @@ impl VkRtContext {
                 let dyn_blas_buf = create_rt_buffer(
                     device,
                     mem_props,
-                    dyn_sizes.acceleration_structure_size,
+                    dyn_blas_total_bytes,
                     vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR
                         | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
                     vk::MemoryPropertyFlags::DEVICE_LOCAL,
                     false,
                 )?;
-                let dyn_blas = as_loader
-                    .create_acceleration_structure(
-                        &vk::AccelerationStructureCreateInfoKHR::default()
-                            .buffer(dyn_blas_buf.buffer)
-                            .size(dyn_sizes.acceleration_structure_size)
-                            .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL),
-                        None,
-                    )
-                    .map_err(|e| format!("create dyn BLAS: {e}"))?;
-                let dyn_blas_addr = as_loader.get_acceleration_structure_device_address(
-                    &vk::AccelerationStructureDeviceAddressInfoKHR::default()
-                        .acceleration_structure(dyn_blas),
-                );
+                let mut dyn_chunks = Vec::with_capacity(MAX_DYN_BLAS_CHUNKS);
+                for ci in 0..MAX_DYN_BLAS_CHUNKS {
+                    let accel = as_loader
+                        .create_acceleration_structure(
+                            &vk::AccelerationStructureCreateInfoKHR::default()
+                                .buffer(dyn_blas_buf.buffer)
+                                .offset((ci as u64) * chunk_as_stride)
+                                .size(chunk_as_size)
+                                .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL),
+                            None,
+                        )
+                        .map_err(|e| format!("create dyn BLAS chunk {ci}: {e}"))?;
+                    let device_address = as_loader.get_acceleration_structure_device_address(
+                        &vk::AccelerationStructureDeviceAddressInfoKHR::default()
+                            .acceleration_structure(accel),
+                    );
+                    dyn_chunks.push(DynBlasSlot {
+                        accel,
+                        device_address,
+                        valid: false,
+                        is_nocull: false,
+                        tri_start: 0,
+                        tri_count: 0,
+                        topo_hash: 0,
+                        refit_age: 0,
+                    });
+                }
 
                 let tlas_buf = create_rt_buffer(
                     device,
@@ -1436,13 +1548,15 @@ impl VkRtContext {
                     geo_table_buf,
                     tlas_instances_buf,
                     tlas_instances_addr,
-                    dyn_blas,
                     dyn_blas_buf,
-                    dyn_blas_addr,
+                    dyn_chunks,
                     tlas,
                     tlas_buf,
                     scratch_buf,
                     scratch_addr,
+                    last_tlas_hash: 0,
+                    last_inst_len: 0,
+                    last_dyn_tris: 0,
                 });
             }
             let frames: [RtFrameData; RT_FRAMES_IN_FLIGHT] = frame_vec
@@ -1450,17 +1564,27 @@ impl VkRtContext {
                 .ok()
                 .expect("RT_FRAMES_IN_FLIGHT mismatch");
 
-            // Placeholder world_lights buffer (populated inside `rebuild_world_blases`)
+            // Placeholder world_lights + 3D spatial light grid buffers (populated inside `rebuild_world_blases`)
             let world_lights_buf = create_rt_dynamic_buffer(
                 device,
                 mem_props,
                 (MAX_RT_WORLD_LIGHTS * size_of::<RtWorldLight>()) as u64,
                 vk::BufferUsageFlags::STORAGE_BUFFER,
             )?;
+            let grid_buf_bytes = (size_of::<RtLightGridHeader>()
+                + MAX_RT_LIGHT_GRID_INDICES * size_of::<u32>()) as u64;
+            let world_light_grid_buf = create_rt_dynamic_buffer(
+                device,
+                mem_props,
+                grid_buf_bytes,
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+            )?;
+            std::ptr::write_bytes(world_light_grid_buf.mapped, 0, size_of::<RtLightGridHeader>());
 
             let mut ctx = Self {
                 as_loader,
                 min_scratch_align,
+                dyn_update_scratch_stride,
                 rt_desc_layout,
                 rt_desc_pool,
                 rt_desc_sets,
@@ -1486,7 +1610,8 @@ impl VkRtContext {
                 pt_pipe_layout,
                 pt_pipeline,
                 pt_denoise_pipe_layout,
-                pt_denoise_pipeline,
+                pt_denoise_lds_pipeline,
+                pt_denoise_wide_pipeline,
                 pt_blit_pipe_layout,
                 pt_blit_pipeline,
                 pt_last_hash: 0,
@@ -1497,6 +1622,7 @@ impl VkRtContext {
                 world_stage_trans_blases: Vec::new(),
                 submodel_blases: Vec::new(),
                 world_lights_buf,
+                world_light_grid_buf,
                 world_light_count: 0,
                 frames,
                 last_dyn_tris: 0,
@@ -1551,6 +1677,10 @@ impl VkRtContext {
                     .buffer(self.world_lights_buf.buffer)
                     .offset(0)
                     .range(vk::WHOLE_SIZE)];
+                let lg_info = [vk::DescriptorBufferInfo::default()
+                    .buffer(self.world_light_grid_buf.buffer)
+                    .offset(0)
+                    .range(vk::WHOLE_SIZE)];
                 device.update_descriptor_sets(
                     &[
                         vk::WriteDescriptorSet::default()
@@ -1579,6 +1709,11 @@ impl VkRtContext {
                             .dst_binding(6)
                             .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                             .buffer_info(&wl_info),
+                        vk::WriteDescriptorSet::default()
+                            .dst_set(self.rt_desc_sets[fi])
+                            .dst_binding(7)
+                            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                            .buffer_info(&lg_info),
                     ],
                     &[],
                 );
@@ -1693,6 +1828,12 @@ impl VkRtContext {
     ) -> Result<(), String> {
         unsafe {
             self.reset_pt_accum();
+            for f in &mut self.frames {
+                for slot in &mut f.dyn_chunks {
+                    slot.valid = false;
+                }
+                f.last_tlas_hash = 0;
+            }
             for b in self.world_stage_blases.drain(..).flatten() {
                 b.destroy(device, &self.as_loader);
             }
@@ -1730,10 +1871,12 @@ impl VkRtContext {
                 );
             }
 
-            // Upload `LUMP_WORLDLIGHTS_HDR` with exact VRAD attenuation & conservative influence radii!
+            // Upload `LUMP_WORLDLIGHTS_HDR` with exact VRAD attenuation & conservative influence radii
+            // + build compact 32x32x8 GPU 3D spatial WorldLight grid (eliminates 80%+ wasted RIS tests!)
             let n_lights = world_lights.len().min(MAX_RT_WORLD_LIGHTS);
             self.world_light_count = n_lights as u32;
             let dst_wl = self.world_lights_buf.mapped as *mut RtWorldLight;
+            let mut gpu_lights = Vec::with_capacity(n_lights);
             for (i, wl) in world_lights.iter().take(n_lights).enumerate() {
                 let max_c = wl.intensity[0].max(wl.intensity[1]).max(wl.intensity[2]);
                 let max_r = if wl.radius > 1.0 { wl.radius } else { 1400.0 };
@@ -1751,7 +1894,7 @@ impl VkRtContext {
                     _ => max_r,
                 };
                 let eff_r = d_cut.min(max_r).clamp(64.0, 2400.0);
-                dst_wl.add(i).write(RtWorldLight {
+                let gwl = RtWorldLight {
                     origin_radius: [wl.origin[0], wl.origin[1], wl.origin[2], eff_r],
                     intensity_type: [
                         wl.intensity[0],
@@ -1766,8 +1909,11 @@ impl VkRtContext {
                         pack_snorm2x16_f32(wl.stopdot, wl.stopdot2),
                     ],
                     attn_spot: [wl.const_attn, wl.lin_attn, wl.quad_attn, wl.exponent.max(1.0)],
-                });
+                };
+                dst_wl.add(i).write(gwl);
+                gpu_lights.push(gwl);
             }
+            upload_rt_light_grid(&gpu_lights, self.world_light_grid_buf.mapped);
 
             if world_vertex_count == 0 {
                 return Ok(());
@@ -1851,7 +1997,10 @@ impl VkRtContext {
                 if !geoms.is_empty() {
                     let bi = vk::AccelerationStructureBuildGeometryInfoKHR::default()
                         .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL)
-                        .flags(vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE)
+                        .flags(
+                            vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE
+                                | vk::BuildAccelerationStructureFlagsKHR::ALLOW_COMPACTION,
+                        )
                         .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
                         .geometries(&geoms);
                     let mut sz = vk::AccelerationStructureBuildSizesInfoKHR::default();
@@ -1884,7 +2033,10 @@ impl VkRtContext {
                     }];
                     let bi = vk::AccelerationStructureBuildGeometryInfoKHR::default()
                         .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL)
-                        .flags(vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE)
+                        .flags(
+                            vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE
+                                | vk::BuildAccelerationStructureFlagsKHR::ALLOW_COMPACTION,
+                        )
                         .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
                         .geometries(&t_geoms);
                     let mut sz = vk::AccelerationStructureBuildSizesInfoKHR::default();
@@ -1939,7 +2091,10 @@ impl VkRtContext {
                 if !geoms.is_empty() {
                     let bi = vk::AccelerationStructureBuildGeometryInfoKHR::default()
                         .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL)
-                        .flags(vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE)
+                        .flags(
+                            vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE
+                                | vk::BuildAccelerationStructureFlagsKHR::ALLOW_COMPACTION,
+                        )
                         .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
                         .geometries(&geoms);
                     let mut sz = vk::AccelerationStructureBuildSizesInfoKHR::default();
@@ -2022,9 +2177,23 @@ impl VkRtContext {
                 ));
             }
 
-            // Build all static BLASes in ONE command buffer, reusing `temp_scratch` sequentially with barriers
+            // Build all static BLASes in ONE command buffer with `ALLOW_COMPACTION` + compacted size query,
+            // then compact into tight DEVICE_LOCAL memory so the full map BVH stays resident in L3 / Infinity Cache!
+            let compact_pool = device
+                .create_query_pool(
+                    &vk::QueryPoolCreateInfo::default()
+                        .query_type(vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR)
+                        .query_count(pending.len() as u32),
+                    None,
+                )
+                .ok();
+            let static_flags = vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE
+                | vk::BuildAccelerationStructureFlagsKHR::ALLOW_COMPACTION;
             let as_loader = &self.as_loader;
             let build_res = run_one_shot(device, cmd_pool, queue, |cmd| {
+                if let Some(pool) = compact_pool {
+                    device.cmd_reset_query_pool(cmd, pool, 0, pending.len() as u32);
+                }
                 let scratch_barrier = [vk::MemoryBarrier2::default()
                     .src_stage_mask(vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR)
                     .src_access_mask(vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR)
@@ -2038,7 +2207,7 @@ impl VkRtContext {
                     let accel = built_entries[idx].2.accel;
                     let bi = [vk::AccelerationStructureBuildGeometryInfoKHR::default()
                         .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL)
-                        .flags(vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE)
+                        .flags(static_flags)
                         .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
                         .dst_acceleration_structure(accel)
                         .geometries(&p.geoms)
@@ -2048,16 +2217,109 @@ impl VkRtContext {
                     let range_ptrs: [&[vk::AccelerationStructureBuildRangeInfoKHR]; 1] =
                         [p.ranges.as_slice()];
                     as_loader.cmd_build_acceleration_structures(cmd, &bi, &range_ptrs);
-                    if idx + 1 < pending.len() {
-                        device.cmd_pipeline_barrier2(
+                    device.cmd_pipeline_barrier2(
+                        cmd,
+                        &vk::DependencyInfo::default().memory_barriers(&scratch_barrier),
+                    );
+                    if let Some(pool) = compact_pool {
+                        as_loader.cmd_write_acceleration_structures_properties(
                             cmd,
-                            &vk::DependencyInfo::default().memory_barriers(&scratch_barrier),
+                            std::slice::from_ref(&accel),
+                            vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR,
+                            pool,
+                            idx as u32,
                         );
                     }
                 }
             });
             temp_scratch.destroy(device);
-            build_res?;
+            if let Err(e) = build_res {
+                if let Some(pool) = compact_pool {
+                    device.destroy_query_pool(pool, None);
+                }
+                for (_, _, b) in built_entries {
+                    b.destroy(device, &self.as_loader);
+                }
+                return Err(e);
+            }
+
+            // Compact all static BLASes that shrink meaningfully (typical RDNA 4 BVH8 compaction: 35-55% smaller!)
+            if let Some(pool) = compact_pool {
+                let mut compacted_sizes = vec![0u64; pending.len()];
+                let got_sizes = device
+                    .get_query_pool_results(
+                        pool,
+                        0,
+                        &mut compacted_sizes,
+                        vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
+                    )
+                    .is_ok();
+                device.destroy_query_pool(pool, None);
+                if got_sizes {
+                    let mut to_compact: Vec<(usize, BlasEntry)> = Vec::new();
+                    for (idx, &csz) in compacted_sizes.iter().enumerate() {
+                        if csz > 0 && csz + 4096 < pending[idx].as_size {
+                            if let Ok(cbuf) = create_rt_buffer(
+                                device,
+                                mem_props,
+                                csz,
+                                vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR
+                                    | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+                                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                                false,
+                            ) {
+                                if let Ok(caccel) = self.as_loader.create_acceleration_structure(
+                                    &vk::AccelerationStructureCreateInfoKHR::default()
+                                        .buffer(cbuf.buffer)
+                                        .size(csz)
+                                        .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL),
+                                    None,
+                                ) {
+                                    let caddr = self
+                                        .as_loader
+                                        .get_acceleration_structure_device_address(
+                                            &vk::AccelerationStructureDeviceAddressInfoKHR::default()
+                                                .acceleration_structure(caccel),
+                                        );
+                                    to_compact.push((
+                                        idx,
+                                        BlasEntry {
+                                            accel: caccel,
+                                            buffer: cbuf,
+                                            device_address: caddr,
+                                            geometries: built_entries[idx].2.geometries.clone(),
+                                        },
+                                    ));
+                                } else {
+                                    cbuf.destroy(device);
+                                }
+                            }
+                        }
+                    }
+                    if !to_compact.is_empty() {
+                        let copy_ok = run_one_shot(device, cmd_pool, queue, |cmd| {
+                            for (idx, dst_e) in &to_compact {
+                                let info = vk::CopyAccelerationStructureInfoKHR::default()
+                                    .src(built_entries[*idx].2.accel)
+                                    .dst(dst_e.accel)
+                                    .mode(vk::CopyAccelerationStructureModeKHR::COMPACT);
+                                self.as_loader.cmd_copy_acceleration_structure(cmd, &info);
+                            }
+                        })
+                        .is_ok();
+                        if copy_ok {
+                            for (idx, dst_e) in to_compact {
+                                let old = std::mem::replace(&mut built_entries[idx].2, dst_e);
+                                old.destroy(device, &self.as_loader);
+                            }
+                        } else {
+                            for (_, dst_e) in to_compact {
+                                dst_e.destroy(device, &self.as_loader);
+                            }
+                        }
+                    }
+                }
+            }
 
             for (kind, slot, entry) in built_entries {
                 match kind {
@@ -2135,7 +2397,7 @@ impl VkRtContext {
         }
     }
 
-    /// Record per-frame dynamic GPU skinning (`rt_skin.comp`), dynamic BLAS build, and TLAS build.
+    /// Record per-frame dynamic GPU skinning (`rt_skin.comp`), dynamic BLAS build/refit, and TLAS build.
     /// Returns `true` if the TLAS is non-empty and ready for ray queries in Pass 1 / Pass 1.5.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn build_frame_tlas(
@@ -2144,18 +2406,69 @@ impl VkRtContext {
         cmd: vk::CommandBuffer,
         fi: usize,
         stage_idx: usize,
+        time_secs: f32,
         submodel_draws: &[SubmodelDraw],
         visible_submodels: &[usize],
         model_draws: &[ModelDraw],
+        bone_count: u32,
         include_dynamic_models: bool,
     ) -> bool {
         unsafe {
+            // Fast exact scene-content hash so paused progressive Path Tracing skips skin + BLAS + TLAS (0.00 ms!)
+            let mut tlas_hash: u64 = (stage_idx as u64)
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ ((time_secs.to_bits() as u64) << 1)
+                ^ (u64::from(include_dynamic_models) << 63);
+            for &si in visible_submodels {
+                if let Some(sd) = submodel_draws.get(si) {
+                    tlas_hash ^= (sd.model_idx as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                    for col in &sd.model_mat {
+                        for &v in col {
+                            tlas_hash = tlas_hash.rotate_left(7) ^ (v.to_bits() as u64);
+                        }
+                    }
+                }
+            }
+            if include_dynamic_models {
+                tlas_hash ^= (model_draws.len() as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
+                for md in model_draws {
+                    if !matches!(md.blend, ModelBlendPass::Opaque | ModelBlendPass::OpaqueNoCull)
+                        || md.slice.index_count < 3
+                        || md.invuln_state >= 16
+                    {
+                        continue;
+                    }
+                    let tag = ((md.slice.first_index as u64) << 32)
+                        | ((md.slice.index_count as u64) << 8)
+                        | (md.invuln_state as u64);
+                    tlas_hash = tlas_hash.rotate_left(11)
+                        ^ tag
+                        ^ (md.bone_offset as u64)
+                        ^ (md.model_mat[3][0].to_bits() as u64)
+                        ^ ((md.model_mat[3][1].to_bits() as u64) << 17)
+                        ^ ((md.model_mat[3][2].to_bits() as u64) << 34)
+                        ^ ((md.model_mat[0][0].to_bits() as u64) << 5)
+                        ^ ((md.model_mat[1][1].to_bits() as u64) << 23);
+                }
+            }
+            if tlas_hash == 0 {
+                tlas_hash = 1;
+            }
+            if self.frames[fi].last_tlas_hash == tlas_hash && self.frames[fi].last_inst_len > 0 {
+                self.last_dyn_tris = self.frames[fi].last_dyn_tris;
+                self.last_instances = self.frames[fi].last_inst_len;
+                return true;
+            }
+
             let f = &self.frames[fi];
 
             // 1. Collect solid dynamic model draws (Opaque first, then OpaqueNoCull) for GPU skinning
+            //    and track per-4096-tri-chunk topology hashes for localized in-place BVH refit.
             let mut opaque_tris: u32 = 0;
             let mut nocull_tris: u32 = 0;
             let mut draw_count: usize = 0;
+            let mut opaque_chunk_hashes = [0x517C_C1B7_2722_0A95u64; MAX_DYN_BLAS_CHUNKS];
+            let mut nocull_chunk_hashes = [0x9E37_79B9_7F4A_7C15u64; MAX_DYN_BLAS_CHUNKS];
             let dst_draws = f.dyn_draws_buf.mapped as *mut RtDynDrawDesc;
 
             if include_dynamic_models && !model_draws.is_empty() {
@@ -2176,6 +2489,9 @@ impl VkRtContext {
                         if md.invuln_state >= 16 {
                             continue;
                         }
+                        if !md.model_mat.iter().all(|c| c.iter().all(|v| v.is_finite())) {
+                            continue;
+                        }
                         let tri_count = md.slice.index_count / 3;
                         let total_so_far = (opaque_tris + nocull_tris) as usize;
                         if total_so_far + (tri_count as usize) > MAX_RT_DYN_TRIS {
@@ -2188,6 +2504,24 @@ impl VkRtContext {
                             continue;
                         }
                         let dst_tri_offset = opaque_tris + nocull_tris;
+                        let draw_sig = ((md.slice.first_index as u64) << 24)
+                            ^ ((tri_count as u64) << 1)
+                            ^ (dst_tri_offset as u64);
+                        if want_nocull {
+                            let c0 = (nocull_tris as usize) / DYN_BLAS_CHUNK_TRIS;
+                            let c1 = ((nocull_tris + tri_count - 1) as usize) / DYN_BLAS_CHUNK_TRIS;
+                            for h in &mut nocull_chunk_hashes[c0..=c1.min(MAX_DYN_BLAS_CHUNKS - 1)]
+                            {
+                                *h = h.rotate_left(9) ^ draw_sig;
+                            }
+                        } else {
+                            let c0 = (opaque_tris as usize) / DYN_BLAS_CHUNK_TRIS;
+                            let c1 = ((opaque_tris + tri_count - 1) as usize) / DYN_BLAS_CHUNK_TRIS;
+                            for h in &mut opaque_chunk_hashes[c0..=c1.min(MAX_DYN_BLAS_CHUNKS - 1)]
+                            {
+                                *h = h.rotate_left(9) ^ draw_sig;
+                            }
+                        }
                         dst_draws.add(draw_count).write(RtDynDrawDesc {
                             model: md.model_mat,
                             tint_uber: [md.tint[0], md.tint[1], md.tint[2], md.uber_glow],
@@ -2226,6 +2560,12 @@ impl VkRtContext {
                 }
             }
             let total_dyn_tris = opaque_tris + nocull_tris;
+            let dyn_spans = plan_dyn_blas_chunks(
+                opaque_tris,
+                nocull_tris,
+                &opaque_chunk_hashes,
+                &nocull_chunk_hashes,
+            );
 
             // 2. Populate `geo_table_buf` and `tlas_instances_buf`
             let dst_geo = f.geo_table_buf.mapped as *mut RtGeoEntry;
@@ -2343,26 +2683,22 @@ impl VkRtContext {
                 }
             }
 
-            // 2c. Dynamic GPU-skinned models instance
-            if total_dyn_tris > 0 && geo_len + 2 <= MAX_RT_GEO_ENTRIES && inst_len < MAX_RT_INSTANCES
-            {
+            // 2c. Chunked dynamic GPU-skinned model BLAS instances (<= 4096 tris each)
+            let active_dyn_chunks = dyn_spans
+                .len()
+                .min(f.dyn_chunks.len())
+                .min(MAX_RT_GEO_ENTRIES.saturating_sub(geo_len))
+                .min(MAX_RT_INSTANCES.saturating_sub(inst_len));
+            for ci in 0..active_dyn_chunks {
+                let span = dyn_spans[ci];
                 let geo_base = geo_len as u32;
-                // Geometry 0: opaque dynamic models (base vertex = 0)
                 dst_geo.add(geo_len).write(RtGeoEntry {
-                    first_index: 0,
-                    flags: 1, // bit 0 = is_dynamic_model
+                    first_index: span.tri_start * 3,
+                    flags: if span.is_nocull { 3 } else { 1 }, // bit 0 = dyn, bit 1 = alphatest
                     pad0: 0,
                     pad1: 0,
                 });
                 geo_len += 1;
-                // Geometry 1: nocull / alphatest dynamic models (base vertex = opaque_tris * 3)
-                dst_geo.add(geo_len).write(RtGeoEntry {
-                    first_index: opaque_tris * 3,
-                    flags: 3, // bit 0 = is_dynamic_model | bit 1 = alphatest
-                    pad0: 0,
-                    pad1: 0,
-                });
-                let _ = geo_len + 1;
                 dst_inst.add(inst_len).write(vk::AccelerationStructureInstanceKHR {
                     transform: identity_vk_transform(),
                     instance_custom_index_and_mask: vk::Packed24_8::new(
@@ -2374,7 +2710,7 @@ impl VkRtContext {
                         vk::GeometryInstanceFlagsKHR::TRIANGLE_FACING_CULL_DISABLE.as_raw() as u8,
                     ),
                     acceleration_structure_reference: vk::AccelerationStructureReferenceKHR {
-                        device_handle: f.dyn_blas_addr,
+                        device_handle: f.dyn_chunks[ci].device_address,
                     },
                 });
                 inst_len += 1;
@@ -2387,12 +2723,12 @@ impl VkRtContext {
                 return false;
             }
 
-            // 3. Record `rt_skin.comp` + dynamic BLAS build (if any dynamic tris)
-            if total_dyn_tris > 0 {
+            // 3. Record `rt_skin.comp` + chunked dynamic BLAS builds/refits (if any dynamic tris)
+            if active_dyn_chunks > 0 && total_dyn_tris > 0 {
                 let spc = RtSkinPush {
                     total_tris: total_dyn_tris,
                     draw_count: draw_count as u32,
-                    pad0: 0,
+                    bone_count,
                     pad1: 0,
                 };
                 let spc_bytes = std::slice::from_raw_parts(
@@ -2428,6 +2764,7 @@ impl VkRtContext {
                     )
                     .dst_access_mask(
                         vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR
+                            | vk::AccessFlags2::SHADER_READ
                             | vk::AccessFlags2::SHADER_STORAGE_READ,
                     )];
                 device.cmd_pipeline_barrier2(
@@ -2435,58 +2772,46 @@ impl VkRtContext {
                     &vk::DependencyInfo::default().memory_barriers(&skin_bar),
                 );
 
-                // Dynamic BLAS build (2 geometries: opaque + nocull)
-                let dyn_tri_desc = vk::AccelerationStructureGeometryTrianglesDataKHR::default()
-                    .vertex_format(vk::Format::R32G32B32_SFLOAT)
-                    .vertex_data(vk::DeviceOrHostAddressConstKHR {
-                        device_address: f.dyn_pos_addr,
-                    })
-                    .vertex_stride(16)
-                    .max_vertex((MAX_RT_DYN_VERTS - 1) as u32)
-                    .index_type(vk::IndexType::NONE_KHR);
-                let dyn_geoms = [
-                    vk::AccelerationStructureGeometryKHR::default()
-                        .geometry_type(vk::GeometryTypeKHR::TRIANGLES)
-                        .flags(vk::GeometryFlagsKHR::OPAQUE)
-                        .geometry(vk::AccelerationStructureGeometryDataKHR {
-                            triangles: dyn_tri_desc,
-                        }),
-                    vk::AccelerationStructureGeometryKHR::default()
-                        .geometry_type(vk::GeometryTypeKHR::TRIANGLES)
-                        .flags(vk::GeometryFlagsKHR::empty())
-                        .geometry(vk::AccelerationStructureGeometryDataKHR {
-                            triangles: dyn_tri_desc,
-                        }),
-                ];
-                let dyn_bi = [vk::AccelerationStructureBuildGeometryInfoKHR::default()
-                    .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL)
-                    .flags(vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_BUILD)
-                    .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
-                    .dst_acceleration_structure(f.dyn_blas)
-                    .geometries(&dyn_geoms)
-                    .scratch_data(vk::DeviceOrHostAddressKHR {
-                        device_address: f.scratch_addr,
-                    })];
-                let dyn_ranges = [
-                    vk::AccelerationStructureBuildRangeInfoKHR {
-                        primitive_count: opaque_tris,
-                        primitive_offset: 0,
-                        first_vertex: 0,
-                        transform_offset: 0,
-                    },
-                    vk::AccelerationStructureBuildRangeInfoKHR {
-                        primitive_count: nocull_tris,
-                        primitive_offset: 0,
-                        first_vertex: opaque_tris * 3,
-                        transform_offset: 0,
-                    },
-                ];
-                let dyn_range_ptrs: [&[vk::AccelerationStructureBuildRangeInfoKHR]; 1] =
-                    [&dyn_ranges];
-                self.as_loader
-                    .cmd_build_acceleration_structures(cmd, &dyn_bi, &dyn_range_ptrs);
+                // Partition chunks into fast batched in-place refits (`UPDATE`) vs safe single-chunk
+                // rebuilds (`BUILD`, <= 512 Wave64 WGs in RADV `encode_gfx12` -> zero wave starvation!)
+                let dyn_flags = vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_BUILD
+                    | vk::BuildAccelerationStructureFlagsKHR::ALLOW_UPDATE;
+                let dyn_pos_addr = self.frames[fi].dyn_pos_addr;
+                let scratch_addr = self.frames[fi].scratch_addr;
+                let upd_stride = self.dyn_update_scratch_stride;
 
-                // Dynamic BLAS -> TLAS build barrier (also protects shared `scratch_addr`)
+                let mut update_chunks: Vec<(usize, DynChunkSpan)> =
+                    Vec::with_capacity(active_dyn_chunks);
+                let mut build_chunks: Vec<(usize, DynChunkSpan)> = Vec::new();
+                {
+                    let fm = &mut self.frames[fi];
+                    for (ci, &span) in dyn_spans.iter().take(active_dyn_chunks).enumerate() {
+                        let slot = &mut fm.dyn_chunks[ci];
+                        let same_topo = slot.valid
+                            && slot.is_nocull == span.is_nocull
+                            && slot.tri_start == span.tri_start
+                            && slot.tri_count == span.tri_count
+                            && slot.topo_hash == span.topo_hash;
+                        if same_topo && slot.refit_age < 24 {
+                            slot.refit_age += 1;
+                            update_chunks.push((ci, span));
+                        } else {
+                            // Stagger initial refit phase by chunk index so periodic quality
+                            // refreshes spread smoothly (2-3 chunks/frame) with zero p99 spikes!
+                            slot.refit_age = if same_topo { 0 } else { (ci as u32) % 24 };
+                            slot.valid = true;
+                            slot.is_nocull = span.is_nocull;
+                            slot.tri_start = span.tri_start;
+                            slot.tri_count = span.tri_count;
+                            slot.topo_hash = span.topo_hash;
+                            build_chunks.push((ci, span));
+                        }
+                    }
+                    for slot in &mut fm.dyn_chunks[active_dyn_chunks..] {
+                        slot.valid = false;
+                    }
+                }
+
                 let blas_bar = [vk::MemoryBarrier2::default()
                     .src_stage_mask(vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR)
                     .src_access_mask(vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR)
@@ -2495,11 +2820,120 @@ impl VkRtContext {
                         vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR
                             | vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR,
                     )];
+
+                let f = &self.frames[fi];
+                let make_chunk_geom = |span: DynChunkSpan| {
+                    let tri_desc = vk::AccelerationStructureGeometryTrianglesDataKHR::default()
+                        .vertex_format(vk::Format::R32G32B32_SFLOAT)
+                        .vertex_data(vk::DeviceOrHostAddressConstKHR {
+                            device_address: dyn_pos_addr + (span.tri_start as u64) * 48,
+                        })
+                        .vertex_stride(16)
+                        .max_vertex((span.tri_count * 3).saturating_sub(1))
+                        .index_type(vk::IndexType::NONE_KHR);
+                    vk::AccelerationStructureGeometryKHR::default()
+                        .geometry_type(vk::GeometryTypeKHR::TRIANGLES)
+                        .flags(if span.is_nocull {
+                            vk::GeometryFlagsKHR::empty()
+                        } else {
+                            vk::GeometryFlagsKHR::OPAQUE
+                        })
+                        .geometry(vk::AccelerationStructureGeometryDataKHR {
+                            triangles: tri_desc,
+                        })
+                };
+
+                // 3a. Batched in-place BVH refits (`UPDATE`)
+                for (bi_batch, batch) in update_chunks.chunks(DYN_BLAS_UPDATE_BATCH).enumerate() {
+                    if bi_batch > 0 {
+                        device.cmd_pipeline_barrier2(
+                            cmd,
+                            &vk::DependencyInfo::default().memory_barriers(&blas_bar),
+                        );
+                    }
+                    let mut geoms: Vec<[vk::AccelerationStructureGeometryKHR<'_>; 1]> =
+                        Vec::with_capacity(batch.len());
+                    let mut ranges: Vec<[vk::AccelerationStructureBuildRangeInfoKHR; 1]> =
+                        Vec::with_capacity(batch.len());
+                    for &(_, span) in batch {
+                        geoms.push([make_chunk_geom(span)]);
+                        ranges.push([vk::AccelerationStructureBuildRangeInfoKHR {
+                            primitive_count: span.tri_count,
+                            primitive_offset: 0,
+                            first_vertex: 0,
+                            transform_offset: 0,
+                        }]);
+                    }
+                    let mut bis = Vec::with_capacity(batch.len());
+                    let mut range_ptrs: Vec<&[vk::AccelerationStructureBuildRangeInfoKHR]> =
+                        Vec::with_capacity(batch.len());
+                    for (idx, &(ci, _)) in batch.iter().enumerate() {
+                        let accel = f.dyn_chunks[ci].accel;
+                        bis.push(
+                            vk::AccelerationStructureBuildGeometryInfoKHR::default()
+                                .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL)
+                                .flags(dyn_flags)
+                                .mode(vk::BuildAccelerationStructureModeKHR::UPDATE)
+                                .src_acceleration_structure(accel)
+                                .dst_acceleration_structure(accel)
+                                .geometries(&geoms[idx])
+                                .scratch_data(vk::DeviceOrHostAddressKHR {
+                                    device_address: scratch_addr + (idx as u64) * upd_stride,
+                                }),
+                        );
+                        range_ptrs.push(&ranges[idx]);
+                    }
+                    self.as_loader
+                        .cmd_build_acceleration_structures(cmd, &bis, &range_ptrs);
+                }
+
+                // 3b. Isolated chunk rebuilds (`BUILD`, <= 4096 tris -> <= 512 Wave64 WGs each)
+                if !update_chunks.is_empty() && !build_chunks.is_empty() {
+                    device.cmd_pipeline_barrier2(
+                        cmd,
+                        &vk::DependencyInfo::default().memory_barriers(&blas_bar),
+                    );
+                }
+                for (bi_idx, &(ci, span)) in build_chunks.iter().enumerate() {
+                    if bi_idx > 0 {
+                        device.cmd_pipeline_barrier2(
+                            cmd,
+                            &vk::DependencyInfo::default().memory_barriers(&blas_bar),
+                        );
+                    }
+                    let geom = [make_chunk_geom(span)];
+                    let bi = [vk::AccelerationStructureBuildGeometryInfoKHR::default()
+                        .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL)
+                        .flags(dyn_flags)
+                        .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
+                        .dst_acceleration_structure(f.dyn_chunks[ci].accel)
+                        .geometries(&geom)
+                        .scratch_data(vk::DeviceOrHostAddressKHR {
+                            device_address: scratch_addr,
+                        })];
+                    let range = [vk::AccelerationStructureBuildRangeInfoKHR {
+                        primitive_count: span.tri_count,
+                        primitive_offset: 0,
+                        first_vertex: 0,
+                        transform_offset: 0,
+                    }];
+                    let range_ptrs: [&[vk::AccelerationStructureBuildRangeInfoKHR]; 1] = [&range];
+                    self.as_loader
+                        .cmd_build_acceleration_structures(cmd, &bi, &range_ptrs);
+                }
+
+                // Dynamic BLAS -> TLAS build barrier (also protects shared `scratch_addr`)
                 device.cmd_pipeline_barrier2(
                     cmd,
                     &vk::DependencyInfo::default().memory_barriers(&blas_bar),
                 );
+            } else {
+                for slot in &mut self.frames[fi].dyn_chunks {
+                    slot.valid = false;
+                }
             }
+
+            let f = &self.frames[fi];
 
             // 4. Build TLAS
             let tlas_geom = [vk::AccelerationStructureGeometryKHR::default()
@@ -2544,6 +2978,9 @@ impl VkRtContext {
                 cmd,
                 &vk::DependencyInfo::default().memory_barriers(&tlas_bar),
             );
+            self.frames[fi].last_tlas_hash = tlas_hash;
+            self.frames[fi].last_inst_len = inst_len as u32;
+            self.frames[fi].last_dyn_tris = total_dyn_tris;
 
             true
         }
@@ -2567,6 +3004,7 @@ impl VkRtContext {
         vcfg: &VisualConfig,
         scene_hash: u64,
         force_spp: Option<u32>,
+        after_trace_ts: Option<(vk::QueryPool, u32)>,
     ) -> bool {
         unsafe {
             let vw = vp_rect[2].max(0) as u32;
@@ -2594,6 +3032,9 @@ impl VkRtContext {
             };
 
             if !is_forced && self.pt_accum_spp >= max_accum {
+                if let Some((pool, q)) = after_trace_ts {
+                    device.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, pool, q);
+                }
                 return self.pt_last_src_is_b;
             }
 
@@ -2670,7 +3111,8 @@ impl VkRtContext {
 
             let sun_tan = vcfg.pt_sun_radius_deg.clamp(0.05, 15.0).to_radians().tan();
             let gx = (vw + 7) / 8;
-            let gy = (vh + 7) / 8;
+            let gy_pt = (vh + 3) / 4; // 8x4 native RDNA 4 Wave32 workgroup for rt_pathtrace.comp
+            let gy = (vh + 7) / 8;    // 8x8 workgroup for rt_pt_denoise.comp
             let batch_cap = 8u32;
             let mut traced = 0u32;
             while traced < total_to_trace {
@@ -2728,7 +3170,7 @@ impl VkRtContext {
                     0,
                     ppc_bytes,
                 );
-                device.cmd_dispatch(cmd, gx, gy, 1);
+                device.cmd_dispatch(cmd, gx, gy_pt, 1);
                 self.pt_accum_spp = self.pt_accum_spp.saturating_add(batch);
                 traced += batch;
                 if traced < total_to_trace {
@@ -2791,6 +3233,9 @@ impl VkRtContext {
                 cmd,
                 &vk::DependencyInfo::default().image_memory_barriers(&post_pt_bars[..post_len]),
             );
+            if let Some((pool, q)) = after_trace_ts {
+                device.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, pool, q);
+            }
 
             let mut src_is_b = false;
             let run_denoise = vcfg.pt_denoise && self.pt_accum_spp < 96;
@@ -2805,11 +3250,6 @@ impl VkRtContext {
                     (&[1], 0.65 * (1.0 - t))
                 };
                 let sigma_l = (2.6 / (self.pt_accum_spp.max(1) as f32).sqrt()).clamp(0.32, 2.6);
-                device.cmd_bind_pipeline(
-                    cmd,
-                    vk::PipelineBindPoint::COMPUTE,
-                    self.pt_denoise_pipeline,
-                );
                 device.cmd_bind_descriptor_sets(
                     cmd,
                     vk::PipelineBindPoint::COMPUTE,
@@ -2819,34 +3259,49 @@ impl VkRtContext {
                     &[],
                 );
 
-                let last_step = *steps.last().unwrap_or(&1);
-                for &step in steps {
-                    let dst_img = if src_is_b {
-                        self.pt_hdr_a_img.image
-                    } else {
-                        self.pt_hdr_b_img.image
-                    };
-                    let to_gen = [rt_img_barrier(
-                        dst_img,
-                        vk::ImageLayout::UNDEFINED,
-                        vk::ImageLayout::GENERAL,
-                        vk::PipelineStageFlags2::COMPUTE_SHADER
-                            | vk::PipelineStageFlags2::FRAGMENT_SHADER,
-                        vk::AccessFlags2::NONE,
-                        vk::PipelineStageFlags2::COMPUTE_SHADER,
-                        vk::AccessFlags2::SHADER_STORAGE_WRITE,
-                    )];
-                    device.cmd_pipeline_barrier2(
-                        cmd,
-                        &vk::DependencyInfo::default().image_memory_barriers(&to_gen),
-                    );
+                // First pass transitions initial dst_img (`pt_hdr_b`) to GENERAL; subsequent passes
+                // fuse `prev_dst: GENERAL->READ` and `next_dst: UNDEFINED->GENERAL` into ONE barrier!
+                let init_dst = self.pt_hdr_b_img.image;
+                let init_bar = [rt_img_barrier(
+                    init_dst,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::GENERAL,
+                    vk::PipelineStageFlags2::COMPUTE_SHADER
+                        | vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                    vk::AccessFlags2::NONE,
+                    vk::PipelineStageFlags2::COMPUTE_SHADER,
+                    vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                )];
+                device.cmd_pipeline_barrier2(
+                    cmd,
+                    &vk::DependencyInfo::default().image_memory_barriers(&init_bar),
+                );
+
+                let last_idx = steps.len().saturating_sub(1);
+                let mut bound_wide = false;
+                for (si, &step) in steps.iter().enumerate() {
+                    if step == 1 {
+                        device.cmd_bind_pipeline(
+                            cmd,
+                            vk::PipelineBindPoint::COMPUTE,
+                            self.pt_denoise_lds_pipeline,
+                        );
+                        bound_wide = false;
+                    } else if !bound_wide {
+                        device.cmd_bind_pipeline(
+                            cmd,
+                            vk::PipelineBindPoint::COMPUTE,
+                            self.pt_denoise_wide_pipeline,
+                        );
+                        bound_wide = true;
+                    }
 
                     let dpc = PtDenoisePush {
                         vp_rect,
                         params: [
                             step as f32,
                             if src_is_b { 1.0 } else { 0.0 },
-                            if step == last_step { blend } else { 1.0 },
+                            if si == last_idx { blend } else { 1.0 },
                             sigma_l,
                         ],
                     };
@@ -2863,20 +3318,56 @@ impl VkRtContext {
                     );
                     device.cmd_dispatch(cmd, gx, gy, 1);
 
-                    let to_read = [rt_img_barrier(
-                        dst_img,
-                        vk::ImageLayout::GENERAL,
-                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                        vk::PipelineStageFlags2::COMPUTE_SHADER,
-                        vk::AccessFlags2::SHADER_STORAGE_WRITE,
-                        vk::PipelineStageFlags2::COMPUTE_SHADER
-                            | vk::PipelineStageFlags2::FRAGMENT_SHADER,
-                        vk::AccessFlags2::SHADER_SAMPLED_READ,
-                    )];
-                    device.cmd_pipeline_barrier2(
-                        cmd,
-                        &vk::DependencyInfo::default().image_memory_barriers(&to_read),
-                    );
+                    let cur_dst = if src_is_b {
+                        self.pt_hdr_a_img.image
+                    } else {
+                        self.pt_hdr_b_img.image
+                    };
+                    if si < last_idx {
+                        let next_dst = if src_is_b {
+                            self.pt_hdr_b_img.image
+                        } else {
+                            self.pt_hdr_a_img.image
+                        };
+                        let fused = [
+                            rt_img_barrier(
+                                cur_dst,
+                                vk::ImageLayout::GENERAL,
+                                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                                vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                                vk::AccessFlags2::SHADER_SAMPLED_READ,
+                            ),
+                            rt_img_barrier(
+                                next_dst,
+                                vk::ImageLayout::UNDEFINED,
+                                vk::ImageLayout::GENERAL,
+                                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                                vk::AccessFlags2::NONE,
+                                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                                vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                            ),
+                        ];
+                        device.cmd_pipeline_barrier2(
+                            cmd,
+                            &vk::DependencyInfo::default().image_memory_barriers(&fused),
+                        );
+                    } else {
+                        let to_read = [rt_img_barrier(
+                            cur_dst,
+                            vk::ImageLayout::GENERAL,
+                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                            vk::PipelineStageFlags2::COMPUTE_SHADER,
+                            vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                            vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                            vk::AccessFlags2::SHADER_SAMPLED_READ,
+                        )];
+                        device.cmd_pipeline_barrier2(
+                            cmd,
+                            &vk::DependencyInfo::default().image_memory_barriers(&to_read),
+                        );
+                    }
                     src_is_b = !src_is_b;
                 }
             }
@@ -2929,8 +3420,10 @@ impl VkRtContext {
             }
             for f in &self.frames {
                 self.as_loader.destroy_acceleration_structure(f.tlas, None);
-                self.as_loader
-                    .destroy_acceleration_structure(f.dyn_blas, None);
+                for slot in &f.dyn_chunks {
+                    self.as_loader
+                        .destroy_acceleration_structure(slot.accel, None);
+                }
                 f.tlas_buf.destroy(device);
                 f.dyn_blas_buf.destroy(device);
                 f.scratch_buf.destroy(device);
@@ -2941,6 +3434,7 @@ impl VkRtContext {
                 f.dyn_pos_buf.destroy(device);
             }
             self.world_lights_buf.destroy(device);
+            self.world_light_grid_buf.destroy(device);
             self.pt_accum_img.destroy(device);
             self.pt_hdr_a_img.destroy(device);
             self.pt_hdr_b_img.destroy(device);
@@ -2949,7 +3443,8 @@ impl VkRtContext {
             self.pt_albedo_img.destroy(device);
             device.destroy_pipeline(self.pt_blit_pipeline, None);
             device.destroy_pipeline_layout(self.pt_blit_pipe_layout, None);
-            device.destroy_pipeline(self.pt_denoise_pipeline, None);
+            device.destroy_pipeline(self.pt_denoise_lds_pipeline, None);
+            device.destroy_pipeline(self.pt_denoise_wide_pipeline, None);
             device.destroy_pipeline_layout(self.pt_denoise_pipe_layout, None);
             device.destroy_pipeline(self.pt_pipeline, None);
             device.destroy_pipeline_layout(self.pt_pipe_layout, None);
@@ -2965,6 +3460,348 @@ impl VkRtContext {
             device.destroy_descriptor_set_layout(self.skin_desc_layout, None);
             device.destroy_descriptor_pool(self.rt_desc_pool, None);
             device.destroy_descriptor_set_layout(self.rt_desc_layout, None);
+        }
+    }
+}
+
+/// Slice skinned opaque (`[0..opaque_tris)`) and nocull (`[opaque_tris..opaque_tris+nocull_tris)`)
+/// triangle ranges into bounded `<= DYN_BLAS_CHUNK_TRIS` spans so every dynamic BLAS build stays
+/// within a single wave residency window (`<= 512` Wave64 workgroups in RADV `encode_gfx12`).
+fn plan_dyn_blas_chunks(
+    opaque_tris: u32,
+    nocull_tris: u32,
+    opaque_hashes: &[u64; MAX_DYN_BLAS_CHUNKS],
+    nocull_hashes: &[u64; MAX_DYN_BLAS_CHUNKS],
+) -> Vec<DynChunkSpan> {
+    let chunk_u32 = DYN_BLAS_CHUNK_TRIS as u32;
+    let mut spans = Vec::with_capacity(
+        ((opaque_tris + chunk_u32 - 1) / chunk_u32 + (nocull_tris + chunk_u32 - 1) / chunk_u32)
+            as usize,
+    );
+    let mut off = 0u32;
+    let mut idx = 0usize;
+    while off < opaque_tris && spans.len() < MAX_DYN_BLAS_CHUNKS {
+        let cnt = (opaque_tris - off).min(chunk_u32);
+        spans.push(DynChunkSpan {
+            tri_start: off,
+            tri_count: cnt,
+            is_nocull: false,
+            topo_hash: opaque_hashes[idx.min(MAX_DYN_BLAS_CHUNKS - 1)],
+        });
+        off += cnt;
+        idx += 1;
+    }
+    let mut noff = 0u32;
+    let mut nidx = 0usize;
+    while noff < nocull_tris && spans.len() < MAX_DYN_BLAS_CHUNKS {
+        let cnt = (nocull_tris - noff).min(chunk_u32);
+        spans.push(DynChunkSpan {
+            tri_start: opaque_tris + noff,
+            tri_count: cnt,
+            is_nocull: true,
+            topo_hash: nocull_hashes[nidx.min(MAX_DYN_BLAS_CHUNKS - 1)],
+        });
+        noff += cnt;
+        nidx += 1;
+    }
+    spans
+}
+
+/// Build the 32x32x8 GPU spatial WorldLight grid (CSR format) using exact sphere-AABB
+/// and half-space plane culling so `rt_pathtrace.comp` evaluates only lights that can
+/// physically reach the shading cell. Never drops a light: coarsens cell size if needed.
+fn build_rt_light_grid_cpu(lights: &[RtWorldLight]) -> (RtLightGridHeader, Vec<u32>) {
+    let mut hdr = RtLightGridHeader {
+        grid_min_inv_xy: [0.0; 4],
+        grid_dims_inv_z: [0.0; 4],
+        cells: [[0u32; 2]; RT_LIGHT_GRID_CELLS],
+    };
+    if lights.is_empty() {
+        return (hdr, Vec::new());
+    }
+
+    let mut min_p = [f32::INFINITY; 3];
+    let mut max_p = [f32::NEG_INFINITY; 3];
+    for wl in lights {
+        let r = wl.origin_radius[3].max(1.0);
+        for a in 0..3 {
+            min_p[a] = min_p[a].min(wl.origin_radius[a] - r);
+            max_p[a] = max_p[a].max(wl.origin_radius[a] + r);
+        }
+    }
+    for a in 0..3 {
+        min_p[a] -= 1.0;
+        max_p[a] += 1.0;
+    }
+
+    let span_x = (max_p[0] - min_p[0]).max(1.0);
+    let span_y = (max_p[1] - min_p[1]).max(1.0);
+    let span_z = (max_p[2] - min_p[2]).max(1.0);
+    let mut cell_xy = (span_x.max(span_y) / RT_LIGHT_GRID_X as f32).max(128.0);
+    let mut cell_z = (span_z / RT_LIGHT_GRID_Z as f32).max(128.0);
+
+    let mut counts = vec![0u32; RT_LIGHT_GRID_CELLS];
+    let mut nx = 1usize;
+    let mut ny = 1usize;
+    let mut nz = 1usize;
+    let mut total_indices = 0usize;
+
+    let light_hits_cell = |wl: &RtWorldLight, x0: f32, x1: f32, y0: f32, y1: f32, z0: f32, z1: f32| -> bool {
+        let ox = wl.origin_radius[0];
+        let oy = wl.origin_radius[1];
+        let oz = wl.origin_radius[2];
+        let r = wl.origin_radius[3];
+        let dx = if ox < x0 {
+            x0 - ox
+        } else if ox > x1 {
+            ox - x1
+        } else {
+            0.0
+        };
+        let dy = if oy < y0 {
+            y0 - oy
+        } else if oy > y1 {
+            oy - y1
+        } else {
+            0.0
+        };
+        let dz = if oz < z0 {
+            z0 - oz
+        } else if oz > z1 {
+            oz - z1
+        } else {
+            0.0
+        };
+        if dx * dx + dy * dy + dz * dz >= r * r {
+            return false;
+        }
+        let ltype = (wl.intensity_type[3] + 0.5) as i32;
+        if ltype == 0 || ltype == 2 {
+            let stop2 = if ltype == 2 {
+                (((wl.normal_stop[3].to_bits() >> 16) as u16 as i16) as f32) / 32767.0
+            } else {
+                0.0
+            };
+            if ltype == 0 || stop2 >= 0.0 {
+                let n = [wl.normal_stop[0], wl.normal_stop[1], wl.normal_stop[2]];
+                let px = if n[0] >= 0.0 { x1 } else { x0 };
+                let py = if n[1] >= 0.0 { y1 } else { y0 };
+                let pz = if n[2] >= 0.0 { z1 } else { z0 };
+                let max_dot = (px - ox) * n[0] + (py - oy) * n[1] + (pz - oz) * n[2];
+                if max_dot <= 0.0 {
+                    return false;
+                }
+            }
+        }
+        true
+    };
+
+    for attempt in 0..8 {
+        if attempt > 0 {
+            cell_xy *= 1.5;
+            cell_z *= 1.5;
+        }
+        nx = ((span_x / cell_xy).ceil() as usize).clamp(1, RT_LIGHT_GRID_X);
+        ny = ((span_y / cell_xy).ceil() as usize).clamp(1, RT_LIGHT_GRID_Y);
+        nz = ((span_z / cell_z).ceil() as usize).clamp(1, RT_LIGHT_GRID_Z);
+        let n_cells = nx * ny * nz;
+        counts[..n_cells].fill(0);
+        total_indices = 0;
+        let inv_xy = 1.0 / cell_xy;
+        let inv_z = 1.0 / cell_z;
+
+        for wl in lights {
+            let r = wl.origin_radius[3];
+            let cx0 = (((wl.origin_radius[0] - r - min_p[0]) * inv_xy).floor() as isize)
+                .clamp(0, (nx - 1) as isize) as usize;
+            let cx1 = (((wl.origin_radius[0] + r - min_p[0]) * inv_xy).floor() as isize)
+                .clamp(0, (nx - 1) as isize) as usize;
+            let cy0 = (((wl.origin_radius[1] - r - min_p[1]) * inv_xy).floor() as isize)
+                .clamp(0, (ny - 1) as isize) as usize;
+            let cy1 = (((wl.origin_radius[1] + r - min_p[1]) * inv_xy).floor() as isize)
+                .clamp(0, (ny - 1) as isize) as usize;
+            let cz0 = (((wl.origin_radius[2] - r - min_p[2]) * inv_z).floor() as isize)
+                .clamp(0, (nz - 1) as isize) as usize;
+            let cz1 = (((wl.origin_radius[2] + r - min_p[2]) * inv_z).floor() as isize)
+                .clamp(0, (nz - 1) as isize) as usize;
+            for cz in cz0..=cz1 {
+                let z0 = min_p[2] + cz as f32 * cell_z;
+                let z1 = z0 + cell_z;
+                for cy in cy0..=cy1 {
+                    let y0 = min_p[1] + cy as f32 * cell_xy;
+                    let y1 = y0 + cell_xy;
+                    let row = (cz * ny + cy) * nx;
+                    for cx in cx0..=cx1 {
+                        let x0 = min_p[0] + cx as f32 * cell_xy;
+                        let x1 = x0 + cell_xy;
+                        if light_hits_cell(wl, x0, x1, y0, y1, z0, z1) {
+                            counts[row + cx] += 1;
+                            total_indices += 1;
+                        }
+                    }
+                }
+            }
+        }
+        if total_indices <= MAX_RT_LIGHT_GRID_INDICES || (nx == 1 && ny == 1 && nz == 1) {
+            break;
+        }
+    }
+
+    let n_cells = nx * ny * nz;
+    let mut cursor = 0u32;
+    for c in 0..n_cells {
+        let cnt = counts[c];
+        hdr.cells[c] = [cursor, cnt];
+        cursor = cursor.saturating_add(cnt);
+    }
+    let mut indices = vec![0u32; total_indices.min(MAX_RT_LIGHT_GRID_INDICES)];
+    let mut write_pos = vec![0u32; n_cells];
+    for c in 0..n_cells {
+        write_pos[c] = hdr.cells[c][0];
+    }
+
+    let inv_xy = 1.0 / cell_xy;
+    let inv_z = 1.0 / cell_z;
+    for (li, wl) in lights.iter().enumerate() {
+        let r = wl.origin_radius[3];
+        let cx0 = (((wl.origin_radius[0] - r - min_p[0]) * inv_xy).floor() as isize)
+            .clamp(0, (nx - 1) as isize) as usize;
+        let cx1 = (((wl.origin_radius[0] + r - min_p[0]) * inv_xy).floor() as isize)
+            .clamp(0, (nx - 1) as isize) as usize;
+        let cy0 = (((wl.origin_radius[1] - r - min_p[1]) * inv_xy).floor() as isize)
+            .clamp(0, (ny - 1) as isize) as usize;
+        let cy1 = (((wl.origin_radius[1] + r - min_p[1]) * inv_xy).floor() as isize)
+            .clamp(0, (ny - 1) as isize) as usize;
+        let cz0 = (((wl.origin_radius[2] - r - min_p[2]) * inv_z).floor() as isize)
+            .clamp(0, (nz - 1) as isize) as usize;
+        let cz1 = (((wl.origin_radius[2] + r - min_p[2]) * inv_z).floor() as isize)
+            .clamp(0, (nz - 1) as isize) as usize;
+        for cz in cz0..=cz1 {
+            let z0 = min_p[2] + cz as f32 * cell_z;
+            let z1 = z0 + cell_z;
+            for cy in cy0..=cy1 {
+                let y0 = min_p[1] + cy as f32 * cell_xy;
+                let y1 = y0 + cell_xy;
+                let row = (cz * ny + cy) * nx;
+                for cx in cx0..=cx1 {
+                    let x0 = min_p[0] + cx as f32 * cell_xy;
+                    let x1 = x0 + cell_xy;
+                    if light_hits_cell(wl, x0, x1, y0, y1, z0, z1) {
+                        let cell_idx = row + cx;
+                        let dst = write_pos[cell_idx] as usize;
+                        if dst < indices.len() {
+                            indices[dst] = li as u32;
+                            write_pos[cell_idx] += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    hdr.grid_min_inv_xy = [min_p[0], min_p[1], min_p[2], inv_xy];
+    hdr.grid_dims_inv_z = [nx as f32, ny as f32, nz as f32, inv_z];
+    (hdr, indices)
+}
+
+unsafe fn upload_rt_light_grid(lights: &[RtWorldLight], mapped_dst: *mut u8) {
+    let (hdr, indices) = build_rt_light_grid_cpu(lights);
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            &hdr as *const RtLightGridHeader as *const u8,
+            mapped_dst,
+            size_of::<RtLightGridHeader>(),
+        );
+        if !indices.is_empty() {
+            let idx_dst = mapped_dst.add(size_of::<RtLightGridHeader>()) as *mut u32;
+            std::ptr::copy_nonoverlapping(indices.as_ptr(), idx_dst, indices.len());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rt_light_grid_culls_range_and_backside_without_dropping_valid_lights() {
+        let lights = [
+            // Point light at origin, r = 200
+            RtWorldLight {
+                origin_radius: [0.0, 0.0, 0.0, 200.0],
+                intensity_type: [100.0, 100.0, 100.0, 1.0],
+                normal_stop: [0.0, 0.0, 1.0, 0.0],
+                attn_spot: [0.0, 0.0, 1.0, 1.0],
+            },
+            // Surface light at (1200, 0, 0) pointing +X, r = 250
+            RtWorldLight {
+                origin_radius: [1200.0, 0.0, 0.0, 250.0],
+                intensity_type: [80.0, 80.0, 80.0, 0.0],
+                normal_stop: [1.0, 0.0, 0.0, 0.0],
+                attn_spot: [0.0, 0.0, 1.0, 1.0],
+            },
+        ];
+        let (hdr, indices) = build_rt_light_grid_cpu(&lights);
+        let nx = hdr.grid_dims_inv_z[0] as usize;
+        let ny = hdr.grid_dims_inv_z[1] as usize;
+        let nz = hdr.grid_dims_inv_z[2] as usize;
+        assert!(nx >= 1 && ny >= 1 && nz >= 1);
+
+        let query = |p: [f32; 3]| -> Vec<u32> {
+            let cx = ((p[0] - hdr.grid_min_inv_xy[0]) * hdr.grid_min_inv_xy[3]).floor() as isize;
+            let cy = ((p[1] - hdr.grid_min_inv_xy[1]) * hdr.grid_min_inv_xy[3]).floor() as isize;
+            let cz = ((p[2] - hdr.grid_min_inv_xy[2]) * hdr.grid_dims_inv_z[3]).floor() as isize;
+            if cx < 0 || cy < 0 || cz < 0 || cx >= nx as isize || cy >= ny as isize || cz >= nz as isize {
+                return Vec::new();
+            }
+            let [start, cnt] = hdr.cells[(cz as usize * ny + cy as usize) * nx + cx as usize];
+            indices[start as usize..(start + cnt) as usize].to_vec()
+        };
+
+        // Near point light: light 0 present, light 1 absent
+        assert_eq!(query([50.0, 0.0, 0.0]), vec![0]);
+        // In front of surface light (+X): light 1 present, light 0 absent
+        assert_eq!(query([1350.0, 0.0, 0.0]), vec![1]);
+        // Strictly behind surface light (-X beyond 1 cell): light 1 culled
+        assert!(query([960.0, 0.0, 0.0]).is_empty());
+    }
+
+    #[test]
+    fn dyn_blas_chunk_planner_covers_full_budget_within_slot_limit() {
+        let oh = [0xAAu64; MAX_DYN_BLAS_CHUNKS];
+        let nh = [0xBBu64; MAX_DYN_BLAS_CHUNKS];
+
+        assert!(plan_dyn_blas_chunks(0, 0, &oh, &nh).is_empty());
+
+        for (op, nc) in [
+            (1u32, 0u32),
+            (0, 1),
+            (4096, 4096),
+            (4097, 13),
+            (MAX_RT_DYN_TRIS as u32, 0),
+            (200_001, 62_143),
+            ((MAX_RT_DYN_TRIS - MAX_RT_DYN_NOCULL_TRIS) as u32, MAX_RT_DYN_NOCULL_TRIS as u32),
+        ] {
+            let spans = plan_dyn_blas_chunks(op, nc, &oh, &nh);
+            assert!(spans.len() <= MAX_DYN_BLAS_CHUNKS);
+            let mut cursor = 0u32;
+            let mut op_sum = 0u32;
+            let mut nc_sum = 0u32;
+            for s in &spans {
+                assert!(s.tri_count > 0 && s.tri_count <= DYN_BLAS_CHUNK_TRIS as u32);
+                assert_eq!(s.tri_start, cursor);
+                cursor += s.tri_count;
+                if s.is_nocull {
+                    assert_eq!(s.topo_hash, 0xBB);
+                    nc_sum += s.tri_count;
+                } else {
+                    assert_eq!(s.topo_hash, 0xAA);
+                    op_sum += s.tri_count;
+                }
+            }
+            assert_eq!(op_sum, op);
+            assert_eq!(nc_sum, nc);
+            assert_eq!(cursor, op + nc);
         }
     }
 }

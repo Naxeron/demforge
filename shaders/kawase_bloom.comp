@@ -1,6 +1,8 @@
 #version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 
-layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+// 8x8 workgroup fills all 64 RDNA 4 CUs even on deep bloom mips (80x45 -> 60 WGs vs 15!)
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) uniform sampler2D u_tex0;
 layout(set = 0, binding = 1) uniform sampler2D u_tex1;
@@ -38,20 +40,18 @@ layout(push_constant) uniform KawasePush {
     vec4 src_info;   // x = inv_src_w, y = inv_src_h, z = filter_scale, w = mip_idx
 } pc;
 
-vec3 soft_bright_custom(vec3 c, float thresh, float knee, float clamp_max) {
-    vec3 clamped = min(max(c, vec3(0.0)), vec3(clamp_max));
-    float br = max(clamped.r, max(clamped.g, clamped.b));
-    float k = max(knee, 1e-4);
-    float soft = clamp(br - thresh + k, 0.0, 2.0 * k);
-    soft = (soft * soft) / (4.0 * k + 1e-5);
-    float contrib = max(soft, br - thresh) / max(br, 1e-4);
-    return clamped * max(contrib, 0.0);
+f16vec3 soft_bright_custom(f16vec3 c, float16_t thresh, float16_t k, float16_t inv_4k, float16_t clamp_max) {
+    f16vec3 clamped = min(max(c, f16vec3(0.0hf)), f16vec3(clamp_max));
+    float16_t br = max(clamped.r, max(clamped.g, clamped.b));
+    float16_t soft = clamp(br - thresh + k, 0.0hf, k + k);
+    soft = (soft * soft) * inv_4k;
+    float16_t contrib = max(soft, br - thresh) / max(br, 1e-4hf);
+    return clamped * max(contrib, 0.0hf);
 }
 
-// Karis luma weight suppresses single-pixel HDR fireflies during first downsample
-float karis_weight(vec3 c) {
-    float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
-    return 1.0 / (1.0 + l);
+float16_t karis_weight(f16vec3 c) {
+    float16_t l = dot(c, f16vec3(0.2126hf, 0.7152hf, 0.0722hf));
+    return 1.0hf / (1.0hf + l);
 }
 
 void main() {
@@ -64,113 +64,108 @@ void main() {
     vec2 uv = (vec2(gid) + 0.5) * pc.dst_info.zw;
 
 #ifdef KAWASE_EXTRACT
-    // 13-tap Jimenez/CoD downsample from full-res HDR viewport with Karis anti-firefly weighting
-    // + configurable soft-knee bright-extract; packs clamped linear luminance in `.a` for exposure.comp!
     vec2 tx = pc.src_info.xy;
     vec2 uv_min = pc.uv_bounds.xy + tx * 0.5;
     vec2 uv_max = pc.uv_bounds.zw - tx * 0.5;
     vec2 c = mix(pc.uv_bounds.xy, pc.uv_bounds.zw, uv);
-    float thresh = u_post.bloom_params.x;
-    float knee = u_post.bloom_params.y;
-    float clamp_max = max(u_post.bloom_params.z, 0.5);
+    float16_t thresh = float16_t(u_post.bloom_params.x);
+    float16_t k = float16_t(max(u_post.bloom_params.y, 1e-4));
+    float16_t inv_4k = float16_t(1.0 / (4.0 * max(u_post.bloom_params.y, 1e-4) + 1e-5));
+    float16_t clamp_max = float16_t(min(max(u_post.bloom_params.z, 0.5), 60000.0));
 
-    vec3 a = textureLod(u_tex0, clamp(c + vec2(-2.0, -2.0) * tx, uv_min, uv_max), 0.0).rgb;
-    vec3 b = textureLod(u_tex0, clamp(c + vec2( 0.0, -2.0) * tx, uv_min, uv_max), 0.0).rgb;
-    vec3 d = textureLod(u_tex0, clamp(c + vec2( 2.0, -2.0) * tx, uv_min, uv_max), 0.0).rgb;
-    vec3 e = textureLod(u_tex0, clamp(c + vec2(-1.0, -1.0) * tx, uv_min, uv_max), 0.0).rgb;
-    vec3 f = textureLod(u_tex0, clamp(c + vec2( 1.0, -1.0) * tx, uv_min, uv_max), 0.0).rgb;
-    vec3 g = textureLod(u_tex0, clamp(c + vec2(-2.0,  0.0) * tx, uv_min, uv_max), 0.0).rgb;
-    vec3 h = textureLod(u_tex0, clamp(c,                         uv_min, uv_max), 0.0).rgb;
-    vec3 i = textureLod(u_tex0, clamp(c + vec2( 2.0,  0.0) * tx, uv_min, uv_max), 0.0).rgb;
-    vec3 j = textureLod(u_tex0, clamp(c + vec2(-1.0,  1.0) * tx, uv_min, uv_max), 0.0).rgb;
-    vec3 k = textureLod(u_tex0, clamp(c + vec2( 1.0,  1.0) * tx, uv_min, uv_max), 0.0).rgb;
-    vec3 l = textureLod(u_tex0, clamp(c + vec2(-2.0,  2.0) * tx, uv_min, uv_max), 0.0).rgb;
-    vec3 m = textureLod(u_tex0, clamp(c + vec2( 0.0,  2.0) * tx, uv_min, uv_max), 0.0).rgb;
-    vec3 n = textureLod(u_tex0, clamp(c + vec2( 2.0,  2.0) * tx, uv_min, uv_max), 0.0).rgb;
+    f16vec3 a = f16vec3(textureLod(u_tex0, clamp(c + vec2(-2.0, -2.0) * tx, uv_min, uv_max), 0.0).rgb);
+    f16vec3 b = f16vec3(textureLod(u_tex0, clamp(c + vec2( 0.0, -2.0) * tx, uv_min, uv_max), 0.0).rgb);
+    f16vec3 d = f16vec3(textureLod(u_tex0, clamp(c + vec2( 2.0, -2.0) * tx, uv_min, uv_max), 0.0).rgb);
+    f16vec3 e = f16vec3(textureLod(u_tex0, clamp(c + vec2(-1.0, -1.0) * tx, uv_min, uv_max), 0.0).rgb);
+    f16vec3 f = f16vec3(textureLod(u_tex0, clamp(c + vec2( 1.0, -1.0) * tx, uv_min, uv_max), 0.0).rgb);
+    f16vec3 g = f16vec3(textureLod(u_tex0, clamp(c + vec2(-2.0,  0.0) * tx, uv_min, uv_max), 0.0).rgb);
+    f16vec3 h = f16vec3(textureLod(u_tex0, clamp(c,                         uv_min, uv_max), 0.0).rgb);
+    f16vec3 i = f16vec3(textureLod(u_tex0, clamp(c + vec2( 2.0,  0.0) * tx, uv_min, uv_max), 0.0).rgb);
+    f16vec3 j = f16vec3(textureLod(u_tex0, clamp(c + vec2(-1.0,  1.0) * tx, uv_min, uv_max), 0.0).rgb);
+    f16vec3 k_s = f16vec3(textureLod(u_tex0, clamp(c + vec2( 1.0,  1.0) * tx, uv_min, uv_max), 0.0).rgb);
+    f16vec3 l = f16vec3(textureLod(u_tex0, clamp(c + vec2(-2.0,  2.0) * tx, uv_min, uv_max), 0.0).rgb);
+    f16vec3 m = f16vec3(textureLod(u_tex0, clamp(c + vec2( 0.0,  2.0) * tx, uv_min, uv_max), 0.0).rgb);
+    f16vec3 n = f16vec3(textureLod(u_tex0, clamp(c + vec2( 2.0,  2.0) * tx, uv_min, uv_max), 0.0).rgb);
 
-    // Clamped linear HDR luminance for Valve Source auto-exposure parity
-    float lum = (
-        clamp(dot(e, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.25) +
-        clamp(dot(f, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.25) +
-        clamp(dot(j, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.25) +
-        clamp(dot(k, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.25)
-    ) * 0.25;
+    const f16vec3 LUMA = f16vec3(0.2126hf, 0.7152hf, 0.0722hf);
+    float16_t lum = (
+        clamp(dot(e, LUMA), 0.0hf, 1.25hf) +
+        clamp(dot(f, LUMA), 0.0hf, 1.25hf) +
+        clamp(dot(j, LUMA), 0.0hf, 1.25hf) +
+        clamp(dot(k_s, LUMA), 0.0hf, 1.25hf)
+    ) * 0.25hf;
 
-    a = soft_bright_custom(a, thresh, knee, clamp_max);
-    b = soft_bright_custom(b, thresh, knee, clamp_max);
-    d = soft_bright_custom(d, thresh, knee, clamp_max);
-    e = soft_bright_custom(e, thresh, knee, clamp_max);
-    f = soft_bright_custom(f, thresh, knee, clamp_max);
-    g = soft_bright_custom(g, thresh, knee, clamp_max);
-    h = soft_bright_custom(h, thresh, knee, clamp_max);
-    i = soft_bright_custom(i, thresh, knee, clamp_max);
-    j = soft_bright_custom(j, thresh, knee, clamp_max);
-    k = soft_bright_custom(k, thresh, knee, clamp_max);
-    l = soft_bright_custom(l, thresh, knee, clamp_max);
-    m = soft_bright_custom(m, thresh, knee, clamp_max);
-    n = soft_bright_custom(n, thresh, knee, clamp_max);
+    a = soft_bright_custom(a, thresh, k, inv_4k, clamp_max);
+    b = soft_bright_custom(b, thresh, k, inv_4k, clamp_max);
+    d = soft_bright_custom(d, thresh, k, inv_4k, clamp_max);
+    e = soft_bright_custom(e, thresh, k, inv_4k, clamp_max);
+    f = soft_bright_custom(f, thresh, k, inv_4k, clamp_max);
+    g = soft_bright_custom(g, thresh, k, inv_4k, clamp_max);
+    h = soft_bright_custom(h, thresh, k, inv_4k, clamp_max);
+    i = soft_bright_custom(i, thresh, k, inv_4k, clamp_max);
+    j = soft_bright_custom(j, thresh, k, inv_4k, clamp_max);
+    k_s = soft_bright_custom(k_s, thresh, k, inv_4k, clamp_max);
+    l = soft_bright_custom(l, thresh, k, inv_4k, clamp_max);
+    m = soft_bright_custom(m, thresh, k, inv_4k, clamp_max);
+    n = soft_bright_custom(n, thresh, k, inv_4k, clamp_max);
 
-    vec3 g0 = (e + f + j + k) * 0.25;
-    vec3 g1 = (a + b + g + h) * 0.25;
-    vec3 g2 = (b + d + h + i) * 0.25;
-    vec3 g3 = (g + h + l + m) * 0.25;
-    vec3 g4 = (h + i + m + n) * 0.25;
+    f16vec3 g0 = (e + f + j + k_s) * 0.25hf;
+    f16vec3 g1 = (a + b + g + h) * 0.25hf;
+    f16vec3 g2 = (b + d + h + i) * 0.25hf;
+    f16vec3 g3 = (g + h + l + m) * 0.25hf;
+    f16vec3 g4 = (h + i + m + n) * 0.25hf;
 
-    float w0 = karis_weight(g0) * 0.50;
-    float w1 = karis_weight(g1) * 0.125;
-    float w2 = karis_weight(g2) * 0.125;
-    float w3 = karis_weight(g3) * 0.125;
-    float w4 = karis_weight(g4) * 0.125;
-    vec3 col = (g0 * w0 + g1 * w1 + g2 * w2 + g3 * w3 + g4 * w4) / max(w0 + w1 + w2 + w3 + w4, 1e-5);
-    imageStore(u_dst, gid, vec4(col, lum));
+    float16_t w0 = karis_weight(g0) * 0.50hf;
+    float16_t w1 = karis_weight(g1) * 0.125hf;
+    float16_t w2 = karis_weight(g2) * 0.125hf;
+    float16_t w3 = karis_weight(g3) * 0.125hf;
+    float16_t w4 = karis_weight(g4) * 0.125hf;
+    f16vec3 col = (g0 * w0 + g1 * w1 + g2 * w2 + g3 * w3 + g4 * w4) / max(w0 + w1 + w2 + w3 + w4, 1e-4hf);
+    imageStore(u_dst, gid, vec4(vec3(col), float(lum)));
 
 #elif defined(KAWASE_DOWN)
-    // 13-tap Jimenez/CoD downsample between mip levels (preserves `.a` luminance too!)
+    // 13-tap Jimenez/CoD downsample (hardware CLAMP_TO_EDGE + packed FP16 math!)
     vec2 tx = pc.src_info.xy;
-    vec2 lo = tx * 0.5;
-    vec2 hi = vec2(1.0) - tx * 0.5;
+    vec2 tx2 = tx * 2.0;
 
-    vec4 a = textureLod(u_tex0, clamp(uv + vec2(-2.0, -2.0) * tx, lo, hi), 0.0);
-    vec4 b = textureLod(u_tex0, clamp(uv + vec2( 0.0, -2.0) * tx, lo, hi), 0.0);
-    vec4 d = textureLod(u_tex0, clamp(uv + vec2( 2.0, -2.0) * tx, lo, hi), 0.0);
-    vec4 e = textureLod(u_tex0, clamp(uv + vec2(-1.0, -1.0) * tx, lo, hi), 0.0);
-    vec4 f = textureLod(u_tex0, clamp(uv + vec2( 1.0, -1.0) * tx, lo, hi), 0.0);
-    vec4 g = textureLod(u_tex0, clamp(uv + vec2(-2.0,  0.0) * tx, lo, hi), 0.0);
-    vec4 h = textureLod(u_tex0, clamp(uv,                         lo, hi), 0.0);
-    vec4 i = textureLod(u_tex0, clamp(uv + vec2( 2.0,  0.0) * tx, lo, hi), 0.0);
-    vec4 j = textureLod(u_tex0, clamp(uv + vec2(-1.0,  1.0) * tx, lo, hi), 0.0);
-    vec4 k = textureLod(u_tex0, clamp(uv + vec2( 1.0,  1.0) * tx, lo, hi), 0.0);
-    vec4 l = textureLod(u_tex0, clamp(uv + vec2(-2.0,  2.0) * tx, lo, hi), 0.0);
-    vec4 m = textureLod(u_tex0, clamp(uv + vec2( 0.0,  2.0) * tx, lo, hi), 0.0);
-    vec4 n = textureLod(u_tex0, clamp(uv + vec2( 2.0,  2.0) * tx, lo, hi), 0.0);
+    f16vec4 a = f16vec4(textureLod(u_tex0, uv + vec2(-tx2.x, -tx2.y), 0.0));
+    f16vec4 b = f16vec4(textureLod(u_tex0, uv + vec2(   0.0, -tx2.y), 0.0));
+    f16vec4 d = f16vec4(textureLod(u_tex0, uv + vec2( tx2.x, -tx2.y), 0.0));
+    f16vec4 e = f16vec4(textureLod(u_tex0, uv + vec2( -tx.x,  -tx.y), 0.0));
+    f16vec4 f = f16vec4(textureLod(u_tex0, uv + vec2(  tx.x,  -tx.y), 0.0));
+    f16vec4 g = f16vec4(textureLod(u_tex0, uv + vec2(-tx2.x,    0.0), 0.0));
+    f16vec4 h = f16vec4(textureLod(u_tex0, uv,                        0.0));
+    f16vec4 i = f16vec4(textureLod(u_tex0, uv + vec2( tx2.x,    0.0), 0.0));
+    f16vec4 j = f16vec4(textureLod(u_tex0, uv + vec2( -tx.x,   tx.y), 0.0));
+    f16vec4 k = f16vec4(textureLod(u_tex0, uv + vec2(  tx.x,   tx.y), 0.0));
+    f16vec4 l = f16vec4(textureLod(u_tex0, uv + vec2(-tx2.x,  tx2.y), 0.0));
+    f16vec4 m = f16vec4(textureLod(u_tex0, uv + vec2(   0.0,  tx2.y), 0.0));
+    f16vec4 n = f16vec4(textureLod(u_tex0, uv + vec2( tx2.x,  tx2.y), 0.0));
 
-    vec4 out_v = h * 0.125
-        + (e + f + j + k) * 0.125
-        + (b + g + i + m) * 0.0625
-        + (a + d + l + n) * 0.03125;
-    imageStore(u_dst, gid, out_v);
+    f16vec4 out_v = h * 0.125hf
+        + (e + f + j + k) * 0.125hf
+        + (b + g + i + m) * 0.0625hf
+        + (a + d + l + n) * 0.03125hf;
+    imageStore(u_dst, gid, vec4(out_v));
 
 #else
-    // KAWASE_UP: 9-tap tent filter upsample of deeper mip (`u_tex0`) blended with current down mip (`u_tex1`)
+    // KAWASE_UP: 9-tap tent filter upsample (hardware CLAMP_TO_EDGE + packed FP16 math!)
     float radius = max(u_post.bloom_params.w, 0.15) * max(pc.src_info.z, 0.5);
     vec2 d = pc.src_info.xy * radius;
-    vec2 lo = pc.src_info.xy * 0.5;
-    vec2 hi = vec2(1.0) - pc.src_info.xy * 0.5;
 
-    vec3 s = textureLod(u_tex0, clamp(uv + vec2(-d.x, -d.y), lo, hi), 0.0).rgb * 1.0
-           + textureLod(u_tex0, clamp(uv + vec2( 0.0, -d.y), lo, hi), 0.0).rgb * 2.0
-           + textureLod(u_tex0, clamp(uv + vec2( d.x, -d.y), lo, hi), 0.0).rgb * 1.0
-           + textureLod(u_tex0, clamp(uv + vec2(-d.x,  0.0), lo, hi), 0.0).rgb * 2.0
-           + textureLod(u_tex0, clamp(uv,                    lo, hi), 0.0).rgb * 4.0
-           + textureLod(u_tex0, clamp(uv + vec2( d.x,  0.0), lo, hi), 0.0).rgb * 2.0
-           + textureLod(u_tex0, clamp(uv + vec2(-d.x,  d.y), lo, hi), 0.0).rgb * 1.0
-           + textureLod(u_tex0, clamp(uv + vec2( 0.0,  d.y), lo, hi), 0.0).rgb * 2.0
-           + textureLod(u_tex0, clamp(uv + vec2( d.x,  d.y), lo, hi), 0.0).rgb * 1.0;
-    s *= (1.0 / 16.0);
+    f16vec3 s = f16vec3(textureLod(u_tex0, uv + vec2(-d.x, -d.y), 0.0).rgb)
+              + f16vec3(textureLod(u_tex0, uv + vec2( 0.0, -d.y), 0.0).rgb) * 2.0hf
+              + f16vec3(textureLod(u_tex0, uv + vec2( d.x, -d.y), 0.0).rgb)
+              + f16vec3(textureLod(u_tex0, uv + vec2(-d.x,  0.0), 0.0).rgb) * 2.0hf
+              + f16vec3(textureLod(u_tex0, uv,                    0.0).rgb) * 4.0hf
+              + f16vec3(textureLod(u_tex0, uv + vec2( d.x,  0.0), 0.0).rgb) * 2.0hf
+              + f16vec3(textureLod(u_tex0, uv + vec2(-d.x,  d.y), 0.0).rgb)
+              + f16vec3(textureLod(u_tex0, uv + vec2( 0.0,  d.y), 0.0).rgb) * 2.0hf
+              + f16vec3(textureLod(u_tex0, uv + vec2( d.x,  d.y), 0.0).rgb);
+    s *= 0.0625hf;
 
-    vec4 base = textureLod(u_tex1, uv, 0.0);
-    // Weighted blend keeps total bloom energy consistent across all 5 mip levels
-    vec3 combined = mix(base.rgb, s, 0.58) + s * 0.22;
-    imageStore(u_dst, gid, vec4(combined, base.a));
+    f16vec4 base = f16vec4(textureLod(u_tex1, uv, 0.0));
+    f16vec3 combined = mix(base.rgb, s, 0.58hf) + s * 0.22hf;
+    imageStore(u_dst, gid, vec4(vec3(combined), float(base.a)));
 #endif
 }
