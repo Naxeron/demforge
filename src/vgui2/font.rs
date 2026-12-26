@@ -66,6 +66,17 @@ struct FontStyleSlot {
     ascii_glyphs: [Option<CachedGlyph>; 96],
 }
 
+#[derive(Clone)]
+struct StyleMruEntry {
+    face_name: std::sync::Arc<str>,
+    tall_px: u16,
+    flags_bits: u16,
+    blur_px: u8,
+    want_bold_650: bool,
+    want_bold_700: bool,
+    slot_idx: usize,
+}
+
 struct LoadedFace {
     font: FontArc,
     names: Vec<String>,
@@ -94,6 +105,8 @@ pub struct VguiFontManager {
     glyphs: FxHashMap<GlyphKey, CachedGlyph>,
     style_map: FxHashMap<StyleKey, usize>,
     style_slots: Vec<FontStyleSlot>,
+    style_mru: [Option<StyleMruEntry>; 4],
+    style_mru_next: usize,
     non_ascii_kern_cache: FxHashMap<(u16, u16, u16), f32>,
     atlas_rgba: Vec<u8>,
     shelf_x: u32,
@@ -114,6 +127,8 @@ impl VguiFontManager {
             glyphs: FxHashMap::with_capacity_and_hasher(512, Default::default()),
             style_map: FxHashMap::with_capacity_and_hasher(64, Default::default()),
             style_slots: Vec::with_capacity(64),
+            style_mru: [None, None, None, None],
+            style_mru_next: 0,
             non_ascii_kern_cache: FxHashMap::default(),
             atlas_rgba: vec![0u8; (ATLAS_W * ATLAS_H * 4) as usize],
             shelf_x: 1,
@@ -407,12 +422,25 @@ impl VguiFontManager {
 
     #[inline]
     fn get_or_create_style_slot(&mut self, spec: &ResolvedFontSpec) -> Option<usize> {
-        let primary_face_idx = self.resolve_face_index(spec)?;
         let tall_px = spec.tall_px.clamp(6, 256) as u16;
         let flags_bits = pack_flags(spec.flags);
         let blur_px = spec.blur_px.clamp(0, 4) as u8;
         let want_bold_650 = spec.weight >= 650;
         let want_bold_700 = spec.weight >= 700;
+        // 4-entry inline MRU cache: hits in O(1) via `Arc::ptr_eq` with ZERO lowercasing or HashMap probes!
+        for entry in self.style_mru.iter().flatten() {
+            if entry.tall_px == tall_px
+                && entry.flags_bits == flags_bits
+                && entry.blur_px == blur_px
+                && entry.want_bold_650 == want_bold_650
+                && entry.want_bold_700 == want_bold_700
+                && (std::sync::Arc::ptr_eq(&entry.face_name, &spec.face_name)
+                    || *entry.face_name == *spec.face_name)
+            {
+                return Some(entry.slot_idx);
+            }
+        }
+        let primary_face_idx = self.resolve_face_index(spec)?;
         let skey = StyleKey {
             primary_face_idx: primary_face_idx as u16,
             tall_px,
@@ -421,22 +449,34 @@ impl VguiFontManager {
             want_bold_650,
             want_bold_700,
         };
-        if let Some(&slot_idx) = self.style_map.get(&skey) {
-            return Some(slot_idx);
-        }
-        let tall_f = tall_px as f32;
-        let f = &self.faces[primary_face_idx];
-        let baseline_y = tall_f * f.tall_to_ascent;
-        let primary_scale_x = tall_f * f.tall_to_scale_x;
-        let slot_idx = self.style_slots.len();
-        self.style_slots.push(FontStyleSlot {
-            primary_face_idx,
-            tall_f,
-            baseline_y,
-            primary_scale_x,
-            ascii_glyphs: [None; 96],
+        let slot_idx = if let Some(&existing) = self.style_map.get(&skey) {
+            existing
+        } else {
+            let tall_f = tall_px as f32;
+            let f = &self.faces[primary_face_idx];
+            let baseline_y = tall_f * f.tall_to_ascent;
+            let primary_scale_x = tall_f * f.tall_to_scale_x;
+            let idx = self.style_slots.len();
+            self.style_slots.push(FontStyleSlot {
+                primary_face_idx,
+                tall_f,
+                baseline_y,
+                primary_scale_x,
+                ascii_glyphs: [None; 96],
+            });
+            self.style_map.insert(skey, idx);
+            idx
+        };
+        self.style_mru[self.style_mru_next] = Some(StyleMruEntry {
+            face_name: spec.face_name.clone(),
+            tall_px,
+            flags_bits,
+            blur_px,
+            want_bold_650,
+            want_bold_700,
+            slot_idx,
         });
-        self.style_map.insert(skey, slot_idx);
+        self.style_mru_next = (self.style_mru_next + 1) & 3;
         Some(slot_idx)
     }
 
@@ -479,9 +519,10 @@ impl VguiFontManager {
         if text.is_empty() {
             return (0.0, tall);
         }
-        let Some(face_idx) = self.resolve_face_index(spec) else {
+        let Some(slot_idx) = self.get_or_create_style_slot(spec) else {
             return (text.chars().count() as f32 * tall * 0.55, tall);
         };
+        let face_idx = self.style_slots[slot_idx].primary_face_idx;
         let want_bold = spec.weight >= 650;
         self.ensure_ascii_kern(face_idx);
         let mut w = 0.0f32;
@@ -575,6 +616,54 @@ impl VguiFontManager {
         let base_y_rounded = base_y.round();
         let mut prev_face: usize = usize::MAX;
         let mut prev_ch: char = '\0';
+
+        // Fast ASCII byte loop: avoids UTF-8 decoding and redundant face resolution per character!
+        if text.is_ascii() {
+            let mut prev_ai: usize = 0;
+            for &b in text.as_bytes() {
+                if b < 32 || b == 127 {
+                    prev_face = usize::MAX;
+                    continue;
+                }
+                let ai = (b - 32) as usize;
+                let f_idx = if self.faces[primary_face_idx].ascii_gids[ai].0 != 0 || b == b' ' {
+                    primary_face_idx
+                } else {
+                    self.resolve_glyph_face(primary_face_idx, want_bold, b as char)
+                };
+                if prev_face == f_idx {
+                    if f_idx != primary_face_idx {
+                        self.ensure_ascii_kern(f_idx);
+                    }
+                    if let Some(Some(ref tbl)) = self.faces[f_idx].ascii_kern_unscaled {
+                        let scale_x = if f_idx == primary_face_idx {
+                            primary_scale_x
+                        } else {
+                            tall_f * self.faces[f_idx].tall_to_scale_x
+                        };
+                        pen_x += tbl[prev_ai * 96 + ai] * scale_x;
+                    }
+                }
+                let glyph_opt = if let Some(g) = self.style_slots[slot_idx].ascii_glyphs[ai] {
+                    Some(g)
+                } else {
+                    let g = self.get_or_rasterize_resolved(spec, f_idx, b as char);
+                    self.style_slots[slot_idx].ascii_glyphs[ai] = g;
+                    g
+                };
+                if let Some(g) = glyph_opt {
+                    if g.size[0] > 0.0 && g.size[1] > 0.0 {
+                        let gx = (pen_x + g.offset[0]).round();
+                        let gy = (base_y_rounded + g.offset[1]).round();
+                        emit_quad(gx, gy, g.size[0], g.size[1], g.uv);
+                    }
+                    pen_x += g.advance;
+                }
+                prev_face = f_idx;
+                prev_ai = ai;
+            }
+            return;
+        }
 
         for ch in text.chars() {
             if ch == '\n' || ch == '\r' || ch < ' ' {

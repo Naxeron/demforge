@@ -179,6 +179,9 @@ pub struct StageRanges {
 #[derive(Debug, Clone)]
 pub struct WorldChunk {
     pub range: IndexRange,
+    /// Leading contiguous index count within `range` containing pure lightmapped opaque brush
+    /// triangles safe for the specialized `WORLD_BRUSH_FAST` shader (`0` when unsplit).
+    pub fast_count: u32,
     pub mins: [f32; 3],
     pub maxs: [f32; 3],
     /// Non-negative BSP clusters intersecting this chunk's padded AABB; empty => always PVS-visible.
@@ -273,6 +276,63 @@ struct BspNode {
     plane_normal: [f32; 3],
     plane_dist: f32,
     children: [i32; 2],
+    /// Axial plane fast-path tag (`0 = +X, 1 = +Y, 2 = +Z, 3 = general`), matching Source `cplane_t::type`.
+    plane_type: u8,
+}
+
+impl BspNode {
+    #[inline]
+    fn new(plane_normal: [f32; 3], plane_dist: f32, children: [i32; 2]) -> Self {
+        let plane_type = if plane_normal[0] == 1.0 && plane_normal[1] == 0.0 && plane_normal[2] == 0.0
+        {
+            0
+        } else if plane_normal[0] == 0.0 && plane_normal[1] == 1.0 && plane_normal[2] == 0.0 {
+            1
+        } else if plane_normal[0] == 0.0 && plane_normal[1] == 0.0 && plane_normal[2] == 1.0 {
+            2
+        } else {
+            3
+        };
+        Self {
+            plane_normal,
+            plane_dist,
+            children,
+            plane_type,
+        }
+    }
+
+    #[inline(always)]
+    fn dist_point(&self, p: [f32; 3]) -> f32 {
+        match self.plane_type {
+            0 => p[0] - self.plane_dist,
+            1 => p[1] - self.plane_dist,
+            2 => p[2] - self.plane_dist,
+            _ => {
+                p[0] * self.plane_normal[0]
+                    + p[1] * self.plane_normal[1]
+                    + p[2] * self.plane_normal[2]
+                    - self.plane_dist
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn dist_ray(&self, a: [f32; 3], delta: [f32; 3]) -> (f32, f32) {
+        match self.plane_type {
+            0 => (a[0] - self.plane_dist, delta[0]),
+            1 => (a[1] - self.plane_dist, delta[1]),
+            2 => (a[2] - self.plane_dist, delta[2]),
+            _ => (
+                a[0] * self.plane_normal[0]
+                    + a[1] * self.plane_normal[1]
+                    + a[2] * self.plane_normal[2]
+                    - self.plane_dist,
+                delta[0] * self.plane_normal[0]
+                    + delta[1] * self.plane_normal[1]
+                    + delta[2] * self.plane_normal[2],
+            ),
+        }
+    }
 }
 
 /// Baked `env_cubemap` probe position and GPU bindless cubemap index.
@@ -900,7 +960,9 @@ pub struct BspTree {
     /// Conservative `[min_x, min_y, min_z, max_x, max_y, max_z]` per brush for O(1) AABB reject.
     brush_aabbs: Vec<[f32; 6]>,
     leaf_brushes: Vec<u16>,
-    leaf_brush_ranges: Vec<(u32, u16)>,
+    /// Per-leaf `(first_lb, num_opaque, num_total)` slices into compacted `leaf_brushes`
+    /// (opaque `MASK_OPAQUE` brushes packed first, followed by ragdoll-only window/grate brushes).
+    leaf_brush_ranges: Vec<(u32, u16, u16)>,
     pub lm_scale: f32,
     pub cubemap_probes: Vec<CubemapProbe>,
     pub world_lights: Vec<WorldLight>,
@@ -984,17 +1046,15 @@ impl BspTree {
     }
     #[inline]
     pub fn point_leaf(&self, pos: [f32; 3]) -> Option<usize> {
-        if self.nodes.is_empty() {
+        let nodes = self.nodes.as_slice();
+        if nodes.is_empty() {
             return None;
         }
         let mut idx: i32 = 0;
         let mut guard = 0usize;
         while idx >= 0 {
-            let n = self.nodes.get(idx as usize)?;
-            let d = pos[0] * n.plane_normal[0]
-                + pos[1] * n.plane_normal[1]
-                + pos[2] * n.plane_normal[2]
-                - n.plane_dist;
+            let n = nodes.get(idx as usize)?;
+            let d = n.dist_point(pos);
             idx = if d >= 0.0 { n.children[0] } else { n.children[1] };
             guard += 1;
             if guard > 4096 {
@@ -1344,7 +1404,8 @@ impl BspTree {
         ];
         let delta = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
         let leaf_stage = self.leaf_stage.as_slice();
-        let mut stack = [(0i32, 0.0f32, 0.0f32); 128];
+        let mut stack: [std::mem::MaybeUninit<(i32, f32, f32)>; 128] =
+            [const { std::mem::MaybeUninit::uninit() }; 128];
         let mut sp = 0usize;
         let mut idx = 0i32;
         let mut t0 = 0.0f32;
@@ -1354,13 +1415,7 @@ impl BspTree {
                 let Some(n) = nodes.get(idx as usize) else {
                     break;
                 };
-                let da = p0[0] * n.plane_normal[0]
-                    + p0[1] * n.plane_normal[1]
-                    + p0[2] * n.plane_normal[2]
-                    - n.plane_dist;
-                let dd = delta[0] * n.plane_normal[0]
-                    + delta[1] * n.plane_normal[1]
-                    + delta[2] * n.plane_normal[2];
+                let (da, dd) = n.dist_ray(p0, delta);
                 let d0 = da + dd * t0;
                 let d1 = da + dd * t1;
                 if d0 >= 0.0 && d1 >= 0.0 {
@@ -1380,7 +1435,7 @@ impl BspTree {
                 let t_mid = t0 + (t1 - t0) * frac;
                 let side = if d0 < 0.0 { 1usize } else { 0usize };
                 if sp < stack.len() {
-                    stack[sp] = (n.children[1 - side], t_mid, t1);
+                    stack[sp].write((n.children[1 - side], t_mid, t1));
                     sp += 1;
                 }
                 idx = n.children[side];
@@ -1396,7 +1451,8 @@ impl BspTree {
                 return true;
             }
             sp -= 1;
-            let item = stack[sp];
+            // SAFETY: `stack[sp]` was written before `sp` was incremented.
+            let item = unsafe { stack[sp].assume_init() };
             idx = item.0;
             t0 = item.1;
             t1 = item.2;
@@ -1416,7 +1472,8 @@ impl BspTree {
         }
         let delta = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
         let leaf_stage = self.leaf_stage.as_slice();
-        let mut stack = [(0i32, 0.0f32, 0.0f32, [0.0f32; 3]); 128];
+        let mut stack: [std::mem::MaybeUninit<(i32, f32, f32, [f32; 3])>; 128] =
+            [const { std::mem::MaybeUninit::uninit() }; 128];
         let mut sp = 0usize;
         let mut idx = 0i32;
         let mut t0 = 0.0f32;
@@ -1427,13 +1484,7 @@ impl BspTree {
                 let Some(n) = nodes.get(idx as usize) else {
                     break;
                 };
-                let da = a[0] * n.plane_normal[0]
-                    + a[1] * n.plane_normal[1]
-                    + a[2] * n.plane_normal[2]
-                    - n.plane_dist;
-                let dd = delta[0] * n.plane_normal[0]
-                    + delta[1] * n.plane_normal[1]
-                    + delta[2] * n.plane_normal[2];
+                let (da, dd) = n.dist_ray(a, delta);
                 let d0 = da + dd * t0;
                 let d1 = da + dd * t1;
                 if d0 >= 0.0 && d1 >= 0.0 {
@@ -1458,7 +1509,7 @@ impl BspTree {
                     [-n.plane_normal[0], -n.plane_normal[1], -n.plane_normal[2]]
                 };
                 if sp < stack.len() {
-                    stack[sp] = (n.children[1 - side], t_mid, t1, cross_normal);
+                    stack[sp].write((n.children[1 - side], t_mid, t1, cross_normal));
                     sp += 1;
                 }
                 idx = n.children[side];
@@ -1474,7 +1525,8 @@ impl BspTree {
                 return None;
             }
             sp -= 1;
-            let item = stack[sp];
+            // SAFETY: `stack[sp]` was written before `sp` was incremented.
+            let item = unsafe { stack[sp].assume_init() };
             idx = item.0;
             t0 = item.1;
             t1 = item.2;
@@ -1938,13 +1990,44 @@ impl BspTree {
         let planes = self.brush_planes.as_slice();
         let sides = self.brush_sides.as_slice();
         let brushes = self.brushes.as_slice();
+        let brush_aabbs = self.brush_aabbs.as_slice();
+        let has_aabbs = brush_aabbs.len() == brushes.len();
         let leaf_brushes = self.leaf_brushes.as_slice();
         let leaf_brush_ranges = self.leaf_brush_ranges.as_slice();
 
+        // Precompute conservative ray-AABB slab parameters once per ray (0.125 HU pad > 0.03125 bevel eps).
+        const AABB_EPS: f32 = 0.125;
+        let mut inv_d = [0.0f32; 3];
+        let mut off_near = [0.0f32; 3];
+        let mut off_far = [0.0f32; 3];
+        let mut near_idx = [0usize; 3];
+        let mut far_idx = [3usize; 3];
+        let mut ax_mask = 0u8;
+        for k in 0..3 {
+            if delta[k].abs() > 1e-6 {
+                ax_mask |= 1u8 << k;
+                let inv = 1.0 / delta[k];
+                inv_d[k] = inv;
+                if inv > 0.0 {
+                    near_idx[k] = k;
+                    far_idx[k] = k + 3;
+                    off_near[k] = -(ray_a[k] + AABB_EPS) * inv;
+                    off_far[k] = -(ray_a[k] - AABB_EPS) * inv;
+                } else {
+                    near_idx[k] = k + 3;
+                    far_idx[k] = k;
+                    off_near[k] = -(ray_a[k] - AABB_EPS) * inv;
+                    off_far[k] = -(ray_a[k] + AABB_EPS) * inv;
+                }
+            }
+        }
+        let (nx0, nx1, nx2) = (near_idx[0], near_idx[1], near_idx[2]);
+        let (fx0, fx1, fx2) = (far_idx[0], far_idx[1], far_idx[2]);
+
         let mut best_t = 1.0f32;
         let mut best_sky = false;
-        // Direct-mapped 64-entry per-ray brush dedup cache (avoids re-testing multi-leaf brushes).
-        let mut seen_brushes = [u16::MAX; 64];
+        // Direct-mapped 128-entry per-ray brush dedup cache (avoids re-testing multi-leaf brushes).
+        let mut seen_brushes = [u16::MAX; 128];
         let mut stack: [std::mem::MaybeUninit<(i32, f32, f32)>; 128] =
             [const { std::mem::MaybeUninit::uninit() }; 128];
         let mut sp = 0usize;
@@ -1957,13 +2040,7 @@ impl BspTree {
                     let Some(n) = nodes.get(idx as usize) else {
                         break;
                     };
-                    let da = ray_a[0] * n.plane_normal[0]
-                        + ray_a[1] * n.plane_normal[1]
-                        + ray_a[2] * n.plane_normal[2]
-                        - n.plane_dist;
-                    let dd = delta[0] * n.plane_normal[0]
-                        + delta[1] * n.plane_normal[1]
-                        + delta[2] * n.plane_normal[2];
+                    let (da, dd) = n.dist_ray(ray_a, delta);
                     let d0 = da + dd * t0;
                     let d1 = da + dd * t1;
                     if d0 >= 0.0 && d1 >= 0.0 {
@@ -1991,84 +2068,124 @@ impl BspTree {
                 }
                 if idx < 0 {
                     let leaf = (-1 - idx) as usize;
-                    if let Some(&(first_lb, num_lb)) = leaf_brush_ranges.get(leaf) {
-                        let lb_start = first_lb as usize;
-                        let lb_end = (lb_start + num_lb as usize).min(leaf_brushes.len());
-                        for &bi in &leaf_brushes[lb_start..lb_end] {
-                            let slot = (bi as usize) & 63;
-                            if seen_brushes[slot] == bi {
-                                continue;
-                            }
-                            seen_brushes[slot] = bi;
-                            let Some(&(first_side, packed_sides)) = brushes.get(bi as usize) else {
-                                continue;
-                            };
-                            if (packed_sides & BRUSH_NON_OPAQUE_BIT) != 0 {
-                                continue;
-                            }
-                            let num_sides = packed_sides & BRUSH_NSIDES_MASK;
-                            if num_sides == 0 {
-                                continue;
-                            }
-                            let s_start = first_side as usize;
-                            let s_end = (s_start + num_sides as usize).min(sides.len());
-                            let mut enter_f = -1.0f32;
-                            let mut leave_f = 1.0f32;
-                            let mut starts_out = false;
-                            let mut hit_sky = false;
-                            let mut missed = false;
-                            for &packed_side in &sides[s_start..s_end] {
-                                let plane_idx = (packed_side & BRUSHSIDE_PLANE_MASK) as usize;
-                                let Some(&pl) = planes.get(plane_idx) else {
+                    if let Some(&(first_lb, num_opaque, _)) = leaf_brush_ranges.get(leaf) {
+                        if num_opaque > 0 {
+                            let lb_start = first_lb as usize;
+                            let lb_end = (lb_start + num_opaque as usize).min(leaf_brushes.len());
+                            for &bi in &leaf_brushes[lb_start..lb_end] {
+                                let slot = (bi as usize) & 127;
+                                if seen_brushes[slot] == bi {
+                                    continue;
+                                }
+                                seen_brushes[slot] = bi;
+                                let bi_us = bi as usize;
+                                if has_aabbs && bi_us < brush_aabbs.len() {
+                                    // SAFETY: bounds checked immediately above.
+                                    let ab = unsafe { *brush_aabbs.get_unchecked(bi_us) };
+                                    if ax_mask == 7 {
+                                        let tmin = (ab[nx0] * inv_d[0] + off_near[0])
+                                            .max(ab[nx1] * inv_d[1] + off_near[1])
+                                            .max(ab[nx2] * inv_d[2] + off_near[2])
+                                            .max(0.0);
+                                        let tmax = (ab[fx0] * inv_d[0] + off_far[0])
+                                            .min(ab[fx1] * inv_d[1] + off_far[1])
+                                            .min(ab[fx2] * inv_d[2] + off_far[2])
+                                            .min(best_t);
+                                        if tmin > tmax {
+                                            continue;
+                                        }
+                                    } else {
+                                        let mut tmin = 0.0f32;
+                                        let mut tmax = best_t;
+                                        let mut aabb_miss = false;
+                                        for k in 0..3 {
+                                            if (ax_mask & (1u8 << k)) != 0 {
+                                                tmin = tmin
+                                                    .max(ab[near_idx[k]] * inv_d[k] + off_near[k]);
+                                                tmax = tmax
+                                                    .min(ab[far_idx[k]] * inv_d[k] + off_far[k]);
+                                            } else if ray_a[k] + AABB_EPS < ab[k]
+                                                || ray_a[k] - AABB_EPS > ab[k + 3]
+                                            {
+                                                aabb_miss = true;
+                                                break;
+                                            }
+                                        }
+                                        if aabb_miss || tmin > tmax {
+                                            continue;
+                                        }
+                                    }
+                                }
+                                let Some(&(first_side, packed_sides)) = brushes.get(bi_us) else {
                                     continue;
                                 };
-                                let d1 = ray_a[0] * pl[0]
-                                    + ray_a[1] * pl[1]
-                                    + ray_a[2] * pl[2]
-                                    - pl[3];
-                                let d2 = ray_b[0] * pl[0]
-                                    + ray_b[1] * pl[1]
-                                    + ray_b[2] * pl[2]
-                                    - pl[3];
-                                if d1 > 0.0 {
-                                    starts_out = true;
-                                    if d2 >= 0.0 {
-                                        missed = true;
-                                        break;
-                                    }
-                                } else if d2 <= 0.0 {
+                                if (packed_sides & BRUSH_NON_OPAQUE_BIT) != 0 {
                                     continue;
                                 }
-                                let denom = d1 - d2;
-                                if d1 > d2 {
-                                    let f = ((d1 - 0.03125) / denom).max(0.0);
-                                    if f > enter_f {
-                                        enter_f = f;
-                                        hit_sky = (packed_side & BRUSHSIDE_SKY_BIT) != 0;
-                                        if enter_f >= leave_f || enter_f >= best_t {
+                                let num_sides = packed_sides & BRUSH_NSIDES_MASK;
+                                if num_sides == 0 {
+                                    continue;
+                                }
+                                let s_start = first_side as usize;
+                                let s_end = (s_start + num_sides as usize).min(sides.len());
+                                let mut enter_f = -1.0f32;
+                                let mut leave_f = 1.0f32;
+                                let mut starts_out = false;
+                                let mut hit_sky = false;
+                                let mut missed = false;
+                                for &packed_side in &sides[s_start..s_end] {
+                                    let plane_idx = (packed_side & BRUSHSIDE_PLANE_MASK) as usize;
+                                    let Some(&pl) = planes.get(plane_idx) else {
+                                        continue;
+                                    };
+                                    let d1 = ray_a[0] * pl[0]
+                                        + ray_a[1] * pl[1]
+                                        + ray_a[2] * pl[2]
+                                        - pl[3];
+                                    let d2 = ray_b[0] * pl[0]
+                                        + ray_b[1] * pl[1]
+                                        + ray_b[2] * pl[2]
+                                        - pl[3];
+                                    if d1 > 0.0 {
+                                        starts_out = true;
+                                        if d2 >= 0.0 {
                                             missed = true;
                                             break;
                                         }
+                                    } else if d2 <= 0.0 {
+                                        continue;
                                     }
-                                } else {
-                                    let f = ((d1 + 0.03125) / denom).min(1.0);
-                                    if f < leave_f {
-                                        leave_f = f;
-                                        if enter_f >= leave_f {
-                                            missed = true;
-                                            break;
+                                    let denom = d1 - d2;
+                                    if d1 > d2 {
+                                        let f = ((d1 - 0.03125) / denom).max(0.0);
+                                        if f > enter_f {
+                                            enter_f = f;
+                                            hit_sky = (packed_side & BRUSHSIDE_SKY_BIT) != 0;
+                                            if enter_f >= leave_f || enter_f >= best_t {
+                                                missed = true;
+                                                break;
+                                            }
+                                        }
+                                    } else {
+                                        let f = ((d1 + 0.03125) / denom).min(1.0);
+                                        if f < leave_f {
+                                            leave_f = f;
+                                            if enter_f >= leave_f {
+                                                missed = true;
+                                                break;
+                                            }
                                         }
                                     }
                                 }
-                            }
-                            if !missed
-                                && starts_out
-                                && enter_f < leave_f
-                                && enter_f >= 0.0
-                                && enter_f < best_t
-                            {
-                                best_t = enter_f;
-                                best_sky = hit_sky;
+                                if !missed
+                                    && starts_out
+                                    && enter_f < leave_f
+                                    && enter_f >= 0.0
+                                    && enter_f < best_t
+                                {
+                                    best_t = enter_f;
+                                    best_sky = hit_sky;
+                                }
                             }
                         }
                     }
@@ -2153,7 +2270,7 @@ impl BspTree {
                 let idx = unsafe { stack[sp].assume_init() };
                 if idx < 0 {
                     let leaf = (-1 - idx) as usize;
-                    if let Some(&(first_lb, num_lb)) = leaf_brush_ranges.get(leaf) {
+                    if let Some(&(first_lb, _, num_lb)) = leaf_brush_ranges.get(leaf) {
                         let lb_start = first_lb as usize;
                         let lb_end = (lb_start + num_lb as usize).min(leaf_brushes.len());
                         for &bi in &leaf_brushes[lb_start..lb_end] {
@@ -2194,17 +2311,26 @@ impl BspTree {
                 let Some(n) = nodes.get(idx as usize) else {
                     continue;
                 };
-                let nx = n.plane_normal[0];
-                let ny = n.plane_normal[1];
-                let nz = n.plane_normal[2];
-                let max_d = (if nx >= 0.0 { bmax[0] } else { bmin[0] }) * nx
-                    + (if ny >= 0.0 { bmax[1] } else { bmin[1] }) * ny
-                    + (if nz >= 0.0 { bmax[2] } else { bmin[2] }) * nz
-                    - n.plane_dist;
-                let min_d = (if nx >= 0.0 { bmin[0] } else { bmax[0] }) * nx
-                    + (if ny >= 0.0 { bmin[1] } else { bmax[1] }) * ny
-                    + (if nz >= 0.0 { bmin[2] } else { bmax[2] }) * nz
-                    - n.plane_dist;
+                let (max_d, min_d) = match n.plane_type {
+                    0 => (bmax[0] - n.plane_dist, bmin[0] - n.plane_dist),
+                    1 => (bmax[1] - n.plane_dist, bmin[1] - n.plane_dist),
+                    2 => (bmax[2] - n.plane_dist, bmin[2] - n.plane_dist),
+                    _ => {
+                        let nx = n.plane_normal[0];
+                        let ny = n.plane_normal[1];
+                        let nz = n.plane_normal[2];
+                        (
+                            (if nx >= 0.0 { bmax[0] } else { bmin[0] }) * nx
+                                + (if ny >= 0.0 { bmax[1] } else { bmin[1] }) * ny
+                                + (if nz >= 0.0 { bmax[2] } else { bmin[2] }) * nz
+                                - n.plane_dist,
+                            (if nx >= 0.0 { bmin[0] } else { bmax[0] }) * nx
+                                + (if ny >= 0.0 { bmin[1] } else { bmax[1] }) * ny
+                                + (if nz >= 0.0 { bmin[2] } else { bmax[2] }) * nz
+                                - n.plane_dist,
+                        )
+                    }
+                };
                 if max_d >= 0.0 && sp < stack.len() {
                     stack[sp].write(n.children[0]);
                     sp += 1;
@@ -2502,17 +2628,13 @@ impl BspTree {
             [0.0, -1.0, 0.0, 8192.0],     // -Y
         ];
         Self {
-            nodes: vec![BspNode {
-                plane_normal: [0.0, 0.0, 1.0],
-                plane_dist: floor_z,
-                children: [-1, -2],
-            }],
+            nodes: vec![BspNode::new([0.0, 0.0, 1.0], floor_z, [-1, -2])],
             leaf_stage: vec![0, STAGE_INVALID],
             brush_planes: planes,
             brush_sides: vec![0, 1, 2, 3, 4, 5],
             brushes: vec![(0, 6)],
             leaf_brushes: vec![0, 0],
-            leaf_brush_ranges: vec![(0, 1), (1, 1)],
+            leaf_brush_ranges: vec![(0, 1, 1), (1, 1, 1)],
             ..Self::default()
         }
     }
@@ -7104,6 +7226,7 @@ where
                     xy_b,
                     Some(&bsp_tree),
                     merge_threads,
+                    true,
                 ),
                 nocull: partition_range_into_chunks::<16, 256>(
                     &vertices,
@@ -7112,6 +7235,7 @@ where
                     xy_b,
                     Some(&bsp_tree),
                     merge_threads,
+                    false,
                 ),
             }
         })
@@ -7143,6 +7267,7 @@ where
                 sky_xy,
                 None,
                 merge_threads,
+                true,
             ),
             nocull: partition_range_into_chunks::<4, 16>(
                 &vertices,
@@ -7151,6 +7276,7 @@ where
                 sky_xy,
                 None,
                 merge_threads,
+                false,
             ),
         }
     } else {
@@ -7303,11 +7429,7 @@ fn build_pvs_stages(
                 normal: [0.0, 0.0, 1.0],
                 dist: 0.0,
             });
-            BspNode {
-                plane_normal: pl.normal,
-                plane_dist: pl.dist,
-                children: [i32_le(c, 4), i32_le(c, 8)],
-            }
+            BspNode::new(pl.normal, pl.dist, [i32_le(c, 4), i32_le(c, 8)])
         })
         .collect();
 
@@ -7317,7 +7439,7 @@ fn build_pvs_stages(
     let mut leaf_bounds = vec![([0.0f32; 3], [0.0f32; 3]); num_leaves];
     let mut leaf_first_lf = vec![0u16; num_leaves];
     let mut leaf_num_lf = vec![0u16; num_leaves];
-    let mut leaf_brush_ranges = vec![(0u32, 0u16); num_leaves];
+    let mut raw_leaf_brush_ranges = vec![(0u32, 0u16); num_leaves];
     for i in 0..num_leaves {
         let base = i * 32;
         leaf_cluster[i] = i16_le(leaves_raw, base + 4);
@@ -7337,14 +7459,15 @@ fn build_pvs_stages(
         );
         leaf_first_lf[i] = u16_le(leaves_raw, base + 20);
         leaf_num_lf[i] = u16_le(leaves_raw, base + 22);
-        leaf_brush_ranges[i] = (
+        raw_leaf_brush_ranges[i] = (
             u16_le(leaves_raw, base + 24) as u32,
             u16_le(leaves_raw, base + 26),
         );
     }
 
-    // Build compact MASK_OPAQUE brush collision tables for exact `TraceRay(..., MASK_OPAQUE)` sky checks.
-    let leaf_brushes: Vec<u16> = leafbrushes_raw
+    // Build compact MASK_OPAQUE / MASK_RAGDOLL_SOLID brush collision tables for exact
+    // `TraceRay(..., MASK_OPAQUE)` sky checks and capsule ragdoll collision.
+    let raw_leaf_brushes: Vec<u16> = leafbrushes_raw
         .chunks_exact(2)
         .map(|c| u16_le(c, 0))
         .collect();
@@ -7400,6 +7523,45 @@ fn build_pvs_stages(
             out_cnt = out_cnt.saturating_add(1).min(BRUSH_NSIDES_MASK);
         }
         brushes.push((out_first, out_cnt | non_opaque_flag));
+    }
+
+    // Compact `leaf_brushes` per leaf: drop all non-solid `(0, 0)` brushes (clip/trigger/hint/water)
+    // and partition `MASK_OPAQUE` brushes ahead of ragdoll-only window/grate brushes so
+    // `trace_hits_sky` scans strictly opaque solid brushes without skipping empty entries.
+    let mut leaf_brushes: Vec<u16> = Vec::with_capacity(raw_leaf_brushes.len());
+    let mut leaf_brush_ranges: Vec<(u32, u16, u16)> = Vec::with_capacity(num_leaves);
+    for &(raw_first, raw_cnt) in &raw_leaf_brush_ranges {
+        let s = raw_first as usize;
+        let e = (s + raw_cnt as usize).min(raw_leaf_brushes.len());
+        let out_first = leaf_brushes.len() as u32;
+        let mut num_opaque = 0u16;
+        let mut has_non_opaque = false;
+        for &bi in &raw_leaf_brushes[s..e] {
+            if let Some(&(_, packed)) = brushes.get(bi as usize) {
+                let ns = packed & BRUSH_NSIDES_MASK;
+                if ns == 0 {
+                    continue;
+                }
+                if (packed & BRUSH_NON_OPAQUE_BIT) == 0 {
+                    leaf_brushes.push(bi);
+                    num_opaque = num_opaque.saturating_add(1);
+                } else {
+                    has_non_opaque = true;
+                }
+            }
+        }
+        let mut num_total = num_opaque;
+        if has_non_opaque {
+            for &bi in &raw_leaf_brushes[s..e] {
+                if let Some(&(_, packed)) = brushes.get(bi as usize) {
+                    if (packed & BRUSH_NON_OPAQUE_BIT) != 0 && (packed & BRUSH_NSIDES_MASK) > 0 {
+                        leaf_brushes.push(bi);
+                        num_total = num_total.saturating_add(1);
+                    }
+                }
+            }
+        }
+        leaf_brush_ranges.push((out_first, num_opaque, num_total));
     }
 
     let leaffaces: Vec<u16> = leaffaces_raw
@@ -7690,6 +7852,59 @@ fn build_pvs_stages(
     (bsp_tree, num_stages, face_stage, primary_sky)
 }
 
+#[inline]
+fn is_fast_brush_vertex(v: &WorldVertex) -> bool {
+    const SLOW_MASK: u32 = WORLD_FLAG_IS_PROP
+        | WORLD_FLAG_SELFILLUM
+        | WORLD_FLAG_UNLIT
+        | WORLD_FLAG_PHONG
+        | WORLD_FLAG_ENVMAP
+        | WORLD_FLAG_SCROLL;
+    const DETAIL_BOTH: u32 = WORLD_FLAG_DETAIL_SOFT | WORLD_FLAG_DETAIL_ADDITIVE;
+    (v.blend_flags & SLOW_MASK) == 0
+        && (v.tex_id2 & 0xFFFF) == 0
+        && (v.blend_flags & DETAIL_BOTH) != DETAIL_BOTH
+}
+
+#[inline]
+fn is_fast_brush_tri(vertices: &[WorldVertex], tri: &[u32]) -> bool {
+    is_fast_brush_vertex(&vertices[tri[0] as usize])
+        && is_fast_brush_vertex(&vertices[tri[1] as usize])
+        && is_fast_brush_vertex(&vertices[tri[2] as usize])
+}
+
+/// Stable partition `src` triangles into `dst`: pure lightmapped fast brush triangles first,
+/// followed by remaining opaque world triangles (static props, displacements, envmap/phong/etc.).
+/// Returns the leading fast index count.
+fn stable_partition_fast_brush(vertices: &[WorldVertex], src: &[u32], dst: &mut [u32]) -> u32 {
+    let mut fast_cnt = 0usize;
+    for tri in src.chunks_exact(3) {
+        if is_fast_brush_tri(vertices, tri) {
+            fast_cnt += 3;
+        }
+    }
+    if fast_cnt == 0 || fast_cnt == src.len() {
+        dst.copy_from_slice(src);
+        return fast_cnt as u32;
+    }
+    let mut f_pos = 0usize;
+    let mut s_pos = fast_cnt;
+    for tri in src.chunks_exact(3) {
+        if is_fast_brush_tri(vertices, tri) {
+            dst[f_pos] = tri[0];
+            dst[f_pos + 1] = tri[1];
+            dst[f_pos + 2] = tri[2];
+            f_pos += 3;
+        } else {
+            dst[s_pos] = tri[0];
+            dst[s_pos + 1] = tri[1];
+            dst[s_pos + 2] = tri[2];
+            s_pos += 3;
+        }
+    }
+    fast_cnt as u32
+}
+
 /// Partition `indices[range]` in-place into a `GRID_N × GRID_N` XY spatial grid of contiguous
 /// `WorldChunk`s with exact tight vertex AABBs and optional conservative BSP PVS cluster sets.
 fn partition_range_into_chunks<const GRID_N: usize, const CELLS: usize>(
@@ -7699,6 +7914,7 @@ fn partition_range_into_chunks<const GRID_N: usize, const CELLS: usize>(
     xy_bounds: ([f32; 2], [f32; 2]),
     bsp_tree: Option<&BspTree>,
     n_threads: usize,
+    split_fast_brush: bool,
 ) -> Vec<WorldChunk> {
     debug_assert_eq!(GRID_N * GRID_N, CELLS);
     debug_assert!(CELLS <= 256);
@@ -7721,6 +7937,12 @@ fn partition_range_into_chunks<const GRID_N: usize, const CELLS: usize>(
                 mx[k] = mx[k].max(p[k]);
             }
         }
+        let fast_count = if split_fast_brush {
+            let tmp = slice.to_vec();
+            stable_partition_fast_brush(vertices, &tmp, slice)
+        } else {
+            0
+        };
         let mut clusters = Vec::new();
         let (pvs_word_base, pvs_words) = if let Some(bt) = bsp_tree {
             bt.clusters_for_aabb(
@@ -7737,6 +7959,7 @@ fn partition_range_into_chunks<const GRID_N: usize, const CELLS: usize>(
                 first_index: range.first_index,
                 index_count: count as u32,
             },
+            fast_count,
             mins: mn,
             maxs: mx,
             clusters,
@@ -7757,29 +7980,45 @@ fn partition_range_into_chunks<const GRID_N: usize, const CELLS: usize>(
         1
     };
     let tris_per_w = (n_tris + workers - 1) / workers;
-    let mut tri_cell = vec![0u8; n_tris];
+    // Encode `(cell << 1) | slow_bit` so Pass 1 folds `is_fast_brush_tri` into the hot vertex read
+    // and Pass 2 scatters fast/slow sub-ranges in parallel with ZERO extra vertex scans!
+    let mut tri_key = vec![0u16; n_tris];
 
-    // Pass 1: assign each triangle to its XY cell and accumulate per-worker counts & exact tight AABBs
-    let mut w_counts = vec![[0usize; CELLS]; workers];
+    // Pass 1: assign each triangle to its XY cell (+ fast/slow sub-bucket) and accumulate exact tight AABBs
+    let mut w_fast_counts = vec![[0usize; CELLS]; workers];
+    let mut w_slow_counts = vec![[0usize; CELLS]; workers];
     let mut w_mins = vec![[[f32::MAX; 3]; CELLS]; workers];
     let mut w_maxs = vec![[[f32::MIN; 3]; CELLS]; workers];
 
     let pass1_worker = |src: &[u32],
-                        out_cell: &mut [u8],
-                        counts: &mut [usize; CELLS],
+                        out_key: &mut [u16],
+                        fast_counts: &mut [usize; CELLS],
+                        slow_counts: &mut [usize; CELLS],
                         mins: &mut [[f32; 3]; CELLS],
                         maxs: &mut [[f32; 3]; CELLS]| {
         for (ti, tri) in src.chunks_exact(3).enumerate() {
-            let p0 = vertices[tri[0] as usize].pos;
-            let p1 = vertices[tri[1] as usize].pos;
-            let p2 = vertices[tri[2] as usize].pos;
+            let v0 = &vertices[tri[0] as usize];
+            let v1 = &vertices[tri[1] as usize];
+            let v2 = &vertices[tri[2] as usize];
+            let p0 = v0.pos;
+            let p1 = v1.pos;
+            let p2 = v2.pos;
             let cx = (p0[0] + p1[0] + p2[0]) * (1.0 / 3.0);
             let cy = (p0[1] + p1[1] + p2[1]) * (1.0 / 3.0);
             let bx = ((cx - min_x) * inv_dx).clamp(0.0, max_bin) as usize;
             let by = ((cy - min_y) * inv_dy).clamp(0.0, max_bin) as usize;
             let cell = by * GRID_N + bx;
-            out_cell[ti] = cell as u8;
-            counts[cell] += 3;
+            let is_fast = split_fast_brush
+                && is_fast_brush_vertex(v0)
+                && is_fast_brush_vertex(v1)
+                && is_fast_brush_vertex(v2);
+            if is_fast {
+                out_key[ti] = (cell as u16) << 1;
+                fast_counts[cell] += 3;
+            } else {
+                out_key[ti] = ((cell as u16) << 1) | 1;
+                slow_counts[cell] += 3;
+            }
             let mn = &mut mins[cell];
             let mx = &mut maxs[cell];
             for k in 0..3 {
@@ -7798,25 +8037,29 @@ fn partition_range_into_chunks<const GRID_N: usize, const CELLS: usize>(
     if workers <= 1 {
         pass1_worker(
             slice,
-            &mut tri_cell,
-            &mut w_counts[0],
+            &mut tri_key,
+            &mut w_fast_counts[0],
+            &mut w_slow_counts[0],
             &mut w_mins[0],
             &mut w_maxs[0],
         );
     } else {
         std::thread::scope(|s| {
-            let mut rem_cells = tri_cell.as_mut_slice();
-            let mut rem_counts = w_counts.as_mut_slice();
+            let mut rem_keys = tri_key.as_mut_slice();
+            let mut rem_fcounts = w_fast_counts.as_mut_slice();
+            let mut rem_scounts = w_slow_counts.as_mut_slice();
             let mut rem_mins = w_mins.as_mut_slice();
             let mut rem_maxs = w_maxs.as_mut_slice();
             let mut t_off = 0usize;
             for _ in 0..workers {
                 let t_len = (n_tris - t_off).min(tris_per_w);
                 let src = &slice[t_off * 3..(t_off + t_len) * 3];
-                let (c_head, c_tail) = rem_cells.split_at_mut(t_len);
-                rem_cells = c_tail;
-                let (cnt_head, cnt_tail) = rem_counts.split_at_mut(1);
-                rem_counts = cnt_tail;
+                let (k_head, k_tail) = rem_keys.split_at_mut(t_len);
+                rem_keys = k_tail;
+                let (fc_head, fc_tail) = rem_fcounts.split_at_mut(1);
+                rem_fcounts = fc_tail;
+                let (sc_head, sc_tail) = rem_scounts.split_at_mut(1);
+                rem_scounts = sc_tail;
                 let (mn_head, mn_tail) = rem_mins.split_at_mut(1);
                 rem_mins = mn_tail;
                 let (mx_head, mx_tail) = rem_maxs.split_at_mut(1);
@@ -7824,7 +8067,14 @@ fn partition_range_into_chunks<const GRID_N: usize, const CELLS: usize>(
                 t_off += t_len;
                 s.spawn(move || {
                     let _g = crate::sched::restrict_worker_live();
-                    pass1_worker(src, c_head, &mut cnt_head[0], &mut mn_head[0], &mut mx_head[0]);
+                    pass1_worker(
+                        src,
+                        k_head,
+                        &mut fc_head[0],
+                        &mut sc_head[0],
+                        &mut mn_head[0],
+                        &mut mx_head[0],
+                    );
                 });
             }
         });
@@ -7833,71 +8083,108 @@ fn partition_range_into_chunks<const GRID_N: usize, const CELLS: usize>(
     // Prefix sums per cell & merged tight AABBs
     let mut cell_starts = [0usize; CELLS];
     let mut cell_totals = [0usize; CELLS];
+    let mut cell_fast = [0u32; CELLS];
     let mut cell_mins = [[f32::MAX; 3]; CELLS];
     let mut cell_maxs = [[f32::MIN; 3]; CELLS];
     let mut cursor = 0usize;
     for c in 0..CELLS {
         cell_starts[c] = cursor;
-        let mut tot = 0usize;
+        let mut ftot = 0usize;
+        let mut stot = 0usize;
         for w in 0..workers {
-            let n = w_counts[w][c];
-            if n > 0 {
-                tot += n;
+            let fn_ = w_fast_counts[w][c];
+            let sn_ = w_slow_counts[w][c];
+            if fn_ + sn_ > 0 {
+                ftot += fn_;
+                stot += sn_;
                 for k in 0..3 {
                     cell_mins[c][k] = cell_mins[c][k].min(w_mins[w][c][k]);
                     cell_maxs[c][k] = cell_maxs[c][k].max(w_maxs[w][c][k]);
                 }
             }
         }
-        cell_totals[c] = tot;
-        cursor += tot;
+        cell_fast[c] = ftot as u32;
+        cell_totals[c] = ftot + stot;
+        cursor += ftot + stot;
     }
     debug_assert_eq!(cursor, count);
 
-    // Pass 2: scatter into contiguous scratch buffer (disjoint per-(cell, worker) slices, zero locks!)
+    // Pass 2: scatter into contiguous scratch buffer (fast triangles first, then slow triangles per cell,
+    // disjoint per-(cell, worker) slices, zero locks, zero extra vertex reads!)
     let mut scratch: Vec<u32> = Vec::with_capacity(count);
     {
-        let mut worker_slices: Vec<[&mut [std::mem::MaybeUninit<u32>]; CELLS]> =
+        let mut worker_fast_slices: Vec<[&mut [std::mem::MaybeUninit<u32>]; CELLS]> =
+            (0..workers)
+                .map(|_| std::array::from_fn(|_| &mut [][..]))
+                .collect();
+        let mut worker_slow_slices: Vec<[&mut [std::mem::MaybeUninit<u32>]; CELLS]> =
             (0..workers)
                 .map(|_| std::array::from_fn(|_| &mut [][..]))
                 .collect();
         let mut rem = &mut scratch.spare_capacity_mut()[..count];
         for c in 0..CELLS {
             for w in 0..workers {
-                let n = w_counts[w][c];
+                let n = w_fast_counts[w][c];
                 if n > 0 {
                     let (head, tail) = rem.split_at_mut(n);
-                    worker_slices[w][c] = head;
+                    worker_fast_slices[w][c] = head;
+                    rem = tail;
+                }
+            }
+            for w in 0..workers {
+                let n = w_slow_counts[w][c];
+                if n > 0 {
+                    let (head, tail) = rem.split_at_mut(n);
+                    worker_slow_slices[w][c] = head;
                     rem = tail;
                 }
             }
         }
         let scatter_worker = |src: &[u32],
-                              cells: &[u8],
-                              dests: &mut [&mut [std::mem::MaybeUninit<u32>]; CELLS]| {
-            let mut pos = [0usize; CELLS];
+                              keys: &[u16],
+                              f_dests: &mut [&mut [std::mem::MaybeUninit<u32>]; CELLS],
+                              s_dests: &mut [&mut [std::mem::MaybeUninit<u32>]; CELLS]| {
+            let mut fpos = [0usize; CELLS];
+            let mut spos = [0usize; CELLS];
             for (ti, tri) in src.chunks_exact(3).enumerate() {
-                let c = cells[ti] as usize;
-                let p = pos[c];
-                dests[c][p].write(tri[0]);
-                dests[c][p + 1].write(tri[1]);
-                dests[c][p + 2].write(tri[2]);
-                pos[c] = p + 3;
+                let k = keys[ti] as usize;
+                let c = k >> 1;
+                if (k & 1) == 0 {
+                    let p = fpos[c];
+                    f_dests[c][p].write(tri[0]);
+                    f_dests[c][p + 1].write(tri[1]);
+                    f_dests[c][p + 2].write(tri[2]);
+                    fpos[c] = p + 3;
+                } else {
+                    let p = spos[c];
+                    s_dests[c][p].write(tri[0]);
+                    s_dests[c][p + 1].write(tri[1]);
+                    s_dests[c][p + 2].write(tri[2]);
+                    spos[c] = p + 3;
+                }
             }
         };
         if workers <= 1 {
-            scatter_worker(slice, &tri_cell, &mut worker_slices[0]);
+            scatter_worker(
+                slice,
+                &tri_key,
+                &mut worker_fast_slices[0],
+                &mut worker_slow_slices[0],
+            );
         } else {
             std::thread::scope(|s| {
                 let mut t_off = 0usize;
-                for dests in worker_slices.iter_mut() {
+                for (f_dests, s_dests) in worker_fast_slices
+                    .iter_mut()
+                    .zip(worker_slow_slices.iter_mut())
+                {
                     let t_len = (n_tris - t_off).min(tris_per_w);
                     let src = &slice[t_off * 3..(t_off + t_len) * 3];
-                    let c_sl = &tri_cell[t_off..t_off + t_len];
+                    let k_sl = &tri_key[t_off..t_off + t_len];
                     t_off += t_len;
                     s.spawn(move || {
                         let _g = crate::sched::restrict_worker_live();
-                        scatter_worker(src, c_sl, dests);
+                        scatter_worker(src, k_sl, f_dests, s_dests);
                     });
                 }
             });
@@ -7978,6 +8265,7 @@ fn partition_range_into_chunks<const GRID_N: usize, const CELLS: usize>(
                 first_index: range.first_index + cell_starts[c] as u32,
                 index_count: cell_totals[c] as u32,
             },
+            fast_count: cell_fast[c],
             mins: mn,
             maxs: mx,
             clusters,
@@ -10528,11 +10816,7 @@ mod tests {
     fn trace_brush_ray_returns_fraction_and_outward_normal() {
         // Single plane at x = 100: front (x >= 100) is solid leaf 0, back (x < 100) is empty leaf 1.
         let tree = BspTree {
-            nodes: vec![BspNode {
-                plane_normal: [1.0, 0.0, 0.0],
-                plane_dist: 100.0,
-                children: [-1, -2], // child 0 -> leaf 0 (solid), child 1 -> leaf 1 (empty)
-            }],
+            nodes: vec![BspNode::new([1.0, 0.0, 0.0], 100.0, [-1, -2])],
             leaf_stage: vec![STAGE_INVALID, 0],
             ..BspTree::default()
         };
@@ -10641,18 +10925,14 @@ mod tests {
             4,
         ];
         let tree = BspTree {
-            nodes: vec![BspNode {
-                plane_normal: [1.0, 0.0, 0.0],
-                plane_dist: 0.0,
-                children: [-1, -2], // x >= 0 -> leaf 0, x < 0 -> leaf 1
-            }],
+            nodes: vec![BspNode::new([1.0, 0.0, 0.0], 0.0, [-1, -2])],
             leaf_stage: vec![0, 0],
             leaf_flags: vec![LEAF_FLAGS_SKY, LEAF_FLAGS_SKY],
             brush_planes: planes,
             brush_sides,
             brushes: vec![(0, 2), (2, 3)],
             leaf_brushes: vec![0, 0, 1],
-            leaf_brush_ranges: vec![(0, 1), (1, 2)],
+            leaf_brush_ranges: vec![(0, 1, 1), (1, 2, 2)],
             lm_scale: 2.0,
             ..BspTree::default()
         };
@@ -10743,11 +11023,7 @@ mod tests {
         vis.push(0b1100); // cluster 2 sees clusters 2 & 3 (not 0)
 
         let tree = BspTree {
-            nodes: vec![BspNode {
-                plane_normal: [1.0, 0.0, 0.0],
-                plane_dist: 0.0,
-                children: [-1, -2],
-            }],
+            nodes: vec![BspNode::new([1.0, 0.0, 0.0], 0.0, [-1, -2])],
             leaf_stage: vec![0, 0],
             leaf_cluster: vec![0, 2],
             num_clusters: 4,
@@ -10774,11 +11050,7 @@ mod tests {
     fn stage_for_aabb_and_nearest_stage_handle_solid_embedded_displacements() {
         // Plane x = 0 splits leaf 0 (solid: STAGE_INVALID) and leaf 1 (Stage 2)
         let tree = BspTree {
-            nodes: vec![BspNode {
-                plane_normal: [1.0, 0.0, 0.0],
-                plane_dist: 0.0,
-                children: [-1, -2],
-            }],
+            nodes: vec![BspNode::new([1.0, 0.0, 0.0], 0.0, [-1, -2])],
             leaf_stage: vec![STAGE_INVALID, 2],
             stage_bounds: vec![
                 ([-1000.0, -1000.0, -1000.0], [1000.0, 1000.0, 1000.0]),
@@ -11270,17 +11542,13 @@ mod tests {
             one_sided: true,
         };
         let tree = BspTree {
-            nodes: vec![BspNode {
-                plane_normal: [1.0, 0.0, 0.0],
-                plane_dist: 150.0,
-                children: [-1, -2],
-            }],
+            nodes: vec![BspNode::new([1.0, 0.0, 0.0], 150.0, [-1, -2])],
             leaf_stage: vec![0, 0],
             brush_planes: planes,
             brush_sides: vec![0, 1, 2, 3, 4, 5],
             brushes: vec![(0, 6)],
             leaf_brushes: vec![0],
-            leaf_brush_ranges: vec![(0, 0), (0, 1)],
+            leaf_brush_ranges: vec![(0, 0, 0), (0, 1, 1)],
             coll_tris: CollTriGrid::build(vec![disp_tri]),
             ..BspTree::default()
         };

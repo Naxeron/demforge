@@ -63,7 +63,7 @@ pub struct FontFlags {
 /// One resolution-tiered font descriptor inside `Scheme -> Fonts -> <FontName> -> "1"/"2"/...`.
 #[derive(Debug, Clone)]
 pub struct SchemeFontTier {
-    pub face_name: String,
+    pub face_name: std::sync::Arc<str>,
     pub tall: i32,
     pub weight: i32,
     pub blur: i32,
@@ -78,7 +78,7 @@ pub struct SchemeFontTier {
 /// Resolved concrete font parameters for a given viewport height (`screen_tall`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ResolvedFontSpec {
-    pub face_name: String,
+    pub face_name: std::sync::Arc<str>,
     pub tall_px: i32,
     pub weight: i32,
     pub blur_px: i32,
@@ -249,7 +249,8 @@ impl VguiScheme {
                     if !tier_kv.is_section() {
                         continue;
                     }
-                    let face_name = tier_kv.get_str("name").unwrap_or("Verdana").to_owned();
+                    let face_name: std::sync::Arc<str> =
+                        std::sync::Arc::from(tier_kv.get_str("name").unwrap_or("Verdana"));
                     let tall = tier_kv.get_i32("tall", 14);
                     let weight = tier_kv.get_i32("weight", 400);
                     let blur = tier_kv.get_i32("blur", 0);
@@ -446,7 +447,7 @@ impl VguiScheme {
         }
         // Fallback: synthetic default proportional font
         ResolvedFontSpec {
-            face_name: "TF2 Secondary".to_owned(),
+            face_name: std::sync::Arc::from("TF2 Secondary"),
             tall_px: Self::proportional_scale(screen_tall, 14).clamp(10, 64),
             weight: 500,
             blur_px: 0,

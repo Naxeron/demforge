@@ -192,12 +192,17 @@ vec3 sample_skybox_fallback(vec3 dir) {
 }
 
 vec3 sample_entity_env(vec3 refl_dir, float lod) {
+#ifdef MODEL_PORTRAIT
+    vec3 d = normalize(refl_dir);
+    return mix(u_scene.fog_color_density.rgb, u_scene.ambient_fog_end.rgb, clamp(d.z * 0.5 + 0.5, 0.0, 1.0));
+#else
     if (u_scene.dlight_info.z != 0u) {
         uint cm_slot = pc.cubemap_id & 0xFFu;
         vec3 c = textureLod(samplerCube(u_cubemaps[cm_slot], u_clamp_sampler), refl_dir, lod).rgb;
         return min(c, vec3(6.0));
     }
     return sample_skybox_fallback(refl_dir);
+#endif
 }
 
 // Decode 16-bit octahedral unit direction stored in `v_cubemap_id` bits 8..23.
@@ -237,6 +242,11 @@ float valve_fresnel(float ndotv, vec3 ranges) {
 vec3 eval_dlights(vec3 world_pos, vec3 n) {
     uint count = min(u_scene.dlight_info.x, 16u);
     if (count == 0u) {
+        return vec3(0.0);
+    }
+    if (world_pos.x < u_scene.dlight_col[0].w || world_pos.x > u_scene.dlight_col[3].w ||
+        world_pos.y < u_scene.dlight_col[1].w || world_pos.y > u_scene.dlight_col[4].w ||
+        world_pos.z < u_scene.dlight_col[2].w || world_pos.z > u_scene.dlight_col[5].w) {
         return vec3(0.0);
     }
 #ifdef RT_HYBRID
@@ -396,12 +406,18 @@ vec3 eval_player_shadows(vec3 wp, vec3 geo_n, uint skip_slot) {
 void main() {
     uint burn_packed     = pc.burn_packed;
     uint override_invuln = pc.override_invuln;
+#ifdef MODEL_FAST
+    const uint override_mat_id = 0u;
+    const uint invuln_state    = 0u;
+#else
     uint override_mat_id = override_invuln & 0xFFFFu;
     uint invuln_state    = (override_invuln >> 16u) & 0xFFu;
+#endif
     uint shadow_slot     = (override_invuln >> 24u) & 0xFFu;
 
     uint tex_packed   = v_tex_id;
     uint flags_packed = v_flags;
+#ifndef MODEL_FAST
     if (override_mat_id != 0u) {
         // Exact Valve `modelrender->ForcedMaterialOverride(*pOwner->GetInvulnMaterialRef())`
         // for Ubered third-person weapons, wearables/cosmetics, and POV viewmodels!
@@ -409,6 +425,7 @@ void main() {
         tex_packed   = ov_tf.x;
         flags_packed = ov_tf.y;
     }
+#endif
 
     uint albedo_id = tex_packed & 0xFFFFu;
     uint bump_id   = tex_packed >> 16u;
@@ -457,6 +474,18 @@ void main() {
     bool use_rimmask         = (extra_flags &     2u) != 0u;
     bool norm_alpha_envmask  = (extra_flags &     4u) != 0u;
     bool base_alpha_envmask  = (extra_flags &     8u) != 0u;
+#ifdef MODEL_FAST
+    const bool has_burn_detail       = false;
+    const bool is_unlit              = false;
+    const bool is_two_texture        = false;
+    const bool sine_color            = false;
+    const bool sine_alpha            = false;
+    const bool has_selfillum_fresnel = false;
+    const bool has_invuln_proxy      = false;
+    const bool has_anim_bump         = false;
+    const bool has_detail_add_si     = false;
+    const bool has_anim_base         = false;
+#else
     bool has_burn_detail     = (extra_flags &    16u) != 0u;
     bool is_unlit            = (extra_flags &    32u) != 0u;
     bool is_two_texture      = (extra_flags &    64u) != 0u;
@@ -466,10 +495,11 @@ void main() {
     bool has_invuln_proxy      = (extra_flags & 16384u) != 0u;
     bool has_anim_bump         = (extra_flags &  32768u) != 0u;
     bool has_detail_add_si     = (extra_flags &  65536u) != 0u;
+    bool has_anim_base         = (extra_flags & 2097152u) != 0u;
+#endif
     bool clamp_uv              = (extra_flags & 131072u) != 0u;
     bool has_item_tint         = (extra_flags & 524288u) != 0u;
     bool has_selfillum_mask    = (extra_flags & 1048576u) != 0u;
-    bool has_anim_base         = (extra_flags & 2097152u) != 0u;
     bool has_item_paint        = (burn_packed & 0x04000000u) != 0u;
 
 #if !defined(OPAQUE_ONLY) && !defined(MODEL_NOCULL)
@@ -480,9 +510,15 @@ void main() {
     }
 #endif
 
+#ifdef MODEL_FAST
+    const float cur_time = 0.0;
+    const vec4 scroll_vel = vec4(0.0);
+    vec2 uv1 = v_uv;
+#else
     float cur_time = max(u_scene.cam_pos_pad.w, 0.0);
     vec4 scroll_vel = u_materials[mat_id].scroll_vel;
     vec2 uv1 = v_uv + scroll_vel.xy * cur_time;
+#endif
 
     // Exact Valve `CSineProxy` (`mathproxy.cpp:412-414`) — only evaluated when sine_color/sine_alpha is active!
     float sine_val = 1.0;
@@ -507,6 +543,7 @@ void main() {
         mat_alpha = clamp(sine_val, 0.0, 1.0);
     }
 
+#ifndef MODEL_FAST
     // Exact Valve PS2b range fog (`common_ps_fxc.h:234-272` + `shaderapidx8.cpp:5870`):
     // `proj_z = 1 / gl_FragCoord.w` is view-space depth `-z_eye`; squared factor `fog_f * fog_f`!
     vec3 to_cam = u_scene.cam_pos_pad.xyz - v_world_pos;
@@ -522,6 +559,7 @@ void main() {
     float fog = fog_f * fog_f;
 #endif
     float inv_exp = u_scene.sky_vscale_1.w;
+#endif
 
 #if !defined(OPAQUE_ONLY) && !defined(MODEL_NOCULL)
     // Exact Valve `Modulate` shader (`modulate_dx9.cpp` + `modulate_ps2x.fxc`):
@@ -543,6 +581,7 @@ void main() {
     }
 #endif
 
+#ifndef MODEL_FAST
     // Exact Valve `UnlitGeneric` / `UnLitTwoTexture` shader (`unlittwotexture_dx9.cpp` + `unlittwotexture_ps2x.fxc`)!
     if (is_unlit) {
         vec4 t0 = texture(sampler2D(u_char_textures[nonuniformEXT(albedo_id)], u_world_sampler), uv1);
@@ -594,6 +633,7 @@ void main() {
 #endif
         return;
     }
+#endif // !MODEL_FAST
 
 #ifdef MODEL_CLOAK
     // Full cloak fast path (`cloak_q == 63` => `cloak_factor == 1.0`, `refr_scale == 0.0`, `blur_amt == 0.0`):
@@ -634,7 +674,12 @@ void main() {
         albedo = texture(sampler2D(u_char_textures[nonuniformEXT(albedo_id)], u_clamp_sampler), uv1);
     } else {
 #ifdef STYLE_CUSTOM
-        albedo = texture(sampler2D(u_char_textures[nonuniformEXT(albedo_id)], u_world_sampler), uv1, u_scene.st_model_misc.y);
+        float m_lod_b = u_scene.st_model_misc.y;
+        if (abs(m_lod_b) > 1e-4) {
+            albedo = texture(sampler2D(u_char_textures[nonuniformEXT(albedo_id)], u_world_sampler), uv1, m_lod_b);
+        } else {
+            albedo = texture(sampler2D(u_char_textures[nonuniformEXT(albedo_id)], u_world_sampler), uv1);
+        }
 #else
         albedo = texture(sampler2D(u_char_textures[nonuniformEXT(albedo_id)], u_world_sampler), uv1);
 #endif
@@ -771,35 +816,28 @@ void main() {
     base_rgb = max(mix(vec3(m_lum), base_rgb, m_sat), vec3(0.0)) * u_scene.st_model_albedo.rgb * m_scl;
 #endif
 
-    vec3 sun_dir = u_scene.sun_dir_has_sky.xyz;
-    float ndotv = max(dot(n, view_dir), 0.0);
-    float ndotl_raw = dot(n, sun_dir);
-    float ndotl_pos = max(ndotl_raw, 0.0);
-
-    // Unpack dominant local visible worldlight (direction + linear radiance) from `pc.cubemap_id` bits 8..31
-    // so indoor viewmodels, players, and dynamic props get authentic TF2 directional `$lightwarptexture`
-    // contrast, `$phong` highlights, and `$rimlight` from real ceiling/wall lamps!
-    float local_key_luma = float((pc.cubemap_id >> 24u) & 0xFFu) * (4.0 / 255.0);
-    vec3 local_key_dir = (local_key_luma > 0.004)
-        ? decode_oct_dir((pc.cubemap_id >> 8u) & 0xFFFFu)
-        : vec3(0.0, 0.0, 1.0);
-    float k_ndotl_raw = dot(n, local_key_dir);
-    float k_ndotl_pos = max(k_ndotl_raw, 0.0);
-
-    // Evaluate dlights & player/RT shadows BEFORE lightwarp/ambient terms to cut ~9 live VGPRs
-    // across shadow PCF & ray traversal (100% identical floating-point results in Vanilla!)
+    // Evaluate dlights & player/RT shadows BEFORE `view_dir`/key-light/lightwarp/ambient terms
+    // to cut ~12 live VGPRs across shadow PCF & dlight traversal (100% identical FP results!)
     float sun_vis = pc.amb_top_sun.a;
+#ifdef MODEL_PORTRAIT
+    const vec3 dlight = vec3(0.0);
+#else
     vec3 dlight = eval_dlights(v_world_pos, n);
-#ifdef RT_HYBRID
+#endif
+#ifdef NO_PLAYER_SHADOWS
+    const vec3 shadow_mul = vec3(1.0);
+#elif defined(RT_HYBRID)
+    vec3 sun_dir_rt = u_scene.sun_dir_has_sky.xyz;
+    float ndotl_pos_rt = max(dot(n, sun_dir_rt), 0.0);
     bool rt_model_ok = (u_scene.st_rt_flags.x & 1u) != 0u;
     vec3 shadow_mul = vec3(1.0);
     if (rt_model_ok && u_scene.st_rt_shadow.x > 0.001 && !is_vm_pass && invuln_state == 0u && shadow_slot != 0xFFu) {
         // True pixel-accurate world + door + player RT shadows across mercenaries & carts!
-        if (sun_vis > 0.01 && ndotl_pos > 0.02) {
+        if (sun_vis > 0.01 && ndotl_pos_rt > 0.02) {
             float rt_sun_occ = rt_eval_soft_shadow(
                 v_world_pos,
                 geo_n,
-                sun_dir,
+                sun_dir_rt,
                 u_scene.st_rt_shadow.y,
                 u_scene.st_rt_flags.y,
                 RT_MASK_ALL,
@@ -819,6 +857,33 @@ void main() {
     vec3 shadow_mul = (invuln_state == 0u && shadow_slot != 0xFFu)
         ? eval_player_shadows(v_world_pos, geo_n, shadow_slot)
         : vec3(1.0);
+#endif
+
+#ifdef MODEL_FAST
+    vec3 to_cam = u_scene.cam_pos_pad.xyz - v_world_pos;
+    float cam_d2 = dot(to_cam, to_cam);
+    vec3 view_dir = to_cam * inversesqrt(max(cam_d2, 1e-8));
+#endif
+    vec3 sun_dir = u_scene.sun_dir_has_sky.xyz;
+    float ndotv = max(dot(n, view_dir), 0.0);
+    float ndotl_raw = dot(n, sun_dir);
+    float ndotl_pos = max(ndotl_raw, 0.0);
+
+    // Unpack dominant local visible worldlight (direction + linear radiance) from `pc.cubemap_id` bits 8..31
+    // so indoor viewmodels, players, and dynamic props get authentic TF2 directional `$lightwarptexture`
+    // contrast, `$phong` highlights, and `$rimlight` from real ceiling/wall lamps!
+#ifdef MODEL_PORTRAIT
+    const float local_key_luma = 0.0;
+    const vec3 local_key_dir = vec3(0.0, 0.0, 1.0);
+    const float k_ndotl_raw = 0.0;
+    const float k_ndotl_pos = 0.0;
+#else
+    float local_key_luma = float((pc.cubemap_id >> 24u) & 0xFFu) * (4.0 / 255.0);
+    vec3 local_key_dir = (local_key_luma > 0.004)
+        ? decode_oct_dir((pc.cubemap_id >> 8u) & 0xFFFFu)
+        : vec3(0.0, 0.0, 1.0);
+    float k_ndotl_raw = dot(n, local_key_dir);
+    float k_ndotl_pos = max(k_ndotl_raw, 0.0);
 #endif
 
     // 1. Per-entity linear HDR VRAD Leaf Ambient Hemisphere (exact 1.0x Valve HDR scale!)
@@ -872,7 +937,11 @@ void main() {
     // 3. Exact Valve Phong Specular (`$phong` + `$phongexponenttexture` + `$phongfresnelranges` + `$phongalbedotint`)
     //    Driven ONLY by real directional lights (sun + dominant local worldlight + dynamic lights),
     //    matching Valve `skin_ps20b.fxc:279-305` (no artificial isotropic ambient grey wash!).
+#ifdef MODEL_FAST
+    const uint char_cm_slot = 0u;
+#else
     uint char_cm_slot = (has_phong || has_rimlight || has_envmap) ? u_materials[mat_id].fx_slots.y : 0u;
+#endif
     vec3 specular = vec3(0.0);
     vec3 spec_tint = vec3(1.0);
     float rim_mask = 1.0;
@@ -1150,6 +1219,19 @@ void main() {
 
     vec3 lit = diffuse_component + specular + rim + env_spec;
 
+#ifdef MODEL_PORTRAIT
+    out_color = vec4(lit, 1.0);
+#else
+#ifdef MODEL_FAST
+    float proj_z = 1.0 / max(gl_FragCoord.w, 1e-6);
+    float fog_start = u_scene.sun_color_fog_start.w;
+    float fog_f = clamp(min(u_scene.fog_color_density.w, (proj_z - fog_start) * u_scene.ambient_fog_end.w), 0.0, 1.0);
+#ifdef STYLE_CUSTOM
+    float fog = (u_scene.st_world_misc.w > 0.5) ? pow(fog_f, max(u_scene.st_world_misc.z, 0.1)) : 0.0;
+#else
+    float fog = fog_f * fog_f;
+#endif
+#endif
     vec3 fog_hdr = u_scene.fog_color_density.rgb;
 
 #if defined(OPAQUE_ONLY) || defined(MODEL_NOCULL)
@@ -1222,4 +1304,5 @@ void main() {
         out_color = vec4(mix(lit, fog_hdr, fog), 1.0);
     }
 #endif
+#endif // !MODEL_PORTRAIT
 }

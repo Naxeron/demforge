@@ -3059,35 +3059,53 @@ impl ClassAnimSet {
             }
 
             // Fused global bone hierarchy + GPU skinning emit using compact SoA arrays
-            // (avoids touching 160B `MdlBone` and keeps `g` hot in YMM registers!).
+            // and direct spare-capacity writes (zero per-bone push/capacity branches!).
             out_globals.clear();
             out_globals.reserve(nb);
             out_gpu_mats.reserve(nb);
             let parents = &self.bone_parents;
             let p2b = &self.pose_to_bone;
             if applied_aim {
+                let g_base = out_globals.as_mut_ptr();
+                let gpu_start = out_gpu_mats.len();
+                let gpu_base = unsafe { out_gpu_mats.as_mut_ptr().add(gpu_start) };
                 for i in 0..nb {
-                    let local_m = quat_pos_to_mat3x4(local_quat[i], local_pos[i]);
-                    let par = parents[i];
+                    // SAFETY: `i < nb <= local_quat.len(), local_pos.len(), parents.len(), p2b.len()`.
+                    let local_m = unsafe {
+                        quat_pos_to_mat3x4(*local_quat.get_unchecked(i), *local_pos.get_unchecked(i))
+                    };
+                    let par = unsafe { *parents.get_unchecked(i) };
                     let g = if par >= 0 && (par as usize) < i {
-                        mul_mat3x4(out_globals[par as usize], local_m)
+                        // SAFETY: `par < i`, so `g_base[par]` was written in an earlier iteration.
+                        mul_mat3x4(unsafe { *g_base.add(par as usize) }, local_m)
                     } else {
                         local_m
                     };
-                    out_globals.push(g);
-                    out_gpu_mats.push(mul_mat3x4(g, p2b[i]));
+                    unsafe {
+                        g_base.add(i).write(g);
+                        gpu_base.add(i).write(mul_mat3x4(g, *p2b.get_unchecked(i)));
+                    }
+                }
+                // SAFETY: all `0..nb` elements of `out_globals` and `gpu_start..gpu_start+nb` of `out_gpu_mats` were written.
+                unsafe {
+                    out_globals.set_len(nb);
+                    out_gpu_mats.set_len(gpu_start + nb);
                 }
             } else {
+                let g_base = out_globals.as_mut_ptr();
                 for i in 0..nb {
-                    let local_m = quat_pos_to_mat3x4(local_quat[i], local_pos[i]);
-                    let par = parents[i];
+                    let local_m = unsafe {
+                        quat_pos_to_mat3x4(*local_quat.get_unchecked(i), *local_pos.get_unchecked(i))
+                    };
+                    let par = unsafe { *parents.get_unchecked(i) };
                     let g = if par >= 0 && (par as usize) < i {
-                        mul_mat3x4(out_globals[par as usize], local_m)
+                        mul_mat3x4(unsafe { *g_base.add(par as usize) }, local_m)
                     } else {
                         local_m
                     };
-                    out_globals.push(g);
+                    unsafe { g_base.add(i).write(g) };
                 }
+                unsafe { out_globals.set_len(nb) };
                 let clamped_pitch = aim_pitch_deg.clamp(-65.0, 65.0);
                 if clamped_pitch.abs() > 1.5 {
                     if let Some(sp) = self.spine_pivot_idx {
@@ -3104,9 +3122,16 @@ impl ClassAnimSet {
                         }
                     }
                 }
+                let gpu_start = out_gpu_mats.len();
+                let gpu_base = unsafe { out_gpu_mats.as_mut_ptr().add(gpu_start) };
                 for i in 0..nb {
-                    out_gpu_mats.push(mul_mat3x4(out_globals[i], p2b[i]));
+                    unsafe {
+                        gpu_base
+                            .add(i)
+                            .write(mul_mat3x4(*out_globals.get_unchecked(i), *p2b.get_unchecked(i)));
+                    }
                 }
+                unsafe { out_gpu_mats.set_len(gpu_start + nb) };
             }
         });
 
@@ -3229,11 +3254,16 @@ pub fn bonemerge_onto_skeleton_mapped(
         });
         let bone_offset = out_gpu_mats.len() as u32;
         out_gpu_mats.reserve(nb);
+        let gpu_start = out_gpu_mats.len();
+        let gpu_base = unsafe { out_gpu_mats.as_mut_ptr().add(gpu_start) };
         for (i, cb) in child_bones.iter().enumerate() {
-            // SAFETY: all `0..nb` entries were written above.
-            let gm = unsafe { cg[i].assume_init() };
-            out_gpu_mats.push(mul_mat3x4(gm, cb.pose_to_bone));
+            // SAFETY: all `0..nb` entries were written above and `out_gpu_mats` reserved `nb`.
+            unsafe {
+                let gm = cg.get_unchecked(i).assume_init();
+                gpu_base.add(i).write(mul_mat3x4(gm, cb.pose_to_bone));
+            }
         }
+        unsafe { out_gpu_mats.set_len(gpu_start + nb) };
         Some((BoneMergeResult::Skinned(bone_offset), att_m))
     } else {
         let mut c_globals = Vec::with_capacity(nb);

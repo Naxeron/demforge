@@ -8,7 +8,7 @@
 
 use crate::fxhash::FxHashMap;
 use crate::vpk::AssetStore;
-use crate::vtf::{decode_vtf_to_rgba8, DecodedVtf};
+use crate::vtf::{decode_vtf_nearest_r_grid, decode_vtf_to_rgba8, DecodedVtf};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, OnceLock, RwLock};
@@ -76,6 +76,42 @@ impl LevelsLut {
         rgb[0] = self.map(rgb[0]);
         rgb[1] = self.map(rgb[1]);
         rgb[2] = self.map(rgb[2]);
+    }
+
+    /// Apply levels across a full slice with `step_mode` and `do_gamma` hoisted outside the loop
+    /// so the linear path auto-vectorizes cleanly with AVX2.
+    fn apply_rgb_slice(&self, px: &mut [[f32; 4]]) {
+        let black = self.black;
+        let inv_span = self.inv_span;
+        if self.step_mode {
+            for p in px.iter_mut() {
+                p[0] = if p[0] > black { 1.0 } else { 0.0 };
+                p[1] = if p[1] > black { 1.0 } else { 0.0 };
+                p[2] = if p[2] > black { 1.0 } else { 0.0 };
+            }
+        } else if !self.do_gamma {
+            for p in px.iter_mut() {
+                p[0] = ((p[0] - black) * inv_span).clamp(0.0, 1.0);
+                p[1] = ((p[1] - black) * inv_span).clamp(0.0, 1.0);
+                p[2] = ((p[2] - black) * inv_span).clamp(0.0, 1.0);
+            }
+        } else {
+            let tbl = &self.table;
+            for p in px.iter_mut() {
+                for ch in 0..3 {
+                    let x = ((p[ch] - black) * inv_span).clamp(0.0, 1.0);
+                    let f = x * 1024.0;
+                    let idx = f as usize;
+                    p[ch] = if idx >= 1024 {
+                        tbl[1024]
+                    } else {
+                        let t = f - idx as f32;
+                        let a = tbl[idx];
+                        a + (tbl[idx + 1] - a) * t
+                    };
+                }
+            }
+        }
     }
 }
 
@@ -404,14 +440,24 @@ struct PaintKitDef {
     items: Vec<PaintKitDefItem>,
 }
 
+/// Reusable per-worker scratch buffers for L1D-resident 16x16 tiled War Paint synthesis
+/// (~24 KiB tile pool + single reusable raw VTF buffer across all weapons on a worker thread).
+#[derive(Default)]
+pub struct PaintKitScratch {
+    tile_pool: Vec<Box<[[f32; 4]; TILE_N]>>,
+    raw_buf: Vec<u8>,
+}
+
 /// Session-cached catalog of all TF2 War Paint definitions parsed from `tf/scripts/protodefs/proto_defs.vpd`,
-/// with a shared lock-free-read decoded VTF cache across parallel War Paint workers and demo reloads.
+/// with per-key single-flight caches for full RGBA8 VTFs and compact 512x512 single-channel `Select` group maps
+/// across parallel War Paint workers and demo reloads.
 #[derive(Debug, Default)]
 pub struct PaintKitCatalog {
     ops: FxHashMap<u32, PaintKitOperation>,
     item_defs: FxHashMap<u32, PaintKitItemDef>,
     paintkits: FxHashMap<u16, PaintKitDef>,
-    vtf_cache: RwLock<FxHashMap<String, Option<Arc<CachedVtfRgba>>>>,
+    vtf_cache: RwLock<FxHashMap<String, Arc<OnceLock<Option<Arc<CachedVtfRgba>>>>>>,
+    groups_r_cache: RwLock<FxHashMap<String, Arc<OnceLock<Option<Arc<Vec<u8>>>>>>>,
 }
 
 fn parse_proto_header(buf: &[u8]) -> ProtoHeader {
@@ -824,6 +870,31 @@ impl PaintKitCatalog {
         seed: u64,
         team: u8,
     ) -> Option<DecodedVtf> {
+        let mut scratch = PaintKitScratch::default();
+        self.synthesize_weapon_albedo_with_scratch(
+            assets,
+            paintkit_id,
+            item_def_index,
+            wear_tier,
+            seed,
+            team,
+            &mut scratch,
+        )
+    }
+
+    /// Synthesize a War Painted weapon albedo using L1D-resident 16x16 tiled evaluation,
+    /// lazy VTF loading, dead-tile `Lerp`/`Select` skipping, and reusable worker `scratch`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn synthesize_weapon_albedo_with_scratch(
+        &self,
+        assets: &AssetStore,
+        paintkit_id: u16,
+        item_def_index: u16,
+        wear_tier: u8,
+        seed: u64,
+        team: u8,
+        scratch: &mut PaintKitScratch,
+    ) -> Option<DecodedVtf> {
         let pk = self.paintkits.get(&paintkit_id)?;
         let target = remap_paintkit_item_def(item_def_index);
         let pk_item = self.find_pk_item(pk, target)?;
@@ -888,13 +959,70 @@ impl PaintKitCatalog {
             out_w: SYNTH_MAX_DIM,
             out_h: SYNTH_MAX_DIM,
             local_cache: FxHashMap::default(),
+            scratch,
         };
 
-        let buf = ctx.eval_stage(root_stage)?;
+        // Pass 1: resolve full AST in exact original order (100% deterministic ValveRng!),
+        // fold constant masks/branches, and precompute 16x16 tile summaries for Select masks.
+        let mut root = ctx.resolve_stage(root_stage)?;
+
+        // Pass 2: evaluate fused 16x16 tiles (4 KiB per tile -> 100% L1D-resident!) with
+        // dead-tile Lerp skipping and lazy VTF decoding, writing directly into mip-0 RGBA8!
+        let w = ctx.out_w as usize;
+        let h = ctx.out_h as usize;
+        let mip0_bytes = w * h * 4;
+        let cap = (mip0_bytes * 4) / 3 + 16;
+        let mut mip0 = Vec::with_capacity(cap);
+        // SAFETY: Every pixel `(x, y)` in `0..w × 0..h` is written exactly once below.
+        unsafe {
+            mip0.set_len(mip0_bytes);
+        }
+        let tiles_x = w / TILE_DIM;
+        let tiles_y = h / TILE_DIM;
+        for ty in 0..tiles_y {
+            let y0 = ty * TILE_DIM;
+            for tx in 0..tiles_x {
+                let x0 = tx * TILE_DIM;
+                let tile_idx = ty * tiles_x + tx;
+                let val = ctx.eval_tile(&mut root, x0, y0, tile_idx);
+                match val {
+                    TileVal::Solid([r, g, b, a]) => {
+                        let px = [
+                            (r.clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                            (g.clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                            (b.clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                            (a.clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                        ];
+                        for ry in 0..TILE_DIM {
+                            let row_off = ((y0 + ry) * w + x0) * 4;
+                            for dst in mip0[row_off..row_off + TILE_DIM * 4].chunks_exact_mut(4) {
+                                dst.copy_from_slice(&px);
+                            }
+                        }
+                    }
+                    TileVal::Full(buf) => {
+                        for ry in 0..TILE_DIM {
+                            let src_row = &buf[ry * TILE_DIM..(ry + 1) * TILE_DIM];
+                            let row_off = ((y0 + ry) * w + x0) * 4;
+                            for (&[r, g, b, a], dst) in src_row
+                                .iter()
+                                .zip(mip0[row_off..row_off + TILE_DIM * 4].chunks_exact_mut(4))
+                            {
+                                dst[0] = (r.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                                dst[1] = (g.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                                dst[2] = (b.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                                dst[3] = (a.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                            }
+                        }
+                        ctx.recycle_tile(buf);
+                    }
+                }
+            }
+        }
         Some(DecodedVtf::rgba8_with_mips(
             ctx.out_w,
             ctx.out_h,
-            buf.to_rgba8(),
+            mip0,
             true,
         ))
     }
@@ -917,31 +1045,100 @@ impl PaintKitCatalog {
 }
 
 // ============================================================================
-// CPU Image Buffer & Node Graph Evaluator
+// L1D-Resident 16x16 Tiled Node Graph Evaluator
 // ============================================================================
 
-struct RgbaImg {
-    px: Vec<[f32; 4]>,
+const TILE_DIM: usize = 16;
+const TILE_N: usize = TILE_DIM * TILE_DIM; // 256 pixels = 4 KiB per tile (100% L1D-resident!)
+
+enum TileVal {
+    Solid([f32; 4]),
+    Full(Box<[[f32; 4]; TILE_N]>),
 }
 
-impl RgbaImg {
-    fn filled(w: u32, h: u32, c: [f32; 4]) -> Self {
-        Self {
-            px: vec![c; (w * h) as usize],
-        }
-    }
+enum TexSamplerMode {
+    Missing,
+    OneToOne {
+        tex: Arc<CachedVtfRgba>,
+        rgb_lut: Box<[f32; 256]>,
+    },
+    EvenBox {
+        tex: Arc<CachedVtfRgba>,
+        kx: usize,
+        ky: usize,
+        x_bias: usize,
+        y_bias: usize,
+        x_step: usize,
+        rgb_sum_lut: Option<Box<[f32; 1021]>>,
+    },
+    IdentityGeneral {
+        tex: Arc<CachedVtfRgba>,
+        x_tab: Vec<(usize, usize, f32)>,
+        levels_lut: Option<Box<LevelsLut>>,
+    },
+    Affine {
+        tex: Arc<CachedVtfRgba>,
+        du_dx: f32,
+        dv_dx: f32,
+        u_start_off: f32,
+        cr: f32,
+        sr: f32,
+        tu: f32,
+        tv: f32,
+        sv: f32,
+        levels_lut: Option<Box<LevelsLut>>,
+    },
+}
 
-    fn to_rgba8(&self) -> Vec<u8> {
-        let mut out = vec![0u8; self.px.len() * 4];
-        for (i, &[r, g, b, a]) in self.px.iter().enumerate() {
-            let o = i * 4;
-            out[o] = (r.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-            out[o + 1] = (g.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-            out[o + 2] = (b.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-            out[o + 3] = (a.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-        }
-        out
-    }
+struct ResolvedTex {
+    path_raw: String,
+    levels: Option<(f32, f32, f32)>,
+    cr: f32,
+    sr: f32,
+    tu: f32,
+    tv: f32,
+    scale: f32,
+    flip_u: bool,
+    flip_v: bool,
+    is_identity_uv: bool,
+    mode: Option<TexSamplerMode>,
+}
+
+struct ResolvedSelect {
+    /// 512x512 mask bytes (`0` or `1`, 256 KiB).
+    mask: Vec<u8>,
+    /// Per-16x16-tile summary (`0` = all 0, `1` = all 1, `2` = mixed; 1024 bytes).
+    summary: Vec<u8>,
+}
+
+struct ResolvedSticker {
+    base: Box<ResolvedNode>,
+    chosen_path: String,
+    tl: [f32; 2],
+    ax: f32,
+    ay: f32,
+    bx: f32,
+    by: f32,
+    inv_det: f32,
+    levels_lut: Option<Box<LevelsLut>>,
+    tx_min: usize,
+    tx_max: usize,
+    ty_min: usize,
+    ty_max: usize,
+    stex: Option<Option<Arc<CachedVtfRgba>>>,
+}
+
+enum ResolvedNode {
+    Solid([f32; 4]),
+    Texture(Box<ResolvedTex>),
+    Select(Box<ResolvedSelect>),
+    Combine {
+        op: CombineOp,
+        children: Vec<ResolvedNode>,
+        levels: Option<(f32, f32, f32)>,
+        levels_lut: Option<Box<LevelsLut>>,
+    },
+    Sticker(Box<ResolvedSticker>),
 }
 
 #[derive(Debug)]
@@ -964,50 +1161,238 @@ impl CachedVtfRgba {
 
     #[inline(always)]
     fn sample_bilinear_pow2(&self, u: f32, v: f32, lut: &[f32; 256]) -> [f32; 4] {
-        let wf = self.w as f32;
-        let hf = self.h as f32;
-        let fx = (u - u.floor()) * wf - 0.5;
-        let fy = (v - v.floor()) * hf - 0.5;
-        let x0 = fx.floor() as i32;
-        let y0 = fy.floor() as i32;
-        let tx = fx - x0 as f32;
-        let ty = fy - y0 as f32;
-        let wm = (self.w - 1) as i32;
-        let hm = (self.h - 1) as i32;
-        let ix0 = (x0 & wm) as usize;
-        let ix1 = ((x0 + 1) & wm) as usize;
-        let iy0 = (y0 & hm) as usize;
-        let iy1 = ((y0 + 1) & hm) as usize;
-        let w = self.w as usize;
-        let row0 = iy0 * w;
-        let row1 = iy1 * w;
-        let o00 = (row0 + ix0) * 4;
-        let o10 = (row0 + ix1) * 4;
-        let o01 = (row1 + ix0) * 4;
-        let o11 = (row1 + ix1) * 4;
-        let px = self.rgba.as_slice();
-        let w00 = (1.0 - tx) * (1.0 - ty);
-        let w10 = tx * (1.0 - ty);
-        let w01 = (1.0 - tx) * ty;
-        let w11 = tx * ty;
-        [
-            lut[px[o00] as usize] * w00
-                + lut[px[o10] as usize] * w10
-                + lut[px[o01] as usize] * w01
-                + lut[px[o11] as usize] * w11,
-            lut[px[o00 + 1] as usize] * w00
-                + lut[px[o10 + 1] as usize] * w10
-                + lut[px[o01 + 1] as usize] * w01
-                + lut[px[o11 + 1] as usize] * w11,
-            lut[px[o00 + 2] as usize] * w00
-                + lut[px[o10 + 2] as usize] * w10
-                + lut[px[o01 + 2] as usize] * w01
-                + lut[px[o11 + 2] as usize] * w11,
-            lut[px[o00 + 3] as usize] * w00
-                + lut[px[o10 + 3] as usize] * w10
-                + lut[px[o01 + 3] as usize] * w01
-                + lut[px[o11 + 3] as usize] * w11,
-        ]
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
+        {
+            let _ = lut;
+            unsafe {
+                use std::arch::x86_64::*;
+                let wf = self.w as f32;
+                let hf = self.h as f32;
+                let fx = (u - u.floor()) * wf - 0.5;
+                let fy = (v - v.floor()) * hf - 0.5;
+                let x0 = fx.floor() as i32;
+                let y0 = fy.floor() as i32;
+                let tx = fx - x0 as f32;
+                let ty = fy - y0 as f32;
+                let wm = (self.w - 1) as i32;
+                let hm = (self.h - 1) as i32;
+                let ix0 = ((x0 & wm) as usize) * 4;
+                let ix1 = (((x0 + 1) & wm) as usize) * 4;
+                let row_stride = (self.w as usize) * 4;
+                let row0 = ((y0 & hm) as usize) * row_stride;
+                let row1 = (((y0 + 1) & hm) as usize) * row_stride;
+                let ptr = self.rgba.as_ptr();
+                let inv255 = _mm_set1_ps(1.0 / 255.0);
+                let p00 = _mm_mul_ps(
+                    _mm_cvtepi32_ps(_mm_cvtepu8_epi32(_mm_cvtsi32_si128(
+                        std::ptr::read_unaligned(ptr.add(row0 + ix0) as *const i32),
+                    ))),
+                    inv255,
+                );
+                let p10 = _mm_mul_ps(
+                    _mm_cvtepi32_ps(_mm_cvtepu8_epi32(_mm_cvtsi32_si128(
+                        std::ptr::read_unaligned(ptr.add(row0 + ix1) as *const i32),
+                    ))),
+                    inv255,
+                );
+                let p01 = _mm_mul_ps(
+                    _mm_cvtepi32_ps(_mm_cvtepu8_epi32(_mm_cvtsi32_si128(
+                        std::ptr::read_unaligned(ptr.add(row1 + ix0) as *const i32),
+                    ))),
+                    inv255,
+                );
+                let p11 = _mm_mul_ps(
+                    _mm_cvtepi32_ps(_mm_cvtepu8_epi32(_mm_cvtsi32_si128(
+                        std::ptr::read_unaligned(ptr.add(row1 + ix1) as *const i32),
+                    ))),
+                    inv255,
+                );
+                let om_tx = 1.0 - tx;
+                let om_ty = 1.0 - ty;
+                let acc = _mm_add_ps(
+                    _mm_add_ps(
+                        _mm_add_ps(
+                            _mm_mul_ps(p00, _mm_set1_ps(om_tx * om_ty)),
+                            _mm_mul_ps(p10, _mm_set1_ps(tx * om_ty)),
+                        ),
+                        _mm_mul_ps(p01, _mm_set1_ps(om_tx * ty)),
+                    ),
+                    _mm_mul_ps(p11, _mm_set1_ps(tx * ty)),
+                );
+                let mut out = [0.0f32; 4];
+                _mm_storeu_ps(out.as_mut_ptr(), acc);
+                out
+            }
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "sse4.1")))]
+        {
+            let wf = self.w as f32;
+            let hf = self.h as f32;
+            let fx = (u - u.floor()) * wf - 0.5;
+            let fy = (v - v.floor()) * hf - 0.5;
+            let x0 = fx.floor() as i32;
+            let y0 = fy.floor() as i32;
+            let tx = fx - x0 as f32;
+            let ty = fy - y0 as f32;
+            let wm = (self.w - 1) as i32;
+            let hm = (self.h - 1) as i32;
+            let ix0 = (x0 & wm) as usize;
+            let ix1 = ((x0 + 1) & wm) as usize;
+            let iy0 = (y0 & hm) as usize;
+            let iy1 = ((y0 + 1) & hm) as usize;
+            let row_stride = (self.w as usize) * 4;
+            let row0 = iy0 * row_stride;
+            let row1 = iy1 * row_stride;
+            let o00 = row0 + ix0 * 4;
+            let o10 = row0 + ix1 * 4;
+            let o01 = row1 + ix0 * 4;
+            let o11 = row1 + ix1 * 4;
+            let ptr = self.rgba.as_ptr();
+            let (c00, c10, c01, c11) = unsafe {
+                (
+                    *(ptr.add(o00) as *const [u8; 4]),
+                    *(ptr.add(o10) as *const [u8; 4]),
+                    *(ptr.add(o01) as *const [u8; 4]),
+                    *(ptr.add(o11) as *const [u8; 4]),
+                )
+            };
+            let om_tx = 1.0 - tx;
+            let om_ty = 1.0 - ty;
+            let w00 = om_tx * om_ty;
+            let w10 = tx * om_ty;
+            let w01 = om_tx * ty;
+            let w11 = tx * ty;
+            [
+                lut[c00[0] as usize] * w00
+                    + lut[c10[0] as usize] * w10
+                    + lut[c01[0] as usize] * w01
+                    + lut[c11[0] as usize] * w11,
+                lut[c00[1] as usize] * w00
+                    + lut[c10[1] as usize] * w10
+                    + lut[c01[1] as usize] * w01
+                    + lut[c11[1] as usize] * w11,
+                lut[c00[2] as usize] * w00
+                    + lut[c10[2] as usize] * w10
+                    + lut[c01[2] as usize] * w01
+                    + lut[c11[2] as usize] * w11,
+                lut[c00[3] as usize] * w00
+                    + lut[c10[3] as usize] * w10
+                    + lut[c01[3] as usize] * w01
+                    + lut[c11[3] as usize] * w11,
+            ]
+        }
+    }
+
+    /// Vectorized 4-pixel-at-a-time power-of-2 bilinear sampler (SSE4.1):
+    /// computes all 4 pixels' `floor`/`frac`/wrap/bilinear weights in parallel in XMM registers
+    /// and unpacks RGBA bytes directly via `vpmovzxbd` + `vcvtdq2ps` + `vmulps(1/255)` with ZERO
+    /// GPR spills and 100% IEEE-754 bit-exactness to scalar `u8_to_f32_lut`!
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
+    #[inline(always)]
+    unsafe fn sample_bilinear_pow2_x4(
+        &self,
+        u_vals: [f32; 4],
+        v_vals: [f32; 4],
+        dst: &mut [[f32; 4]],
+    ) {
+        unsafe {
+            use std::arch::x86_64::*;
+            let u4 = _mm_loadu_ps(u_vals.as_ptr());
+            let v4 = _mm_loadu_ps(v_vals.as_ptr());
+            let wf4 = _mm_set1_ps(self.w as f32);
+            let hf4 = _mm_set1_ps(self.h as f32);
+            let half4 = _mm_set1_ps(0.5);
+            let onef4 = _mm_set1_ps(1.0);
+            let inv255 = _mm_set1_ps(1.0 / 255.0);
+
+            let u_frac = _mm_sub_ps(u4, _mm_floor_ps(u4));
+            let v_frac = _mm_sub_ps(v4, _mm_floor_ps(v4));
+            let fx = _mm_sub_ps(_mm_mul_ps(u_frac, wf4), half4);
+            let fy = _mm_sub_ps(_mm_mul_ps(v_frac, hf4), half4);
+            let fx_fl = _mm_floor_ps(fx);
+            let fy_fl = _mm_floor_ps(fy);
+            let tx = _mm_sub_ps(fx, fx_fl);
+            let ty = _mm_sub_ps(fy, fy_fl);
+
+            let x0 = _mm_cvttps_epi32(fx_fl);
+            let y0 = _mm_cvttps_epi32(fy_fl);
+            let wm4 = _mm_set1_epi32((self.w - 1) as i32);
+            let hm4 = _mm_set1_epi32((self.h - 1) as i32);
+            let onei4 = _mm_set1_epi32(1);
+            let ix0_v = _mm_slli_epi32(_mm_and_si128(x0, wm4), 2);
+            let ix1_v = _mm_slli_epi32(_mm_and_si128(_mm_add_epi32(x0, onei4), wm4), 2);
+            let iy0_v = _mm_and_si128(y0, hm4);
+            let iy1_v = _mm_and_si128(_mm_add_epi32(y0, onei4), hm4);
+
+            let mut ix0_a = [0i32; 4];
+            let mut ix1_a = [0i32; 4];
+            let mut iy0_a = [0i32; 4];
+            let mut iy1_a = [0i32; 4];
+            _mm_storeu_si128(ix0_a.as_mut_ptr() as *mut __m128i, ix0_v);
+            _mm_storeu_si128(ix1_a.as_mut_ptr() as *mut __m128i, ix1_v);
+            _mm_storeu_si128(iy0_a.as_mut_ptr() as *mut __m128i, iy0_v);
+            _mm_storeu_si128(iy1_a.as_mut_ptr() as *mut __m128i, iy1_v);
+
+            let om_tx = _mm_sub_ps(onef4, tx);
+            let om_ty = _mm_sub_ps(onef4, ty);
+            let w00_v = _mm_mul_ps(om_tx, om_ty);
+            let w10_v = _mm_mul_ps(tx, om_ty);
+            let w01_v = _mm_mul_ps(om_tx, ty);
+            let w11_v = _mm_mul_ps(tx, ty);
+
+            let ptr = self.rgba.as_ptr();
+            let row_stride = (self.w as usize) * 4;
+            let dst_ptr = dst.as_mut_ptr() as *mut f32;
+
+            macro_rules! eval_lane {
+                ($k:expr, $shuf:expr) => {{
+                    let r0 = (iy0_a[$k] as usize) * row_stride;
+                    let r1 = (iy1_a[$k] as usize) * row_stride;
+                    let x0b = ix0_a[$k] as usize;
+                    let x1b = ix1_a[$k] as usize;
+                    let p00 = _mm_mul_ps(
+                        _mm_cvtepi32_ps(_mm_cvtepu8_epi32(_mm_cvtsi32_si128(
+                            std::ptr::read_unaligned(ptr.add(r0 + x0b) as *const i32),
+                        ))),
+                        inv255,
+                    );
+                    let p10 = _mm_mul_ps(
+                        _mm_cvtepi32_ps(_mm_cvtepu8_epi32(_mm_cvtsi32_si128(
+                            std::ptr::read_unaligned(ptr.add(r0 + x1b) as *const i32),
+                        ))),
+                        inv255,
+                    );
+                    let p01 = _mm_mul_ps(
+                        _mm_cvtepi32_ps(_mm_cvtepu8_epi32(_mm_cvtsi32_si128(
+                            std::ptr::read_unaligned(ptr.add(r1 + x0b) as *const i32),
+                        ))),
+                        inv255,
+                    );
+                    let p11 = _mm_mul_ps(
+                        _mm_cvtepi32_ps(_mm_cvtepu8_epi32(_mm_cvtsi32_si128(
+                            std::ptr::read_unaligned(ptr.add(r1 + x1b) as *const i32),
+                        ))),
+                        inv255,
+                    );
+                    let ww00 = _mm_shuffle_ps(w00_v, w00_v, $shuf);
+                    let ww10 = _mm_shuffle_ps(w10_v, w10_v, $shuf);
+                    let ww01 = _mm_shuffle_ps(w01_v, w01_v, $shuf);
+                    let ww11 = _mm_shuffle_ps(w11_v, w11_v, $shuf);
+                    let acc = _mm_add_ps(
+                        _mm_add_ps(
+                            _mm_add_ps(_mm_mul_ps(p00, ww00), _mm_mul_ps(p10, ww10)),
+                            _mm_mul_ps(p01, ww01),
+                        ),
+                        _mm_mul_ps(p11, ww11),
+                    );
+                    _mm_storeu_ps(dst_ptr.add($k * 4), acc);
+                }};
+            }
+            eval_lane!(0, 0x00);
+            eval_lane!(1, 0x55);
+            eval_lane!(2, 0xAA);
+            eval_lane!(3, 0xFF);
+        }
     }
 
     #[inline]
@@ -1059,13 +1444,6 @@ impl CachedVtfRgba {
                 + lut[px[o11 + 3] as usize] * w11,
         ]
     }
-
-    #[inline(always)]
-    fn sample_nearest_r(&self, u: f32, v: f32) -> u8 {
-        let x = (((u - u.floor()) * self.w as f32) as u32).min(self.w - 1) as usize;
-        let y = (((v - v.floor()) * self.h as f32) as u32).min(self.h - 1) as usize;
-        self.rgba[(y * self.w as usize + x) * 4]
-    }
 }
 
 struct EvalCtx<'a> {
@@ -1077,16 +1455,44 @@ struct EvalCtx<'a> {
     out_w: u32,
     out_h: u32,
     local_cache: FxHashMap<String, Option<Arc<CachedVtfRgba>>>,
+    scratch: &'a mut PaintKitScratch,
 }
 
 impl<'a> EvalCtx<'a> {
-    fn load_vtf(&mut self, raw_path: &str) -> Option<Arc<CachedVtfRgba>> {
+    #[inline]
+    fn take_tile(&mut self) -> Box<[[f32; 4]; TILE_N]> {
+        self.scratch
+            .tile_pool
+            .pop()
+            .unwrap_or_else(|| Box::new([[0.0f32; 4]; TILE_N]))
+    }
+
+    #[inline]
+    fn materialize_tile(&mut self, v: TileVal) -> Box<[[f32; 4]; TILE_N]> {
+        match v {
+            TileVal::Full(b) => b,
+            TileVal::Solid(c) => {
+                let mut b = self.take_tile();
+                b.fill(c);
+                b
+            }
+        }
+    }
+
+    #[inline]
+    fn recycle_tile(&mut self, b: Box<[[f32; 4]; TILE_N]>) {
+        if self.scratch.tile_pool.len() < 16 {
+            self.scratch.tile_pool.push(b);
+        }
+    }
+
+    fn normalize_vtf_path(raw_path: &str) -> Option<String> {
         let trimmed = raw_path.trim().replace('\\', "/");
         if trimmed.is_empty() {
             return None;
         }
         let low = trimmed.trim_start_matches('/').to_ascii_lowercase();
-        let norm = if low.starts_with("materials/") {
+        Some(if low.starts_with("materials/") {
             if low.ends_with(".vtf") {
                 low
             } else {
@@ -1096,28 +1502,81 @@ impl<'a> EvalCtx<'a> {
             format!("materials/{low}")
         } else {
             format!("materials/{low}.vtf")
-        };
+        })
+    }
+
+    fn load_vtf(&mut self, raw_path: &str) -> Option<Arc<CachedVtfRgba>> {
+        let norm = Self::normalize_vtf_path(raw_path)?;
         if let Some(hit) = self.local_cache.get(&norm) {
             return hit.clone();
         }
-        if let Ok(guard) = self.cat.vtf_cache.read() {
-            if let Some(hit) = guard.get(&norm) {
-                let res = hit.clone();
-                self.local_cache.insert(norm, res.clone());
-                return res;
+        let cell: Arc<OnceLock<Option<Arc<CachedVtfRgba>>>> = {
+            if let Ok(guard) = self.cat.vtf_cache.read() {
+                if let Some(c) = guard.get(&norm) {
+                    if let Some(done) = c.get() {
+                        let res = done.clone();
+                        self.local_cache.insert(norm, res.clone());
+                        return res;
+                    }
+                    Arc::clone(c)
+                } else {
+                    drop(guard);
+                    let mut wguard = self.cat.vtf_cache.write().unwrap();
+                    Arc::clone(
+                        wguard
+                            .entry(norm.clone())
+                            .or_insert_with(|| Arc::new(OnceLock::new())),
+                    )
+                }
+            } else {
+                Arc::new(OnceLock::new())
             }
-        }
-        let loaded = self
-            .assets
-            .read_file(&norm)
-            .and_then(|b| decode_vtf_to_rgba8(&b))
-            .filter(|(w, h, rgba)| *w > 0 && *h > 0 && rgba.len() >= (*w * *h * 4) as usize)
-            .map(|(w, h, rgba)| Arc::new(CachedVtfRgba::new(w, h, rgba)));
-        if let Ok(mut guard) = self.cat.vtf_cache.write() {
-            guard.insert(norm.clone(), loaded.clone());
-        }
+        };
+        let loaded = cell
+            .get_or_init(|| {
+                if !self.assets.read_file_into(&norm, &mut self.scratch.raw_buf) {
+                    return None;
+                }
+                decode_vtf_to_rgba8(&self.scratch.raw_buf)
+                    .filter(|(w, h, rgba)| *w > 0 && *h > 0 && rgba.len() >= (*w * *h * 4) as usize)
+                    .map(|(w, h, rgba)| Arc::new(CachedVtfRgba::new(w, h, rgba)))
+            })
+            .clone();
         self.local_cache.insert(norm, loaded.clone());
         loaded
+    }
+
+    fn load_groups_r(&mut self, raw_path: &str) -> Option<Arc<Vec<u8>>> {
+        let norm = Self::normalize_vtf_path(raw_path)?;
+        let cell: Arc<OnceLock<Option<Arc<Vec<u8>>>>> = {
+            if let Ok(guard) = self.cat.groups_r_cache.read() {
+                if let Some(c) = guard.get(&norm) {
+                    if let Some(done) = c.get() {
+                        return done.clone();
+                    }
+                    Arc::clone(c)
+                } else {
+                    drop(guard);
+                    let mut wguard = self.cat.groups_r_cache.write().unwrap();
+                    Arc::clone(
+                        wguard
+                            .entry(norm.clone())
+                            .or_insert_with(|| Arc::new(OnceLock::new())),
+                    )
+                }
+            } else {
+                Arc::new(OnceLock::new())
+            }
+        };
+        let ow = self.out_w;
+        let oh = self.out_h;
+        cell.get_or_init(|| {
+            if !self.assets.read_file_into(&norm, &mut self.scratch.raw_buf) {
+                return None;
+            }
+            decode_vtf_nearest_r_grid(&self.scratch.raw_buf, ow, oh).map(Arc::new)
+        })
+        .clone()
     }
 
     /// Parse a Valve scalar or `"min max"` range string and draw via `ValveRng`.
@@ -1147,7 +1606,6 @@ impl<'a> EvalCtx<'a> {
         } else if s.eq_ignore_ascii_case("false") || s == "0" || s.is_empty() {
             false
         } else {
-            // Range like `"0 1"` -> 50% coin flip
             self.eval_range(Some(vf), 0.0) >= 0.5
         }
     }
@@ -1156,10 +1614,6 @@ impl<'a> EvalCtx<'a> {
         if xf.adjust_black.is_none() && xf.adjust_offset.is_none() && xf.adjust_gamma.is_none() {
             return None;
         }
-        // Valve `CTextureStage` Photoshop Levels (`proto_defs.vpd`):
-        // - `adjust_black`  (0..255): input black point (`black = adjust_black / 255`)
-        // - `adjust_offset` (0..255): input range width above `adjust_black` (`white = min(255, black + offset)`)
-        // - `adjust_gamma`  (>0):     midtone gamma (`out = x^(1 / gamma)`), lower gamma = darker wear/dirt
         let black = (self.eval_range(xf.adjust_black.as_ref(), 0.0) / 255.0).clamp(0.0, 0.999);
         let span = if xf.adjust_offset.is_some() {
             let off = (self.eval_range(xf.adjust_offset.as_ref(), 255.0) / 255.0).max(0.0);
@@ -1196,16 +1650,20 @@ impl<'a> EvalCtx<'a> {
         (cr, sr, tu, tv, scale, flip_u, flip_v)
     }
 
-    fn eval_stage(&mut self, stage: &OpStage) -> Option<RgbaImg> {
+    // ------------------------------------------------------------------------
+    // Pass 1: Resolve AST & ValveRng in exact original order + constant fold
+    // ------------------------------------------------------------------------
+
+    fn resolve_stage(&mut self, stage: &OpStage) -> Option<ResolvedNode> {
         match stage {
-            OpStage::Texture(ts) => self.eval_texture_stage(ts),
-            OpStage::Combine(cs) => self.eval_combine_stage(cs),
-            OpStage::Select(ss) => self.eval_select_stage(ss),
-            OpStage::Sticker(sk) => self.eval_sticker_stage(sk),
+            OpStage::Texture(ts) => self.resolve_texture_stage(ts),
+            OpStage::Combine(cs) => self.resolve_combine_stage(cs),
+            OpStage::Select(ss) => self.resolve_select_stage(ss),
+            OpStage::Sticker(sk) => self.resolve_sticker_stage(sk),
         }
     }
 
-    fn eval_texture_stage(&mut self, ts: &TextureStage) -> Option<RgbaImg> {
+    fn resolve_texture_stage(&mut self, ts: &TextureStage) -> Option<ResolvedNode> {
         let team_vf = if self.team == 3 {
             ts.texture_blue.as_ref().or(ts.texture.as_ref())
         } else {
@@ -1221,22 +1679,14 @@ impl<'a> EvalCtx<'a> {
         let levels = self.eval_levels(&ts.xform);
         let (cr, sr, tu, tv, scale, flip_u, flip_v) = self.eval_uv_params(&ts.xform);
 
-        let w = self.out_w;
-        let h = self.out_h;
-
-        // Fast path: blank white (`patterns/blank_white`) with levels
         let path_low = path_raw.trim().replace('\\', "/").to_ascii_lowercase();
         if path_low.ends_with("blank_white") || path_low.ends_with("blank_white.vtf") {
             let mut c = [1.0, 1.0, 1.0, 1.0];
             if let Some((b, s, ig)) = levels {
                 Self::apply_levels_rgb(&mut c, b, s, ig);
             }
-            return Some(RgbaImg::filled(w, h, c));
+            return Some(ResolvedNode::Solid(c));
         }
-
-        let Some(tex) = self.load_vtf(&path_raw) else {
-            return Some(RgbaImg::filled(w, h, [1.0, 1.0, 1.0, 1.0]));
-        };
 
         let is_identity_uv = sr.abs() < 1e-5
             && (cr - 1.0).abs() < 1e-5
@@ -1246,207 +1696,35 @@ impl<'a> EvalCtx<'a> {
             && !flip_u
             && !flip_v;
 
-        let mut img = RgbaImg::filled(w, h, [1.0; 4]);
-        let u8_lut = u8_to_f32_lut();
-
-        // Ultra-fast 1:1 identity path (512x512 masks/AO/wear): exact 256-entry LUT, zero bilinear/powf!
-        if is_identity_uv && tex.w == w && tex.h == h {
-            let mut rgb_lut = *u8_lut;
-            if let Some((black, span, inv_gamma)) = levels {
-                let do_gamma = (inv_gamma - 1.0).abs() > 1e-4;
-                for (i, slot) in rgb_lut.iter_mut().enumerate() {
-                    let v = u8_lut[i];
-                    let x = if span <= 1e-4 {
-                        if v > black { 1.0 } else { 0.0 }
-                    } else {
-                        ((v - black) / span).clamp(0.0, 1.0)
-                    };
-                    *slot = if do_gamma { x.powf(inv_gamma) } else { x };
-                }
-            }
-            for (dst, src) in img.px.iter_mut().zip(tex.rgba.chunks_exact(4)) {
-                *dst = [
-                    rgb_lut[src[0] as usize],
-                    rgb_lut[src[1] as usize],
-                    rgb_lut[src[2] as usize],
-                    u8_lut[src[3] as usize],
-                ];
-            }
-            return Some(img);
-        }
-
-        let inv_w = 1.0 / w as f32;
-        let inv_h = 1.0 / h as f32;
-        let levels_lut = levels.map(|(b, o, ig)| LevelsLut::new(b, o, ig));
-
-        if is_identity_uv {
-            for y in 0..h {
-                let v = (y as f32 + 0.5) * inv_h;
-                let row = &mut img.px[(y * w) as usize..((y + 1) * w) as usize];
-                if let Some(ref ll) = levels_lut {
-                    if tex.pow2 {
-                        for (x, dst) in row.iter_mut().enumerate() {
-                            let u = (x as f32 + 0.5) * inv_w;
-                            let mut c = tex.sample_bilinear_pow2(u, v, u8_lut);
-                            ll.apply_rgb(&mut c);
-                            *dst = c;
-                        }
-                    } else {
-                        for (x, dst) in row.iter_mut().enumerate() {
-                            let u = (x as f32 + 0.5) * inv_w;
-                            let mut c = tex.sample_bilinear(u, v);
-                            ll.apply_rgb(&mut c);
-                            *dst = c;
-                        }
-                    }
-                } else if tex.pow2 {
-                    for (x, dst) in row.iter_mut().enumerate() {
-                        let u = (x as f32 + 0.5) * inv_w;
-                        *dst = tex.sample_bilinear_pow2(u, v, u8_lut);
-                    }
-                } else {
-                    for (x, dst) in row.iter_mut().enumerate() {
-                        let u = (x as f32 + 0.5) * inv_w;
-                        *dst = tex.sample_bilinear(u, v);
-                    }
-                }
-            }
-        } else {
-            // Precompute exact affine UV increments per pixel step:
-            // uu = (if flip_u { 1 - u0 } else { u0 } - 0.5) * scale = (u0 - 0.5) * su
-            let su = if flip_u { -scale } else { scale };
-            let sv = if flip_v { -scale } else { scale };
-            let du_dx = inv_w * su * cr;
-            let dv_dx = inv_w * su * sr;
-            let u_start_off = (0.5 * inv_w - 0.5) * su;
-            for y in 0..h {
-                let v0 = (y as f32 + 0.5) * inv_h;
-                let vv = (v0 - 0.5) * sv;
-                let mut ru = u_start_off * cr - vv * sr + 0.5 + tu;
-                let mut rv = u_start_off * sr + vv * cr + 0.5 + tv;
-                let row = &mut img.px[(y * w) as usize..((y + 1) * w) as usize];
-                if let Some(ref ll) = levels_lut {
-                    if tex.pow2 {
-                        for dst in row.iter_mut() {
-                            let mut c = tex.sample_bilinear_pow2(ru, rv, u8_lut);
-                            ll.apply_rgb(&mut c);
-                            *dst = c;
-                            ru += du_dx;
-                            rv += dv_dx;
-                        }
-                    } else {
-                        for dst in row.iter_mut() {
-                            let mut c = tex.sample_bilinear(ru, rv);
-                            ll.apply_rgb(&mut c);
-                            *dst = c;
-                            ru += du_dx;
-                            rv += dv_dx;
-                        }
-                    }
-                } else if tex.pow2 {
-                    for dst in row.iter_mut() {
-                        *dst = tex.sample_bilinear_pow2(ru, rv, u8_lut);
-                        ru += du_dx;
-                        rv += dv_dx;
-                    }
-                } else {
-                    for dst in row.iter_mut() {
-                        *dst = tex.sample_bilinear(ru, rv);
-                        ru += du_dx;
-                        rv += dv_dx;
-                    }
-                }
-            }
-        }
-        Some(img)
+        Some(ResolvedNode::Texture(Box::new(ResolvedTex {
+            path_raw,
+            levels,
+            cr,
+            sr,
+            tu,
+            tv,
+            scale,
+            flip_u,
+            flip_v,
+            is_identity_uv,
+            mode: None,
+        })))
     }
 
-    fn eval_combine_stage(&mut self, cs: &CombineStage) -> Option<RgbaImg> {
-        let mut flat = Vec::new();
-        self.cat.flatten_nodes(&cs.children, &mut flat, 0);
-        if flat.is_empty() {
-            return None;
-        }
-        let levels = self.eval_levels(&cs.xform);
-
-        let mut out = match cs.op {
-            CombineOp::Multiply => {
-                let mut acc = self.eval_stage(flat[0])?;
-                for st in &flat[1..] {
-                    if let Some(rhs) = self.eval_stage(st) {
-                        for (a, b) in acc.px.iter_mut().zip(rhs.px.iter()) {
-                            a[0] *= b[0];
-                            a[1] *= b[1];
-                            a[2] *= b[2];
-                            a[3] *= b[3];
-                        }
-                    }
-                }
-                acc
-            }
-            CombineOp::Add => {
-                let mut acc = self.eval_stage(flat[0])?;
-                for st in &flat[1..] {
-                    if let Some(rhs) = self.eval_stage(st) {
-                        for (a, b) in acc.px.iter_mut().zip(rhs.px.iter()) {
-                            a[0] = (a[0] + b[0]).min(1.0);
-                            a[1] = (a[1] + b[1]).min(1.0);
-                            a[2] = (a[2] + b[2]).min(1.0);
-                            a[3] = (a[3] + b[3]).min(1.0);
-                        }
-                    }
-                }
-                acc
-            }
-            CombineOp::Lerp => {
-                if flat.len() < 3 {
-                    return self.eval_stage(flat[0]);
-                }
-                let mut base = self.eval_stage(flat[0])?;
-                let over = self.eval_stage(flat[1])?;
-                let mask = self.eval_stage(flat[2])?;
-                for ((a, b), m) in base.px.iter_mut().zip(over.px.iter()).zip(mask.px.iter()) {
-                    let mr = m[0].clamp(0.0, 1.0);
-                    let mg = m[1].clamp(0.0, 1.0);
-                    let mb = m[2].clamp(0.0, 1.0);
-                    let ma = ((mr + mg + mb) * (1.0 / 3.0)).clamp(0.0, 1.0);
-                    a[0] = a[0] + (b[0] - a[0]) * mr;
-                    a[1] = a[1] + (b[1] - a[1]) * mg;
-                    a[2] = a[2] + (b[2] - a[2]) * mb;
-                    a[3] = a[3] + (b[3] - a[3]) * ma;
-                }
-                base
-            }
-        };
-
-        if let Some((b, o, ig)) = levels {
-            let ll = LevelsLut::new(b, o, ig);
-            for px in &mut out.px {
-                ll.apply_rgb(px);
-            }
-        }
-        Some(out)
-    }
-
-    fn eval_select_stage(&mut self, ss: &SelectStage) -> Option<RgbaImg> {
-        let w = self.out_w;
-        let h = self.out_h;
+    fn resolve_select_stage(&mut self, ss: &SelectStage) -> Option<ResolvedNode> {
         let groups_path = ss
             .groups
             .as_ref()
             .map(|vf| vf.resolve(self.vars))
             .unwrap_or("")
             .to_owned();
-        let Some(tex) = self.load_vtf(&groups_path) else {
-            return Some(RgbaImg::filled(w, h, [0.0, 0.0, 0.0, 0.0]));
-        };
-        // Build fast 256-entry LUT of selected group IDs (ignoring unused `"0"` placeholders,
-        // with ±4 tolerance for DXT compression quantization around multiples of 16).
         let mut lut = [false; 256];
+        let mut any_selected = false;
         for vf in &ss.selects {
             let s = vf.resolve(self.vars).trim();
             if let Ok(v) = s.parse::<i32>() {
                 if v > 0 && v <= 255 {
+                    any_selected = true;
                     let lo = (v - 4).max(1) as usize;
                     let hi = (v + 4).min(255) as usize;
                     for slot in &mut lut[lo..=hi] {
@@ -1455,41 +1733,178 @@ impl<'a> EvalCtx<'a> {
                 }
             }
         }
-        let mut img = RgbaImg::filled(w, h, [0.0; 4]);
-        if tex.w == w && tex.h == h {
-            for (dst, src) in img.px.iter_mut().zip(tex.rgba.chunks_exact(4)) {
-                let m = if lut[src[0] as usize] { 1.0 } else { 0.0 };
-                *dst = [m, m, m, m];
-            }
-        } else {
-            let inv_w = 1.0 / w as f32;
-            let inv_h = 1.0 / h as f32;
-            for y in 0..h {
-                let v = (y as f32 + 0.5) * inv_h;
-                let row = &mut img.px[(y * w) as usize..((y + 1) * w) as usize];
-                for (x, dst) in row.iter_mut().enumerate() {
-                    let u = (x as f32 + 0.5) * inv_w;
-                    let g = tex.sample_nearest_r(u, v) as usize;
-                    let m = if lut[g] { 1.0 } else { 0.0 };
-                    *dst = [m, m, m, m];
+        if !any_selected {
+            return Some(ResolvedNode::Solid([0.0, 0.0, 0.0, 0.0]));
+        }
+        let Some(grid) = self.load_groups_r(&groups_path) else {
+            return Some(ResolvedNode::Solid([0.0, 0.0, 0.0, 0.0]));
+        };
+        let w = self.out_w as usize;
+        let h = self.out_h as usize;
+        let tiles_x = w / TILE_DIM;
+        let tiles_y = h / TILE_DIM;
+        let mut mask = vec![0u8; w * h];
+        let mut summary = vec![0u8; tiles_x * tiles_y];
+        let mut all_zero = true;
+        let mut all_one = true;
+        for ty in 0..tiles_y {
+            let y0 = ty * TILE_DIM;
+            for tx in 0..tiles_x {
+                let x0 = tx * TILE_DIM;
+                let mut cnt = 0u32;
+                for ry in 0..TILE_DIM {
+                    let row = (y0 + ry) * w + x0;
+                    for rx in 0..TILE_DIM {
+                        let m = lut[grid[row + rx] as usize] as u8;
+                        mask[row + rx] = m;
+                        cnt += m as u32;
+                    }
                 }
+                let s = if cnt == 0 {
+                    all_one = false;
+                    0u8
+                } else if cnt == TILE_N as u32 {
+                    all_zero = false;
+                    1u8
+                } else {
+                    all_zero = false;
+                    all_one = false;
+                    2u8
+                };
+                summary[ty * tiles_x + tx] = s;
             }
         }
-        Some(img)
+        if all_zero {
+            return Some(ResolvedNode::Solid([0.0, 0.0, 0.0, 0.0]));
+        }
+        if all_one {
+            return Some(ResolvedNode::Solid([1.0, 1.0, 1.0, 1.0]));
+        }
+        Some(ResolvedNode::Select(Box::new(ResolvedSelect {
+            mask,
+            summary,
+        })))
     }
 
-    fn eval_sticker_stage(&mut self, sk: &StickerStage) -> Option<RgbaImg> {
+    fn resolve_combine_stage(&mut self, cs: &CombineStage) -> Option<ResolvedNode> {
+        let mut flat = Vec::new();
+        self.cat.flatten_nodes(&cs.children, &mut flat, 0);
+        if flat.is_empty() {
+            return None;
+        }
+        let levels = self.eval_levels(&cs.xform);
+
+        let wrap_levels = |mut node: ResolvedNode, levels: Option<(f32, f32, f32)>| -> ResolvedNode {
+            if let Some((b, o, ig)) = levels {
+                match &mut node {
+                    ResolvedNode::Solid(c) => {
+                        Self::apply_levels_rgb(c, b, o, ig);
+                        node
+                    }
+                    _ => ResolvedNode::Combine {
+                        op: CombineOp::Multiply,
+                        children: vec![node],
+                        levels: Some((b, o, ig)),
+                        levels_lut: Some(Box::new(LevelsLut::new(b, o, ig))),
+                    },
+                }
+            } else {
+                node
+            }
+        };
+
+        match cs.op {
+            CombineOp::Multiply => {
+                let mut children = Vec::with_capacity(flat.len());
+                let first = self.resolve_stage(flat[0])?;
+                children.push(first);
+                for st in &flat[1..] {
+                    if let Some(r) = self.resolve_stage(st) {
+                        if matches!(r, ResolvedNode::Solid(c) if c == [1.0, 1.0, 1.0, 1.0]) {
+                            continue;
+                        }
+                        children.push(r);
+                    }
+                }
+                // Fold constant solid-only multiplies immediately
+                if children.len() == 1 {
+                    return Some(wrap_levels(children.pop().unwrap(), levels));
+                }
+                let levels_lut = levels.map(|(b, o, ig)| Box::new(LevelsLut::new(b, o, ig)));
+                Some(ResolvedNode::Combine {
+                    op: CombineOp::Multiply,
+                    children,
+                    levels,
+                    levels_lut,
+                })
+            }
+            CombineOp::Add => {
+                let mut children = Vec::with_capacity(flat.len());
+                let first = self.resolve_stage(flat[0])?;
+                children.push(first);
+                for st in &flat[1..] {
+                    if let Some(r) = self.resolve_stage(st) {
+                        if matches!(r, ResolvedNode::Solid(c) if c == [0.0, 0.0, 0.0, 0.0]) {
+                            continue;
+                        }
+                        children.push(r);
+                    }
+                }
+                if children.len() == 1 {
+                    return Some(wrap_levels(children.pop().unwrap(), levels));
+                }
+                let levels_lut = levels.map(|(b, o, ig)| Box::new(LevelsLut::new(b, o, ig)));
+                Some(ResolvedNode::Combine {
+                    op: CombineOp::Add,
+                    children,
+                    levels,
+                    levels_lut,
+                })
+            }
+            CombineOp::Lerp => {
+                if flat.len() < 3 {
+                    let only = self.resolve_stage(flat[0])?;
+                    return Some(wrap_levels(only, levels));
+                }
+                // Resolve all 3 children in exact original order so ValveRng stays 100% deterministic!
+                let base = self.resolve_stage(flat[0])?;
+                let over = self.resolve_stage(flat[1])?;
+                let mask = self.resolve_stage(flat[2])?;
+                if let ResolvedNode::Solid(m) = mask {
+                    let mr = m[0].clamp(0.0, 1.0);
+                    let mg = m[1].clamp(0.0, 1.0);
+                    let mb = m[2].clamp(0.0, 1.0);
+                    if mr == 0.0 && mg == 0.0 && mb == 0.0 {
+                        // Dead branch! `over` is dropped without ever loading/decoding its VTFs!
+                        return Some(wrap_levels(base, levels));
+                    }
+                    if mr == 1.0 && mg == 1.0 && mb == 1.0 {
+                        // Dead branch! `base` is dropped without ever loading/decoding its VTFs!
+                        return Some(wrap_levels(over, levels));
+                    }
+                }
+                let levels_lut = levels.map(|(b, o, ig)| Box::new(LevelsLut::new(b, o, ig)));
+                Some(ResolvedNode::Combine {
+                    op: CombineOp::Lerp,
+                    children: vec![base, over, mask],
+                    levels,
+                    levels_lut,
+                })
+            }
+        }
+    }
+
+    fn resolve_sticker_stage(&mut self, sk: &StickerStage) -> Option<ResolvedNode> {
         let mut flat = Vec::new();
         self.cat.flatten_nodes(&sk.children, &mut flat, 0);
-        let mut base = if let Some(first) = flat.first() {
-            self.eval_stage(first)?
+        let base = if let Some(first) = flat.first() {
+            self.resolve_stage(first)?
         } else {
-            RgbaImg::filled(self.out_w, self.out_h, [1.0; 4])
+            ResolvedNode::Solid([1.0; 4])
         };
         if sk.stickers.is_empty() {
             return Some(base);
         }
-        // Pick sticker by weight
         let mut total_w = 0.0f32;
         let mut candidates: Vec<(String, f32)> = Vec::with_capacity(sk.stickers.len());
         for e in &sk.stickers {
@@ -1532,11 +1947,9 @@ impl<'a> EvalCtx<'a> {
         ) else {
             return Some(base);
         };
-        let Some(stex) = self.load_vtf(&chosen) else {
-            return Some(base);
-        };
-        let levels_lut = self.eval_levels(&sk.xform).map(|(b, o, ig)| LevelsLut::new(b, o, ig));
-        // Invert 2x2 affine basis `[tr - tl, bl - tl]` mapping sticker UV -> dest UV
+        let levels_lut = self
+            .eval_levels(&sk.xform)
+            .map(|(b, o, ig)| Box::new(LevelsLut::new(b, o, ig)));
         let ax = tr[0] - tl[0];
         let ay = tr[1] - tl[1];
         let bx = bl[0] - tl[0];
@@ -1545,32 +1958,753 @@ impl<'a> EvalCtx<'a> {
         if det.abs() < 1e-6 {
             return Some(base);
         }
-        let inv_det = 1.0 / det;
+        let br = [tr[0] + bx, tr[1] + by];
+        let min_u = tl[0].min(tr[0]).min(bl[0]).min(br[0]);
+        let max_u = tl[0].max(tr[0]).max(bl[0]).max(br[0]);
+        let min_v = tl[1].min(tr[1]).min(bl[1]).min(br[1]);
+        let max_v = tl[1].max(tr[1]).max(bl[1]).max(br[1]);
+        let tiles_x = (self.out_w as usize) / TILE_DIM;
+        let tiles_y = (self.out_h as usize) / TILE_DIM;
+        if max_u < 0.0 || min_u > 1.0 || max_v < 0.0 || min_v > 1.0 {
+            return Some(base);
+        }
+        let tx_min = ((min_u * tiles_x as f32).floor() as isize).clamp(0, (tiles_x - 1) as isize) as usize;
+        let tx_max = ((max_u * tiles_x as f32).ceil() as isize).clamp(0, (tiles_x - 1) as isize) as usize;
+        let ty_min = ((min_v * tiles_y as f32).floor() as isize).clamp(0, (tiles_y - 1) as isize) as usize;
+        let ty_max = ((max_v * tiles_y as f32).ceil() as isize).clamp(0, (tiles_y - 1) as isize) as usize;
+
+        Some(ResolvedNode::Sticker(Box::new(ResolvedSticker {
+            base: Box::new(base),
+            chosen_path: chosen,
+            tl,
+            ax,
+            ay,
+            bx,
+            by,
+            inv_det: 1.0 / det,
+            levels_lut,
+            tx_min,
+            tx_max,
+            ty_min,
+            ty_max,
+            stex: None,
+        })))
+    }
+
+    // ------------------------------------------------------------------------
+    // Pass 2: Fused 16x16 L1D-resident tile evaluation with dead-tile skipping
+    // ------------------------------------------------------------------------
+
+    fn ensure_tex_mode(&mut self, rt: &mut ResolvedTex) {
+        if rt.mode.is_some() {
+            return;
+        }
+        let Some(tex) = self.load_vtf(&rt.path_raw) else {
+            rt.mode = Some(TexSamplerMode::Missing);
+            return;
+        };
         let w = self.out_w;
         let h = self.out_h;
+        let u8_lut = u8_to_f32_lut();
+        if rt.is_identity_uv && tex.w == w && tex.h == h {
+            let mut rgb_lut = Box::new(*u8_lut);
+            if let Some((black, span, inv_gamma)) = rt.levels {
+                let do_gamma = (inv_gamma - 1.0).abs() > 1e-4;
+                for (i, slot) in rgb_lut.iter_mut().enumerate() {
+                    let v = u8_lut[i];
+                    let x = if span <= 1e-4 {
+                        if v > black { 1.0 } else { 0.0 }
+                    } else {
+                        ((v - black) / span).clamp(0.0, 1.0)
+                    };
+                    *slot = if do_gamma { x.powf(inv_gamma) } else { x };
+                }
+            }
+            rt.mode = Some(TexSamplerMode::OneToOne { tex, rgb_lut });
+            return;
+        }
+        if rt.is_identity_uv
+            && tex.w >= w * 2
+            && tex.h >= h * 2
+            && (tex.w % (w * 2) == 0)
+            && (tex.h % (h * 2) == 0)
+        {
+            let kx = (tex.w / w) as usize;
+            let ky = (tex.h / h) as usize;
+            let x_bias = (kx / 2 - 1) * 4;
+            let y_bias = ky / 2 - 1;
+            let x_step = kx * 4;
+            let scale_sum = 0.25f32 / 255.0;
+            let rgb_sum_lut = rt.levels.map(|(black, span, inv_gamma)| {
+                let ll = LevelsLut::new(black, span, inv_gamma);
+                let mut tbl = Box::new([0.0f32; 1021]);
+                for (s, slot) in tbl.iter_mut().enumerate() {
+                    *slot = ll.map((s as f32) * scale_sum);
+                }
+                tbl
+            });
+            rt.mode = Some(TexSamplerMode::EvenBox {
+                tex,
+                kx,
+                ky,
+                x_bias,
+                y_bias,
+                x_step,
+                rgb_sum_lut,
+            });
+            return;
+        }
         let inv_w = 1.0 / w as f32;
-        let inv_h = 1.0 / h as f32;
-        for y in 0..h {
-            let dv = (y as f32 + 0.5) * inv_h - tl[1];
-            let row = (y * w) as usize;
+        let levels_lut = rt
+            .levels
+            .map(|(b, o, ig)| Box::new(LevelsLut::new(b, o, ig)));
+        if rt.is_identity_uv {
+            let tw_i = tex.w as i32;
+            let wf = tex.w as f32;
+            let wm = tw_i - 1;
+            let mut x_tab: Vec<(usize, usize, f32)> = Vec::with_capacity(w as usize);
             for x in 0..w {
-                let du = (x as f32 + 0.5) * inv_w - tl[0];
-                let su = (du * by - dv * bx) * inv_det;
-                let sv = (ax * dv - ay * du) * inv_det;
-                if (0.0..=1.0).contains(&su) && (0.0..=1.0).contains(&sv) {
-                    let mut sc = stex.sample_bilinear(su, sv);
-                    if let Some(ref ll) = levels_lut {
-                        ll.apply_rgb(&mut sc);
+                let u = (x as f32 + 0.5) * inv_w;
+                let fx = (u - u.floor()) * wf - 0.5;
+                let x0 = fx.floor() as i32;
+                let tx = fx - x0 as f32;
+                let (ix0, ix1) = if tex.pow2 {
+                    (((x0 & wm) as usize) * 4, (((x0 + 1) & wm) as usize) * 4)
+                } else {
+                    (
+                        (x0.rem_euclid(tw_i) as usize) * 4,
+                        ((x0 + 1).rem_euclid(tw_i) as usize) * 4,
+                    )
+                };
+                x_tab.push((ix0, ix1, tx));
+            }
+            rt.mode = Some(TexSamplerMode::IdentityGeneral {
+                tex,
+                x_tab,
+                levels_lut,
+            });
+        } else {
+            let su = if rt.flip_u { -rt.scale } else { rt.scale };
+            let sv = if rt.flip_v { -rt.scale } else { rt.scale };
+            let du_dx = inv_w * su * rt.cr;
+            let dv_dx = inv_w * su * rt.sr;
+            let u_start_off = (0.5 * inv_w - 0.5) * su;
+            rt.mode = Some(TexSamplerMode::Affine {
+                tex,
+                du_dx,
+                dv_dx,
+                u_start_off,
+                cr: rt.cr,
+                sr: rt.sr,
+                tu: rt.tu,
+                tv: rt.tv,
+                sv,
+                levels_lut,
+            });
+        }
+    }
+
+    fn eval_tex_tile(&mut self, rt: &mut ResolvedTex, x0: usize, y0: usize) -> TileVal {
+        self.ensure_tex_mode(rt);
+        let Some(ref mode) = rt.mode else {
+            return TileVal::Solid([1.0, 1.0, 1.0, 1.0]);
+        };
+        if matches!(mode, TexSamplerMode::Missing) {
+            return TileVal::Solid([1.0, 1.0, 1.0, 1.0]);
+        }
+        let mut out = self.take_tile();
+        let u8_lut = u8_to_f32_lut();
+        let w_us = self.out_w as usize;
+        let inv_h = 1.0 / self.out_h as f32;
+        match mode {
+            TexSamplerMode::Missing => unreachable!(),
+            TexSamplerMode::OneToOne { tex, rgb_lut } => {
+                let px = tex.rgba.as_slice();
+                let stride = w_us * 4;
+                for ry in 0..TILE_DIM {
+                    let src_off = (y0 + ry) * stride + x0 * 4;
+                    let dst_row = &mut out[ry * TILE_DIM..(ry + 1) * TILE_DIM];
+                    for (dst, s) in dst_row
+                        .iter_mut()
+                        .zip(px[src_off..src_off + TILE_DIM * 4].chunks_exact(4))
+                    {
+                        *dst = [
+                            rgb_lut[s[0] as usize],
+                            rgb_lut[s[1] as usize],
+                            rgb_lut[s[2] as usize],
+                            u8_lut[s[3] as usize],
+                        ];
                     }
-                    let sa = sc[3].clamp(0.0, 1.0);
-                    let dst = &mut base.px[row + x as usize];
-                    dst[0] = dst[0] * (1.0 - sa) + sc[0] * sa;
-                    dst[1] = dst[1] * (1.0 - sa) + sc[1] * sa;
-                    dst[2] = dst[2] * (1.0 - sa) + sc[2] * sa;
+                }
+            }
+            TexSamplerMode::EvenBox {
+                tex,
+                kx,
+                ky,
+                x_bias,
+                y_bias,
+                x_step,
+                rgb_sum_lut,
+            } => {
+                let src_stride = (tex.w as usize) * 4;
+                let px = tex.rgba.as_slice();
+                let scale_sum = 0.25f32 / 255.0;
+                let _ = kx;
+                if let Some(tbl) = rgb_sum_lut {
+                    for ry in 0..TILE_DIM {
+                        let r0 = ((y0 + ry) * ky + y_bias) * src_stride + x_bias + x0 * x_step;
+                        let r1 = r0 + src_stride;
+                        let dst_row = &mut out[ry * TILE_DIM..(ry + 1) * TILE_DIM];
+                        for (rx, dst) in dst_row.iter_mut().enumerate() {
+                            let o0 = r0 + rx * x_step;
+                            let o1 = r1 + rx * x_step;
+                            let sr = px[o0] as usize + px[o0 + 4] as usize + px[o1] as usize + px[o1 + 4] as usize;
+                            let sg = px[o0 + 1] as usize + px[o0 + 5] as usize + px[o1 + 1] as usize + px[o1 + 5] as usize;
+                            let sb = px[o0 + 2] as usize + px[o0 + 6] as usize + px[o1 + 2] as usize + px[o1 + 6] as usize;
+                            let sa = px[o0 + 3] as u32 + px[o0 + 7] as u32 + px[o1 + 3] as u32 + px[o1 + 7] as u32;
+                            *dst = [tbl[sr], tbl[sg], tbl[sb], (sa as f32) * scale_sum];
+                        }
+                    }
+                } else {
+                    for ry in 0..TILE_DIM {
+                        let r0 = ((y0 + ry) * ky + y_bias) * src_stride + x_bias + x0 * x_step;
+                        let r1 = r0 + src_stride;
+                        let dst_row = &mut out[ry * TILE_DIM..(ry + 1) * TILE_DIM];
+                        for (rx, dst) in dst_row.iter_mut().enumerate() {
+                            let o0 = r0 + rx * x_step;
+                            let o1 = r1 + rx * x_step;
+                            let sr = px[o0] as u32 + px[o0 + 4] as u32 + px[o1] as u32 + px[o1 + 4] as u32;
+                            let sg = px[o0 + 1] as u32 + px[o0 + 5] as u32 + px[o1 + 1] as u32 + px[o1 + 5] as u32;
+                            let sb = px[o0 + 2] as u32 + px[o0 + 6] as u32 + px[o1 + 2] as u32 + px[o1 + 6] as u32;
+                            let sa = px[o0 + 3] as u32 + px[o0 + 7] as u32 + px[o1 + 3] as u32 + px[o1 + 7] as u32;
+                            *dst = [
+                                (sr as f32) * scale_sum,
+                                (sg as f32) * scale_sum,
+                                (sb as f32) * scale_sum,
+                                (sa as f32) * scale_sum,
+                            ];
+                        }
+                    }
+                }
+            }
+            TexSamplerMode::IdentityGeneral {
+                tex,
+                x_tab,
+                levels_lut,
+            } => {
+                let tw = tex.w as usize;
+                let th_i = tex.h as i32;
+                let hf = tex.h as f32;
+                let hm = th_i - 1;
+                let px = tex.rgba.as_slice();
+                let x_sl = &x_tab[x0..x0 + TILE_DIM];
+                for ry in 0..TILE_DIM {
+                    let v = ((y0 + ry) as f32 + 0.5) * inv_h;
+                    let fy = (v - v.floor()) * hf - 0.5;
+                    let iy_f = fy.floor() as i32;
+                    let ty = fy - iy_f as f32;
+                    let (iy0, iy1) = if tex.pow2 {
+                        ((iy_f & hm) as usize, ((iy_f + 1) & hm) as usize)
+                    } else {
+                        (iy_f.rem_euclid(th_i) as usize, (iy_f + 1).rem_euclid(th_i) as usize)
+                    };
+                    let row0 = iy0 * tw * 4;
+                    let row1 = iy1 * tw * 4;
+                    let om_ty = 1.0 - ty;
+                    let dst_row = &mut out[ry * TILE_DIM..(ry + 1) * TILE_DIM];
+                    for (dst, &(ix0, ix1, tx)) in dst_row.iter_mut().zip(x_sl.iter()) {
+                        let o00 = row0 + ix0;
+                        let o10 = row0 + ix1;
+                        let o01 = row1 + ix0;
+                        let o11 = row1 + ix1;
+                        let om_tx = 1.0 - tx;
+                        let w00 = om_tx * om_ty;
+                        let w10 = tx * om_ty;
+                        let w01 = om_tx * ty;
+                        let w11 = tx * ty;
+                        *dst = [
+                            u8_lut[px[o00] as usize] * w00
+                                + u8_lut[px[o10] as usize] * w10
+                                + u8_lut[px[o01] as usize] * w01
+                                + u8_lut[px[o11] as usize] * w11,
+                            u8_lut[px[o00 + 1] as usize] * w00
+                                + u8_lut[px[o10 + 1] as usize] * w10
+                                + u8_lut[px[o01 + 1] as usize] * w01
+                                + u8_lut[px[o11 + 1] as usize] * w11,
+                            u8_lut[px[o00 + 2] as usize] * w00
+                                + u8_lut[px[o10 + 2] as usize] * w10
+                                + u8_lut[px[o01 + 2] as usize] * w01
+                                + u8_lut[px[o11 + 2] as usize] * w11,
+                            u8_lut[px[o00 + 3] as usize] * w00
+                                + u8_lut[px[o10 + 3] as usize] * w10
+                                + u8_lut[px[o01 + 3] as usize] * w01
+                                + u8_lut[px[o11 + 3] as usize] * w11,
+                        ];
+                    }
+                }
+                if let Some(ll) = levels_lut {
+                    ll.apply_rgb_slice(&mut out[..]);
+                }
+            }
+            TexSamplerMode::Affine {
+                tex,
+                du_dx,
+                dv_dx,
+                u_start_off,
+                cr,
+                sr,
+                tu,
+                tv,
+                sv,
+                levels_lut,
+            } => {
+                let x0_f = x0 as f32;
+                let du_x0 = x0_f * *du_dx;
+                let dv_x0 = x0_f * *dv_dx;
+                let du = *du_dx;
+                let dv = *dv_dx;
+                if tex.pow2 {
+                    for ry in 0..TILE_DIM {
+                        let v0 = ((y0 + ry) as f32 + 0.5) * inv_h;
+                        let vv = (v0 - 0.5) * *sv;
+                        let mut ru = *u_start_off * *cr - vv * *sr + 0.5 + *tu + du_x0;
+                        let mut rv = *u_start_off * *sr + vv * *cr + 0.5 + *tv + dv_x0;
+                        let row = &mut out[ry * TILE_DIM..(ry + 1) * TILE_DIM];
+                        #[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
+                        {
+                            for chunk in row.chunks_exact_mut(4) {
+                                let u0 = ru;
+                                let u1 = u0 + du;
+                                let u2 = u1 + du;
+                                let u3 = u2 + du;
+                                ru = u3 + du;
+                                let v0 = rv;
+                                let v1 = v0 + dv;
+                                let v2 = v1 + dv;
+                                let v3 = v2 + dv;
+                                rv = v3 + dv;
+                                unsafe {
+                                    tex.sample_bilinear_pow2_x4(
+                                        [u0, u1, u2, u3],
+                                        [v0, v1, v2, v3],
+                                        chunk,
+                                    );
+                                }
+                            }
+                        }
+                        #[cfg(not(all(target_arch = "x86_64", target_feature = "sse4.1")))]
+                        {
+                            for dst in row.iter_mut() {
+                                *dst = tex.sample_bilinear_pow2(ru, rv, u8_lut);
+                                ru += du;
+                                rv += dv;
+                            }
+                        }
+                    }
+                } else {
+                    for ry in 0..TILE_DIM {
+                        let v0 = ((y0 + ry) as f32 + 0.5) * inv_h;
+                        let vv = (v0 - 0.5) * *sv;
+                        let mut ru = *u_start_off * *cr - vv * *sr + 0.5 + *tu + du_x0;
+                        let mut rv = *u_start_off * *sr + vv * *cr + 0.5 + *tv + dv_x0;
+                        let row = &mut out[ry * TILE_DIM..(ry + 1) * TILE_DIM];
+                        for dst in row.iter_mut() {
+                            *dst = tex.sample_bilinear(ru, rv);
+                            ru += du;
+                            rv += dv;
+                        }
+                    }
+                }
+                if let Some(ll) = levels_lut {
+                    ll.apply_rgb_slice(&mut out[..]);
                 }
             }
         }
-        Some(base)
+        TileVal::Full(out)
+    }
+
+    fn eval_tile(&mut self, node: &mut ResolvedNode, x0: usize, y0: usize, tile_idx: usize) -> TileVal {
+        match node {
+            ResolvedNode::Solid(c) => TileVal::Solid(*c),
+            ResolvedNode::Texture(rt) => self.eval_tex_tile(rt, x0, y0),
+            ResolvedNode::Select(sel) => match sel.summary[tile_idx] {
+                0 => TileVal::Solid([0.0; 4]),
+                1 => TileVal::Solid([1.0; 4]),
+                _ => {
+                    let mut buf = self.take_tile();
+                    let w = self.out_w as usize;
+                    for ry in 0..TILE_DIM {
+                        let src = &sel.mask[(y0 + ry) * w + x0..(y0 + ry) * w + x0 + TILE_DIM];
+                        let dst = &mut buf[ry * TILE_DIM..(ry + 1) * TILE_DIM];
+                        for (d, &m) in dst.iter_mut().zip(src.iter()) {
+                            let mf = m as f32;
+                            *d = [mf, mf, mf, mf];
+                        }
+                    }
+                    TileVal::Full(buf)
+                }
+            },
+            ResolvedNode::Combine {
+                op,
+                children,
+                levels,
+                levels_lut,
+            } => {
+                let mut out = match op {
+                    CombineOp::Multiply => {
+                        let mut acc = self.eval_tile(&mut children[0], x0, y0, tile_idx);
+                        for ch in &mut children[1..] {
+                            if matches!(acc, TileVal::Solid(a) if a[0] == 0.0 && a[1] == 0.0 && a[2] == 0.0 && a[3] == 0.0) {
+                                break;
+                            }
+                            let rhs = self.eval_tile(ch, x0, y0, tile_idx);
+                            match (&mut acc, rhs) {
+                                (TileVal::Solid(a), TileVal::Solid(b)) => {
+                                    a[0] *= b[0];
+                                    a[1] *= b[1];
+                                    a[2] *= b[2];
+                                    a[3] *= b[3];
+                                }
+                                (TileVal::Solid(a), TileVal::Full(mut b)) => {
+                                    let ca = *a;
+                                    if ca != [1.0, 1.0, 1.0, 1.0] {
+                                        for p in b.iter_mut() {
+                                            p[0] *= ca[0];
+                                            p[1] *= ca[1];
+                                            p[2] *= ca[2];
+                                            p[3] *= ca[3];
+                                        }
+                                    }
+                                    acc = TileVal::Full(b);
+                                }
+                                (TileVal::Full(a), TileVal::Solid(b)) => {
+                                    if b != [1.0, 1.0, 1.0, 1.0] {
+                                        for p in a.iter_mut() {
+                                            p[0] *= b[0];
+                                            p[1] *= b[1];
+                                            p[2] *= b[2];
+                                            p[3] *= b[3];
+                                        }
+                                    }
+                                }
+                                (TileVal::Full(a), TileVal::Full(b)) => {
+                                    for (pa, pb) in a.iter_mut().zip(b.iter()) {
+                                        pa[0] *= pb[0];
+                                        pa[1] *= pb[1];
+                                        pa[2] *= pb[2];
+                                        pa[3] *= pb[3];
+                                    }
+                                    self.recycle_tile(b);
+                                }
+                            }
+                        }
+                        acc
+                    }
+                    CombineOp::Add => {
+                        let mut acc = self.eval_tile(&mut children[0], x0, y0, tile_idx);
+                        for ch in &mut children[1..] {
+                            let rhs = self.eval_tile(ch, x0, y0, tile_idx);
+                            match (&mut acc, rhs) {
+                                (TileVal::Solid(a), TileVal::Solid(b)) => {
+                                    a[0] = (a[0] + b[0]).min(1.0);
+                                    a[1] = (a[1] + b[1]).min(1.0);
+                                    a[2] = (a[2] + b[2]).min(1.0);
+                                    a[3] = (a[3] + b[3]).min(1.0);
+                                }
+                                (TileVal::Solid(a), TileVal::Full(mut b)) => {
+                                    let ca = *a;
+                                    if ca != [0.0, 0.0, 0.0, 0.0] {
+                                        for p in b.iter_mut() {
+                                            p[0] = (ca[0] + p[0]).min(1.0);
+                                            p[1] = (ca[1] + p[1]).min(1.0);
+                                            p[2] = (ca[2] + p[2]).min(1.0);
+                                            p[3] = (ca[3] + p[3]).min(1.0);
+                                        }
+                                    }
+                                    acc = TileVal::Full(b);
+                                }
+                                (TileVal::Full(a), TileVal::Solid(b)) => {
+                                    if b != [0.0, 0.0, 0.0, 0.0] {
+                                        for p in a.iter_mut() {
+                                            p[0] = (p[0] + b[0]).min(1.0);
+                                            p[1] = (p[1] + b[1]).min(1.0);
+                                            p[2] = (p[2] + b[2]).min(1.0);
+                                            p[3] = (p[3] + b[3]).min(1.0);
+                                        }
+                                    }
+                                }
+                                (TileVal::Full(a), TileVal::Full(b)) => {
+                                    for (pa, pb) in a.iter_mut().zip(b.iter()) {
+                                        pa[0] = (pa[0] + pb[0]).min(1.0);
+                                        pa[1] = (pa[1] + pb[1]).min(1.0);
+                                        pa[2] = (pa[2] + pb[2]).min(1.0);
+                                        pa[3] = (pa[3] + pb[3]).min(1.0);
+                                    }
+                                    self.recycle_tile(b);
+                                }
+                            }
+                        }
+                        acc
+                    }
+                    CombineOp::Lerp => {
+                        let [base_n, over_n, mask_n] = &mut children[..] else {
+                            return self.eval_tile(&mut children[0], x0, y0, tile_idx);
+                        };
+                        // Ultra-fast dead-tile skipping when mask is a `Select` stage!
+                        if let ResolvedNode::Select(sel) = mask_n {
+                            match sel.summary[tile_idx] {
+                                0 => self.eval_tile(base_n, x0, y0, tile_idx),
+                                1 => self.eval_tile(over_n, x0, y0, tile_idx),
+                                _ => {
+                                    let base = self.eval_tile(base_n, x0, y0, tile_idx);
+                                    let over = self.eval_tile(over_n, x0, y0, tile_idx);
+                                    let w = self.out_w as usize;
+                                    match (base, over) {
+                                        (TileVal::Solid(a), TileVal::Solid(b)) => {
+                                            let mut dst = self.take_tile();
+                                            for ry in 0..TILE_DIM {
+                                                let mrow = &sel.mask[(y0 + ry) * w + x0..(y0 + ry) * w + x0 + TILE_DIM];
+                                                let drow = &mut dst[ry * TILE_DIM..(ry + 1) * TILE_DIM];
+                                                for (d, &m) in drow.iter_mut().zip(mrow.iter()) {
+                                                    *d = if m != 0 { b } else { a };
+                                                }
+                                            }
+                                            TileVal::Full(dst)
+                                        }
+                                        (TileVal::Full(mut a), TileVal::Solid(b)) => {
+                                            for ry in 0..TILE_DIM {
+                                                let mrow = &sel.mask[(y0 + ry) * w + x0..(y0 + ry) * w + x0 + TILE_DIM];
+                                                let drow = &mut a[ry * TILE_DIM..(ry + 1) * TILE_DIM];
+                                                for (d, &m) in drow.iter_mut().zip(mrow.iter()) {
+                                                    if m != 0 {
+                                                        *d = b;
+                                                    }
+                                                }
+                                            }
+                                            TileVal::Full(a)
+                                        }
+                                        (TileVal::Solid(a), TileVal::Full(mut b)) => {
+                                            for ry in 0..TILE_DIM {
+                                                let mrow = &sel.mask[(y0 + ry) * w + x0..(y0 + ry) * w + x0 + TILE_DIM];
+                                                let drow = &mut b[ry * TILE_DIM..(ry + 1) * TILE_DIM];
+                                                for (d, &m) in drow.iter_mut().zip(mrow.iter()) {
+                                                    if m == 0 {
+                                                        *d = a;
+                                                    }
+                                                }
+                                            }
+                                            TileVal::Full(b)
+                                        }
+                                        (TileVal::Full(mut a), TileVal::Full(b)) => {
+                                            for ry in 0..TILE_DIM {
+                                                let mrow = &sel.mask[(y0 + ry) * w + x0..(y0 + ry) * w + x0 + TILE_DIM];
+                                                let arow = &mut a[ry * TILE_DIM..(ry + 1) * TILE_DIM];
+                                                let brow = &b[ry * TILE_DIM..(ry + 1) * TILE_DIM];
+                                                for ((da, &db), &m) in arow.iter_mut().zip(brow.iter()).zip(mrow.iter()) {
+                                                    if m != 0 {
+                                                        *da = db;
+                                                    }
+                                                }
+                                            }
+                                            self.recycle_tile(b);
+                                            TileVal::Full(a)
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            // Evaluate mask FIRST so all-0 / all-1 wear/scratch tiles skip the dead branch!
+                            let mask = self.eval_tile(mask_n, x0, y0, tile_idx);
+                            match mask {
+                                TileVal::Solid(m) => {
+                                    let mr = m[0].clamp(0.0, 1.0);
+                                    let mg = m[1].clamp(0.0, 1.0);
+                                    let mb = m[2].clamp(0.0, 1.0);
+                                    let ma = (mr + mg + mb) * (1.0 / 3.0);
+                                    if mr == 0.0 && mg == 0.0 && mb == 0.0 {
+                                        self.eval_tile(base_n, x0, y0, tile_idx)
+                                    } else if mr == 1.0 && mg == 1.0 && mb == 1.0 {
+                                        self.eval_tile(over_n, x0, y0, tile_idx)
+                                    } else {
+                                        let base = self.eval_tile(base_n, x0, y0, tile_idx);
+                                        let over = self.eval_tile(over_n, x0, y0, tile_idx);
+                                        match (base, over) {
+                                            (TileVal::Solid(a), TileVal::Solid(b)) => TileVal::Solid([
+                                                a[0] + (b[0] - a[0]) * mr,
+                                                a[1] + (b[1] - a[1]) * mg,
+                                                a[2] + (b[2] - a[2]) * mb,
+                                                a[3] + (b[3] - a[3]) * ma,
+                                            ]),
+                                            (TileVal::Full(mut a), TileVal::Solid(b)) => {
+                                                for pa in a.iter_mut() {
+                                                    pa[0] += (b[0] - pa[0]) * mr;
+                                                    pa[1] += (b[1] - pa[1]) * mg;
+                                                    pa[2] += (b[2] - pa[2]) * mb;
+                                                    pa[3] += (b[3] - pa[3]) * ma;
+                                                }
+                                                TileVal::Full(a)
+                                            }
+                                            (TileVal::Solid(a), TileVal::Full(mut b)) => {
+                                                for pb in b.iter_mut() {
+                                                    pb[0] = a[0] + (pb[0] - a[0]) * mr;
+                                                    pb[1] = a[1] + (pb[1] - a[1]) * mg;
+                                                    pb[2] = a[2] + (pb[2] - a[2]) * mb;
+                                                    pb[3] = a[3] + (pb[3] - a[3]) * ma;
+                                                }
+                                                TileVal::Full(b)
+                                            }
+                                            (TileVal::Full(mut a), TileVal::Full(b)) => {
+                                                for (pa, pb) in a.iter_mut().zip(b.iter()) {
+                                                    pa[0] += (pb[0] - pa[0]) * mr;
+                                                    pa[1] += (pb[1] - pa[1]) * mg;
+                                                    pa[2] += (pb[2] - pa[2]) * mb;
+                                                    pa[3] += (pb[3] - pa[3]) * ma;
+                                                }
+                                                self.recycle_tile(b);
+                                                TileVal::Full(a)
+                                            }
+                                        }
+                                    }
+                                }
+                                TileVal::Full(mut m) => {
+                                    let mut all0 = true;
+                                    let mut all1 = true;
+                                    for pm in m.iter() {
+                                        if pm[0] > 0.0 || pm[1] > 0.0 || pm[2] > 0.0 {
+                                            all0 = false;
+                                        }
+                                        if pm[0] < 1.0 || pm[1] < 1.0 || pm[2] < 1.0 {
+                                            all1 = false;
+                                        }
+                                        if !all0 && !all1 {
+                                            break;
+                                        }
+                                    }
+                                    if all0 {
+                                        self.recycle_tile(m);
+                                        self.eval_tile(base_n, x0, y0, tile_idx)
+                                    } else if all1 {
+                                        self.recycle_tile(m);
+                                        self.eval_tile(over_n, x0, y0, tile_idx)
+                                    } else {
+                                        let base = self.eval_tile(base_n, x0, y0, tile_idx);
+                                        let over = self.eval_tile(over_n, x0, y0, tile_idx);
+                                        match (base, over) {
+                                            (TileVal::Solid(a), TileVal::Solid(b)) => {
+                                                for pm in m.iter_mut() {
+                                                    let mr = pm[0].clamp(0.0, 1.0);
+                                                    let mg = pm[1].clamp(0.0, 1.0);
+                                                    let mb = pm[2].clamp(0.0, 1.0);
+                                                    let ma = (mr + mg + mb) * (1.0 / 3.0);
+                                                    *pm = [
+                                                        a[0] + (b[0] - a[0]) * mr,
+                                                        a[1] + (b[1] - a[1]) * mg,
+                                                        a[2] + (b[2] - a[2]) * mb,
+                                                        a[3] + (b[3] - a[3]) * ma,
+                                                    ];
+                                                }
+                                                TileVal::Full(m)
+                                            }
+                                            (TileVal::Full(mut a), TileVal::Solid(b)) => {
+                                                for (pa, pm) in a.iter_mut().zip(m.iter()) {
+                                                    let mr = pm[0].clamp(0.0, 1.0);
+                                                    let mg = pm[1].clamp(0.0, 1.0);
+                                                    let mb = pm[2].clamp(0.0, 1.0);
+                                                    let ma = (mr + mg + mb) * (1.0 / 3.0);
+                                                    pa[0] += (b[0] - pa[0]) * mr;
+                                                    pa[1] += (b[1] - pa[1]) * mg;
+                                                    pa[2] += (b[2] - pa[2]) * mb;
+                                                    pa[3] += (b[3] - pa[3]) * ma;
+                                                }
+                                                self.recycle_tile(m);
+                                                TileVal::Full(a)
+                                            }
+                                            (TileVal::Solid(a), TileVal::Full(mut b)) => {
+                                                for (pb, pm) in b.iter_mut().zip(m.iter()) {
+                                                    let mr = pm[0].clamp(0.0, 1.0);
+                                                    let mg = pm[1].clamp(0.0, 1.0);
+                                                    let mb = pm[2].clamp(0.0, 1.0);
+                                                    let ma = (mr + mg + mb) * (1.0 / 3.0);
+                                                    pb[0] = a[0] + (pb[0] - a[0]) * mr;
+                                                    pb[1] = a[1] + (pb[1] - a[1]) * mg;
+                                                    pb[2] = a[2] + (pb[2] - a[2]) * mb;
+                                                    pb[3] = a[3] + (pb[3] - a[3]) * ma;
+                                                }
+                                                self.recycle_tile(m);
+                                                TileVal::Full(b)
+                                            }
+                                            (TileVal::Full(mut a), TileVal::Full(b)) => {
+                                                for ((pa, pb), pm) in a.iter_mut().zip(b.iter()).zip(m.iter()) {
+                                                    let mr = pm[0].clamp(0.0, 1.0);
+                                                    let mg = pm[1].clamp(0.0, 1.0);
+                                                    let mb = pm[2].clamp(0.0, 1.0);
+                                                    let ma = (mr + mg + mb) * (1.0 / 3.0);
+                                                    pa[0] += (pb[0] - pa[0]) * mr;
+                                                    pa[1] += (pb[1] - pa[1]) * mg;
+                                                    pa[2] += (pb[2] - pa[2]) * mb;
+                                                    pa[3] += (pb[3] - pa[3]) * ma;
+                                                }
+                                                self.recycle_tile(b);
+                                                self.recycle_tile(m);
+                                                TileVal::Full(a)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                };
+                if let Some((b, o, ig)) = *levels {
+                    match &mut out {
+                        TileVal::Solid(c) => Self::apply_levels_rgb(c, b, o, ig),
+                        TileVal::Full(px) => {
+                            if let Some(ll) = levels_lut {
+                                ll.apply_rgb_slice(&mut px[..]);
+                            }
+                        }
+                    }
+                }
+                out
+            }
+            ResolvedNode::Sticker(sk) => {
+                let base_val = self.eval_tile(&mut sk.base, x0, y0, tile_idx);
+                let tx = x0 / TILE_DIM;
+                let ty = y0 / TILE_DIM;
+                if tx < sk.tx_min || tx > sk.tx_max || ty < sk.ty_min || ty > sk.ty_max {
+                    return base_val;
+                }
+                if sk.stex.is_none() {
+                    sk.stex = Some(self.load_vtf(&sk.chosen_path));
+                }
+                let Some(Some(ref stex)) = sk.stex else {
+                    return base_val;
+                };
+                let mut base = self.materialize_tile(base_val);
+                let inv_w = 1.0 / self.out_w as f32;
+                let inv_h = 1.0 / self.out_h as f32;
+                for ry in 0..TILE_DIM {
+                    let dv = ((y0 + ry) as f32 + 0.5) * inv_h - sk.tl[1];
+                    for rx in 0..TILE_DIM {
+                        let du = ((x0 + rx) as f32 + 0.5) * inv_w - sk.tl[0];
+                        let su = (du * sk.by - dv * sk.bx) * sk.inv_det;
+                        let sv = (sk.ax * dv - sk.ay * du) * sk.inv_det;
+                        if (0.0..=1.0).contains(&su) && (0.0..=1.0).contains(&sv) {
+                            let mut sc = stex.sample_bilinear(su, sv);
+                            if let Some(ref ll) = sk.levels_lut {
+                                ll.apply_rgb(&mut sc);
+                            }
+                            let sa = sc[3].clamp(0.0, 1.0);
+                            let dst = &mut base[ry * TILE_DIM + rx];
+                            dst[0] = dst[0] * (1.0 - sa) + sc[0] * sa;
+                            dst[1] = dst[1] * (1.0 - sa) + sc[1] * sa;
+                            dst[2] = dst[2] * (1.0 - sa) + sc[2] * sa;
+                        }
+                    }
+                }
+                TileVal::Full(base)
+            }
+        }
     }
 }
 

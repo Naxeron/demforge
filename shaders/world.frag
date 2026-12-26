@@ -279,6 +279,14 @@ vec3 perturb_normal_from_uv(vec3 N, vec3 world_pos, vec2 uv, vec3 ts_n, float st
 
 uint collect_active_dlights(vec3 world_pos) {
     uint count = min(u_scene.dlight_info.x, 16u);
+    if (count == 0u) {
+        return 0u;
+    }
+    if (world_pos.x < u_scene.dlight_col[0].w || world_pos.x > u_scene.dlight_col[3].w ||
+        world_pos.y < u_scene.dlight_col[1].w || world_pos.y > u_scene.dlight_col[4].w ||
+        world_pos.z < u_scene.dlight_col[2].w || world_pos.z > u_scene.dlight_col[5].w) {
+        return 0u;
+    }
     uint mask = 0u;
     for (uint i = 0u; i < count; ++i) {
         vec3 to_l = u_scene.dlight_pos_rad[i].xyz - world_pos;
@@ -533,6 +541,26 @@ void main() {
     bool is_overlay     = (v_flags &   128u) != 0u;
     bool is_additive    = (v_flags &   256u) != 0u;
 #endif
+#ifdef WORLD_BRUSH_FAST
+    const bool is_prop        = false;
+    const bool is_selfillum   = false;
+    const bool is_unlit       = false;
+    bool is_ssbump            = (v_flags &   512u) != 0u;
+    const bool has_phong      = false;
+    const bool has_envmap     = false;
+    const bool has_scroll     = false;
+    bool detail_soft          = (v_flags &  8192u) != 0u;
+    bool detail_add           = (v_flags & 16384u) != 0u;
+    bool has_blend_mod        = (v_flags & 32768u) != 0u;
+
+    uint albedo_id         = v_tex_id & 0xFFFFu;
+    uint bump_id           = v_tex_id >> 16u;
+    const uint albedo2_id  = 0u;
+    const uint selfillum_mask_id = 0u;
+    uint detail_id         = has_blend_mod ? 0u : ((v_tex_id2 >> 16u) & 0xFFFu);
+    uint detail_sc         = (v_tex_id2 >> 28u) & 0xFu;
+    const float t_sec      = 0.0;
+#else
     bool is_prop        = (v_flags &     2u) != 0u;
     bool is_selfillum   = (v_flags &     8u) != 0u;
     bool is_unlit       = (v_flags &    16u) != 0u;
@@ -553,6 +581,7 @@ void main() {
     uint detail_id        = has_blend_mod ? 0u : ((v_tex_id2 >> 16u) & 0xFFFu);
     uint detail_sc        = (v_tex_id2 >> 28u) & 0xFu;
     float t_sec     = u_scene.cam_pos_pad.w;
+#endif
 
     vec2 uv = v_uv;
     if (has_scroll) {
@@ -560,12 +589,20 @@ void main() {
     }
 
     vec4 albedo = vec4(1.0);
+#ifdef WORLD_BRUSH_FAST
+    const bool detail_add_si = false;
+#else
     bool detail_add_si = detail_add && detail_soft;
+#endif
     vec3 detail_si_emit = vec3(0.0);
     if (!is_water) {
 #ifdef STYLE_CUSTOM
         float lod_b = u_scene.st_world_misc.x;
-        albedo = texture(sampler2D(u_textures[nonuniformEXT(albedo_id)], u_world_sampler), uv, lod_b);
+        if (abs(lod_b) > 1e-4) {
+            albedo = texture(sampler2D(u_textures[nonuniformEXT(albedo_id)], u_world_sampler), uv, lod_b);
+        } else {
+            albedo = texture(sampler2D(u_textures[nonuniformEXT(albedo_id)], u_world_sampler), uv);
+        }
 #else
         albedo = texture(sampler2D(u_textures[nonuniformEXT(albedo_id)], u_world_sampler), uv);
 #endif
@@ -584,7 +621,12 @@ void main() {
             }
             if (bf > 0.001) {
 #ifdef STYLE_CUSTOM
-                vec4 albedo2 = texture(sampler2D(u_textures[nonuniformEXT(albedo2_id)], u_world_sampler), uv, lod_b);
+                vec4 albedo2;
+                if (abs(lod_b) > 1e-4) {
+                    albedo2 = texture(sampler2D(u_textures[nonuniformEXT(albedo2_id)], u_world_sampler), uv, lod_b);
+                } else {
+                    albedo2 = texture(sampler2D(u_textures[nonuniformEXT(albedo2_id)], u_world_sampler), uv);
+                }
 #else
                 vec4 albedo2 = texture(sampler2D(u_textures[nonuniformEXT(albedo2_id)], u_world_sampler), uv);
 #endif
@@ -643,39 +685,110 @@ void main() {
     }
 
     vec3 geo_n = normalize(v_normal);
+
+    // Exact Valve Source Engine `g_localBumpBasis` (`public/mathlib/bumpvects.h:22-27`)
+    const vec3 BUMP_B0 = vec3( 0.81649658,  0.0,        0.57735027);
+    const vec3 BUMP_B1 = vec3(-0.40824829,  0.70710678, 0.57735027);
+    const vec3 BUMP_B2 = vec3(-0.40824829, -0.70710678, 0.57735027);
+
+#ifdef WORLD_BRUSH_FAST
+    // Dedicated low-VGPR pure lightmapped brush path: evaluates lightmap & dlight BEFORE
+    // `eval_player_shadows` so `v_color`, `v_uv`, `v_lm_uv`, `bsample`, `lm_w`, and `n` all die
+    // before shadow PCF -> slashes GFX9 VGPRs & raises Wave64 occupancy!
+    vec3 albedo_tinted = albedo.rgb * v_color;
+    uint dl_mask = (u_scene.dlight_info.x != 0u) ? collect_active_dlights(v_world_pos) : 0u;
+    bool wave_has_dlight = (u_scene.dlight_info.x != 0u) && subgroupAny(dl_mask != 0u);
+    vec3 lm;
+    vec3 dlight = vec3(0.0);
+    if (bump_id != 0u) {
+        vec4 bsample = texture(sampler2D(u_textures[nonuniformEXT(bump_id)], u_world_sampler), uv);
+        vec3 lm_w;
+        vec3 ts_n_pert;
+        float pert_str;
+        if (is_ssbump) {
+            pert_str = 0.68;
+            lm_w = bsample.rgb;
+            ts_n_pert = wave_has_dlight
+                ? normalize(bsample.r * BUMP_B0 + bsample.g * BUMP_B1 + bsample.b * BUMP_B2 + vec3(0.0, 0.0, 0.001))
+                : vec3(0.0, 0.0, 1.0);
+        } else {
+            vec3 ts_n_valve = normalize(vec3(bsample.x * 2.0 - 1.0, bsample.y * 2.0 - 1.0, max(bsample.z * 2.0 - 1.0, 0.08)));
+            vec3 dp = clamp(vec3(
+                dot(ts_n_valve, BUMP_B0),
+                dot(ts_n_valve, BUMP_B1),
+                dot(ts_n_valve, BUMP_B2)
+            ), 0.0, 1.0);
+            dp *= dp;
+            lm_w = dp / max(dp.x + dp.y + dp.z, 1e-4);
+            ts_n_pert = vec3(ts_n_valve.x, -ts_n_valve.y, ts_n_valve.z);
+            pert_str = 0.72;
+        }
+        vec3 lm1 = texture(u_lightmap, vec3(v_lm_uv, 1.0)).rgb;
+        vec3 lm2 = texture(u_lightmap, vec3(v_lm_uv, 2.0)).rgb;
+        vec3 lm3 = texture(u_lightmap, vec3(v_lm_uv, 3.0)).rgb;
+        lm = lm_w.x * lm1 + lm_w.y * lm2 + lm_w.z * lm3;
+#ifdef STYLE_CUSTOM
+        if (abs(u_scene.st_world_surf.x - 1.0) > 1e-3) {
+            vec3 lm0 = texture(u_lightmap, vec3(v_lm_uv, 0.0)).rgb;
+            lm = max(mix(lm0, lm, clamp(u_scene.st_world_surf.x, 0.0, 2.5)), vec3(0.0));
+        }
+#endif
+        if (wave_has_dlight) {
+#ifdef STYLE_CUSTOM
+            vec3 n = perturb_normal_from_uv(geo_n, v_world_pos, uv, ts_n_pert, pert_str * max(u_scene.st_world_surf.x, 0.0));
+#else
+            vec3 n = perturb_normal_from_uv(geo_n, v_world_pos, uv, ts_n_pert, pert_str);
+#endif
+            dlight = eval_dlights_masked(v_world_pos, n, dl_mask);
+        }
+    } else {
+        lm = texture(u_lightmap, vec3(v_lm_uv, 0.0)).rgb;
+        if (wave_has_dlight) {
+            dlight = eval_dlights_masked(v_world_pos, geo_n, dl_mask);
+        }
+    }
+#ifdef STYLE_CUSTOM
+    lm = (abs(u_scene.st_world_lm.y - 1.0) > 1e-3)
+        ? pow(max(lm, vec3(0.002)), vec3(max(u_scene.st_world_lm.y, 0.1)))
+        : max(lm, vec3(0.002));
+    lm *= u_scene.st_world_lm.x;
+    if (abs(u_scene.st_world_lm.z - 1.0) > 1e-3) {
+        float lml = dot(lm, vec3(0.2126, 0.7152, 0.0722));
+        lm = max(mix(vec3(lml), lm, u_scene.st_world_lm.z), vec3(0.002));
+    }
+    if (u_scene.st_world_lm.w > 1e-3) {
+        lm = mix(lm, vec3(1.0), clamp(u_scene.st_world_lm.w, 0.0, 1.0));
+    }
+#endif
+    vec3 shadow_mul = eval_player_shadows(v_world_pos, geo_n);
+    vec3 lit = albedo_tinted * (max(lm, vec3(0.002)) * shadow_mul + dlight);
+    const float out_alpha = 1.0;
+#else
     float dist = 0.0;
     vec3 view_dir = vec3(0.0, 0.0, 1.0);
-#ifdef RT_HYBRID
-    bool rt_world_ok = ((u_scene.st_rt_flags.x & 1u) != 0u)
-        && ((u_scene.dlight_info.w & 0x80000000u) == 0u);
-    if (is_water || has_phong || has_envmap || (rt_world_ok && u_scene.st_rt_shadow.w > 0.001)) {
-#else
-    if (is_water || has_phong || has_envmap) {
-#endif
+#if !defined(OPAQUE_ONLY) && !defined(WORLD_NOCULL)
+    if (is_water) {
         vec3 to_cam = u_scene.cam_pos_pad.xyz - v_world_pos;
         float cam_d2 = dot(to_cam, to_cam);
         float inv_cam_d = inversesqrt(max(cam_d2, 1e-8));
         dist = cam_d2 * inv_cam_d;
         view_dir = to_cam * inv_cam_d;
+        // Single-sided water surfaces: prevents `$abovewater 0` (`*_beneath`) underside faces
+        // from double-blending on top of above-water surfaces while still rendering from underwater!
+        if (dot(geo_n, view_dir) <= 0.0) {
+            discard;
+        }
     }
-
-#if !defined(OPAQUE_ONLY) && !defined(WORLD_NOCULL)
-    // Single-sided water surfaces: prevents `$abovewater 0` (`*_beneath`) underside faces
-    // from double-blending on top of above-water surfaces while still rendering from underwater!
-    if (is_water && dot(geo_n, view_dir) <= 0.0) {
-        discard;
-    }
+#endif
+#ifdef RT_HYBRID
+    bool rt_world_ok = ((u_scene.st_rt_flags.x & 1u) != 0u)
+        && ((u_scene.dlight_info.w & 0x80000000u) == 0u);
 #endif
 #ifndef OPAQUE_ONLY
     if ((is_nocull || (is_translucent && !is_water)) && !gl_FrontFacing) {
         geo_n = -geo_n;
     }
 #endif
-
-    // Exact Valve Source Engine `g_localBumpBasis` (`public/mathlib/bumpvects.h:22-27`)
-    const vec3 BUMP_B0 = vec3( 0.81649658,  0.0,        0.57735027);
-    const vec3 BUMP_B1 = vec3(-0.40824829,  0.70710678, 0.57735027);
-    const vec3 BUMP_B2 = vec3(-0.40824829, -0.70710678, 0.57735027);
 
     // Real VMT $bumpmap / $ssbump tangent-space sample & world-space normal perturbation.
     // Precomputes 3-basis lightmap weights `lm_w` immediately so `bsample` (4 regs) & `ts_n_valve` (3 regs)
@@ -895,6 +1008,18 @@ void main() {
         float rt_env_gain = 0.0;
         float rt_env_fade = 0.0;
 #endif
+        // Defer `view_dir`/`dist` computation until after lightmap & player shadows to free 4 live VGPRs!
+#ifdef RT_HYBRID
+        if (has_phong || has_envmap || (rt_world_ok && u_scene.st_rt_shadow.w > 0.001)) {
+#else
+        if ((has_phong || has_envmap) && !is_overlay) {
+#endif
+            vec3 to_cam = u_scene.cam_pos_pad.xyz - v_world_pos;
+            float cam_d2 = dot(to_cam, to_cam);
+            float inv_cam_d = inversesqrt(max(cam_d2, 1e-8));
+            dist = cam_d2 * inv_cam_d;
+            view_dir = to_cam * inv_cam_d;
+        }
         if ((has_phong || has_envmap) && !is_overlay) {
             vec3 half_v = normalize(sun_dir + view_dir);
             float f1 = 1.0 - max(dot(n, view_dir), 0.0);
@@ -1036,6 +1161,7 @@ void main() {
         out_alpha = clamp(lum * mat_alpha, 0.0, 0.85);
     }
 #endif
+#endif // !WORLD_BRUSH_FAST
 
     // Exact Valve Source Engine PS2b range fog (`common_ps_fxc.h:234-272` + `shaderapidx8.cpp:5854-5872`):
     // `proj_z = 1 / gl_FragCoord.w` is exact view-space depth `-z_eye` for reverse-Z infinite perspective,

@@ -227,6 +227,8 @@ pub struct Tf2VguiHud {
     escort_root: VPanelNode,
     escort_plr_blue: VPanelNode,
     escort_plr_red: VPanelNode,
+    /// Cached un-overridden `[rel_x, rel_y, wide, tall]` for `EscortItemPanel` per slot (cleared on resize).
+    escort_orig_item_bounds: [Option<[i32; 4]>; 3],
 
     cp_icons_cfg: ControlPointIconsConfig,
     cp_icon_template: VPanelNode,
@@ -291,6 +293,43 @@ fn set_i32_var(map: &mut HashMap<String, String>, key: &str, val: i32) {
         let _ = write!(s, "{val}");
         map.insert(key.to_owned(), s);
     }
+}
+
+#[inline]
+fn fmt_u32_stack(buf: &mut [u8; 16], mut v: u32) -> &str {
+    let mut pos = buf.len();
+    if v == 0 {
+        pos -= 1;
+        buf[pos] = b'0';
+    } else {
+        while v > 0 {
+            pos -= 1;
+            buf[pos] = b'0' + (v % 10) as u8;
+            v /= 10;
+        }
+    }
+    // SAFETY: all written bytes are ASCII digits `'0'..='9'`.
+    unsafe { std::str::from_utf8_unchecked(&buf[pos..]) }
+}
+
+#[inline]
+fn fmt_signed_i32_stack(buf: &mut [u8; 16], prefix: u8, v: i32) -> &str {
+    let mut u = v.unsigned_abs();
+    let mut pos = buf.len();
+    if u == 0 {
+        pos -= 1;
+        buf[pos] = b'0';
+    } else {
+        while u > 0 {
+            pos -= 1;
+            buf[pos] = b'0' + (u % 10) as u8;
+            u /= 10;
+        }
+    }
+    pos -= 1;
+    buf[pos] = prefix;
+    // SAFETY: all written bytes are ASCII `'+'`/`'-'` and `'0'..='9'`.
+    unsafe { std::str::from_utf8_unchecked(&buf[pos..]) }
 }
 
 #[inline]
@@ -1099,6 +1138,7 @@ impl Tf2VguiHud {
             escort_root,
             escort_plr_blue,
             escort_plr_red,
+            escort_orig_item_bounds: [None; 3],
             cp_icons_cfg,
             cp_icon_template,
             cp_progress_bar_root,
@@ -1166,6 +1206,7 @@ impl Tf2VguiHud {
             self.last_solved_size = (vw, vh);
             self.health_bonus_orig_bounds = None;
             self.target_id_health_bonus_orig_bounds = None;
+            self.escort_orig_item_bounds = [None; 3];
         }
 
         let pov = input.sampled.players.iter().find(|p| p.is_pov()).copied();
@@ -2873,17 +2914,18 @@ impl Tf2VguiHud {
                 continue;
             }
             let is_heal = matches!(item.kind, CombatTextKind::Healing | CombatTextKind::BuildingHealing);
-            let txt = if is_heal {
-                format!("+{}", item.damage)
-            } else {
-                format!("-{}", item.damage)
-            };
+            let mut num_buf = [0u8; 16];
+            let txt = fmt_signed_i32_stack(
+                &mut num_buf,
+                if is_heal { b'+' } else { b'-' },
+                item.damage,
+            );
             let fspec = if item.is_large { &big_font } else { &small_font };
             let col = if is_heal { pos_col } else { neg_col }.with_alpha(alpha);
-            let (tw, _) = self.surface.fonts.measure_text(fspec, &txt);
+            let (tw, _) = self.surface.fonts.measure_text(fspec, txt);
             let tx = (sx - tw * 0.5).round();
             let ty = sy.round();
-            self.surface.draw_text(fspec, tx, ty, &txt, col);
+            self.surface.draw_text(fspec, tx, ty, txt, col);
         }
     }
 
@@ -4025,15 +4067,24 @@ impl Tf2VguiHud {
             }
         }
 
-        let cfg = self.team_status_cfg.clone();
         let sc = |v: i32| VguiScheme::proportional_scale(vh, v);
-        let portrait_h = sc(cfg.portrait_tall).max(12);
-        let portrait_w = sc(cfg.portrait_wide).max(12);
-        let slot_y = sc(cfg.slot_ypos);
-        let hb_y = slot_y + sc(cfg.healthbar_ypos);
-        let hb_h = sc(cfg.healthbar_tall).max(2);
-        let death_h = sc(cfg.death_panel_tall).max(14);
-        let resp_font = self.scheme.resolve_font(&cfg.respawn_font, vh, true);
+        let portrait_h = sc(self.team_status_cfg.portrait_tall).max(12);
+        let portrait_w = sc(self.team_status_cfg.portrait_wide).max(12);
+        let slot_y = sc(self.team_status_cfg.slot_ypos);
+        let hb_y = slot_y + sc(self.team_status_cfg.healthbar_ypos);
+        let hb_h = sc(self.team_status_cfg.healthbar_tall).max(2);
+        let death_h = sc(self.team_status_cfg.death_panel_tall).max(14);
+        let resp_font = self
+            .scheme
+            .resolve_font(&self.team_status_cfg.respawn_font, vh, true);
+        let gap_6v6 = self.team_status_cfg.gap_6v6;
+        let gap_12v12 = self.team_status_cfg.gap_12v12;
+        let max_size_prop = self.team_status_cfg.max_size;
+        let hp_low_pct = self.team_status_cfg.hp_low_pct;
+        let hp_med_pct = self.team_status_cfg.hp_med_pct;
+        let hp_low = self.team_status_cfg.hp_low;
+        let hp_med = self.team_status_cfg.hp_med;
+        let hp_high = self.team_status_cfg.hp_high;
 
         // Zero-allocation static lookup for Valve `class_portraits/<class>[_blue][_grey]_alpha`
         const PORTRAIT_PATHS: [[&str; 10]; 4] = [
@@ -4103,30 +4154,30 @@ impl Tf2VguiHud {
             "engineer",
         ];
 
-        let t1_x = compute_pos(Some(&cfg.team1_base_x), 0, 0, vw, vh, true);
-        let t2_x = compute_pos(Some(&cfg.team2_base_x), 0, 0, vw, vh, true);
+        let t1_x = compute_pos(Some(&self.team_status_cfg.team1_base_x), 0, 0, vw, vh, true);
+        let t2_x = compute_pos(Some(&self.team_status_cfg.team2_base_x), 0, 0, vw, vh, true);
 
         let teams = [
             (
                 3u8,
                 &blu,
                 t1_x,
-                sc(cfg.team1_max_expand),
-                cfg.team1_grow_east,
-                cfg.team1_bg,
-                cfg.team1_bg_dead,
-                cfg.team1_bg_local,
+                sc(self.team_status_cfg.team1_max_expand),
+                self.team_status_cfg.team1_grow_east,
+                self.team_status_cfg.team1_bg,
+                self.team_status_cfg.team1_bg_dead,
+                self.team_status_cfg.team1_bg_local,
                 "../HUD/comp_player_status_blue",
             ),
             (
                 2u8,
                 &red,
                 t2_x,
-                sc(cfg.team2_max_expand),
-                cfg.team2_grow_east,
-                cfg.team2_bg,
-                cfg.team2_bg_dead,
-                cfg.team2_bg_local,
+                sc(self.team_status_cfg.team2_max_expand),
+                self.team_status_cfg.team2_grow_east,
+                self.team_status_cfg.team2_bg,
+                self.team_status_cfg.team2_bg_dead,
+                self.team_status_cfg.team2_bg_local,
                 "../HUD/comp_player_status",
             ),
         ];
@@ -4139,9 +4190,9 @@ impl Tf2VguiHud {
             let same_team_as_pov = pov_team < 2 || pov_team == team_id;
             let t_gap = ((count - 6) as f32 / 6.0).clamp(0.0, 1.0);
             let gap_norm =
-                (cfg.gap_6v6 as f32 + (cfg.gap_12v12 - cfg.gap_6v6) as f32 * t_gap).round() as i32;
+                (gap_6v6 as f32 + (gap_12v12 - gap_6v6) as f32 * t_gap).round() as i32;
             let gap = sc(gap_norm).max(1);
-            let max_sz = sc(cfg.max_size).max(10);
+            let max_sz = sc(max_size_prop).max(10);
             let slot_w = if count <= 6 {
                 max_sz
             } else {
@@ -4201,14 +4252,15 @@ impl Tf2VguiHud {
                         if delta > 0.0 && delta <= 35.0 {
                             let rem = delta.floor() as i32;
                             if rem > 0 {
-                                let txt = format!("{rem}");
-                                let (tw, th) = self.surface.fonts.measure_text(&resp_font, &txt);
+                                let mut num_buf = [0u8; 16];
+                                let txt = fmt_u32_stack(&mut num_buf, rem as u32);
+                                let (tw, th) = self.surface.fonts.measure_text(&resp_font, txt);
                                 let rt_y = (slot_y + sc(28)) as f32 + (sc(10) as f32 - th) * 0.5;
                                 self.surface.draw_text(
                                     &resp_font,
                                     (x as f32 + (slot_w as f32 - tw) * 0.5).round(),
                                     rt_y.round(),
-                                    &txt,
+                                    txt,
                                     VguiColor::rgba(235, 226, 202, 255),
                                 );
                             }
@@ -4274,12 +4326,12 @@ impl Tf2VguiHud {
                     };
                     if live_hp > 0 && max_hp > 0 {
                         let frac = (live_hp as f32 / max_hp as f32).clamp(0.0, 1.0);
-                        let hp_col = if frac <= cfg.hp_low_pct {
-                            cfg.hp_low
-                        } else if frac <= cfg.hp_med_pct {
-                            cfg.hp_med
+                        let hp_col = if frac <= hp_low_pct {
+                            hp_low
+                        } else if frac <= hp_med_pct {
+                            hp_med
                         } else {
-                            cfg.hp_high
+                            hp_high
                         };
                         self.surface.draw_filled_rect(
                             x as f32,
@@ -4527,6 +4579,7 @@ impl Tf2VguiHud {
         multiple_trains: bool,
         slot_kind: u8, // 0 = single, 1 = PLR blue, 2 = PLR red
     ) {
+        let slot_idx = (slot_kind as usize).min(2);
         let root = match slot_kind {
             1 => &mut self.escort_plr_blue,
             2 => &mut self.escort_plr_red,
@@ -4559,7 +4612,6 @@ impl Tf2VguiHud {
             && !show_recede;
 
         if let Some(item) = root.find_child_mut("EscortItemPanel") {
-            item.bounds_override = None;
             let show_caps = escort.num_cappers > 0 && !is_blocked;
             if let Some(cn) = item.find_child_mut("CapNumPlayers") {
                 cn.visible = show_caps;
@@ -4587,34 +4639,12 @@ impl Tf2VguiHud {
             self.vars_escort.insert("recede".to_owned(), String::new());
         }
 
-        // Pass 1: solve container + `LevelBar` + `EscortItemPanel` unpinned dimensions
-        root.solve_tree(
-            0,
-            0,
-            vw,
-            vh,
-            vw,
-            vh,
-            &self.scheme,
-            &mut self.surface,
-            &self.localize,
-            &self.vars_escort,
-        );
-
-        // Exact Valve `CTFHudEscort::OnTick()` (`tf_hud_escort.cpp:757-766`):
-        // `newX = level_bar.rel_x + (level_bar.wide * progress) - (escort_item.wide / 2)`!
-        let bar_rel = root
-            .find_child("LevelBar")
-            .filter(|b| b.wide > 0)
-            .or_else(|| root.find_child("Cart_Tracks").filter(|b| b.wide > 0))
-            .or_else(|| root.find_child("ProgressBar").filter(|b| b.wide > 0))
-            .map(|b| (b.rel_x, b.wide));
-        if let Some((bar_rx, bar_w)) = bar_rel {
+        // Solve un-overridden `EscortItemPanel` bounds once per viewport resize (eliminates
+        // double full `solve_tree` + string float parsing every single frame!).
+        if self.escort_orig_item_bounds[slot_idx].is_none() {
             if let Some(item) = root.find_child_mut("EscortItemPanel") {
-                let new_x = bar_rx + (bar_w as f32 * frac).round() as i32 - item.wide / 2;
-                item.bounds_override = Some([new_x, item.rel_y, item.wide, item.tall]);
+                item.bounds_override = None;
             }
-            // Pass 2: re-solve `EscortItemPanel` and its children (e.g. `technohud` FillBar!)
             root.solve_tree(
                 0,
                 0,
@@ -4627,7 +4657,40 @@ impl Tf2VguiHud {
                 &self.localize,
                 &self.vars_escort,
             );
+            if let Some(item) = root.find_child("EscortItemPanel") {
+                self.escort_orig_item_bounds[slot_idx] =
+                    Some([item.rel_x, item.rel_y, item.wide, item.tall]);
+            }
         }
+
+        // Exact Valve `CTFHudEscort::OnTick()` (`tf_hud_escort.cpp:757-766`):
+        // `newX = level_bar.rel_x + (level_bar.wide * progress) - (escort_item.wide / 2)`!
+        let bar_rel = root
+            .find_child("LevelBar")
+            .filter(|b| b.wide > 0)
+            .or_else(|| root.find_child("Cart_Tracks").filter(|b| b.wide > 0))
+            .or_else(|| root.find_child("ProgressBar").filter(|b| b.wide > 0))
+            .map(|b| (b.rel_x, b.wide));
+        if let (Some((bar_rx, bar_w)), Some([_, orig_y, orig_w, orig_h])) =
+            (bar_rel, self.escort_orig_item_bounds[slot_idx])
+        {
+            if let Some(item) = root.find_child_mut("EscortItemPanel") {
+                let new_x = bar_rx + (bar_w as f32 * frac).round() as i32 - orig_w / 2;
+                item.bounds_override = Some([new_x, orig_y, orig_w, orig_h]);
+            }
+        }
+        root.solve_tree(
+            0,
+            0,
+            vw,
+            vh,
+            vw,
+            vh,
+            &self.scheme,
+            &mut self.surface,
+            &self.localize,
+            &self.vars_escort,
+        );
 
         root.paint_tree(
             &self.fs,
@@ -5133,13 +5196,27 @@ impl Tf2VguiHud {
         pov_team: u8,
         spectator_top_bar_h: i32,
     ) {
-        let cfg = self.death_notice_cfg.clone();
+        let max_notices = self.death_notice_cfg.max_notices;
+        let line_height_prop = self.death_notice_cfg.line_height;
+        let line_spacing_prop = self.death_notice_cfg.line_spacing;
+        let corner_radius_prop = self.death_notice_cfg.corner_radius;
+        let right_justify = self.death_notice_cfg.right_justify;
+        let local_player_color = self.death_notice_cfg.local_player_color;
+        let icon_color = self.death_notice_cfg.icon_color;
+        let team_red = self.death_notice_cfg.team_red;
+        let team_blue = self.death_notice_cfg.team_blue;
+        let local_bg = self.death_notice_cfg.local_bg;
+        let base_bg = self.death_notice_cfg.base_bg;
         let tick_dt = tl.tick_interval.max(0.005);
         let base_window_ticks = (6.0 / tick_dt) as i32;
         let local_window_ticks = (12.0 / tick_dt) as i32; // Valve `RetireExpiredDeathNotices` 2x for local player
 
-        // Build unified active feed items (prefer `tl.feed_events`; fall back to `tl.kills` for synthetic tests)
-        let mut active: Vec<HudFeedEvent> = Vec::with_capacity(cfg.max_notices * 2);
+        // Build unified active feed items with ZERO heap allocations on the standard `tl.feed_events` path.
+        const MAX_INLINE_FEED: usize = 32;
+        let cap_notices = max_notices.min(MAX_INLINE_FEED);
+        let mut active_arr: [Option<&HudFeedEvent>; MAX_INLINE_FEED] = [None; MAX_INLINE_FEED];
+        let mut active_len = 0usize;
+        let mut synth: Vec<HudFeedEvent> = Vec::new();
         if !tl.feed_events.is_empty() {
             let end = tl.feed_events.partition_point(|e| e.tick <= cur_tick);
             let min_t = cur_tick - local_window_ticks;
@@ -5149,13 +5226,9 @@ impl Tf2VguiHud {
                 if matches!(ev.kind, HudFeedKind::StreakBanner | HudFeedKind::StreakEndedBanner) {
                     continue;
                 }
-                // `silent_kill` (Your Eternal Reward): hidden from enemies, visible only to local killer!
                 if ev.silent_kill && (pov_e == 0 || ev.killer_entity != pov_e) {
                     continue;
                 }
-                // Exact Valve `CHudBaseDeathNotice::FireGameEvent` (`hud_basedeathnotice.cpp:425-443`):
-                // Dead Ringer feign (`TF_DEATH_FEIGN_DEATH = 32`) is ONLY shown to the enemy team,
-                // hidden from the feigning Spy and their teammates!
                 if should_hide_feign_notice(
                     ev.death_flags,
                     ev.victim_entity,
@@ -5172,12 +5245,22 @@ impl Tf2VguiHud {
                     base_window_ticks
                 };
                 if age >= 0 && age <= max_age {
-                    active.push(ev.clone());
+                    if active_len == MAX_INLINE_FEED {
+                        let drop_pos = (0..active_len)
+                            .find(|&k| active_arr[k].is_some_and(|e| !e.local_involved))
+                            .unwrap_or(0);
+                        for k in drop_pos + 1..active_len {
+                            active_arr[k - 1] = active_arr[k];
+                        }
+                        active_len -= 1;
+                    }
+                    active_arr[active_len] = Some(ev);
+                    active_len += 1;
                 }
             }
         } else if !tl.kills.is_empty() {
             let end = tl.kills.partition_point(|k| k.tick <= cur_tick);
-            let start = end.saturating_sub(cfg.max_notices * 2);
+            let start = end.saturating_sub(cap_notices * 2);
             for k in &tl.kills[start..end] {
                 let is_local = tl.pov_entity_id.map_or(false, |pe| {
                     let pe8 = pe as u8;
@@ -5189,7 +5272,7 @@ impl Tf2VguiHud {
                     base_window_ticks
                 };
                 if cur_tick - k.tick <= max_age {
-                    active.push(HudFeedEvent {
+                    synth.push(HudFeedEvent {
                         tick: k.tick,
                         kind: HudFeedKind::Kill,
                         killer_name: k.attacker.clone(),
@@ -5214,23 +5297,31 @@ impl Tf2VguiHud {
                     });
                 }
             }
+            for ev in &synth {
+                if active_len < MAX_INLINE_FEED {
+                    active_arr[active_len] = Some(ev);
+                    active_len += 1;
+                }
+            }
         }
 
         // Exact Valve `RetireExpiredDeathNotices`: drop oldest NON-local rows first when > max_notices!
-        while active.len() > cfg.max_notices {
-            if let Some(pos) = active.iter().position(|e| !e.local_involved) {
-                active.remove(pos);
-            } else {
-                active.remove(0);
+        while active_len > cap_notices {
+            let drop_pos = (0..active_len)
+                .find(|&k| active_arr[k].is_some_and(|e| !e.local_involved))
+                .unwrap_or(0);
+            for k in drop_pos + 1..active_len {
+                active_arr[k - 1] = active_arr[k];
             }
+            active_len -= 1;
         }
-        if active.is_empty() {
+        if active_len == 0 {
             return;
         }
 
         let wide = crate::vgui2::layout::compute_wide(
-            Some(&cfg.wide),
-            Some(&cfg.tall),
+            Some(&self.death_notice_cfg.wide),
+            Some(&self.death_notice_cfg.tall),
             vw,
             vw,
             vh,
@@ -5239,8 +5330,8 @@ impl Tf2VguiHud {
             false,
         );
         let tall = crate::vgui2::layout::compute_tall(
-            Some(&cfg.tall),
-            Some(&cfg.wide),
+            Some(&self.death_notice_cfg.tall),
+            Some(&self.death_notice_cfg.wide),
             vh,
             vw,
             vh,
@@ -5248,46 +5339,51 @@ impl Tf2VguiHud {
             true,
             false,
         );
-        let base_x = compute_pos(Some(&cfg.xpos), 0, wide, vw, vh, true);
+        let base_x = compute_pos(Some(&self.death_notice_cfg.xpos), 0, wide, vw, vh, true);
         // Exact Valve `CHudBaseDeathNotice::Paint` + `TFViewport::GetDeathMessageStartHeight()`
         // (`hud_basedeathnotice.cpp:135`, `tf_viewport.cpp:421-435`): `ypos + YRES(2) + TopBar.tall`.
         let y_start = VguiScheme::proportional_scale(vh, 2) + spectator_top_bar_h;
-        let base_y = compute_pos(Some(&cfg.ypos), 0, tall, vh, vh, true) + y_start;
-        let line_h = VguiScheme::proportional_scale(vh, cfg.line_height).max(14) as f32;
+        let base_y = compute_pos(Some(&self.death_notice_cfg.ypos), 0, tall, vh, vh, true) + y_start;
+        let line_h = VguiScheme::proportional_scale(vh, line_height_prop).max(14) as f32;
         let bg_h = (line_h - 2.0).max(8.0);
-        let line_sp = VguiScheme::proportional_scale(vh, cfg.line_spacing).max(2) as f32;
-        let corner_r = VguiScheme::proportional_scale(vh, cfg.corner_radius).max(0) as f32;
+        let line_sp = VguiScheme::proportional_scale(vh, line_spacing_prop).max(2) as f32;
+        let corner_r = VguiScheme::proportional_scale(vh, corner_radius_prop).max(0) as f32;
         let x_margin = VguiScheme::proportional_scale(vh, 10).max(6) as f32;
 
-        let fspec = self.scheme.resolve_font(&cfg.text_font, vh, true);
+        let fspec = self
+            .scheme
+            .resolve_font(&self.death_notice_cfg.text_font, vh, true);
         let (space_w, text_h) = self.surface.fonts.measure_text(&fspec, " ");
         let gap = space_w.max(4.0);
         let plus_str = " + ";
         let (plus_w, _) = self.surface.fonts.measure_text(&fspec, plus_str);
         let icon_h = (line_h - 2.0).max(10.0);
 
-        for (i, ev) in active.iter().enumerate() {
+        for (i, ev_opt) in active_arr[..active_len].iter().enumerate() {
+            let Some(&ev) = ev_opt.as_ref() else {
+                continue;
+            };
             let is_local = ev.local_involved;
             let atk_raw = sanitize_display_name(&ev.killer_name);
             let ast_raw = sanitize_display_name(&ev.assister_name);
             let vic_raw = sanitize_display_name(&ev.victim_name);
 
             let neutral_c = if is_local {
-                cfg.local_player_color
+                local_player_color
             } else {
-                cfg.icon_color
+                icon_color
             };
             let team_c = |team: u8| -> VguiColor {
                 match team {
-                    2 => cfg.team_red,
-                    3 => cfg.team_blue,
+                    2 => team_red,
+                    3 => team_blue,
                     _ => neutral_c,
                 }
             };
 
             let y = base_y as f32 + (line_h + line_sp) * i as f32;
             let ty = (y + (line_h - text_h) * 0.5).round();
-            let bg_col = if is_local { cfg.local_bg } else { cfg.base_bg };
+            let bg_col = if is_local { local_bg } else { base_bg };
 
             match ev.kind {
                 HudFeedKind::Domination | HudFeedKind::Revenge => {
@@ -5302,7 +5398,7 @@ impl Tf2VguiHud {
                     let (mw, _) = self.surface.fonts.measure_text(&fspec, mid_phrase);
                     let (vw_t, _) = self.surface.fonts.measure_text(&fspec, &vic_raw);
                     let total_w = icon_w + kw + mw + vw_t + x_margin * 2.0;
-                    let x = if cfg.right_justify {
+                    let x = if right_justify {
                         (base_x + wide) as f32 - total_w
                     } else {
                         base_x as f32
@@ -5331,8 +5427,7 @@ impl Tf2VguiHud {
                     continue;
                 }
                 HudFeedKind::PointCaptured | HudFeedKind::CaptureBlocked | HudFeedKind::FlagEvent => {
-                    let empty_vars = HashMap::new();
-                    let cp_res = self.localize.resolve_text(&ev.victim_name, &empty_vars);
+                    let cp_res = self.localize.resolve_text(&ev.victim_name, &self.empty_vars);
                     let cp_localized = sanitize_display_name(cp_res.as_ref());
                     let (icon_key, action_txt) = match ev.kind {
                         HudFeedKind::PointCaptured => (
@@ -5378,7 +5473,7 @@ impl Tf2VguiHud {
                     let act_trimmed = action_txt.trim_start();
                     let (aw, _) = self.surface.fonts.measure_text(&fspec, act_trimmed);
                     let total_w = kw + icon_w + aw + x_margin * 2.0;
-                    let x = if cfg.right_justify {
+                    let x = if right_justify {
                         (base_x + wide) as f32 - total_w
                     } else {
                         base_x as f32
@@ -5434,10 +5529,10 @@ impl Tf2VguiHud {
             let is_fall_death = is_world_or_suicide && (ev.damage_bits & 32) != 0; // DMG_FALL
             let is_plain_suicide = is_world_or_suicide
                 && !is_fall_death
-                && matches!(
-                    ev.weapon_or_info.to_ascii_lowercase().as_str(),
-                    "world" | "worldspawn" | "suicide" | "trigger_hurt"
-                );
+                && (ev.weapon_or_info.eq_ignore_ascii_case("world")
+                    || ev.weapon_or_info.eq_ignore_ascii_case("worldspawn")
+                    || ev.weapon_or_info.eq_ignore_ascii_case("suicide")
+                    || ev.weapon_or_info.eq_ignore_ascii_case("trigger_hurt"));
             let is_assisted_suicide =
                 is_world_or_suicide && !ast_raw.is_empty() && ev.assister_entity != ev.victim_entity;
 
@@ -5504,10 +5599,11 @@ impl Tf2VguiHud {
             };
 
             // Killstreak indicator (`<n> >`) displayed next to attacker (`tf_hud_deathnotice.cpp`)
-            let ks_str = if !is_world_or_suicide && ev.streak_count > 0 {
-                format!("{}", ev.streak_count)
+            let mut ks_buf = [0u8; 16];
+            let ks_str: &str = if !is_world_or_suicide && ev.streak_count > 0 {
+                fmt_u32_stack(&mut ks_buf, ev.streak_count as u32)
             } else {
-                String::new()
+                ""
             };
             let ks_icon_opt = if !ks_str.is_empty() {
                 let ks_key = if is_local {
@@ -5520,7 +5616,7 @@ impl Tf2VguiHud {
                 None
             };
             let (ks_txt_w, _) = if !ks_str.is_empty() {
-                self.surface.fonts.measure_text(&fspec, &ks_str)
+                self.surface.fonts.measure_text(&fspec, ks_str)
             } else {
                 (0.0, 0.0)
             };
@@ -5586,7 +5682,7 @@ impl Tf2VguiHud {
             } else {
                 left_total_w + mid_w + gap + vic_w + suf_w + x_margin * 2.0
             };
-            let x = if cfg.right_justify {
+            let x = if right_justify {
                 (base_x + wide) as f32 - total_w
             } else {
                 base_x as f32
@@ -5610,7 +5706,7 @@ impl Tf2VguiHud {
                 }
                 if !ks_str.is_empty() {
                     cx += gap;
-                    self.surface.draw_text(&fspec, cx, ty, &ks_str, neutral_c);
+                    self.surface.draw_text(&fspec, cx, ty, ks_str, neutral_c);
                     cx += ks_txt_w;
                     if let Some((ktid, kuv, kiw, kih)) = ks_icon_opt {
                         self.surface.draw_textured_rect(

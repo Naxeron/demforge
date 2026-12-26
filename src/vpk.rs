@@ -610,11 +610,28 @@ impl VpkArchive {
     }
 
     pub fn read_file(&self, normalized_path: &str) -> Option<Vec<u8>> {
-        let idx = self.index.get(normalized_path)?;
+        let mut out = Vec::new();
+        if self.read_file_into(normalized_path, &mut out) {
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+    /// Read a VPK entry into a caller-owned reusable buffer `out`, eliminating repeated multi-MiB
+    /// `mmap`/`munmap` + page-fault storms when decoding large 1024²/2048² VTFs on worker threads.
+    pub fn read_file_into(&self, normalized_path: &str, out: &mut Vec<u8>) -> bool {
+        let Some(idx) = self.index.get(normalized_path) else {
+            return false;
+        };
         let e = self.entries[idx];
         let plen = e.preload_len as usize;
         let elen = e.entry_length as usize;
-        let mut out = Vec::with_capacity(plen + elen);
+        let total = plen + elen;
+        out.clear();
+        if out.capacity() < total {
+            out.reserve(total - out.len());
+        }
         if plen > 0 {
             let po = e.preload_ofs as usize;
             out.extend_from_slice(&self.dir_data[po..po + plen]);
@@ -622,44 +639,54 @@ impl VpkArchive {
         if elen > 0 {
             let start = out.len();
             // SAFETY: `read_at_file` / `read_exact` fills every byte of `out[start..start+elen]`
-            // before returning `Some(())`; on failure `out` is dropped (`u8` has no Drop).
+            // before returning `true`; on error `out.clear()` resets length to 0 (`u8` has no Drop).
             unsafe {
                 out.set_len(start + elen);
             }
-            if e.archive_index == 0x7fff {
-                let f = self
-                    .dir_file
+            let ok = if e.archive_index == 0x7fff {
+                self.dir_file
                     .get_or_init(|| File::open(&self.dir_path).ok())
-                    .as_ref()?;
-                Self::read_at_file(
-                    f,
-                    self.data_section_offset + e.entry_offset as u64,
-                    &mut out[start..],
-                )?;
-            } else if let Some(slot) = self.archive_files.get(e.archive_index as usize) {
-                let f = slot
-                    .get_or_init(|| {
-                        let p = PathBuf::from(format!(
-                            "{}_{:03}.vpk",
-                            self.prefix.to_string_lossy(),
-                            e.archive_index
-                        ));
-                        File::open(p).ok()
+                    .as_ref()
+                    .and_then(|f| {
+                        Self::read_at_file(
+                            f,
+                            self.data_section_offset + e.entry_offset as u64,
+                            &mut out[start..],
+                        )
                     })
-                    .as_ref()?;
-                Self::read_at_file(f, e.entry_offset as u64, &mut out[start..])?;
+                    .is_some()
+            } else if let Some(slot) = self.archive_files.get(e.archive_index as usize) {
+                slot.get_or_init(|| {
+                    let p = PathBuf::from(format!(
+                        "{}_{:03}.vpk",
+                        self.prefix.to_string_lossy(),
+                        e.archive_index
+                    ));
+                    File::open(p).ok()
+                })
+                .as_ref()
+                .and_then(|f| Self::read_at_file(f, e.entry_offset as u64, &mut out[start..]))
+                .is_some()
             } else {
                 let p = PathBuf::from(format!(
                     "{}_{:03}.vpk",
                     self.prefix.to_string_lossy(),
                     e.archive_index
                 ));
-                let mut f = File::open(p).ok()?;
-                f.seek(SeekFrom::Start(e.entry_offset as u64)).ok()?;
-                f.read_exact(&mut out[start..]).ok()?;
+                File::open(p)
+                    .ok()
+                    .and_then(|mut f| {
+                        f.seek(SeekFrom::Start(e.entry_offset as u64)).ok()?;
+                        f.read_exact(&mut out[start..]).ok()
+                    })
+                    .is_some()
+            };
+            if !ok {
+                out.clear();
+                return false;
             }
         }
-        Some(out)
+        true
     }
 }
 
@@ -1149,6 +1176,47 @@ impl AssetStore {
             }
         }
         None
+    }
+
+    /// Read an asset into a caller-owned reusable buffer `out` (avoids repeated multi-MiB `mmap`/`munmap`).
+    #[inline]
+    pub fn read_file_into(&self, path: &str, out: &mut Vec<u8>) -> bool {
+        let norm = normalize_path_cow(path);
+        let key = norm.as_ref();
+        if let Some(pak) = &self.pak {
+            if let Some(bytes) = pak.read_file(key) {
+                out.clear();
+                out.extend_from_slice(&bytes);
+                return true;
+            }
+        }
+        for vpk in &self.base.vpks {
+            if vpk.read_file_into(key, out) {
+                return true;
+            }
+        }
+        if let Some(p) = self.base.loose_files.get(key) {
+            if let Ok(mut f) = File::open(p) {
+                out.clear();
+                if f.read_to_end(out).is_ok() {
+                    return true;
+                }
+            }
+        }
+        if !is_indexed_loose_prefix(key) {
+            for root in &self.base.loose_roots {
+                let p = root.join(key);
+                if p.is_file() {
+                    if let Ok(mut f) = File::open(&p) {
+                        out.clear();
+                        if f.read_to_end(out).is_ok() {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// Estimate CPU decode cost for LPT work scheduling (higher for LZMA-compressed pak entries).

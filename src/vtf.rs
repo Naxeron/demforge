@@ -57,53 +57,109 @@ impl DecodedVtf {
         }
     }
 
-    /// Build a full 2x2 box-filtered RGBA8 mipmap chain from mip-0 pixels (`width * height * 4` bytes).
-    pub fn rgba8_with_mips(width: u32, height: u32, mip0: Vec<u8>, srgb: bool) -> Self {
-        let mut data = Vec::with_capacity((mip0.len() * 4) / 3 + 16);
-        let mut mips = Vec::with_capacity(12);
+    /// Build a full 2x2 box-filtered RGBA8 mipmap chain from mip-0 pixels (`width * height * 4` bytes)
+    /// in-place inside a single allocation (zero `mip0` memcpy and zero per-mip `Vec` allocations).
+    pub fn rgba8_with_mips(width: u32, height: u32, mut mip0: Vec<u8>, srgb: bool) -> Self {
         let mut w = width.max(1);
         let mut h = height.max(1);
-        let mut cur = mip0;
-        loop {
-            let offset = data.len();
-            let size = cur.len();
-            data.extend_from_slice(&cur);
-            mips.push(DecodedMip {
-                width: w,
-                height: h,
-                offset,
-                size,
-            });
-            if w == 1 && h == 1 {
-                break;
-            }
+        let mip0_len = mip0.len();
+        // Compute exact total byte size for all mips up front
+        let mut total_len = mip0_len;
+        let (mut tw, mut th) = (w, h);
+        while tw > 1 || th > 1 {
+            tw = (tw / 2).max(1);
+            th = (th / 2).max(1);
+            total_len += (tw as usize) * (th as usize) * 4;
+        }
+        if mip0.capacity() < total_len {
+            mip0.reserve_exact(total_len - mip0_len);
+        }
+        let mut data = mip0;
+        let mut mips = Vec::with_capacity(12);
+        let mut prev_off = 0usize;
+        mips.push(DecodedMip {
+            width: w,
+            height: h,
+            offset: 0,
+            size: mip0_len,
+        });
+        while w > 1 || h > 1 {
             let nw = (w / 2).max(1);
             let nh = (h / 2).max(1);
-            let mut next = vec![0u8; (nw * nh * 4) as usize];
-            for ny in 0..nh {
-                let sy0 = (ny * 2).min(h - 1);
-                let sy1 = (sy0 + 1).min(h - 1);
-                for nx in 0..nw {
-                    let sx0 = (nx * 2).min(w - 1);
-                    let sx1 = (sx0 + 1).min(w - 1);
-                    let i00 = ((sy0 * w + sx0) * 4) as usize;
-                    let i10 = ((sy0 * w + sx1) * 4) as usize;
-                    let i01 = ((sy1 * w + sx0) * 4) as usize;
-                    let i11 = ((sy1 * w + sx1) * 4) as usize;
-                    let o = ((ny * nw + nx) * 4) as usize;
-                    for c in 0..4 {
-                        let sum = cur[i00 + c] as u32
-                            + cur[i10 + c] as u32
-                            + cur[i01 + c] as u32
-                            + cur[i11 + c] as u32
-                            + 2;
-                        next[o + c] = (sum >> 2) as u8;
+            let next_sz = (nw as usize) * (nh as usize) * 4;
+            let dst_off = data.len();
+            // SAFETY: `data` has capacity >= `dst_off + next_sz`, and `prev_off..dst_off`
+            // (initialized) is strictly disjoint from `dst_off..dst_off + next_sz` (uninit).
+            let base_ptr = data.as_mut_ptr();
+            let src = unsafe {
+                std::slice::from_raw_parts(base_ptr.add(prev_off) as *const u8, dst_off - prev_off)
+            };
+            let spare = unsafe {
+                std::slice::from_raw_parts_mut(
+                    base_ptr.add(dst_off) as *mut std::mem::MaybeUninit<u8>,
+                    next_sz,
+                )
+            };
+            let w_us = w as usize;
+            let nw_us = nw as usize;
+            if (w & 1) == 0 && (h & 1) == 0 {
+                // Fast even-dimension path (all power-of-two textures): zero inner `.min()` clamps!
+                let row_stride = w_us * 4;
+                for ny in 0..(nh as usize) {
+                    let r0 = (ny * 2) * row_stride;
+                    let r1 = r0 + row_stride;
+                    let dst_row = ny * nw_us * 4;
+                    for nx in 0..nw_us {
+                        let sx = nx * 8;
+                        let i00 = r0 + sx;
+                        let i01 = r1 + sx;
+                        let o = dst_row + nx * 4;
+                        for c in 0..4 {
+                            let sum = src[i00 + c] as u32
+                                + src[i00 + 4 + c] as u32
+                                + src[i01 + c] as u32
+                                + src[i01 + 4 + c] as u32
+                                + 2;
+                            spare[o + c].write((sum >> 2) as u8);
+                        }
+                    }
+                }
+            } else {
+                for ny in 0..nh {
+                    let sy0 = (ny * 2).min(h - 1) as usize;
+                    let sy1 = ((ny * 2 + 1).min(h - 1)) as usize;
+                    for nx in 0..nw {
+                        let sx0 = (nx * 2).min(w - 1) as usize;
+                        let sx1 = ((nx * 2 + 1).min(w - 1)) as usize;
+                        let i00 = (sy0 * w_us + sx0) * 4;
+                        let i10 = (sy0 * w_us + sx1) * 4;
+                        let i01 = (sy1 * w_us + sx0) * 4;
+                        let i11 = (sy1 * w_us + sx1) * 4;
+                        let o = ((ny as usize) * nw_us + (nx as usize)) * 4;
+                        for c in 0..4 {
+                            let sum = src[i00 + c] as u32
+                                + src[i10 + c] as u32
+                                + src[i01 + c] as u32
+                                + src[i11 + c] as u32
+                                + 2;
+                            spare[o + c].write((sum >> 2) as u8);
+                        }
                     }
                 }
             }
+            // SAFETY: Every byte in `0..next_sz` of `spare` was written above.
+            unsafe {
+                data.set_len(dst_off + next_sz);
+            }
+            mips.push(DecodedMip {
+                width: nw,
+                height: nh,
+                offset: dst_off,
+                size: next_sz,
+            });
+            prev_off = dst_off;
             w = nw;
             h = nh;
-            cur = next;
         }
         Self {
             width,
@@ -204,11 +260,12 @@ impl VtfSheet {
         let p = if seq.clamp {
             phase.clamp(0.0, 0.9999)
         } else {
-            phase.rem_euclid(1.0)
+            let r = phase - phase.floor();
+            if r >= 1.0 { 0.0 } else { r }
         };
         if seq.uniform_dur > 0.0 {
             let f = p * (n as f32);
-            let i = (f as usize).min(n - 1);
+            let i = ((f as i32) as usize).min(n - 1);
             let frac = (f - i as f32).clamp(0.0, 1.0);
             let next_i = if i + 1 < n {
                 i + 1
@@ -960,6 +1017,136 @@ pub fn decode_vtf_to_rgba8(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     Some((w, h, rgba))
 }
 
+/// Fast nearest-neighbor red-channel extractor for War Paint `SelectStage` group-ID VTFs:
+/// samples ONLY the `out_w × out_h` grid directly from BC1/BC2/BC3 color blocks (or raw RGB/BGR)
+/// without decompressing unused pixels, alpha blocks, or allocating a 16 MiB RGBA8 buffer!
+/// 100% bit-exact to `decode_vtf_to_rgba8` followed by `sample_nearest_r`.
+pub fn decode_vtf_nearest_r_grid(bytes: &[u8], out_w: u32, out_h: u32) -> Option<Vec<u8>> {
+    let hdr = parse_vtf_header(bytes)?;
+    let mut last_valid: Option<(u32, u32, usize, usize)> = None;
+    let mut cursor = hdr.image_data_offset;
+    for mip in (0..hdr.mip_count).rev() {
+        let mw = (hdr.width >> mip).max(1);
+        let mh = (hdr.height >> mip).max(1);
+        let md = (hdr.depth >> mip).max(1);
+        let slice_sz = mip_byte_size(mw, mh, hdr.image_fmt)?;
+        let total_mip_sz = slice_sz * md * hdr.faces * hdr.num_frames;
+        if cursor + slice_sz > bytes.len() {
+            break;
+        }
+        last_valid = Some((mw, mh, cursor, slice_sz));
+        cursor += total_mip_sz;
+    }
+    let (tw, th, off, sz) = last_valid?;
+    if tw == 0 || th == 0 || out_w == 0 || out_h == 0 {
+        return None;
+    }
+    let raw = bytes.get(off..off + sz)?;
+    let ow = out_w as usize;
+    let oh = out_h as usize;
+    let tw_us = tw as usize;
+    let inv_w = 1.0f32 / out_w as f32;
+    let inv_h = 1.0f32 / out_h as f32;
+    let tw_f = tw as f32;
+    let th_f = th as f32;
+    let sx_tab: Vec<usize> = (0..out_w)
+        .map(|x| {
+            let u = (x as f32 + 0.5) * inv_w;
+            (((u - u.floor()) * tw_f) as u32).min(tw - 1) as usize
+        })
+        .collect();
+    let mut out = vec![0u8; ow * oh];
+
+    match hdr.image_fmt {
+        FMT_DXT1 | FMT_DXT1_ONEBITALPHA | FMT_DXT3 | FMT_DXT5 => {
+            let is_bc1 = matches!(hdr.image_fmt, FMT_DXT1 | FMT_DXT1_ONEBITALPHA);
+            let block_stride = if is_bc1 { 8usize } else { 16usize };
+            let color_off = if is_bc1 { 0usize } else { 8usize };
+            let bw = ((tw + 3) / 4).max(1) as usize;
+            for y in 0..oh {
+                let v = (y as f32 + 0.5) * inv_h;
+                let sy = (((v - v.floor()) * th_f) as u32).min(th - 1) as usize;
+                let by = sy >> 2;
+                let ly = sy & 3;
+                let row_blk = by * bw;
+                let dst_row = &mut out[y * ow..(y + 1) * ow];
+                for (dst, &sx) in dst_row.iter_mut().zip(sx_tab.iter()) {
+                    let boff = (row_blk + (sx >> 2)) * block_stride + color_off;
+                    if boff + 8 > raw.len() {
+                        continue;
+                    }
+                    let c0 = u16::from_le_bytes([raw[boff], raw[boff + 1]]);
+                    let c1 = u16::from_le_bytes([raw[boff + 2], raw[boff + 3]]);
+                    let bits = u32::from_le_bytes([
+                        raw[boff + 4],
+                        raw[boff + 5],
+                        raw[boff + 6],
+                        raw[boff + 7],
+                    ]);
+                    let p = (ly << 2) | (sx & 3);
+                    let cidx = (bits >> (2 * p)) & 3;
+                    let r0 = (((c0 >> 11) & 31) as u32 * 527 + 23) >> 6;
+                    let r1 = (((c1 >> 11) & 31) as u32 * 527 + 23) >> 6;
+                    *dst = match cidx {
+                        0 => r0 as u8,
+                        1 => r1 as u8,
+                        2 => {
+                            if !is_bc1 || c0 > c1 {
+                                ((2 * r0 + r1 + 1) / 3) as u8
+                            } else {
+                                ((r0 + r1) >> 1) as u8
+                            }
+                        }
+                        _ => {
+                            if !is_bc1 || c0 > c1 {
+                                ((r0 + 2 * r1 + 1) / 3) as u8
+                            } else {
+                                0
+                            }
+                        }
+                    };
+                }
+            }
+            Some(out)
+        }
+        FMT_RGBA8888 | FMT_BGRA8888 | FMT_BGRX8888 | FMT_RGB888 | FMT_BGR888 => {
+            let (stride, ch_off) = match hdr.image_fmt {
+                FMT_RGBA8888 => (4usize, 0usize),
+                FMT_BGRA8888 | FMT_BGRX8888 => (4usize, 2usize),
+                FMT_RGB888 => (3usize, 0usize),
+                FMT_BGR888 => (3usize, 2usize),
+                _ => unreachable!(),
+            };
+            if raw.len() < tw_us * (th as usize) * stride {
+                return None;
+            }
+            for y in 0..oh {
+                let v = (y as f32 + 0.5) * inv_h;
+                let sy = (((v - v.floor()) * th_f) as u32).min(th - 1) as usize;
+                let row_off = sy * tw_us * stride + ch_off;
+                let dst_row = &mut out[y * ow..(y + 1) * ow];
+                for (dst, &sx) in dst_row.iter_mut().zip(sx_tab.iter()) {
+                    *dst = raw[row_off + sx * stride];
+                }
+            }
+            Some(out)
+        }
+        _ => {
+            let rgba = convert_slice_to_rgba8(raw, tw, th, hdr.image_fmt)?;
+            for y in 0..oh {
+                let v = (y as f32 + 0.5) * inv_h;
+                let sy = (((v - v.floor()) * th_f) as u32).min(th - 1) as usize;
+                let row_off = sy * tw_us * 4;
+                let dst_row = &mut out[y * ow..(y + 1) * ow];
+                for (dst, &sx) in dst_row.iter_mut().zip(sx_tab.iter()) {
+                    *dst = rgba[row_off + sx * 4];
+                }
+            }
+            Some(out)
+        }
+    }
+}
+
 fn convert_slice_to_rgba8(raw: &[u8], w: u32, h: u32, fmt: i32) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity((w as usize) * (h as usize) * 4);
     convert_slice_into_rgba8(raw, w, h, fmt, &mut out)?;
@@ -976,15 +1163,15 @@ fn convert_slice_into_rgba8(
     let px = (w as usize) * (h as usize);
     match fmt {
         FMT_DXT1 | FMT_DXT1_ONEBITALPHA => {
-            out.extend_from_slice(&decompress_bc1(raw, w, h));
+            decompress_bc1_into(raw, w, h, out);
             Some(())
         }
         FMT_DXT3 => {
-            out.extend_from_slice(&decompress_bc2(raw, w, h));
+            decompress_bc2_into(raw, w, h, out);
             Some(())
         }
         FMT_DXT5 => {
-            out.extend_from_slice(&decompress_bc3(raw, w, h));
+            decompress_bc3_into(raw, w, h, out);
             Some(())
         }
         FMT_RGBA8888 => {
@@ -1183,105 +1370,186 @@ fn decode_rgb565(c: u16) -> [u8; 3] {
     [r as u8, g as u8, b as u8]
 }
 
-fn decode_bc_color_block(block: &[u8], four_color_always: bool) -> ([[u8; 4]; 4], u32) {
+#[inline(always)]
+fn decode_bc_color_block_u32(block: &[u8], four_color_always: bool, keep_alpha_zero: bool) -> ([u32; 4], u32) {
     let c0 = u16::from_le_bytes([block[0], block[1]]);
     let c1 = u16::from_le_bytes([block[2], block[3]]);
     let rgb0 = decode_rgb565(c0);
     let rgb1 = decode_rgb565(c1);
-    let mut pal = [[0u8; 4]; 4];
-    pal[0] = [rgb0[0], rgb0[1], rgb0[2], 255];
-    pal[1] = [rgb1[0], rgb1[1], rgb1[2], 255];
-    if four_color_always || c0 > c1 {
-        for ch in 0..3 {
-            pal[2][ch] = ((2 * rgb0[ch] as u32 + rgb1[ch] as u32 + 1) / 3) as u8;
-            pal[3][ch] = ((rgb0[ch] as u32 + 2 * rgb1[ch] as u32 + 1) / 3) as u8;
-        }
-        pal[2][3] = 255;
-        pal[3][3] = 255;
+    let alpha = if keep_alpha_zero { 0u32 } else { 0xff00_0000u32 };
+    let p0 = (rgb0[0] as u32) | ((rgb0[1] as u32) << 8) | ((rgb0[2] as u32) << 16) | alpha;
+    let p1 = (rgb1[0] as u32) | ((rgb1[1] as u32) << 8) | ((rgb1[2] as u32) << 16) | alpha;
+    let (p2, p3) = if four_color_always || c0 > c1 {
+        let r2 = ((2 * rgb0[0] as u32 + rgb1[0] as u32 + 1) / 3) & 0xff;
+        let g2 = ((2 * rgb0[1] as u32 + rgb1[1] as u32 + 1) / 3) & 0xff;
+        let b2 = ((2 * rgb0[2] as u32 + rgb1[2] as u32 + 1) / 3) & 0xff;
+        let r3 = ((rgb0[0] as u32 + 2 * rgb1[0] as u32 + 1) / 3) & 0xff;
+        let g3 = ((rgb0[1] as u32 + 2 * rgb1[1] as u32 + 1) / 3) & 0xff;
+        let b3 = ((rgb0[2] as u32 + 2 * rgb1[2] as u32 + 1) / 3) & 0xff;
+        (
+            r2 | (g2 << 8) | (b2 << 16) | alpha,
+            r3 | (g3 << 8) | (b3 << 16) | alpha,
+        )
     } else {
-        for ch in 0..3 {
-            pal[2][ch] = ((rgb0[ch] as u32 + rgb1[ch] as u32) / 2) as u8;
-        }
-        pal[2][3] = 255;
-        pal[3] = [0, 0, 0, 0];
-    }
+        let r2 = ((rgb0[0] as u32 + rgb1[0] as u32) >> 1) & 0xff;
+        let g2 = ((rgb0[1] as u32 + rgb1[1] as u32) >> 1) & 0xff;
+        let b2 = ((rgb0[2] as u32 + rgb1[2] as u32) >> 1) & 0xff;
+        (r2 | (g2 << 8) | (b2 << 16) | alpha, 0u32)
+    };
     let bits = u32::from_le_bytes([block[4], block[5], block[6], block[7]]);
-    (pal, bits)
+    ([p0, p1, p2, p3], bits)
 }
 
-fn decompress_bc1(raw: &[u8], w: u32, h: u32) -> Vec<u8> {
+#[inline(never)]
+fn decompress_bc1_into(raw: &[u8], w: u32, h: u32, out: &mut Vec<u8>) {
     let bw = ((w + 3) / 4).max(1) as usize;
     let bh = ((h + 3) / 4).max(1) as usize;
-    let mut out = vec![0u8; (w * h * 4) as usize];
+    let w_us = w as usize;
+    let h_us = h as usize;
+    let total_bytes = w_us * h_us * 4;
+    let base = out.len();
+    let complete = raw.len() >= bw * bh * 8;
+    if complete {
+        out.reserve(total_bytes);
+        // SAFETY: Every pixel in `0..w_us*h_us` is written below because `raw` covers all `bw*bh` blocks.
+        unsafe { out.set_len(base + total_bytes); }
+    } else {
+        out.resize(base + total_bytes, 0);
+    }
+    let dst_buf = &mut out[base..base + total_bytes];
+    let dst_ptr = dst_buf.as_mut_ptr();
+    let row_bytes = w_us * 4;
     for by in 0..bh {
+        let y0 = by * 4;
+        let full_y = y0 + 4 <= h_us;
         for bx in 0..bw {
             let off = (by * bw + bx) * 8;
             if off + 8 > raw.len() {
                 continue;
             }
-            let (pal, bits) = decode_bc_color_block(&raw[off..off + 8], false);
-            for py in 0..4 {
-                let y = by * 4 + py;
-                if y >= h as usize {
-                    continue;
+            let (pal, bits) = decode_bc_color_block_u32(&raw[off..off + 8], false, false);
+            let x0 = bx * 4;
+            if full_y && x0 + 4 <= w_us {
+                let mut b = bits;
+                for py in 0..4 {
+                    let row_ptr = unsafe { dst_ptr.add((y0 + py) * row_bytes + x0 * 4) };
+                    unsafe {
+                        std::ptr::write_unaligned(row_ptr as *mut u32, pal[(b & 3) as usize].to_le());
+                        std::ptr::write_unaligned(row_ptr.add(4) as *mut u32, pal[((b >> 2) & 3) as usize].to_le());
+                        std::ptr::write_unaligned(row_ptr.add(8) as *mut u32, pal[((b >> 4) & 3) as usize].to_le());
+                        std::ptr::write_unaligned(row_ptr.add(12) as *mut u32, pal[((b >> 6) & 3) as usize].to_le());
+                    }
+                    b >>= 8;
                 }
-                for px in 0..4 {
-                    let x = bx * 4 + px;
-                    if x >= w as usize {
+            } else {
+                for py in 0..4 {
+                    let y = y0 + py;
+                    if y >= h_us {
                         continue;
                     }
-                    let idx = ((bits >> (2 * (py * 4 + px))) & 3) as usize;
-                    let dst = (y * w as usize + x) * 4;
-                    out[dst..dst + 4].copy_from_slice(&pal[idx]);
+                    for px in 0..4 {
+                        let x = x0 + px;
+                        if x >= w_us {
+                            continue;
+                        }
+                        let idx = ((bits >> (2 * (py * 4 + px))) & 3) as usize;
+                        let dst = y * row_bytes + x * 4;
+                        dst_buf[dst..dst + 4].copy_from_slice(&pal[idx].to_le_bytes());
+                    }
                 }
             }
         }
     }
-    out
 }
 
-fn decompress_bc2(raw: &[u8], w: u32, h: u32) -> Vec<u8> {
+#[inline(never)]
+fn decompress_bc2_into(raw: &[u8], w: u32, h: u32, out: &mut Vec<u8>) {
     let bw = ((w + 3) / 4).max(1) as usize;
     let bh = ((h + 3) / 4).max(1) as usize;
-    let mut out = vec![0u8; (w * h * 4) as usize];
+    let w_us = w as usize;
+    let h_us = h as usize;
+    let total_bytes = w_us * h_us * 4;
+    let base = out.len();
+    let complete = raw.len() >= bw * bh * 16;
+    if complete {
+        out.reserve(total_bytes);
+        unsafe { out.set_len(base + total_bytes); }
+    } else {
+        out.resize(base + total_bytes, 0);
+    }
+    let dst_buf = &mut out[base..base + total_bytes];
+    let dst_ptr = dst_buf.as_mut_ptr();
+    let row_bytes = w_us * 4;
     for by in 0..bh {
+        let y0 = by * 4;
+        let full_y = y0 + 4 <= h_us;
         for bx in 0..bw {
             let off = (by * bw + bx) * 16;
             if off + 16 > raw.len() {
                 continue;
             }
             let abits = u64::from_le_bytes(raw[off..off + 8].try_into().unwrap());
-            let (pal, cbits) = decode_bc_color_block(&raw[off + 8..off + 16], true);
-            for py in 0..4 {
-                let y = by * 4 + py;
-                if y >= h as usize {
-                    continue;
+            let (pal, cbits) = decode_bc_color_block_u32(&raw[off + 8..off + 16], true, true);
+            let x0 = bx * 4;
+            if full_y && x0 + 4 <= w_us {
+                let mut cb = cbits;
+                let mut ab = abits;
+                for py in 0..4 {
+                    let row_ptr = unsafe { dst_ptr.add((y0 + py) * row_bytes + x0 * 4) };
+                    for px in 0..4 {
+                        let a = (((ab & 0xf) as u32) * 17) << 24;
+                        let v = (pal[(cb & 3) as usize] | a).to_le();
+                        unsafe {
+                            std::ptr::write_unaligned(row_ptr.add(px * 4) as *mut u32, v);
+                        }
+                        cb >>= 2;
+                        ab >>= 4;
+                    }
                 }
-                for px in 0..4 {
-                    let x = bx * 4 + px;
-                    if x >= w as usize {
+            } else {
+                for py in 0..4 {
+                    let y = y0 + py;
+                    if y >= h_us {
                         continue;
                     }
-                    let p = py * 4 + px;
-                    let cidx = ((cbits >> (2 * p)) & 3) as usize;
-                    let a4 = ((abits >> (4 * p)) & 0xf) as u8;
-                    let dst = (y * w as usize + x) * 4;
-                    out[dst] = pal[cidx][0];
-                    out[dst + 1] = pal[cidx][1];
-                    out[dst + 2] = pal[cidx][2];
-                    out[dst + 3] = a4 * 17;
+                    for px in 0..4 {
+                        let x = x0 + px;
+                        if x >= w_us {
+                            continue;
+                        }
+                        let p = py * 4 + px;
+                        let cidx = ((cbits >> (2 * p)) & 3) as usize;
+                        let a = (((abits >> (4 * p)) & 0xf) as u32 * 17) << 24;
+                        let dst = y * row_bytes + x * 4;
+                        dst_buf[dst..dst + 4].copy_from_slice(&(pal[cidx] | a).to_le_bytes());
+                    }
                 }
             }
         }
     }
-    out
 }
 
-fn decompress_bc3(raw: &[u8], w: u32, h: u32) -> Vec<u8> {
+#[inline(never)]
+fn decompress_bc3_into(raw: &[u8], w: u32, h: u32, out: &mut Vec<u8>) {
     let bw = ((w + 3) / 4).max(1) as usize;
     let bh = ((h + 3) / 4).max(1) as usize;
-    let mut out = vec![0u8; (w * h * 4) as usize];
+    let w_us = w as usize;
+    let h_us = h as usize;
+    let total_bytes = w_us * h_us * 4;
+    let base = out.len();
+    let complete = raw.len() >= bw * bh * 16;
+    if complete {
+        out.reserve(total_bytes);
+        unsafe { out.set_len(base + total_bytes); }
+    } else {
+        out.resize(base + total_bytes, 0);
+    }
+    let dst_buf = &mut out[base..base + total_bytes];
+    let dst_ptr = dst_buf.as_mut_ptr();
+    let row_bytes = w_us * 4;
     for by in 0..bh {
+        let y0 = by * 4;
+        let full_y = y0 + 4 <= h_us;
         for bx in 0..bw {
             let off = (by * bw + bx) * 16;
             if off + 16 > raw.len() {
@@ -1289,23 +1557,23 @@ fn decompress_bc3(raw: &[u8], w: u32, h: u32) -> Vec<u8> {
             }
             let a0 = raw[off] as u32;
             let a1 = raw[off + 1] as u32;
-            let mut apal = [0u8; 8];
-            apal[0] = a0 as u8;
-            apal[1] = a1 as u8;
+            let mut apal = [0u32; 8];
+            apal[0] = a0 << 24;
+            apal[1] = a1 << 24;
             if a0 > a1 {
-                apal[2] = ((6 * a0 + a1 + 3) / 7) as u8;
-                apal[3] = ((5 * a0 + 2 * a1 + 3) / 7) as u8;
-                apal[4] = ((4 * a0 + 3 * a1 + 3) / 7) as u8;
-                apal[5] = ((3 * a0 + 4 * a1 + 3) / 7) as u8;
-                apal[6] = ((2 * a0 + 5 * a1 + 3) / 7) as u8;
-                apal[7] = ((a0 + 6 * a1 + 3) / 7) as u8;
+                apal[2] = (((6 * a0 + a1 + 3) / 7) & 0xff) << 24;
+                apal[3] = (((5 * a0 + 2 * a1 + 3) / 7) & 0xff) << 24;
+                apal[4] = (((4 * a0 + 3 * a1 + 3) / 7) & 0xff) << 24;
+                apal[5] = (((3 * a0 + 4 * a1 + 3) / 7) & 0xff) << 24;
+                apal[6] = (((2 * a0 + 5 * a1 + 3) / 7) & 0xff) << 24;
+                apal[7] = (((a0 + 6 * a1 + 3) / 7) & 0xff) << 24;
             } else {
-                apal[2] = ((4 * a0 + a1 + 2) / 5) as u8;
-                apal[3] = ((3 * a0 + 2 * a1 + 2) / 5) as u8;
-                apal[4] = ((2 * a0 + 3 * a1 + 2) / 5) as u8;
-                apal[5] = ((a0 + 4 * a1 + 2) / 5) as u8;
+                apal[2] = (((4 * a0 + a1 + 2) / 5) & 0xff) << 24;
+                apal[3] = (((3 * a0 + 2 * a1 + 2) / 5) & 0xff) << 24;
+                apal[4] = (((2 * a0 + 3 * a1 + 2) / 5) & 0xff) << 24;
+                apal[5] = (((a0 + 4 * a1 + 2) / 5) & 0xff) << 24;
                 apal[6] = 0;
-                apal[7] = 255;
+                apal[7] = 0xff00_0000;
             }
             let abits: u64 = (raw[off + 2] as u64)
                 | ((raw[off + 3] as u64) << 8)
@@ -1313,30 +1581,47 @@ fn decompress_bc3(raw: &[u8], w: u32, h: u32) -> Vec<u8> {
                 | ((raw[off + 5] as u64) << 24)
                 | ((raw[off + 6] as u64) << 32)
                 | ((raw[off + 7] as u64) << 40);
-            let (pal, cbits) = decode_bc_color_block(&raw[off + 8..off + 16], true);
-            for py in 0..4 {
-                let y = by * 4 + py;
-                if y >= h as usize {
-                    continue;
+            let (pal, cbits) = decode_bc_color_block_u32(&raw[off + 8..off + 16], true, true);
+            let x0 = bx * 4;
+            if full_y && x0 + 4 <= w_us {
+                let mut cb = cbits;
+                let mut ab = abits;
+                for py in 0..4 {
+                    let row_ptr = unsafe { dst_ptr.add((y0 + py) * row_bytes + x0 * 4) };
+                    unsafe {
+                        let v0 = (pal[(cb & 3) as usize] | apal[(ab & 7) as usize]).to_le();
+                        let v1 = (pal[((cb >> 2) & 3) as usize] | apal[((ab >> 3) & 7) as usize]).to_le();
+                        let v2 = (pal[((cb >> 4) & 3) as usize] | apal[((ab >> 6) & 7) as usize]).to_le();
+                        let v3 = (pal[((cb >> 6) & 3) as usize] | apal[((ab >> 9) & 7) as usize]).to_le();
+                        std::ptr::write_unaligned(row_ptr as *mut u32, v0);
+                        std::ptr::write_unaligned(row_ptr.add(4) as *mut u32, v1);
+                        std::ptr::write_unaligned(row_ptr.add(8) as *mut u32, v2);
+                        std::ptr::write_unaligned(row_ptr.add(12) as *mut u32, v3);
+                    }
+                    cb >>= 8;
+                    ab >>= 12;
                 }
-                for px in 0..4 {
-                    let x = bx * 4 + px;
-                    if x >= w as usize {
+            } else {
+                for py in 0..4 {
+                    let y = y0 + py;
+                    if y >= h_us {
                         continue;
                     }
-                    let p = py * 4 + px;
-                    let cidx = ((cbits >> (2 * p)) & 3) as usize;
-                    let aidx = ((abits >> (3 * p)) & 7) as usize;
-                    let dst = (y * w as usize + x) * 4;
-                    out[dst] = pal[cidx][0];
-                    out[dst + 1] = pal[cidx][1];
-                    out[dst + 2] = pal[cidx][2];
-                    out[dst + 3] = apal[aidx];
+                    for px in 0..4 {
+                        let x = x0 + px;
+                        if x >= w_us {
+                            continue;
+                        }
+                        let p = py * 4 + px;
+                        let cidx = ((cbits >> (2 * p)) & 3) as usize;
+                        let aidx = ((abits >> (3 * p)) & 7) as usize;
+                        let dst = y * row_bytes + x * 4;
+                        dst_buf[dst..dst + 4].copy_from_slice(&(pal[cidx] | apal[aidx]).to_le_bytes());
+                    }
                 }
             }
         }
     }
-    out
 }
 
 /// Decode a Valve RGBS compressed-HDR skybox VTF (`$hdrcompressedTexture`) into true linear

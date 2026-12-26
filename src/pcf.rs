@@ -7091,7 +7091,7 @@ fn srgb_to_linear_lut(lut: &[f32; 257], c: f32) -> f32 {
         return 1.0;
     }
     let x = c * 256.0;
-    let i = x as usize; // guaranteed 0..=255 since c < 1.0
+    let i = (x as i32) as usize; // guaranteed 0..=255 since 0.0 < c < 1.0
     let frac = x - i as f32;
     let a = lut[i];
     a + (lut[i + 1] - a) * frac
@@ -9532,11 +9532,15 @@ impl ActiveEffect {
             self.cp1.prev_fwd = self.cp1.fwd;
             self.cp1.prev_right = self.cp1.right;
             self.cp1.prev_up = self.cp1.up;
-            if let Some(ref mut hb) = self.hitboxes {
-                hb.prev_boxes.clone_from(&hb.boxes);
-            }
             rem -= s;
             steps += 1;
+            // Only copy `boxes -> prev_boxes` when another substep follows in this call;
+            // steady 60+ FPS frames take 1 substep and `update_continuous_on_model` swaps them next frame!
+            if rem > 1e-5 && steps < 16 {
+                if let Some(ref mut hb) = self.hitboxes {
+                    hb.prev_boxes.clone_from(&hb.boxes);
+                }
+            }
         }
     }
 
@@ -10163,7 +10167,13 @@ impl ParticleWorldManager {
         let cur_frame = self.frame_seq;
         self.effects.retain(|_, eff| {
             if eff.touched_frame != cur_frame {
-                eff.emitting = false;
+                if eff.emitting {
+                    eff.emitting = false;
+                    // Freeze hitbox delta on the first untouched fade-out frame (zero residual bone motion).
+                    if let Some(ref mut hb) = eff.hitboxes {
+                        hb.prev_boxes.clone_from(&hb.boxes);
+                    }
+                }
                 if dt > 0.0 {
                     eff.step(bank, dt, bsp_tree);
                 }
@@ -10600,6 +10610,43 @@ impl ParticleWorldManager {
             f(&self.quad_scratch[idx]);
         }
         self.sort_keys.len()
+    }
+
+    /// Gather, frustum-cull, back-to-front sort, and bulk-emit directly into `out` with a single
+    /// upfront `reserve(n * 6)` and zero per-quad capacity checks!
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn emit_sorted_quads_frustum_into<V, F: FnMut(&EmittedSpriteQuad, *mut V)>(
+        &mut self,
+        bank: &ParticleBank,
+        cam_pos: [f32; 3],
+        cam_fwd: Option<[f32; 3]>,
+        cam_right: [f32; 3],
+        cam_up: [f32; 3],
+        frustum_tan: Option<(f32, f32)>,
+        out: &mut Vec<V>,
+        mut write_six: F,
+    ) -> usize {
+        self.gather_and_sort_keys(bank, cam_pos, cam_fwd, cam_right, cam_up, frustum_tan);
+        let n = self.sort_keys.len();
+        if n == 0 {
+            return 0;
+        }
+        out.reserve(n * 6);
+        let base_len = out.len();
+        let quads = self.quad_scratch.as_slice();
+        // SAFETY: `out.reserve(n * 6)` guarantees `n * 6` writable slots starting at `base_len`,
+        // and `idx` was pushed as `self.quad_scratch.len() as u32` in `gather_and_sort_keys`.
+        unsafe {
+            let mut dst = out.as_mut_ptr().add(base_len);
+            for &key in &self.sort_keys {
+                let idx = (key & 0xFFFF_FFFF) as usize;
+                write_six(quads.get_unchecked(idx), dst);
+                dst = dst.add(6);
+            }
+            out.set_len(base_len + n * 6);
+        }
+        n
     }
 
     /// Number of visible quads from the most recent sort pass.

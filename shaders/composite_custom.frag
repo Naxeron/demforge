@@ -186,6 +186,12 @@ float hash12(vec2 p) {
 }
 
 void main() {
+    vec2 vp_span = max(pc.uv_bounds.zw - pc.uv_bounds.xy, vec2(1e-4));
+    vec2 uv_lo = pc.uv_bounds.xy + vec2(0.0005);
+    vec2 uv_hi = pc.uv_bounds.zw - vec2(0.0005);
+    vec2 sample_vuv = v_uv;
+
+#ifndef COMPOSITE_FAST
     // Cinema letterbox bars (`letterbox_aspect`, e.g. 2.39)
     if (u_post.fx_retro.w > 0.1) {
         float vp_aspect = u_post.vp_info.x * u_post.vp_info.w;
@@ -207,12 +213,7 @@ void main() {
         return;
     }
 
-    vec2 vp_span = max(pc.uv_bounds.zw - pc.uv_bounds.xy, vec2(1e-4));
-    vec2 uv_lo = pc.uv_bounds.xy + vec2(0.0005);
-    vec2 uv_hi = pc.uv_bounds.zw - vec2(0.0005);
-
     // Optional retro pixelation
-    vec2 sample_vuv = v_uv;
     uint pix_scale = u_post.modes.y;
     if (!vanilla_side && pix_scale > 1u) {
         vec2 grid = max(floor(u_post.vp_info.xy / float(pix_scale)), vec2(1.0));
@@ -250,11 +251,16 @@ void main() {
     } else {
         hdr = texture(u_hdr, hdr_uv).rgb;
     }
+#else
+    vec2 hdr_uv = clamp(mix(pc.uv_bounds.xy, pc.uv_bounds.zw, sample_vuv), uv_lo, uv_hi);
+    vec3 hdr = texture(u_hdr, hdr_uv).rgb;
+#endif
 
     // Optional Depth of Field (12-tap Vogel disk bokeh weighted by CoC, skips POV viewmodel!)
     bool has_depth = (u_post.modes.w & 8u) != 0u;
     float d_raw = has_depth ? texture(u_depth, hdr_uv).r : 0.0;
     bool is_world_px = has_depth && (d_raw > SKY3D_MAX_D * 1.1) && (d_raw < PLAYABLE_MAX_D - 1e-5);
+#ifndef COMPOSITE_FAST
     bool is_vm_px = has_depth && (d_raw >= PLAYABLE_MAX_D - 1e-5);
     float lin_z = is_world_px ? linear_depth_hu(d_raw) : 100000.0;
 
@@ -283,7 +289,9 @@ void main() {
             hdr = acc / max(w_acc, 1e-4);
         }
     }
+#endif
 
+#ifndef COMPOSITE_AGX_NO_UBER
     // 2. Exact Valve first-person Ubercharge screen overlay
     if (pc.overlay.x > 0.5) {
         vec4 n_sample = texture(u_invuln_normal, v_uv);
@@ -308,6 +316,7 @@ void main() {
             hdr = mix(hdr, refr * refr_tint, ov_alpha);
         }
     }
+#endif
 
     // 3. Half-res GTAO / Hardware RTAO Ambient Occlusion (applied smoothly in linear HDR; skips sky & VM!)
     if ((u_post.modes.w & 4u) != 0u && u_post.ao_params.x > 0.001 && is_world_px) {
@@ -318,6 +327,7 @@ void main() {
         hdr *= max(ao_mul, 0.05);
     }
 
+#ifndef COMPOSITE_FAST
     // 3b. Half-res 1-Bounce Colored RT Indirect Light (energy-conserving color bleed & explosion bounce!)
     if ((u_post.modes.w & 16u) != 0u && u_post.cam_fwd_gi.w > 0.001 && is_world_px) {
         vec3 gi = texture(u_rt_gi, sample_vuv).rgb;
@@ -335,6 +345,7 @@ void main() {
         df = df * df * clamp(u_post.depth_fog_col.w, 0.0, 1.0);
         hdr = mix(hdr, u_post.depth_fog_col.rgb, df);
     }
+#endif
 
     // 5. HDR Bloom Add (with configurable tint)
     if (pc.params.x > 0.001) {
@@ -342,6 +353,7 @@ void main() {
         hdr += bloom * (pc.params.x * u_post.bloom_tint_exp.rgb);
     }
 
+#ifndef COMPOSITE_FAST
     // 6. Optional Screen-Space Sun Shafts (radial sky-occlusion march)
     if (has_depth && u_post.shafts_params.x > 0.001 && u_post.shafts_tint_sun.w > 0.01) {
         vec2 sun_uv = u_post.sun_screen_proj.xy;
@@ -365,6 +377,7 @@ void main() {
         }
         hdr += (shaft_acc / 20.0) * u_post.shafts_tint_sun.rgb * (u_post.shafts_params.x * u_post.shafts_tint_sun.w);
     }
+#endif
 
     // 7. Exposure (manual override OR auto-exposure / map fallback, multiplied by EV bias)
     float exposure;
@@ -379,7 +392,11 @@ void main() {
 
     // 8. Tonemap (SINGLE `apply_tonemap` call site in the entire shader -> shrinks code from 36.8 KB -> ~7 KB!)
     vec3 hdr_exp = max(hdr * exposure, vec3(0.0));
+#ifdef COMPOSITE_AGX_NO_UBER
+    vec3 mapped = tonemap_agx(hdr_exp, false);
+#else
     vec3 mapped = apply_tonemap(hdr_exp, u_post.modes.x);
+#endif
 
     // 9. FidelityFX-style Contrast Adaptive Sharpening (CAS) using fast perceptual Reinhard compression
     //    (avoids 4x redundant full AgX/ACES/pow evaluations per pixel while preserving identical edge contrast!)
@@ -403,6 +420,7 @@ void main() {
         mapped = clamp(mapped + (sharp_e - e), 0.0, 1.0);
     }
 
+#ifndef COMPOSITE_FAST
     // 10. Optional Comic / Ink Outlines (Roberts-Cross depth + Reinhard-compressed luma edges)
     if (has_depth && u_post.outline_params.x > 0.001 && (!is_vm_px || u_post.outline_col_vm.w > 0.5)) {
         vec2 opx = u_post.vp_info.zw * vp_span * max(u_post.outline_params.y, 0.5);
@@ -435,6 +453,7 @@ void main() {
         }
         mapped = mix(mapped, u_post.outline_col_vm.rgb, clamp(edge * u_post.outline_params.x, 0.0, 1.0));
     }
+#endif
 
     // 11. Map `color_correction` 3D LUT + User `.cube`/`.raw` 3D LUT
     float map_lut_w = clamp(pc.params.z * u_post.gamma_pad.w, 0.0, 2.0);
@@ -444,6 +463,7 @@ void main() {
         vec3 graded_srgb = texture(u_color_lut, lut_uv).rgb;
         mapped = mix(mapped, srgb_to_linear(graded_srgb), clamp(map_lut_w, 0.0, 1.0));
     }
+#ifndef COMPOSITE_FAST
     if ((u_post.modes.w & 2u) != 0u && u_post.gain_pad.w > 0.001) {
         vec3 srgb = linear_to_srgb(mapped);
         vec3 lut_uv = (srgb * 31.0 + 0.5) / 32.0;
@@ -481,6 +501,7 @@ void main() {
     if (abs(u_post.grade_b.x) > 1e-4) {
         mapped = max(rotate_hue(mapped, u_post.grade_b.x), vec3(0.0));
     }
+#endif
 
     // Vibrance (boosts less-saturated colors while protecting already-saturated hues)
     float vib = u_post.grade_a.w;
@@ -506,6 +527,7 @@ void main() {
         mapped *= mix(1.0, vig, clamp(u_post.vig_grain.x, 0.0, 1.0));
     }
 
+#ifndef COMPOSITE_FAST
     if (u_post.vig_grain.w > 0.001) {
         float g_sz = max(u_post.fx_retro.x, 0.5);
         vec2 g_coord = floor(gl_FragCoord.xy / g_sz);
@@ -538,6 +560,7 @@ void main() {
         s_q = clamp(floor(s_q * levels + 0.5 + d_off) / levels, 0.0, 1.0);
         mapped = srgb_to_linear(s_q);
     }
+#endif
 
     out_color = vec4(clamp(mapped, 0.0, 1.0), 1.0);
 }

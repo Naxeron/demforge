@@ -490,6 +490,9 @@ pub struct VPanelNode {
     last_self_solve: (i32, i32, i32, i32, i32, i32),
     last_children_solve: (i32, i32, i32, i32, i32, i32),
     last_bounds_override: Option<[i32; 4]>,
+    /// Last resolved label text used when `auto_wide_to_contents` is enabled, so unchanged
+    /// auto-sized labels keep parent `solve_children` 100% cached across frames!
+    last_auto_text: String,
     pub children: Vec<VPanelNode>,
     zpos_order: Vec<usize>,
 }
@@ -668,6 +671,7 @@ impl VPanelNode {
             last_self_solve: (i32::MIN, i32::MIN, -1, -1, -1, -1),
             last_children_solve: (i32::MIN, i32::MIN, -1, -1, -1, -1),
             last_bounds_override: None,
+            last_auto_text: String::new(),
             children,
             zpos_order,
         }
@@ -827,6 +831,18 @@ impl VPanelNode {
 
     /// Solve layout for `self` and all children (including recursive `pin_to_sibling` resolution
     /// matching `VPanel::Solve()` in `VPanel.cpp:170-235`).
+    #[inline]
+    fn auto_wide_unchanged(
+        &self,
+        localize: &LocalizeTable,
+        vars: &HashMap<String, String>,
+    ) -> bool {
+        if !self.auto_wide_to_contents || self.control_kind != ControlKind::Label {
+            return true;
+        }
+        localize.resolve_text(&self.label_text, vars).as_ref() == self.last_auto_text.as_str()
+    }
+
     pub fn solve_tree(
         &mut self,
         parent_abs_x: i32,
@@ -842,9 +858,9 @@ impl VPanelNode {
     ) {
         let self_key = (parent_abs_x, parent_abs_y, parent_w, parent_h, screen_w, screen_h);
         if !(self.solved
-            && !self.auto_wide_to_contents
             && self.bounds_override == self.last_bounds_override
-            && self.last_self_solve == self_key)
+            && self.last_self_solve == self_key
+            && self.auto_wide_unchanged(localize, vars))
         {
             let (align_w, align_h) = if self.proportional_to_parent {
                 (parent_w, parent_h)
@@ -880,6 +896,8 @@ impl VPanelNode {
                 );
                 if self.auto_wide_to_contents && self.control_kind == ControlKind::Label {
                     let resolved_cow = localize.resolve_text(&self.label_text, vars);
+                    self.last_auto_text.clear();
+                    self.last_auto_text.push_str(resolved_cow.as_ref());
                     let upper_owned;
                     let resolved: &str = if self.all_caps {
                         upper_owned = resolved_cow.to_uppercase();
@@ -943,8 +961,8 @@ impl VPanelNode {
             && self.zpos_order.len() == n
             && self.children.iter().all(|c| {
                 c.solved
-                    && !c.auto_wide_to_contents
                     && c.bounds_override == c.last_bounds_override
+                    && c.auto_wide_unchanged(localize, vars)
             });
 
         if !children_cached {
@@ -984,6 +1002,8 @@ impl VPanelNode {
                     );
                     if child.auto_wide_to_contents && child.control_kind == ControlKind::Label {
                         let resolved_cow = localize.resolve_text(&child.label_text, vars);
+                        child.last_auto_text.clear();
+                        child.last_auto_text.push_str(resolved_cow.as_ref());
                         let upper_owned;
                         let resolved: &str = if child.all_caps {
                             upper_owned = resolved_cow.to_uppercase();

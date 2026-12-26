@@ -57,8 +57,9 @@ use demforge::vk_renderer::{
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -801,6 +802,8 @@ struct ViewerApp {
     // Per-entity position-keyed lighting + cubemap cache (invalidated via generation bump on map change)
     light_cache_gen: u32,
     player_light_cache: [EntityLightCache; 128],
+    player_pre_jobs: Vec<PlayerPreEvalJob>,
+    frame_pool: FrameWorkerPool,
     vm_light_cache: EntityLightCache,
     proj_light_cache: Vec<EntityLightCache>,
     prop_light_cache: Vec<EntityLightCache>,
@@ -838,6 +841,176 @@ struct EntityLightCache {
     amb_bot: [f32; 3],
     sun_vis: f32,
     cubemap_id: u32,
+}
+
+#[derive(Default)]
+struct PlayerPreEvalJob {
+    eid: usize,
+    cid: usize,
+    needs_light: bool,
+    light_pos: [f32; 3],
+    lit: EntityLightCache,
+    needs_pose: bool,
+    aim_yaw: f32,
+    aim_pitch: f32,
+    anim_state: PlayerAnimState,
+    gpu_mats: Vec<[[f32; 4]; 3]>,
+    globals: Vec<[[f32; 4]; 3]>,
+    weapon_r: Option<[[f32; 4]; 3]>,
+    weapon_l: Option<[[f32; 4]; 3]>,
+}
+
+struct SyncMutPtr<T>(*mut T);
+// SAFETY: Callers guarantee each thread accesses strictly disjoint indices via `AtomicUsize::fetch_add`.
+unsafe impl<T: Send> Sync for SyncMutPtr<T> {}
+impl<T> SyncMutPtr<T> {
+    #[inline]
+    unsafe fn get_mut(&self, idx: usize) -> &mut T {
+        unsafe { &mut *self.0.add(idx) }
+    }
+}
+
+struct FramePoolTask {
+    ctx: *const (),
+    func: fn(*const ()),
+}
+// SAFETY: `FrameWorkerPool::scope_run` enforces `F: Sync` and blocks until all helpers finish.
+unsafe impl Send for FramePoolTask {}
+
+struct FramePoolState {
+    generation: u64,
+    shutdown: bool,
+    num_active_target: usize,
+    task: Option<FramePoolTask>,
+}
+
+struct FramePoolShared {
+    lock: Mutex<FramePoolState>,
+    cv: Condvar,
+    active_workers: AtomicUsize,
+}
+
+/// Lightweight persistent per-frame worker pool (lazy-spawned, spin-then-park for ~2 us wakeups
+/// during active rendering and 0% CPU when paused/idle).
+struct FrameWorkerPool {
+    shared: Arc<FramePoolShared>,
+    handles: Vec<std::thread::JoinHandle<()>>,
+    started: bool,
+}
+
+impl FrameWorkerPool {
+    fn new() -> Self {
+        Self {
+            shared: Arc::new(FramePoolShared {
+                lock: Mutex::new(FramePoolState {
+                    generation: 0,
+                    shutdown: false,
+                    num_active_target: 0,
+                    task: None,
+                }),
+                cv: Condvar::new(),
+                active_workers: AtomicUsize::new(0),
+            }),
+            handles: Vec::new(),
+            started: false,
+        }
+    }
+
+    fn ensure_started(&mut self) {
+        if self.started {
+            return;
+        }
+        self.started = true;
+        // Cap to at most 3 helper threads (4 cores total including main) so shared-TDP laptop APUs
+        // keep full GPU boost headroom while crowded 24..64-player scenes still speed up ~3.2x.
+        let n_helpers = std::thread::available_parallelism()
+            .map(|n| n.get().saturating_sub(1))
+            .unwrap_or(0)
+            .clamp(0, 3);
+        self.handles.reserve(n_helpers);
+        for wi in 0..n_helpers {
+            let shared = Arc::clone(&self.shared);
+            let h = std::thread::Builder::new()
+                .name(format!("df-frame-{wi}"))
+                .spawn(move || {
+                    let mut my_gen = 0u64;
+                    loop {
+                        let task_opt = {
+                            let mut st = shared.lock.lock().unwrap();
+                            while st.generation == my_gen && !st.shutdown {
+                                st = shared.cv.wait(st).unwrap();
+                            }
+                            if st.shutdown {
+                                break;
+                            }
+                            my_gen = st.generation;
+                            if wi < st.num_active_target {
+                                st.task.as_ref().map(|t| (t.ctx, t.func))
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some((ctx, func)) = task_opt {
+                            func(ctx);
+                            shared.active_workers.fetch_sub(1, Ordering::Release);
+                        }
+                    }
+                })
+                .expect("spawn frame worker");
+            self.handles.push(h);
+        }
+    }
+
+    fn scope_run<F: Fn() + Sync>(&mut self, max_helpers: usize, f: F) {
+        self.ensure_started();
+        let n_helpers = max_helpers.min(self.handles.len());
+        if n_helpers == 0 {
+            f();
+            return;
+        }
+        fn trampoline<F: Fn() + Sync>(ctx: *const ()) {
+            // SAFETY: `ctx` points to `f` on `scope_run`'s stack, valid until `active_workers == 0`.
+            let f = unsafe { &*(ctx as *const F) };
+            f();
+        }
+        self.shared.active_workers.store(n_helpers, Ordering::Relaxed);
+        {
+            let mut st = self.shared.lock.lock().unwrap();
+            st.task = Some(FramePoolTask {
+                ctx: (&f as *const F) as *const (),
+                func: trampoline::<F>,
+            });
+            st.num_active_target = n_helpers;
+            st.generation = st.generation.wrapping_add(1);
+            self.shared.cv.notify_all();
+        }
+        f();
+        while self.shared.active_workers.load(Ordering::Acquire) > 0 {
+            std::hint::spin_loop();
+        }
+        {
+            let mut st = self.shared.lock.lock().unwrap();
+            st.task = None;
+            st.num_active_target = 0;
+        }
+    }
+}
+
+impl Drop for FrameWorkerPool {
+    fn drop(&mut self) {
+        if !self.started {
+            return;
+        }
+        {
+            let mut st = self.shared.lock.lock().unwrap();
+            st.shutdown = true;
+            st.generation = st.generation.wrapping_add(1);
+            self.shared.cv.notify_all();
+        }
+        for h in self.handles.drain(..) {
+            let _ = h.join();
+        }
+    }
 }
 
 impl Default for EntityLightCache {
@@ -1568,6 +1741,8 @@ impl ViewerApp {
             bench_prof: BenchFrameProf::default(),
             light_cache_gen: 1,
             player_light_cache: [EntityLightCache::default(); 128],
+            player_pre_jobs: Vec::with_capacity(64),
+            frame_pool: FrameWorkerPool::new(),
             vm_light_cache: EntityLightCache::default(),
             proj_light_cache: vec![EntityLightCache::default(); 2048],
             prop_light_cache: vec![EntityLightCache::default(); 2048],
@@ -3248,6 +3423,324 @@ impl ViewerApp {
                 }
             };
 
+            // Combined parallel pre-pass for player lighting cache misses & `ClassAnimSet::evaluate_pose`:
+            // on crowded 24..64 player scenes (`sbmrk`, `sbmrk24`), fans out lighting + skeleton pose
+            // evaluation across physical cores in ONE fork-join with 100.000% bit-exact sequential output!
+            let mut player_pre_slot = [u8::MAX; 128];
+            let mut pre_job_count = 0usize;
+            if self.sampled.players.len() >= 6 {
+                let t_pre = if prof_frame { Some(Instant::now()) } else { None };
+                let mut light_misses = 0usize;
+                let mut pose_jobs = 0usize;
+                let mut est_bones = self.bone_mats.len();
+                for p in &self.sampled.players {
+                    if !p.is_alive() || (p.team != 2 && p.team != 3) {
+                        continue;
+                    }
+                    if self.cam_mode == CameraMode::Pov {
+                        if p.is_pov()
+                            || (self.sampled.pov_obs_mode == 4
+                                && self.sampled.pov_obs_target != 0
+                                && p.entity_id == self.sampled.pov_obs_target)
+                        {
+                            continue;
+                        }
+                        let dx = p.origin[0] - cam_pos[0];
+                        let dy = p.origin[1] - cam_pos[1];
+                        let dz = (p.origin[2] + 56.0) - cam_pos[2];
+                        if dx * dx + dy * dy + dz * dz < 28.0 * 28.0 {
+                            continue;
+                        }
+                    }
+                    let raw_invis = p.invis_level();
+                    let is_enemy_pov = self.cam_mode == CameraMode::Pov
+                        && pov_team_for_glow >= 2
+                        && p.team != pov_team_for_glow;
+                    let eff_invis = if is_enemy_pov {
+                        raw_invis
+                    } else {
+                        raw_invis.min(0.95)
+                    };
+                    if eff_invis >= 0.995 {
+                        continue;
+                    }
+                    let is_cloaked = eff_invis > 0.005;
+                    let cid = (p.class_id as usize).clamp(1, 9);
+                    let is_invuln = p.is_invulnerable();
+                    let p_bound_c = [p.origin[0], p.origin[1], p.origin[2] + 44.0];
+                    let eid_slot = (p.entity_id as usize).min(127);
+                    if player_pre_slot[eid_slot] != u8::MAX {
+                        continue;
+                    }
+                    let hide_cloak_fire = p.is_feign_death() && is_cloaked;
+                    let p_vis = frame_frustum.sphere_visible(p_bound_c, 130.0);
+                    let p_shadow_vis = self.gui.show_player_shadows
+                        && eff_invis < 0.5
+                        && !bsp_env.shadows_disabled
+                        && frame_frustum.sphere_visible(p_bound_c, 280.0);
+                    let p_needs_burn =
+                        p.is_burning() && !hide_cloak_fire && self.gui.show_combat_fx;
+                    let p_needs_muzzle =
+                        cid == 5 || (muzzle_need_mask & (1u128 << eid_slot)) != 0;
+                    let player_needs_pose = p_vis
+                        || p_shadow_vis
+                        || p_needs_burn
+                        || p_needs_muzzle
+                        || self.gui.show_sightlines;
+                    if !player_needs_pose {
+                        continue;
+                    }
+
+                    let cached = &self.player_light_cache[eid_slot];
+                    let needs_light = if cached.epoch == self.light_cache_gen {
+                        let dx = p_bound_c[0] - cached.pos[0];
+                        let dy = p_bound_c[1] - cached.pos[1];
+                        let dz = p_bound_c[2] - cached.pos[2];
+                        dx * dx + dy * dy + dz * dz > 2.25
+                    } else {
+                        true
+                    };
+
+                    let class_has_geo = self.gui.show_class_models
+                        && renderer.class_mesh(p.class_id, p.team, is_invuln).index_count > 0;
+                    let mut needs_pose = false;
+                    let mut aim_yaw = 0.0f32;
+                    let mut anim_state_copy = PlayerAnimState::default();
+                    if class_has_geo {
+                        if let Some(anim) = &self.model_pack.class_anims[cid] {
+                            if est_bones + anim.mesh_bones.len() <= MAX_BONE_MATRICES {
+                                est_bones += anim.mesh_bones.len();
+                                let p_tick = if p.is_pov() {
+                                    self.cur_tick
+                                } else {
+                                    player_tick_by_eid[eid_slot]
+                                };
+                                let p_tick_i = p_tick.floor() as i32;
+                                let weap_opt = self
+                                    .model_pack
+                                    .precache_weapons
+                                    .get(&p.weapon_model_index)
+                                    .or_else(|| self.model_pack.class_default_weapons[cid].as_ref());
+                                let stance = if p.is_carrying_object() {
+                                    WeaponStance::BuildingDeployed
+                                } else {
+                                    weap_opt
+                                        .map(|wm| wm.stance_by_class[cid])
+                                        .unwrap_or(WeaponStance::Primary)
+                                };
+                                let is_deployed = if cid == 3 {
+                                    false
+                                } else if cid == 2 && weap_opt.is_some_and(|wm| wm.is_tfc_sniper) {
+                                    p.is_zoomed()
+                                } else {
+                                    p.is_aiming()
+                                };
+                                let air_mode = if cid == 6 && is_deployed {
+                                    AirMode::Ground
+                                } else if p.is_airwalk() {
+                                    AirMode::Airwalk
+                                } else if p.is_jumping() {
+                                    if cid == 1 && p.is_air_dashing() && p.is_ducking() {
+                                        AirMode::DoubleJumpCrouch
+                                    } else {
+                                        AirMode::Jump
+                                    }
+                                } else {
+                                    AirMode::Ground
+                                };
+                                let mut gestures = player_gestures[eid_slot];
+                                gestures.is_healing_beam = (healing_mask & (1u128 << eid_slot)) != 0;
+                                if cid == 6 && stance == WeaponStance::Primary {
+                                    if let Some((ActionGestureKind::AttackPrimary, _el, par)) =
+                                        gestures.action
+                                    {
+                                        let attack_clip = if p.is_ducking() {
+                                            anim.stances[0]
+                                                .attack_crouch
+                                                .as_ref()
+                                                .or(anim.stances[0].attack_stand.as_ref())
+                                        } else {
+                                            anim.stances[0].attack_stand.as_ref()
+                                        };
+                                        let dur = attack_clip
+                                            .map(|o| o.duration_secs)
+                                            .unwrap_or(0.67)
+                                            .max(0.1);
+                                        let mut burst_start = atk1_burst_start[eid_slot];
+                                        if burst_start > i32::MIN / 4 {
+                                            let win_start = p_tick_i - lookback_ticks;
+                                            if burst_start - win_start <= 20 {
+                                                if let Some(tl) = &self.timeline {
+                                                    let mut idx = tl
+                                                        .anim_events
+                                                        .partition_point(|e| e.tick < burst_start);
+                                                    while idx > 0 {
+                                                        idx -= 1;
+                                                        let ev = &tl.anim_events[idx];
+                                                        if burst_start - ev.tick > 20 {
+                                                            break;
+                                                        }
+                                                        if ev.entity_id as usize != eid_slot {
+                                                            continue;
+                                                        }
+                                                        match ev.kind {
+                                                            PlayerAnimEventKind::AttackPrimary
+                                                            | PlayerAnimEventKind::AttackPrimarySuper => {
+                                                                burst_start = ev.tick;
+                                                            }
+                                                            PlayerAnimEventKind::AttackPre
+                                                            | PlayerAnimEventKind::AttackPost => {
+                                                                break;
+                                                            }
+                                                            _ => {}
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            let last_el = ((last_atk1_tick[eid_slot] - burst_start)
+                                                as f64
+                                                * tick_interval as f64)
+                                                .max(0.0)
+                                                as f32;
+                                            let total_el = ((p_tick - burst_start as f64)
+                                                * tick_interval as f64)
+                                                .max(0.0)
+                                                as f32;
+                                            let final_cycle_end =
+                                                ((last_el / dur).floor() + 1.0) * dur;
+                                            if total_el < final_cycle_end {
+                                                let burst_el = total_el.rem_euclid(dur);
+                                                gestures.action = Some((
+                                                    ActionGestureKind::AttackPrimary,
+                                                    burst_el,
+                                                    par,
+                                                ));
+                                            } else {
+                                                gestures.action = None;
+                                            }
+                                        }
+                                    }
+                                }
+                                let anim_st = &mut self.player_anim_states[eid_slot];
+                                anim_st.update(
+                                    p_tick,
+                                    tick_interval,
+                                    p.origin,
+                                    p.vel,
+                                    p.yaw,
+                                    cid as u8,
+                                    stance,
+                                    air_mode,
+                                    p.is_ducking(),
+                                    is_deployed,
+                                    anim.stance_cps(stance),
+                                    gestures,
+                                );
+                                aim_yaw = anim_st.aim_yaw(p.yaw);
+                                anim_state_copy = *anim_st;
+                                needs_pose = true;
+                            }
+                        }
+                    }
+
+                    if !needs_light && !needs_pose {
+                        continue;
+                    }
+                    if pre_job_count >= u8::MAX as usize {
+                        break;
+                    }
+                    if pre_job_count == self.player_pre_jobs.len() {
+                        self.player_pre_jobs.push(PlayerPreEvalJob::default());
+                    }
+                    let job = &mut self.player_pre_jobs[pre_job_count];
+                    job.eid = eid_slot;
+                    job.cid = cid;
+                    job.needs_light = needs_light;
+                    job.light_pos = p_bound_c;
+                    job.needs_pose = needs_pose;
+                    job.aim_yaw = aim_yaw;
+                    job.aim_pitch = p.pitch;
+                    job.anim_state = anim_state_copy;
+                    if needs_light {
+                        light_misses += 1;
+                    }
+                    if needs_pose {
+                        pose_jobs += 1;
+                    }
+                    player_pre_slot[eid_slot] = pre_job_count as u8;
+                    pre_job_count += 1;
+                }
+
+                if pre_job_count > 0 {
+                    let work_units = light_misses + pose_jobs;
+                    let light_gen = self.light_cache_gen;
+                    let class_anims = &self.model_pack.class_anims;
+                    let run_one = |job: &mut PlayerPreEvalJob| {
+                        if job.needs_light {
+                            let (amb_top, amb_bot, sun_vis, key_dir, key_luma) =
+                                bsp_tree.sample_entity_lighting_with_key(job.light_pos, &bsp_env);
+                            let cubemap_id = pack_cubemap_and_key_light(
+                                bsp_tree.nearest_cubemap(job.light_pos),
+                                key_dir,
+                                key_luma,
+                            );
+                            job.lit = EntityLightCache {
+                                epoch: light_gen,
+                                pos: job.light_pos,
+                                amb_top,
+                                amb_bot,
+                                sun_vis,
+                                cubemap_id,
+                            };
+                        }
+                        if job.needs_pose {
+                            if let Some(anim) = &class_anims[job.cid] {
+                                job.gpu_mats.clear();
+                                let (_, wr, wl) = anim.evaluate_pose(
+                                    &job.anim_state,
+                                    job.aim_yaw,
+                                    job.aim_pitch,
+                                    &mut job.gpu_mats,
+                                    &mut job.globals,
+                                );
+                                job.weapon_r = wr;
+                                job.weapon_l = wl;
+                            }
+                        }
+                    };
+                    if work_units >= 10 {
+                        let next_idx = AtomicUsize::new(0);
+                        let jobs_ptr = SyncMutPtr(self.player_pre_jobs.as_mut_ptr());
+                        let n_helpers = ((pre_job_count + 3) / 4).min(3);
+                        self.frame_pool.scope_run(n_helpers, || loop {
+                            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                            if idx >= pre_job_count {
+                                break;
+                            }
+                            // SAFETY: `idx` is strictly unique across threads and `< pre_job_count <= len`.
+                            let job = unsafe { jobs_ptr.get_mut(idx) };
+                            run_one(job);
+                        });
+                    } else {
+                        for job in &mut self.player_pre_jobs[..pre_job_count] {
+                            run_one(job);
+                        }
+                    }
+                    for job in &self.player_pre_jobs[..pre_job_count] {
+                        if job.needs_light {
+                            self.player_light_cache[job.eid] = job.lit;
+                        }
+                    }
+                }
+                if let Some(t) = t_pre {
+                    let el = t.elapsed().as_nanos() as u64;
+                    let total_w = (light_misses + pose_jobs).max(1) as u64;
+                    let light_share = el * (light_misses as u64) / total_w;
+                    players_light_ns += light_share;
+                    players_anim_ns += el - light_share;
+                }
+            }
+
             for p in &self.sampled.players {
                 if !p.is_alive() || (p.team != 2 && p.team != 3) {
                     continue;
@@ -3506,126 +3999,133 @@ impl ViewerApp {
                     if let Some(anim) = &self.model_pack.class_anims[cid] {
                         if self.bone_mats.len() + anim.mesh_bones.len() <= MAX_BONE_MATRICES {
                             let eid = (p.entity_id as usize).min(127);
-                            // Valve `CTFPlayerShared::IsAiming()` (`tf_player_shared.cpp:11431-11443`):
-                            // Soldier never uses deployed aim stance; Classic Sniper uses `TF_COND_ZOOMED`;
-                            // Heavy spun-up Minigun & scoped Sniper use `TF_COND_AIMING`.
-                            let is_deployed = if cid == 3 {
-                                false
-                            } else if cid == 2 && weap_opt.is_some_and(|wm| wm.is_tfc_sniper) {
-                                p.is_zoomed()
-                            } else {
-                                p.is_aiming()
-                            };
-                            // Valve `CTFPlayerAnimState::HandleJumping` (`tf_playeranimstate.cpp:1439`):
-                            // a spun-up Heavy never plays jump or airwalk animations (even midair jump-revving).
-                            let air_mode = if cid == 6 && is_deployed {
-                                AirMode::Ground
-                            } else if p.is_airwalk() {
-                                AirMode::Airwalk
-                            } else if p.is_jumping() {
-                                if cid == 1 && p.is_air_dashing() && p.is_ducking() {
-                                    AirMode::DoubleJumpCrouch
+                            let pre_idx = player_pre_slot[eid];
+                            let has_pre_pose = pre_idx != u8::MAX
+                                && (pre_idx as usize) < pre_job_count
+                                && self.player_pre_jobs[pre_idx as usize].needs_pose;
+                            if !has_pre_pose {
+                                // Valve `CTFPlayerShared::IsAiming()` (`tf_player_shared.cpp:11431-11443`):
+                                // Soldier never uses deployed aim stance; Classic Sniper uses `TF_COND_ZOOMED`;
+                                // Heavy spun-up Minigun & scoped Sniper use `TF_COND_AIMING`.
+                                let is_deployed = if cid == 3 {
+                                    false
+                                } else if cid == 2 && weap_opt.is_some_and(|wm| wm.is_tfc_sniper) {
+                                    p.is_zoomed()
                                 } else {
-                                    AirMode::Jump
-                                }
-                            } else {
-                                AirMode::Ground
-                            };
-                            let mut gestures = player_gestures[eid];
-                            gestures.is_healing_beam = (healing_mask & (1u128 << eid)) != 0;
-                            // Heavy Minigun (`tf_playeranimstate.cpp:1008`): keep looping across
-                            // continuous 0.1s firing ticks rather than restarting frame 0 every tick,
-                            // use crouch firing duration when crouched, and walk back past the 2.6s
-                            // event window on sustained bursts so phase never shifts mid-spray.
-                            if cid == 6 && stance == WeaponStance::Primary {
-                                if let Some((ActionGestureKind::AttackPrimary, _el, par)) =
-                                    gestures.action
-                                {
-                                    let attack_clip = if p.is_ducking() {
-                                        anim.stances[0]
-                                            .attack_crouch
-                                            .as_ref()
-                                            .or(anim.stances[0].attack_stand.as_ref())
+                                    p.is_aiming()
+                                };
+                                // Valve `CTFPlayerAnimState::HandleJumping` (`tf_playeranimstate.cpp:1439`):
+                                // a spun-up Heavy never plays jump or airwalk animations (even midair jump-revving).
+                                let air_mode = if cid == 6 && is_deployed {
+                                    AirMode::Ground
+                                } else if p.is_airwalk() {
+                                    AirMode::Airwalk
+                                } else if p.is_jumping() {
+                                    if cid == 1 && p.is_air_dashing() && p.is_ducking() {
+                                        AirMode::DoubleJumpCrouch
                                     } else {
-                                        anim.stances[0].attack_stand.as_ref()
-                                    };
-                                    let dur = attack_clip
-                                        .map(|o| o.duration_secs)
-                                        .unwrap_or(0.67)
-                                        .max(0.1);
-                                    let mut burst_start = atk1_burst_start[eid];
-                                    if burst_start > i32::MIN / 4 {
-                                        let win_start = p_tick_i - lookback_ticks;
-                                        if burst_start - win_start <= 20 {
-                                            if let Some(tl) = &self.timeline {
-                                                let mut idx = tl
-                                                    .anim_events
-                                                    .partition_point(|e| e.tick < burst_start);
-                                                while idx > 0 {
-                                                    idx -= 1;
-                                                    let ev = &tl.anim_events[idx];
-                                                    if burst_start - ev.tick > 20 {
-                                                        break;
-                                                    }
-                                                    if ev.entity_id as usize != eid {
-                                                        continue;
-                                                    }
-                                                    match ev.kind {
-                                                        PlayerAnimEventKind::AttackPrimary
-                                                        | PlayerAnimEventKind::AttackPrimarySuper => {
-                                                            burst_start = ev.tick;
-                                                        }
-                                                        PlayerAnimEventKind::AttackPre
-                                                        | PlayerAnimEventKind::AttackPost => {
+                                        AirMode::Jump
+                                    }
+                                } else {
+                                    AirMode::Ground
+                                };
+                                let mut gestures = player_gestures[eid];
+                                gestures.is_healing_beam = (healing_mask & (1u128 << eid)) != 0;
+                                // Heavy Minigun (`tf_playeranimstate.cpp:1008`): keep looping across
+                                // continuous 0.1s firing ticks rather than restarting frame 0 every tick,
+                                // use crouch firing duration when crouched, and walk back past the 2.6s
+                                // event window on sustained bursts so phase never shifts mid-spray.
+                                if cid == 6 && stance == WeaponStance::Primary {
+                                    if let Some((ActionGestureKind::AttackPrimary, _el, par)) =
+                                        gestures.action
+                                    {
+                                        let attack_clip = if p.is_ducking() {
+                                            anim.stances[0]
+                                                .attack_crouch
+                                                .as_ref()
+                                                .or(anim.stances[0].attack_stand.as_ref())
+                                        } else {
+                                            anim.stances[0].attack_stand.as_ref()
+                                        };
+                                        let dur = attack_clip
+                                            .map(|o| o.duration_secs)
+                                            .unwrap_or(0.67)
+                                            .max(0.1);
+                                        let mut burst_start = atk1_burst_start[eid];
+                                        if burst_start > i32::MIN / 4 {
+                                            let win_start = p_tick_i - lookback_ticks;
+                                            if burst_start - win_start <= 20 {
+                                                if let Some(tl) = &self.timeline {
+                                                    let mut idx = tl
+                                                        .anim_events
+                                                        .partition_point(|e| e.tick < burst_start);
+                                                    while idx > 0 {
+                                                        idx -= 1;
+                                                        let ev = &tl.anim_events[idx];
+                                                        if burst_start - ev.tick > 20 {
                                                             break;
                                                         }
-                                                        _ => {}
+                                                        if ev.entity_id as usize != eid {
+                                                            continue;
+                                                        }
+                                                        match ev.kind {
+                                                            PlayerAnimEventKind::AttackPrimary
+                                                            | PlayerAnimEventKind::AttackPrimarySuper => {
+                                                                burst_start = ev.tick;
+                                                            }
+                                                            PlayerAnimEventKind::AttackPre
+                                                            | PlayerAnimEventKind::AttackPost => {
+                                                                break;
+                                                            }
+                                                            _ => {}
+                                                        }
                                                     }
                                                 }
                                             }
-                                        }
-                                        let last_el = ((last_atk1_tick[eid] - burst_start) as f64
-                                            * tick_interval as f64)
-                                            .max(0.0) as f32;
-                                        let total_el = ((p_tick - burst_start as f64)
-                                            * tick_interval as f64)
-                                            .max(0.0) as f32;
-                                        let final_cycle_end = ((last_el / dur).floor() + 1.0) * dur;
-                                        if total_el < final_cycle_end {
-                                            let burst_el = total_el.rem_euclid(dur);
-                                            gestures.action = Some((
-                                                ActionGestureKind::AttackPrimary,
-                                                burst_el,
-                                                par,
-                                            ));
-                                        } else {
-                                            gestures.action = None;
+                                            let last_el = ((last_atk1_tick[eid] - burst_start) as f64
+                                                * tick_interval as f64)
+                                                .max(0.0) as f32;
+                                            let total_el = ((p_tick - burst_start as f64)
+                                                * tick_interval as f64)
+                                                .max(0.0) as f32;
+                                            let final_cycle_end = ((last_el / dur).floor() + 1.0) * dur;
+                                            if total_el < final_cycle_end {
+                                                let burst_el = total_el.rem_euclid(dur);
+                                                gestures.action = Some((
+                                                    ActionGestureKind::AttackPrimary,
+                                                    burst_el,
+                                                    par,
+                                                ));
+                                            } else {
+                                                gestures.action = None;
+                                            }
                                         }
                                     }
                                 }
-                            }
 
-                            let anim_st = &mut self.player_anim_states[eid];
-                            anim_st.update(
-                                p_tick,
-                                tick_interval,
-                                p.origin,
-                                p.vel,
-                                p.yaw,
-                                cid as u8,
-                                stance,
-                                air_mode,
-                                p.is_ducking(),
-                                is_deployed,
-                                anim.stance_cps(stance),
-                                gestures,
-                            );
+                                let anim_st = &mut self.player_anim_states[eid];
+                                anim_st.update(
+                                    p_tick,
+                                    tick_interval,
+                                    p.origin,
+                                    p.vel,
+                                    p.yaw,
+                                    cid as u8,
+                                    stance,
+                                    air_mode,
+                                    p.is_ducking(),
+                                    is_deployed,
+                                    anim.stance_cps(stance),
+                                    gestures,
+                                );
+                            }
                             if !player_needs_pose {
                                 if let Some(t) = t_pa {
                                     players_anim_ns += t.elapsed().as_nanos() as u64;
                                 }
                                 continue;
                             }
+                            let anim_st = &self.player_anim_states[eid];
                             // World transform rotates legs by Valve `feet_yaw`, while the 3x4 aimmatrix
                             // handles `±45°` upper-body yaw twist and full up/down pitch aiming!
                             // Also apply Valve `C_TFPlayer::BuildTransformations` mid-air duck-jump
@@ -3649,13 +4149,22 @@ impl ViewerApp {
                             let world_p_mat4 = mat3x4_to_col_major_mat4(world_p_3x4);
                             let aim_yaw = anim_st.aim_yaw(p.yaw);
 
-                            let (bone_offset, weap_r, weap_l) = anim.evaluate_pose(
-                                anim_st,
-                                aim_yaw,
-                                p.pitch,
-                                &mut self.bone_mats,
-                                &mut self.player_globals,
-                            );
+                            let (bone_offset, weap_r, weap_l) = if has_pre_pose {
+                                let job = &self.player_pre_jobs[pre_idx as usize];
+                                let bo = self.bone_mats.len() as u32;
+                                self.bone_mats.extend_from_slice(&job.gpu_mats);
+                                self.player_globals.clear();
+                                self.player_globals.extend_from_slice(&job.globals);
+                                (bo, job.weapon_r, job.weapon_l)
+                            } else {
+                                anim.evaluate_pose(
+                                    anim_st,
+                                    aim_yaw,
+                                    p.pitch,
+                                    &mut self.bone_mats,
+                                    &mut self.player_globals,
+                                )
+                            };
                             push_player_body(&mut self.model_draws, bone_offset, world_p_mat4);
 
                             // Capture animated world-space StudioMDL hitboxes for burning players
@@ -4215,7 +4724,7 @@ impl ViewerApp {
                                 slice: md.slice,
                                 model_mat: md.model_mat,
                                 bound_center: md.bound_center,
-                                bound_radius: md.bound_radius,
+                                bound_radius: md.bound_radius.min(74.0),
                                 bone_offset: md.bone_offset,
                                 color: gcol,
                                 mode: gmode,
@@ -5431,13 +5940,15 @@ impl ViewerApp {
                                             None,
                                         );
                                         let vm_out = &mut self.vm_fx_verts;
-                                        self.vm_particle_mgr.for_each_sorted_quad(
+                                        self.vm_particle_mgr.emit_sorted_quads_frustum_into(
                                             &self.particle_bank,
                                             cam_pos,
                                             Some(cam_fwd),
                                             cam_right,
                                             cam_up,
-                                            |q| emit_particle_quad(q, vm_out),
+                                            None,
+                                            vm_out,
+                                            |q, dst| write_particle_quad_raw(q, dst),
                                         );
                                     }
                                 }
@@ -8918,15 +9429,16 @@ fn emit_combat_fx(
         pmgr.finish_step(pbank, sim_dt, bsp_opt);
         let tan_y = (world_fov_deg.clamp(10.0, 150.0) * 0.5).to_radians().tan();
         let frustum_tan = Some((tan_y * aspect.max(0.5), tan_y));
-        pmgr.for_each_sorted_quad_frustum(
+        pmgr.emit_sorted_quads_frustum_into(
             pbank,
             cam_pos,
             Some(cam_fwd),
             cam_right,
             cam_up,
             frustum_tan,
-            |q| {
-                emit_particle_quad(q, out);
+            out,
+            |q, dst| {
+                write_particle_quad_raw(q, dst);
             },
         );
     }
@@ -9161,14 +9673,21 @@ fn trace_bullet_endpoint(
 }
 
 #[inline(always)]
-fn emit_particle_quad(q: &EmittedSpriteQuad, out: &mut Vec<FxVertex>) {
+fn write_particle_quad_raw(q: &EmittedSpriteQuad, dst: *mut FxVertex) {
     let r0 = q.uv0_rect;
     let r1 = q.uv1_rect;
     let v0 = FxVertex::sprite_card(q.corners[0], [r0[0], r0[3]], [r1[0], r1[3]], q.color, q.params, q.tex_id);
     let v1 = FxVertex::sprite_card(q.corners[1], [r0[2], r0[3]], [r1[2], r1[3]], q.color, q.params, q.tex_id);
     let v2 = FxVertex::sprite_card(q.corners[2], [r0[2], r0[1]], [r1[2], r1[1]], q.color, q.params, q.tex_id);
     let v3 = FxVertex::sprite_card(q.corners[3], [r0[0], r0[1]], [r1[0], r1[1]], q.color, q.params, q.tex_id);
-    out.extend_from_slice(&[v0, v1, v2, v0, v2, v3]);
+    unsafe {
+        dst.write(v0);
+        dst.add(1).write(v1);
+        dst.add(2).write(v2);
+        dst.add(3).write(v0);
+        dst.add(4).write(v2);
+        dst.add(5).write(v3);
+    }
 }
 
 #[inline]

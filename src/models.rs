@@ -10,7 +10,7 @@ use crate::anim::{
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::items_game::{player_bodygroup_bit, ItemSchema};
 use crate::mdl::{load_mdl, MdlAttachment, MdlBone, MdlHitbox, MdlSubmesh, ParsedMdl};
-use crate::paintkit::{remap_paintkit_item_def, PaintKitCatalog};
+use crate::paintkit::{remap_paintkit_item_def, PaintKitCatalog, PaintKitScratch};
 use crate::ragdoll::{
     fit_gib_piece_proxy, parse_phy_gib_props, GibPieceProxy, RagdollRig,
 };
@@ -3328,6 +3328,7 @@ fn finalize_weapon_cosmetics(
         }
     }
     if !att_jobs.is_empty() {
+        let t_att = std::time::Instant::now();
         process_demo_model_jobs(
             assets,
             stock_cache,
@@ -3339,6 +3340,7 @@ fn finalize_weapon_cosmetics(
             false,
             tex_stream.as_deref_mut(),
         );
+        crate::prof::mark("models.wc.att_jobs", t_att);
     }
 
     // 2. Load extra weapon skins (`skin >= 2`, e.g. Australium gold skins 8/9)
@@ -3382,6 +3384,7 @@ fn finalize_weapon_cosmetics(
         }
     }
     if !new_extra_mats.is_empty() {
+        let t_es = std::time::Instant::now();
         resolve_and_load_materials_parallel(
             assets,
             stock_cache,
@@ -3394,6 +3397,7 @@ fn finalize_weapon_cosmetics(
             n_threads,
             tex_stream.as_deref_mut(),
         );
+        crate::prof::mark("models.wc.extra_skins", t_es);
     }
     if !extra_skins_todo.is_empty() {
         let mut remap = ModelRemapScratch::new();
@@ -3481,35 +3485,48 @@ fn finalize_weapon_cosmetics(
         }
 
         if !unique_keys.is_empty() {
+            let t_pk = std::time::Instant::now();
             let synth_out: Vec<Mutex<Option<DecodedVtf>>> =
                 (0..unique_keys.len()).map(|_| Mutex::new(None)).collect();
             let next_pk = AtomicUsize::new(0);
             let cat_ref = &pack.paintkit_catalog;
+            // By the time War Paint synthesis runs, BSP & timeline loading are done: unlock full CPU
+            // parallelism (up to 16 threads) so independent War Paints saturate all SMT hardware threads!
+            let full_threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(n_threads)
+                .clamp(n_threads, 16);
             std::thread::scope(|s| {
-                let workers = n_threads.min(unique_keys.len()).max(1);
+                let workers = full_threads.min(unique_keys.len()).max(1);
                 let keys_ref = &unique_keys;
                 let out_ref = &synth_out;
                 let next_ref = &next_pk;
                 for _ in 0..workers {
-                    s.spawn(move || loop {
-                        let i = next_ref.fetch_add(1, Ordering::Relaxed);
-                        if i >= keys_ref.len() {
-                            break;
-                        }
-                        let (k, orig_def) = keys_ref[i];
-                        if let Some(vtf) = cat_ref.synthesize_weapon_albedo(
-                            assets,
-                            k.pk_id,
-                            orig_def,
-                            k.wear,
-                            k.seed,
-                            k.eff_team,
-                        ) {
-                            *out_ref[i].lock().unwrap() = Some(vtf);
+                    s.spawn(move || {
+                        let mut scratch = PaintKitScratch::default();
+                        loop {
+                            let i = next_ref.fetch_add(1, Ordering::Relaxed);
+                            if i >= keys_ref.len() {
+                                break;
+                            }
+                            let (k, orig_def) = keys_ref[i];
+                            if let Some(vtf) = cat_ref.synthesize_weapon_albedo_with_scratch(
+                                assets,
+                                k.pk_id,
+                                orig_def,
+                                k.wear,
+                                k.seed,
+                                k.eff_team,
+                                &mut scratch,
+                            ) {
+                                *out_ref[i].lock().unwrap() = Some(vtf);
+                            }
                         }
                     });
                 }
             });
+            crate::prof::mark("models.wc.paintkit_synth", t_pk);
+            let t_pk_pack = std::time::Instant::now();
 
             // Upload synthesized War Paint textures into `pack.textures`
             let mut synth_slots: Vec<Option<u32>> = vec![None; unique_keys.len()];
@@ -3567,6 +3584,7 @@ fn finalize_weapon_cosmetics(
                         .insert((tgt.cos_id, tgt.wmi, tgt.team), sl);
                 }
             }
+            crate::prof::mark("models.wc.paintkit_pack", t_pk_pack);
         }
     }
 

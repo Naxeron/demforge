@@ -56,17 +56,10 @@ void main() {
         return;
     }
 
-    if ((pc.mode_flags & 1u) != 0u) {
-        // Premultiplied RGBA8 font glyph atlas: white glyph body + black outline/dropshadow
-        // halo combined in one texel -> tint white glyph body by `v_color.rgb`, keep halo black!
-        float a = tex.a * v_color.a;
-        vec3 straight_srgb = tex.a > 1e-5 ? clamp(tex.rgb / tex.a, 0.0, 1.0) * v_color.rgb : vec3(0.0);
-        out_color = vec4(srgb_to_linear(straight_srgb) * a, a);
-        return;
-    }
-
-    // Standard VGUI2 straight-alpha VTF material or solid colored quad
+    // Unified single `srgb_to_linear` path for premultiplied glyph atlas (bit 0) and standard VGUI2 quads
     float a = tex.a * v_color.a;
-    vec3 col_srgb = clamp(tex.rgb * v_color.rgb, 0.0, 1.0);
+    vec3 col_srgb = ((pc.mode_flags & 1u) != 0u)
+        ? (tex.a > 1e-5 ? clamp(tex.rgb / tex.a, 0.0, 1.0) * v_color.rgb : vec3(0.0))
+        : clamp(tex.rgb * v_color.rgb, 0.0, 1.0);
     out_color = vec4(srgb_to_linear(col_srgb) * a, a);
 }

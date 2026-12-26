@@ -125,51 +125,77 @@ void main() {
         return;
     }
 
-    // Horizon-based GTAO over 4 rotated directions x 3 steps per side (inversesqrt + hoisted inv_r2!)
+    // Horizon-based GTAO over 4 rotated directions x 3 steps per side:
+    // hoists per-step fractions & issues all 6 depth fetches per direction in parallel (6x TMU ILP!)
+    // while preserving 100% bit-exact angles & math!
     float inv_r2 = 1.0 / ((radius_hu * 1.65) * (radius_hu * 1.65));
     float noise = ign(vec2(gid));
     float step_jitter = ign(vec2(gid) + vec2(37.0, 17.0));
     float occ = 0.0;
     const int DIRS = 4;
     const int STEPS = 3;
-
+    float frac_s[3];
+    for (int s = 0; s < STEPS; ++s) {
+        float f = (float(s + 1) - 0.5 + step_jitter * 0.5) * (1.0 / float(STEPS));
+        frac_s[s] = f * f * 0.85 + f * 0.15;
+    }
     for (int i = 0; i < DIRS; ++i) {
         float ang = (float(i) + noise) * (3.14159265 / float(DIRS));
         vec2 dir = vec2(cos(ang), sin(ang)) * max_rad;
 
+        vec2 off0 = dir * frac_s[0];
+        vec2 off1 = dir * frac_s[1];
+        vec2 off2 = dir * frac_s[2];
+
+        vec2 suv_p0 = v_uv + off0;
+        vec2 suv_p1 = v_uv + off1;
+        vec2 suv_p2 = v_uv + off2;
+        vec2 suv_n0 = v_uv - off0;
+        vec2 suv_n1 = v_uv - off1;
+        vec2 suv_n2 = v_uv - off2;
+
+        // Issue all 6 depth fetches back-to-back so the TMU hides L2/DDR4 latency,
+        // using the exact original `pc.uv_bounds.xy + suv * vp_span` FMA for 100% bit-exact parity!
+        float ds_p0 = (suv_p0.x > 0.002 && suv_p0.x < 0.998 && suv_p0.y > 0.002 && suv_p0.y < 0.998)
+            ? textureLod(u_depth, clamp(pc.uv_bounds.xy + suv_p0 * vp_span, uv_min, uv_max), 0.0).r : 0.0;
+        float ds_n0 = (suv_n0.x > 0.002 && suv_n0.x < 0.998 && suv_n0.y > 0.002 && suv_n0.y < 0.998)
+            ? textureLod(u_depth, clamp(pc.uv_bounds.xy + suv_n0 * vp_span, uv_min, uv_max), 0.0).r : 0.0;
+        float ds_p1 = (suv_p1.x > 0.002 && suv_p1.x < 0.998 && suv_p1.y > 0.002 && suv_p1.y < 0.998)
+            ? textureLod(u_depth, clamp(pc.uv_bounds.xy + suv_p1 * vp_span, uv_min, uv_max), 0.0).r : 0.0;
+        float ds_n1 = (suv_n1.x > 0.002 && suv_n1.x < 0.998 && suv_n1.y > 0.002 && suv_n1.y < 0.998)
+            ? textureLod(u_depth, clamp(pc.uv_bounds.xy + suv_n1 * vp_span, uv_min, uv_max), 0.0).r : 0.0;
+        float ds_p2 = (suv_p2.x > 0.002 && suv_p2.x < 0.998 && suv_p2.y > 0.002 && suv_p2.y < 0.998)
+            ? textureLod(u_depth, clamp(pc.uv_bounds.xy + suv_p2 * vp_span, uv_min, uv_max), 0.0).r : 0.0;
+        float ds_n2 = (suv_n2.x > 0.002 && suv_n2.x < 0.998 && suv_n2.y > 0.002 && suv_n2.y < 0.998)
+            ? textureLod(u_depth, clamp(pc.uv_bounds.xy + suv_n2 * vp_span, uv_min, uv_max), 0.0).r : 0.0;
+
         float max_sin_pos = bias;
         float max_sin_neg = bias;
 
-        for (int s = 1; s <= STEPS; ++s) {
-            float frac = (float(s) - 0.5 + step_jitter * 0.5) * (1.0 / float(STEPS));
-            frac = frac * frac * 0.85 + frac * 0.15;
-            vec2 step_off = dir * frac;
+        vec2 suvs_p[3] = vec2[3](suv_p0, suv_p1, suv_p2);
+        vec2 suvs_n[3] = vec2[3](suv_n0, suv_n1, suv_n2);
+        float dss_p[3] = float[3](ds_p0, ds_p1, ds_p2);
+        float dss_n[3] = float[3](ds_n0, ds_n1, ds_n2);
 
-            vec2 suv_p = v_uv + step_off;
-            if (suv_p.x > 0.002 && suv_p.x < 0.998 && suv_p.y > 0.002 && suv_p.y < 0.998) {
-                float ds = textureLod(u_depth, clamp(pc.uv_bounds.xy + suv_p * vp_span, uv_min, uv_max), 0.0).r;
-                if (ds > SKY3D_MAX_D * 1.1 && ds < PLAYABLE_MAX_D - 1e-5) {
-                    vec3 diff = view_pos_from_uv(suv_p, linear_depth_from_buf(ds)) - P;
-                    float d2 = dot(diff, diff);
-                    float falloff = clamp(1.0 - d2 * inv_r2, 0.0, 1.0);
-                    float sh = dot(diff, N) * inversesqrt(max(d2, 1e-6));
-                    if (sh > max_sin_pos) {
-                        max_sin_pos = mix(max_sin_pos, sh, falloff);
-                    }
+        for (int s = 0; s < STEPS; ++s) {
+            float ds = dss_p[s];
+            if (ds > SKY3D_MAX_D * 1.1 && ds < PLAYABLE_MAX_D - 1e-5) {
+                vec3 diff = view_pos_from_uv(suvs_p[s], linear_depth_from_buf(ds)) - P;
+                float d2 = dot(diff, diff);
+                float falloff = clamp(1.0 - d2 * inv_r2, 0.0, 1.0);
+                float sh = dot(diff, N) * inversesqrt(max(d2, 1e-6));
+                if (sh > max_sin_pos) {
+                    max_sin_pos = mix(max_sin_pos, sh, falloff);
                 }
             }
-
-            vec2 suv_n = v_uv - step_off;
-            if (suv_n.x > 0.002 && suv_n.x < 0.998 && suv_n.y > 0.002 && suv_n.y < 0.998) {
-                float ds = textureLod(u_depth, clamp(pc.uv_bounds.xy + suv_n * vp_span, uv_min, uv_max), 0.0).r;
-                if (ds > SKY3D_MAX_D * 1.1 && ds < PLAYABLE_MAX_D - 1e-5) {
-                    vec3 diff = view_pos_from_uv(suv_n, linear_depth_from_buf(ds)) - P;
-                    float d2 = dot(diff, diff);
-                    float falloff = clamp(1.0 - d2 * inv_r2, 0.0, 1.0);
-                    float sh = dot(diff, N) * inversesqrt(max(d2, 1e-6));
-                    if (sh > max_sin_neg) {
-                        max_sin_neg = mix(max_sin_neg, sh, falloff);
-                    }
+            float dsn = dss_n[s];
+            if (dsn > SKY3D_MAX_D * 1.1 && dsn < PLAYABLE_MAX_D - 1e-5) {
+                vec3 diff = view_pos_from_uv(suvs_n[s], linear_depth_from_buf(dsn)) - P;
+                float d2 = dot(diff, diff);
+                float falloff = clamp(1.0 - d2 * inv_r2, 0.0, 1.0);
+                float sh = dot(diff, N) * inversesqrt(max(d2, 1e-6));
+                if (sh > max_sin_neg) {
+                    max_sin_neg = mix(max_sin_neg, sh, falloff);
                 }
             }
         }

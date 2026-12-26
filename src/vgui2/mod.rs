@@ -345,7 +345,7 @@ mod tests {
         let scheme = VguiScheme::load(&fs);
         let mut fonts = font::VguiFontManager::load(&fs, &scheme);
         let spec = scheme::ResolvedFontSpec {
-            face_name: "TF2 Secondary".to_owned(),
+            face_name: std::sync::Arc::from("TF2 Secondary"),
             tall_px: 16,
             weight: 500,
             blur_px: 0,
@@ -463,7 +463,7 @@ mod tests {
         scheme.fonts.insert(
             "testfont".to_owned(),
             vec![scheme::SchemeFontTier {
-                face_name: "TF2 Build".to_owned(),
+                face_name: std::sync::Arc::from("TF2 Build"),
                 tall: 24,
                 weight: 700,
                 blur: 0,
@@ -481,7 +481,7 @@ mod tests {
         );
         // At 1440p (above 1199), must select the 1000..1199 variant and scale tall proportionally!
         let f1440 = scheme.resolve_font("TestFont", 1440, false);
-        assert_eq!(f1440.face_name, "TF2 Build");
+        assert_eq!(&*f1440.face_name, "TF2 Build");
         assert!(f1440.tall_px >= 28 && f1440.tall_px <= 30, "got tall_px={}", f1440.tall_px);
     }
 

@@ -400,22 +400,37 @@ impl VguiSurface {
         let oy = self.vp_y as f32 + y;
         let c = color.to_rgba_u8();
         const SEGS: usize = 6;
+        static CORNER_SC: std::sync::OnceLock<[[(f32, f32); SEGS + 1]; 4]> =
+            std::sync::OnceLock::new();
+        let corner_sc = CORNER_SC.get_or_init(|| {
+            let ranges = [
+                (std::f32::consts::PI, 1.5 * std::f32::consts::PI),
+                (1.5 * std::f32::consts::PI, std::f32::consts::TAU),
+                (0.0, std::f32::consts::FRAC_PI_2),
+                (std::f32::consts::FRAC_PI_2, std::f32::consts::PI),
+            ];
+            let mut tbl = [[(0.0f32, 0.0f32); SEGS + 1]; 4];
+            for (ci, &(a0, a1)) in ranges.iter().enumerate() {
+                for s in 0..=SEGS {
+                    let t = s as f32 / SEGS as f32;
+                    let ang = a0 + (a1 - a0) * t;
+                    tbl[ci][s] = ang.sin_cos();
+                }
+            }
+            tbl
+        });
         let mut ring = [[0.0f32; 2]; 4 * (SEGS + 1)];
         let mut ring_len = 0usize;
 
         let corners = [
-            // (center_x, center_y, start_angle, end_angle, rounded)
-            (ox + r, oy + r, std::f32::consts::PI, 1.5 * std::f32::consts::PI, (corner_mask & 1) != 0, [ox, oy]),
-            (ox + w - r, oy + r, 1.5 * std::f32::consts::PI, std::f32::consts::TAU, (corner_mask & 2) != 0, [ox + w, oy]),
-            (ox + w - r, oy + h - r, 0.0, std::f32::consts::FRAC_PI_2, (corner_mask & 8) != 0, [ox + w, oy + h]),
-            (ox + r, oy + h - r, std::f32::consts::FRAC_PI_2, std::f32::consts::PI, (corner_mask & 4) != 0, [ox, oy + h]),
+            (ox + r, oy + r, (corner_mask & 1) != 0, [ox, oy]),
+            (ox + w - r, oy + r, (corner_mask & 2) != 0, [ox + w, oy]),
+            (ox + w - r, oy + h - r, (corner_mask & 8) != 0, [ox + w, oy + h]),
+            (ox + r, oy + h - r, (corner_mask & 4) != 0, [ox, oy + h]),
         ];
-        for (cx, cy, a0, a1, is_r, sharp) in corners {
+        for (ci, (cx, cy, is_r, sharp)) in corners.into_iter().enumerate() {
             if is_r {
-                for s in 0..=SEGS {
-                    let t = s as f32 / SEGS as f32;
-                    let ang = a0 + (a1 - a0) * t;
-                    let (sa, ca) = ang.sin_cos();
+                for &(sa, ca) in &corner_sc[ci] {
                     ring[ring_len] = [cx + r * ca, cy + r * sa];
                     ring_len += 1;
                 }

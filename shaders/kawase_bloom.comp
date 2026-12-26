@@ -72,22 +72,13 @@ void main() {
     float16_t k = float16_t(max(u_post.bloom_params.y, 1e-4));
     float16_t inv_4k = float16_t(1.0 / (4.0 * max(u_post.bloom_params.y, 1e-4) + 1e-5));
     float16_t clamp_max = float16_t(min(max(u_post.bloom_params.z, 0.5), 60000.0));
+    const f16vec3 LUMA = f16vec3(0.2126hf, 0.7152hf, 0.0722hf);
 
-    f16vec3 a = f16vec3(textureLod(u_tex0, clamp(c + vec2(-2.0, -2.0) * tx, uv_min, uv_max), 0.0).rgb);
-    f16vec3 b = f16vec3(textureLod(u_tex0, clamp(c + vec2( 0.0, -2.0) * tx, uv_min, uv_max), 0.0).rgb);
-    f16vec3 d = f16vec3(textureLod(u_tex0, clamp(c + vec2( 2.0, -2.0) * tx, uv_min, uv_max), 0.0).rgb);
+    // Stream Karis groups incrementally so peak live VGPRs drop from 40 (6 waves) -> ~24 (10 waves on GFX9)!
     f16vec3 e = f16vec3(textureLod(u_tex0, clamp(c + vec2(-1.0, -1.0) * tx, uv_min, uv_max), 0.0).rgb);
     f16vec3 f = f16vec3(textureLod(u_tex0, clamp(c + vec2( 1.0, -1.0) * tx, uv_min, uv_max), 0.0).rgb);
-    f16vec3 g = f16vec3(textureLod(u_tex0, clamp(c + vec2(-2.0,  0.0) * tx, uv_min, uv_max), 0.0).rgb);
-    f16vec3 h = f16vec3(textureLod(u_tex0, clamp(c,                         uv_min, uv_max), 0.0).rgb);
-    f16vec3 i = f16vec3(textureLod(u_tex0, clamp(c + vec2( 2.0,  0.0) * tx, uv_min, uv_max), 0.0).rgb);
     f16vec3 j = f16vec3(textureLod(u_tex0, clamp(c + vec2(-1.0,  1.0) * tx, uv_min, uv_max), 0.0).rgb);
     f16vec3 k_s = f16vec3(textureLod(u_tex0, clamp(c + vec2( 1.0,  1.0) * tx, uv_min, uv_max), 0.0).rgb);
-    f16vec3 l = f16vec3(textureLod(u_tex0, clamp(c + vec2(-2.0,  2.0) * tx, uv_min, uv_max), 0.0).rgb);
-    f16vec3 m = f16vec3(textureLod(u_tex0, clamp(c + vec2( 0.0,  2.0) * tx, uv_min, uv_max), 0.0).rgb);
-    f16vec3 n = f16vec3(textureLod(u_tex0, clamp(c + vec2( 2.0,  2.0) * tx, uv_min, uv_max), 0.0).rgb);
-
-    const f16vec3 LUMA = f16vec3(0.2126hf, 0.7152hf, 0.0722hf);
     float16_t lum = (
         clamp(dot(e, LUMA), 0.0hf, 1.25hf) +
         clamp(dot(f, LUMA), 0.0hf, 1.25hf) +
@@ -95,57 +86,71 @@ void main() {
         clamp(dot(k_s, LUMA), 0.0hf, 1.25hf)
     ) * 0.25hf;
 
-    a = soft_bright_custom(a, thresh, k, inv_4k, clamp_max);
-    b = soft_bright_custom(b, thresh, k, inv_4k, clamp_max);
-    d = soft_bright_custom(d, thresh, k, inv_4k, clamp_max);
-    e = soft_bright_custom(e, thresh, k, inv_4k, clamp_max);
-    f = soft_bright_custom(f, thresh, k, inv_4k, clamp_max);
-    g = soft_bright_custom(g, thresh, k, inv_4k, clamp_max);
-    h = soft_bright_custom(h, thresh, k, inv_4k, clamp_max);
-    i = soft_bright_custom(i, thresh, k, inv_4k, clamp_max);
-    j = soft_bright_custom(j, thresh, k, inv_4k, clamp_max);
-    k_s = soft_bright_custom(k_s, thresh, k, inv_4k, clamp_max);
-    l = soft_bright_custom(l, thresh, k, inv_4k, clamp_max);
-    m = soft_bright_custom(m, thresh, k, inv_4k, clamp_max);
-    n = soft_bright_custom(n, thresh, k, inv_4k, clamp_max);
+    f16vec3 g0 = (soft_bright_custom(e, thresh, k, inv_4k, clamp_max)
+                + soft_bright_custom(f, thresh, k, inv_4k, clamp_max)
+                + soft_bright_custom(j, thresh, k, inv_4k, clamp_max)
+                + soft_bright_custom(k_s, thresh, k, inv_4k, clamp_max)) * 0.25hf;
+    float16_t w_sum = karis_weight(g0) * 0.50hf;
+    f16vec3 col_acc = g0 * w_sum;
 
-    f16vec3 g0 = (e + f + j + k_s) * 0.25hf;
-    f16vec3 g1 = (a + b + g + h) * 0.25hf;
-    f16vec3 g2 = (b + d + h + i) * 0.25hf;
-    f16vec3 g3 = (g + h + l + m) * 0.25hf;
-    f16vec3 g4 = (h + i + m + n) * 0.25hf;
+    f16vec3 h = soft_bright_custom(f16vec3(textureLod(u_tex0, clamp(c, uv_min, uv_max), 0.0).rgb), thresh, k, inv_4k, clamp_max);
+    f16vec3 b = soft_bright_custom(f16vec3(textureLod(u_tex0, clamp(c + vec2( 0.0, -2.0) * tx, uv_min, uv_max), 0.0).rgb), thresh, k, inv_4k, clamp_max);
+    f16vec3 g = soft_bright_custom(f16vec3(textureLod(u_tex0, clamp(c + vec2(-2.0,  0.0) * tx, uv_min, uv_max), 0.0).rgb), thresh, k, inv_4k, clamp_max);
+    f16vec3 i = soft_bright_custom(f16vec3(textureLod(u_tex0, clamp(c + vec2( 2.0,  0.0) * tx, uv_min, uv_max), 0.0).rgb), thresh, k, inv_4k, clamp_max);
+    f16vec3 m = soft_bright_custom(f16vec3(textureLod(u_tex0, clamp(c + vec2( 0.0,  2.0) * tx, uv_min, uv_max), 0.0).rgb), thresh, k, inv_4k, clamp_max);
 
-    float16_t w0 = karis_weight(g0) * 0.50hf;
-    float16_t w1 = karis_weight(g1) * 0.125hf;
-    float16_t w2 = karis_weight(g2) * 0.125hf;
-    float16_t w3 = karis_weight(g3) * 0.125hf;
-    float16_t w4 = karis_weight(g4) * 0.125hf;
-    f16vec3 col = (g0 * w0 + g1 * w1 + g2 * w2 + g3 * w3 + g4 * w4) / max(w0 + w1 + w2 + w3 + w4, 1e-4hf);
+    {
+        f16vec3 a = soft_bright_custom(f16vec3(textureLod(u_tex0, clamp(c + vec2(-2.0, -2.0) * tx, uv_min, uv_max), 0.0).rgb), thresh, k, inv_4k, clamp_max);
+        f16vec3 g1 = (a + b + g + h) * 0.25hf;
+        float16_t w1 = karis_weight(g1) * 0.125hf;
+        col_acc += g1 * w1;
+        w_sum += w1;
+    }
+    {
+        f16vec3 d = soft_bright_custom(f16vec3(textureLod(u_tex0, clamp(c + vec2( 2.0, -2.0) * tx, uv_min, uv_max), 0.0).rgb), thresh, k, inv_4k, clamp_max);
+        f16vec3 g2 = (b + d + h + i) * 0.25hf;
+        float16_t w2 = karis_weight(g2) * 0.125hf;
+        col_acc += g2 * w2;
+        w_sum += w2;
+    }
+    {
+        f16vec3 l = soft_bright_custom(f16vec3(textureLod(u_tex0, clamp(c + vec2(-2.0,  2.0) * tx, uv_min, uv_max), 0.0).rgb), thresh, k, inv_4k, clamp_max);
+        f16vec3 g3 = (g + h + l + m) * 0.25hf;
+        float16_t w3 = karis_weight(g3) * 0.125hf;
+        col_acc += g3 * w3;
+        w_sum += w3;
+    }
+    {
+        f16vec3 n = soft_bright_custom(f16vec3(textureLod(u_tex0, clamp(c + vec2( 2.0,  2.0) * tx, uv_min, uv_max), 0.0).rgb), thresh, k, inv_4k, clamp_max);
+        f16vec3 g4 = (h + i + m + n) * 0.25hf;
+        float16_t w4 = karis_weight(g4) * 0.125hf;
+        col_acc += g4 * w4;
+        w_sum += w4;
+    }
+    f16vec3 col = col_acc / max(w_sum, 1e-4hf);
     imageStore(u_dst, gid, vec4(vec3(col), float(lum)));
 
 #elif defined(KAWASE_DOWN)
-    // 13-tap Jimenez/CoD downsample (hardware CLAMP_TO_EDGE + packed FP16 math!)
+    // 13-tap Jimenez/CoD downsample (streamed FP16 accumulation -> minimal VGPR pressure!)
     vec2 tx = pc.src_info.xy;
     vec2 tx2 = tx * 2.0;
 
-    f16vec4 a = f16vec4(textureLod(u_tex0, uv + vec2(-tx2.x, -tx2.y), 0.0));
-    f16vec4 b = f16vec4(textureLod(u_tex0, uv + vec2(   0.0, -tx2.y), 0.0));
-    f16vec4 d = f16vec4(textureLod(u_tex0, uv + vec2( tx2.x, -tx2.y), 0.0));
-    f16vec4 e = f16vec4(textureLod(u_tex0, uv + vec2( -tx.x,  -tx.y), 0.0));
-    f16vec4 f = f16vec4(textureLod(u_tex0, uv + vec2(  tx.x,  -tx.y), 0.0));
-    f16vec4 g = f16vec4(textureLod(u_tex0, uv + vec2(-tx2.x,    0.0), 0.0));
-    f16vec4 h = f16vec4(textureLod(u_tex0, uv,                        0.0));
-    f16vec4 i = f16vec4(textureLod(u_tex0, uv + vec2( tx2.x,    0.0), 0.0));
-    f16vec4 j = f16vec4(textureLod(u_tex0, uv + vec2( -tx.x,   tx.y), 0.0));
-    f16vec4 k = f16vec4(textureLod(u_tex0, uv + vec2(  tx.x,   tx.y), 0.0));
-    f16vec4 l = f16vec4(textureLod(u_tex0, uv + vec2(-tx2.x,  tx2.y), 0.0));
-    f16vec4 m = f16vec4(textureLod(u_tex0, uv + vec2(   0.0,  tx2.y), 0.0));
-    f16vec4 n = f16vec4(textureLod(u_tex0, uv + vec2( tx2.x,  tx2.y), 0.0));
-
-    f16vec4 out_v = h * 0.125hf
-        + (e + f + j + k) * 0.125hf
-        + (b + g + i + m) * 0.0625hf
-        + (a + d + l + n) * 0.03125hf;
+    f16vec4 out_v = f16vec4(textureLod(u_tex0, uv, 0.0)) * 0.125hf;
+    f16vec4 inner = f16vec4(textureLod(u_tex0, uv + vec2(-tx.x, -tx.y), 0.0))
+                  + f16vec4(textureLod(u_tex0, uv + vec2( tx.x, -tx.y), 0.0))
+                  + f16vec4(textureLod(u_tex0, uv + vec2(-tx.x,  tx.y), 0.0))
+                  + f16vec4(textureLod(u_tex0, uv + vec2( tx.x,  tx.y), 0.0));
+    out_v += inner * 0.125hf;
+    f16vec4 card = f16vec4(textureLod(u_tex0, uv + vec2(   0.0, -tx2.y), 0.0))
+                 + f16vec4(textureLod(u_tex0, uv + vec2(-tx2.x,    0.0), 0.0))
+                 + f16vec4(textureLod(u_tex0, uv + vec2( tx2.x,    0.0), 0.0))
+                 + f16vec4(textureLod(u_tex0, uv + vec2(   0.0,  tx2.y), 0.0));
+    out_v += card * 0.0625hf;
+    f16vec4 corn = f16vec4(textureLod(u_tex0, uv + vec2(-tx2.x, -tx2.y), 0.0))
+                 + f16vec4(textureLod(u_tex0, uv + vec2( tx2.x, -tx2.y), 0.0))
+                 + f16vec4(textureLod(u_tex0, uv + vec2(-tx2.x,  tx2.y), 0.0))
+                 + f16vec4(textureLod(u_tex0, uv + vec2( tx2.x,  tx2.y), 0.0));
+    out_v += corn * 0.03125hf;
     imageStore(u_dst, gid, vec4(out_v));
 
 #else
