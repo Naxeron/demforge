@@ -245,6 +245,87 @@ impl VguiSurface {
         self.tex_cache.retain(|_, v| v.is_some());
     }
 
+    /// Drain any queued GPU texture uploads immediately (e.g. right after background preload).
+    pub fn take_pending_uploads(&mut self) -> Vec<VguiTextureUpload> {
+        std::mem::take(&mut self.pending_uploads)
+    }
+
+    /// Preload & decode common VGUI2 VTF/VMT textures in parallel on background threads so
+    /// first-frame combat HUD / killfeed icon sheets incur zero synchronous VPK/VTF decode stalls.
+    pub fn preload_vgui_textures(&mut self, fs: &VguiFs, specs: &[(&str, bool)]) {
+        let mut to_load: Vec<(String, bool)> = Vec::new();
+        for &(raw_name, prepend_vgui) in specs {
+            let trimmed = raw_name.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut key = String::with_capacity(trimmed.len() + 2);
+            key.push(if prepend_vgui { 'v' } else { 'r' });
+            key.push(':');
+            for ch in trimmed.chars() {
+                if ch == '\\' {
+                    key.push('/');
+                } else {
+                    key.push(ch.to_ascii_lowercase());
+                }
+            }
+            if !self.tex_cache.contains_key(&key) && !to_load.iter().any(|(k, _)| k == &key) {
+                to_load.push((key, prepend_vgui));
+            }
+        }
+        if to_load.is_empty() {
+            return;
+        }
+        let n = to_load.len();
+        let slots: Vec<std::sync::Mutex<Option<(u32, u32, Vec<u8>, bool, bool)>>> =
+            (0..n).map(|_| std::sync::Mutex::new(None)).collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let workers = crate::sched::worker_threads_live().clamp(1, 6).min(n);
+        std::thread::scope(|s| {
+            let list = &to_load;
+            let slots_ref = &slots;
+            let next_ref = &next;
+            for _ in 0..workers {
+                s.spawn(move || {
+                    let _g = crate::sched::restrict_worker_live();
+                    loop {
+                        let i = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= list.len() {
+                            break;
+                        }
+                        let (ref cache_key, prepend_vgui) = list[i];
+                        let norm_path = &cache_key[2..];
+                        if let Some(res) = resolve_vgui_material_image(fs, norm_path, prepend_vgui) {
+                            *slots_ref[i].lock().unwrap() = Some(res);
+                        }
+                    }
+                });
+            }
+        });
+        for ((cache_key, _), slot) in to_load.into_iter().zip(slots.into_iter()) {
+            let resolved = slot.into_inner().unwrap();
+            let meta = resolved.map(|(w, h, rgba, additive, multiply)| {
+                let tex_id = self.next_tex_id;
+                self.next_tex_id += 1;
+                self.pending_uploads.push(VguiTextureUpload::Full {
+                    tex_id,
+                    width: w,
+                    height: h,
+                    rgba,
+                    linear_filter: true,
+                });
+                VguiTexMeta {
+                    tex_id,
+                    width: w,
+                    height: h,
+                    additive,
+                    multiply,
+                }
+            });
+            self.tex_cache.insert(cache_key, meta);
+        }
+    }
+
     /// Resolve and lazily load a VGUI material image path (e.g. `"../hud/health_bg"`,
     /// `"hud/health_color"`, `"vgui/crosshairs/crosshair5"`, `"replay/thumbnails/bg"`).
     /// Note: in VGUI2, `ImagePanel` & `ScalableImageBorder` prepend `"vgui/"` unless the path

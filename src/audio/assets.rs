@@ -708,7 +708,7 @@ impl SoundScriptDb {
             }
         }
         // 2. Explosion kind / weapon_id fallback
-        let script = match ev.kind {
+        let script = match ev.kind() {
             ExplosionKind::Jumper => "Weapon_RocketJumper.Explode",
             ExplosionKind::Flare => "Weapon_FlareGun.Detonate",
             ExplosionKind::Building => "Building_Sentrygun.Explode",

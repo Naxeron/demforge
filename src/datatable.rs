@@ -126,6 +126,24 @@ pub enum MuzzleFlashStyle {
 }
 
 impl MuzzleFlashStyle {
+    #[inline]
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Scattergun,
+            2 => Self::Shotgun,
+            3 => Self::Pistol,
+            4 => Self::Smg,
+            5 => Self::SniperRifle,
+            6 => Self::Revolver,
+            7 => Self::Syringe,
+            8 => Self::GrenadeLauncher,
+            9 => Self::PipeLauncher,
+            10 => Self::FlareGun,
+            11 => Self::Minigun,
+            _ => Self::None,
+        }
+    }
+
     /// Classify a TF2 weapon ServerClass name (`CTFScatterGun`, `CTFPistol_Scout`, etc.)
     /// into its exact Valve `MuzzleFlashParticleEffect` style.
     pub fn from_class_name(name: &str) -> Self {
@@ -240,6 +258,19 @@ pub enum BulletTracerStyle {
 }
 
 impl BulletTracerStyle {
+    #[inline]
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Minigun,
+            2 => Self::Scattergun,
+            3 => Self::Shotgun,
+            4 => Self::Pistol,
+            5 => Self::Shortstop,
+            6 => Self::SmgRevolver,
+            _ => Self::None,
+        }
+    }
+
     /// Classify a TF2 weapon ServerClass name (`CTFScatterGun`, `CTFPistol_Scout`, etc.)
     /// into its exact Valve `TracerEffect` bullet tracer style.
     pub fn from_class_name(name: &str) -> Self {

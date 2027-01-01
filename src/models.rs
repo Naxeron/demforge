@@ -394,11 +394,8 @@ pub struct CharFastIndex {
 }
 
 impl CharFastIndex {
-    pub fn build(
-        vertices: &[ModelVertex],
-        indices: &[u32],
-        materials: &[GpuModelMaterial],
-    ) -> Self {
+    #[inline]
+    fn mat_is_slow(m: &GpuModelMaterial) -> bool {
         const SLOW_EXTRA: u32 = MAT_EXTRA_UNLIT
             | MAT_EXTRA_TWO_TEXTURE
             | MAT_EXTRA_SINE_COLOR
@@ -408,14 +405,17 @@ impl CharFastIndex {
             | MAT_EXTRA_ANIM_BUMP
             | MAT_EXTRA_DETAIL_ADDITIVE_SELFILLUM
             | MAT_EXTRA_ANIM_BASE;
-        let mat_slow: Vec<bool> = materials
-            .iter()
-            .map(|m| {
-                (m.tex_slots[2] & SLOW_EXTRA) != 0
-                    || m.fx_slots[1] != 0
-                    || m.scroll_vel != [0.0; 4]
-            })
-            .collect();
+        (m.tex_slots[2] & SLOW_EXTRA) != 0
+            || m.fx_slots[1] != 0
+            || m.scroll_vel != [0.0; 4]
+    }
+
+    pub fn build(
+        vertices: &[ModelVertex],
+        indices: &[u32],
+        materials: &[GpuModelMaterial],
+    ) -> Self {
+        let mat_slow: Vec<bool> = materials.iter().map(Self::mat_is_slow).collect();
         let n_tris = indices.len() / 3;
         let n_words = (n_tris + 63) >> 6;
         let mut slow_bits = vec![0u64; n_words];
@@ -464,6 +464,132 @@ impl CharFastIndex {
         word_prefix.push(0u32);
         let mut acc = 0u32;
         for &w in &slow_bits {
+            acc += (w != 0) as u32;
+            word_prefix.push(acc);
+        }
+        Self {
+            slow_bits: slow_bits.into(),
+            word_prefix: word_prefix.into(),
+            n_tris,
+        }
+    }
+
+    /// Incrementally extend `base` (immutable 9 TF2 classes) with ONLY demo delta triangles!
+    /// Bit-exact identical to `CharFastIndex::build` over concatenated `(base + delta)`,
+    /// while completely skipping rescanning all base mercenary triangles on cold demo loads!
+    pub fn extend_from_base(
+        base: &Self,
+        base_vertices: &[ModelVertex],
+        delta_vertices: &[ModelVertex],
+        base_indices_len: usize,
+        delta_indices: &[u32],
+        base_materials: &[GpuModelMaterial],
+        delta_materials: &[GpuModelMaterial],
+    ) -> Self {
+        let base_n_tris = base_indices_len / 3;
+        let delta_n_tris = delta_indices.len() / 3;
+        if delta_n_tris == 0 && base.n_tris == base_n_tris {
+            return base.clone();
+        }
+        if base.n_tris != base_n_tris || (base_indices_len % 3) != 0 {
+            // Fallback for non-aligned synthetic base inputs
+            let mut all_v = Vec::with_capacity(base_vertices.len() + delta_vertices.len());
+            all_v.extend_from_slice(base_vertices);
+            all_v.extend_from_slice(delta_vertices);
+            let mut all_m = Vec::with_capacity(base_materials.len() + delta_materials.len());
+            all_m.extend_from_slice(base_materials);
+            all_m.extend_from_slice(delta_materials);
+            return Self::build(&all_v, delta_indices, &all_m);
+        }
+
+        let n_tris = base_n_tris + delta_n_tris;
+        let n_words = (n_tris + 63) >> 6;
+        let base_full_words = base_n_tris >> 6;
+        let base_words = base.slow_bits.len();
+
+        let mut mat_slow = Vec::with_capacity(base_materials.len() + delta_materials.len());
+        mat_slow.extend(base_materials.iter().map(Self::mat_is_slow));
+        mat_slow.extend(delta_materials.iter().map(Self::mat_is_slow));
+        let mat_len = mat_slow.len();
+        let base_v = base_vertices.len();
+
+        let tri_is_slow = |tri: &[u32], mat_slow_s: &[bool]| -> bool {
+            for &vi_u32 in &tri[..3] {
+                let vi = vi_u32 as usize;
+                let flags = if vi < base_v {
+                    base_vertices[vi].flags
+                } else {
+                    delta_vertices[vi - base_v].flags
+                };
+                let m = (flags >> 16) as usize;
+                if m >= mat_len || mat_slow_s[m] {
+                    return true;
+                }
+            }
+            false
+        };
+
+        let mut slow_bits = vec![0u64; n_words];
+        if base_words > 0 {
+            slow_bits[..base_words].copy_from_slice(&base.slow_bits[..base_words]);
+        }
+
+        // Complete the trailing partial word if `base_n_tris` wasn't a multiple of 64.
+        let tail_bit = base_n_tris & 63;
+        if tail_bit != 0 {
+            let mut mask = slow_bits[base_full_words];
+            let end_t = ((base_full_words + 1) << 6).min(n_tris);
+            let mat_slow_s = mat_slow.as_slice();
+            for t in base_n_tris..end_t {
+                let di = (t - base_n_tris) * 3;
+                if tri_is_slow(&delta_indices[di..di + 3], mat_slow_s) {
+                    mask |= 1u64 << (t & 63);
+                }
+            }
+            slow_bits[base_full_words] = mask;
+        }
+
+        let first_new_word = base_words;
+        if first_new_word < n_words {
+            let new_word_count = n_words - first_new_word;
+            let eval_new = |word_start: usize, out: &mut [u64]| {
+                let mat_slow_s = mat_slow.as_slice();
+                for (local_w, slot) in out.iter_mut().enumerate() {
+                    let w = word_start + local_w;
+                    let t0 = w << 6;
+                    let t1 = (t0 + 64).min(n_tris);
+                    let mut mask = 0u64;
+                    let d_start = (t0 - base_n_tris) * 3;
+                    let d_end = (t1 - base_n_tris) * 3;
+                    for (bit, tri) in delta_indices[d_start..d_end].chunks_exact(3).enumerate() {
+                        if tri_is_slow(tri, mat_slow_s) {
+                            mask |= 1u64 << bit;
+                        }
+                    }
+                    *slot = mask;
+                }
+            };
+            if new_word_count >= 2048 {
+                let workers = crate::sched::worker_threads_live().clamp(2, 8);
+                let chunk_words = (new_word_count + workers - 1) / workers;
+                std::thread::scope(|s| {
+                    for (ci, chunk) in slow_bits[first_new_word..]
+                        .chunks_mut(chunk_words)
+                        .enumerate()
+                    {
+                        let w_start = first_new_word + ci * chunk_words;
+                        s.spawn(move || eval_new(w_start, chunk));
+                    }
+                });
+            } else {
+                eval_new(first_new_word, &mut slow_bits[first_new_word..]);
+            }
+        }
+
+        let mut word_prefix = Vec::with_capacity(n_words + 1);
+        word_prefix.extend_from_slice(&base.word_prefix[..=base_full_words]);
+        let mut acc = word_prefix[base_full_words];
+        for &w in &slow_bits[base_full_words..] {
             acc += (w != 0) as u32;
             word_prefix.push(acc);
         }
@@ -529,12 +655,21 @@ impl CharFastIndex {
 
 /// Complete packed geometry, textures, skeletal animation sets, cosmetics, viewmodels, weapons, and live demo models.
 pub struct ClassModelPack {
+    /// Zero-copy base mercenary geometry & materials shared via `Arc<MappedFile>` from `BaseModelCache`!
+    /// Eliminates ~60 MiB RAM cloning on cold miss, ~60 MiB/demo duplication in `dmod_*.dfmod`,
+    /// AND ~60 MiB GPU ReBAR re-upload on every Studio demo switch!
+    pub base_vertices: crate::cache::PodBuf<ModelVertex>,
+    pub base_indices: crate::cache::PodBuf<u32>,
+    pub base_materials: crate::cache::PodBuf<GpuModelMaterial>,
+    /// Fingerprint identifying `base_*` geometry for safe persistent VRAM reuse across demo switches.
+    pub base_geo_fp: u64,
+    /// Per-demo delta vertices, global-indexed delta indices, and delta materials appended right after `base_*`.
     pub vertices: crate::cache::PodBuf<ModelVertex>,
     pub indices: crate::cache::PodBuf<u32>,
     pub textures: Vec<Arc<DecodedVtf>>,
     /// Dedicated model cubemaps (`0 = neutral fallback, 1 = effects/invun_red, 2 = effects/cubemapper`).
     pub cubemaps: Vec<Arc<DecodedCubemap>>,
-    /// Per-material TF2 `VertexLitGeneric` shading parameters (`$lightwarptexture`, `$phongexponenttexture`, etc.).
+    /// Per-demo delta TF2 `VertexLitGeneric` shading parameters appended right after `base_materials`.
     pub materials: crate::cache::PodBuf<GpuModelMaterial>,
     /// Precomputed O(1) fast-shader triangle index (zero-copy mmapped from `dmod_*.dfmod` on warm cache).
     pub char_fast_idx: CharFastIndex,
@@ -1368,6 +1503,7 @@ impl BaseModelCache {
             &unique_mats,
             special_mat_assets,
             &mut textures,
+            0,
             &mut materials,
             &mut vtf_cache,
             &mut mat_cache,
@@ -1631,13 +1767,28 @@ impl BaseModelCache {
         }
     }
 
-    /// Zero-copy pack shell for `dmod` warm-cache hits: supplies full mmapped `PodBuf` geometry &
-    /// delta textures directly without cloning `base.vertices`/`indices`/`materials` or parsing `vtf_cache`/`mat_cache`!
+    fn base_geo_fp(&self) -> u64 {
+        let mut h = crate::cache::Hasher64::new();
+        h.write_u64(self.vertices.len() as u64);
+        h.write_u64(self.indices.len() as u64);
+        h.write_u64(self.materials.len() as u64);
+        h.write_u64(self.textures.len() as u64);
+        for cid in 1..=9 {
+            h.write_u32(self.class_meshes[cid][0].first_index);
+            h.write_u32(self.class_meshes[cid][0].index_count);
+        }
+        h.write_u32(self.rocket_mesh.first_index);
+        h.write_u32(self.rocket_mesh.index_count);
+        h.finish()
+    }
+
+    /// Zero-copy pack shell for `dmod` warm-cache hits: shares base `PodBuf` geometry by `Arc`
+    /// refcount bump + supplies mmapped delta `PodBuf` geometry & delta textures directly!
     fn clone_into_pack_shell(
         &self,
-        vertices: crate::cache::PodBuf<ModelVertex>,
-        indices: crate::cache::PodBuf<u32>,
-        materials: crate::cache::PodBuf<GpuModelMaterial>,
+        delta_vertices: crate::cache::PodBuf<ModelVertex>,
+        delta_indices: crate::cache::PodBuf<u32>,
+        delta_materials: crate::cache::PodBuf<GpuModelMaterial>,
         delta_textures: Vec<Arc<DecodedVtf>>,
         char_fast_idx: CharFastIndex,
     ) -> ClassModelPack {
@@ -1645,11 +1796,15 @@ impl BaseModelCache {
         textures.extend(self.textures.iter().cloned());
         textures.extend(delta_textures);
         ClassModelPack {
-            vertices,
-            indices,
+            base_vertices: self.vertices.clone(),
+            base_indices: self.indices.clone(),
+            base_materials: self.materials.clone(),
+            base_geo_fp: self.base_geo_fp(),
+            vertices: delta_vertices,
+            indices: delta_indices,
             textures,
             cubemaps: self.cubemaps.clone(),
-            materials,
+            materials: delta_materials,
             char_fast_idx,
             class_meshes: self.class_meshes,
             class_bodyparts: self.class_bodyparts.clone(),
@@ -1692,11 +1847,15 @@ impl BaseModelCache {
         FxHashMap<String, MatCacheEntry>,
     ) {
         let pack = ClassModelPack {
-            vertices: self.vertices.clone(),
-            indices: self.indices.clone(),
+            base_vertices: self.vertices.clone(),
+            base_indices: self.indices.clone(),
+            base_materials: self.materials.clone(),
+            base_geo_fp: self.base_geo_fp(),
+            vertices: crate::cache::PodBuf::new(),
+            indices: crate::cache::PodBuf::new(),
             textures: self.textures.clone(),
             cubemaps: self.cubemaps.clone(),
-            materials: self.materials.clone(),
+            materials: crate::cache::PodBuf::new(),
             char_fast_idx: self.char_fast_idx.clone(),
             class_meshes: self.class_meshes,
             class_bodyparts: self.class_bodyparts.clone(),
@@ -1737,6 +1896,10 @@ impl BaseModelCache {
 impl ClassModelPack {
     pub fn empty() -> Self {
         Self {
+            base_vertices: crate::cache::PodBuf::new(),
+            base_indices: crate::cache::PodBuf::new(),
+            base_materials: crate::cache::PodBuf::Vec(vec![GpuModelMaterial::default()]),
+            base_geo_fp: 0,
             vertices: crate::cache::PodBuf::new(),
             indices: crate::cache::PodBuf::new(),
             textures: vec![Arc::new(DecodedVtf::solid_rgba8(
@@ -1746,7 +1909,7 @@ impl ClassModelPack {
                 true,
             ))],
             cubemaps: vec![Arc::new(fallback_char_cubemap())],
-            materials: crate::cache::PodBuf::Vec(vec![GpuModelMaterial::default()]),
+            materials: crate::cache::PodBuf::new(),
             char_fast_idx: CharFastIndex::default(),
             class_meshes: [[MeshSlice::default(); 4]; 10],
             class_bodyparts: std::array::from_fn(|_| Vec::new()),
@@ -1782,7 +1945,52 @@ impl ClassModelPack {
     }
 
     pub fn has_models(&self) -> bool {
-        !self.indices.is_empty()
+        !self.base_indices.is_empty() || !self.indices.is_empty()
+    }
+
+    #[inline]
+    pub fn total_vertices(&self) -> usize {
+        self.base_vertices.len() + self.vertices.len()
+    }
+
+    #[inline]
+    pub fn total_indices(&self) -> usize {
+        self.base_indices.len() + self.indices.len()
+    }
+
+    #[inline]
+    pub fn total_materials(&self) -> usize {
+        self.base_materials.len() + self.materials.len()
+    }
+
+    #[inline]
+    pub fn vertex_at(&self, i: usize) -> ModelVertex {
+        let bv = self.base_vertices.len();
+        if i < bv {
+            self.base_vertices[i]
+        } else {
+            self.vertices[i - bv]
+        }
+    }
+
+    #[inline]
+    pub fn index_at(&self, i: usize) -> u32 {
+        let bi = self.base_indices.len();
+        if i < bi {
+            self.base_indices[i]
+        } else {
+            self.indices[i - bi]
+        }
+    }
+
+    #[inline]
+    pub fn material_at(&self, i: usize) -> GpuModelMaterial {
+        let bm = self.base_materials.len();
+        if i < bm {
+            self.base_materials[i]
+        } else {
+            self.materials[i - bm]
+        }
     }
 
     /// Zero-allocation lookup of a BSP-seeded or shared dynamic prop entry by normalized
@@ -2054,7 +2262,15 @@ impl ClassModelPack {
             None,
             crate::cache::tf_dir_fingerprint(tf_dir),
         );
-        pack.char_fast_idx = CharFastIndex::build(&pack.vertices, &pack.indices, &pack.materials);
+        pack.char_fast_idx = CharFastIndex::extend_from_base(
+            &base.char_fast_idx,
+            &pack.base_vertices,
+            &pack.vertices,
+            pack.base_indices.len(),
+            &pack.indices,
+            &pack.base_materials,
+            &pack.materials,
+        );
         pack
     }
 
@@ -2798,7 +3014,15 @@ impl ClassModelPack {
                 sent_tex = pack.textures.len();
             }
         }
-        pack.char_fast_idx = CharFastIndex::build(&pack.vertices, &pack.indices, &pack.materials);
+        pack.char_fast_idx = CharFastIndex::extend_from_base(
+            &base.char_fast_idx,
+            &pack.base_vertices,
+            &pack.vertices,
+            pack.base_indices.len(),
+            &pack.indices,
+            &pack.base_materials,
+            &pack.materials,
+        );
         crate::prof::mark("models.stream_final_vm_arms", t_vm);
         (pack, sent_tex)
     }
@@ -3205,6 +3429,7 @@ fn finish_demo_models_stage_bc(
         &new_mats,
         pack.special_mat_assets,
         &mut pack.textures,
+        pack.base_materials.len(),
         pack.materials.make_mut(),
         vtf_cache,
         mat_cache,
@@ -3699,9 +3924,11 @@ fn finish_demo_models_stage_bc(
         }
     };
 
+    let base_v = pack.base_vertices.len() as u32;
+    let base_i = pack.base_indices.len() as u32;
     for ch in chunks {
-        let v_off = pack.vertices.len() as u32;
-        let idx_off = pack.indices.len() as u32;
+        let v_off = base_v + pack.vertices.len() as u32;
+        let idx_off = base_i + pack.indices.len() as u32;
         pack.vertices.make_mut().extend_from_slice(&ch.vertices);
         pack.indices
             .make_mut()
@@ -4165,6 +4392,7 @@ fn finalize_weapon_cosmetics(
             &new_extra_mats,
             pack.special_mat_assets,
             &mut pack.textures,
+            pack.base_materials.len(),
             pack.materials.make_mut(),
             vtf_cache,
             mat_cache,
@@ -4175,18 +4403,28 @@ fn finalize_weapon_cosmetics(
     }
     if !extra_skins_todo.is_empty() {
         let mut remap = ModelRemapScratch::new();
+        let mut lv = Vec::new();
+        let mut li = Vec::new();
+        let base_v = pack.base_vertices.len() as u32;
+        let base_i = pack.base_indices.len() as u32;
         for (wmi, sk, parsed, mats) in extra_skins_todo {
+            lv.clear();
+            li.clear();
             let sl = append_submeshes_by_pass(
                 &parsed,
                 &parsed.submeshes,
                 &mats,
                 mat_cache,
-                pack.vertices.make_mut(),
-                pack.indices.make_mut(),
+                &mut lv,
+                &mut li,
                 &mut remap,
             );
             if !sl.is_empty() {
-                pack.weapon_extra_skins.insert((wmi, sk), sl);
+                let v_off = base_v + pack.vertices.len() as u32;
+                let idx_off = base_i + pack.indices.len() as u32;
+                pack.vertices.make_mut().extend_from_slice(&lv);
+                pack.indices.make_mut().extend(li.iter().map(|&i| i + v_off));
+                pack.weapon_extra_skins.insert((wmi, sk), sl.shifted(idx_off));
             }
         }
     }
@@ -4305,7 +4543,8 @@ fn finalize_weapon_cosmetics(
             crate::prof::mark("models.wc.paintkit_synth", t_pk);
             let t_pk_pack = std::time::Instant::now();
 
-            // Upload synthesized War Paint textures into `pack.textures`
+            // Upload synthesized War Paint textures into `pack.textures` and stream them to Vulkan
+            // immediately so GPU DMA overlaps with War Paint geometry packing & CharFastIndex!
             let mut synth_slots: Vec<Option<u32>> = vec![None; unique_keys.len()];
             for (i, vtf_opt) in synth_out.into_iter().enumerate() {
                 if let Some(vtf) = vtf_opt {
@@ -4316,9 +4555,20 @@ fn finalize_weapon_cosmetics(
                     }
                 }
             }
+            if let Some(st) = tex_stream.as_deref_mut() {
+                if pack.textures.len() > *st.sent_tex {
+                    let chunk = pack.textures[*st.sent_tex..].to_vec();
+                    *st.sent_tex = pack.textures.len();
+                    (st.cb)(chunk);
+                }
+            }
 
             // Pack War Painted weapon slices, preserving non-painted submeshes (grenades, scopes, etc.)!
             let mut remap = ModelRemapScratch::new();
+            let mut lv = Vec::new();
+            let mut li = Vec::new();
+            let base_v = pack.base_vertices.len() as u32;
+            let base_i = pack.base_indices.len() as u32;
             for tgt in targets {
                 let Some(synth_slot) = synth_slots[tgt.synth_idx] else {
                     continue;
@@ -4345,6 +4595,8 @@ fn finalize_weapon_cosmetics(
                 if !proxy_mask.iter().any(|&b| b) && !proxy_mask.is_empty() {
                     proxy_mask[0] = true;
                 }
+                lv.clear();
+                li.clear();
                 let sl = append_submeshes_by_pass_albedo_override(
                     &parsed,
                     &parsed.submeshes,
@@ -4352,13 +4604,17 @@ fn finalize_weapon_cosmetics(
                     &proxy_mask,
                     synth_slot,
                     mat_cache,
-                    pack.vertices.make_mut(),
-                    pack.indices.make_mut(),
+                    &mut lv,
+                    &mut li,
                     &mut remap,
                 );
                 if !sl.is_empty() {
+                    let v_off = base_v + pack.vertices.len() as u32;
+                    let idx_off = base_i + pack.indices.len() as u32;
+                    pack.vertices.make_mut().extend_from_slice(&lv);
+                    pack.indices.make_mut().extend(li.iter().map(|&i| i + v_off));
                     pack.paintkit_weapons
-                        .insert((tgt.cos_id, tgt.wmi, tgt.team), sl);
+                        .insert((tgt.cos_id, tgt.wmi, tgt.team), sl.shifted(idx_off));
                 }
             }
             crate::prof::mark("models.wc.paintkit_pack", t_pk_pack);
@@ -4450,6 +4706,7 @@ fn resolve_and_load_materials_parallel(
     new_mats: &[String],
     special: SpecialMatAssets,
     textures: &mut Vec<Arc<DecodedVtf>>,
+    mat_id_base: usize,
     materials: &mut Vec<GpuModelMaterial>,
     vtf_cache: &mut FxHashMap<String, u32>,
     mat_cache: &mut FxHashMap<String, MatCacheEntry>,
@@ -4855,8 +5112,9 @@ fn resolve_and_load_materials_parallel(
             150.0
         };
         let packed_tex = (albedo_slot & 0xFFFF) | ((bump_slot & 0xFFFF) << 16);
-        let mat_idx = if materials.len() < 65535 {
-            let id = materials.len() as u32;
+        let global_mat_len = mat_id_base + materials.len();
+        let mat_idx = if global_mat_len < 65535 {
+            let id = global_mat_len as u32;
             let packed_flags_self = (f & 0xFFFF) | ((id & 0xFFFF) << 16);
             materials.push(GpuModelMaterial {
                 phong_params: if is_refract_glass {
@@ -5606,10 +5864,13 @@ impl ClassModelPack {
             crate::cache::CACHE_ABI_VERSION,
             fp,
             |w| {
+                w.write_usize(self.base_vertices.len())?;
+                w.write_usize(self.base_indices.len())?;
+                w.write_usize(self.base_materials.len())?;
                 w.write_usize(base_t)?;
 
-                // Store FULL packed geometry & materials so `load_delta_cached` maps them
-                // zero-copy via `PodBuf::Mmap` (eliminating ~170 MiB of clone + extend_from_slice!).
+                // Store DELTA-ONLY geometry & materials (~50-60 MiB smaller per demo than duplicating
+                // BaseModelCache!) mapped zero-copy via `PodBuf::Mmap` on warm hits!
                 w.write_pod_slice(&self.vertices)?;
                 w.write_pod_slice(&self.indices)?;
                 w.write_pod_slice(&self.materials)?;
@@ -5710,14 +5971,21 @@ impl ClassModelPack {
             fp,
         )?;
         r.backing().advise_willneed();
+        let base_v = r.read_usize()?;
+        let base_i = r.read_usize()?;
+        let base_m = r.read_usize()?;
         let base_t = r.read_usize()?;
-        if base_t != base.textures.len() {
+        if base_v != base.vertices.len()
+            || base_i != base.indices.len()
+            || base_m != base.materials.len()
+            || base_t != base.textures.len()
+        {
             return None;
         }
 
-        let vertices: crate::cache::PodBuf<ModelVertex> = r.read_pod_buf()?;
-        let indices: crate::cache::PodBuf<u32> = r.read_pod_buf()?;
-        let materials: crate::cache::PodBuf<GpuModelMaterial> = r.read_pod_buf()?;
+        let delta_vertices: crate::cache::PodBuf<ModelVertex> = r.read_pod_buf()?;
+        let delta_indices: crate::cache::PodBuf<u32> = r.read_pod_buf()?;
+        let delta_materials: crate::cache::PodBuf<GpuModelMaterial> = r.read_pod_buf()?;
         let char_fast_idx = CharFastIndex::read_binary(&mut r)?;
         let delta_t: Vec<Arc<DecodedVtf>> = r.read_vec(|r| r.read_decoded_vtf().map(Arc::new))?;
 
@@ -5806,7 +6074,13 @@ impl ClassModelPack {
             return None;
         }
 
-        let mut pack = base.clone_into_pack_shell(vertices, indices, materials, delta_t, char_fast_idx);
+        let mut pack = base.clone_into_pack_shell(
+            delta_vertices,
+            delta_indices,
+            delta_materials,
+            delta_t,
+            char_fast_idx,
+        );
         pack.viewmodel_arms_by_class = viewmodel_arms_by_class;
         pack.precache_vm_arms = precache_vm_arms;
         pack.precache_weapons = precache_weapons;
@@ -5921,7 +6195,7 @@ mod tests {
         assert!(pack.invuln_overlay_tint.is_some(), "missing invuln_overlay.vtf");
         for (team_i, &mid) in pack.invuln_mat_ids.iter().enumerate() {
             assert!(mid != 0, "invuln_mat_ids[{team_i}] should be non-zero");
-            let m = pack.materials[mid as usize];
+            let m = pack.material_at(mid as usize);
             let extra = m.tex_slots[2];
             assert!((extra & MAT_EXTRA_SELFILLUM_FRESNEL) != 0);
             assert!((extra & MAT_EXTRA_INVULN_PROXY) != 0);
@@ -5940,8 +6214,9 @@ mod tests {
                 let sl = pack.class_meshes[cid][skin];
                 let start = sl.first_index as usize;
                 let end = start + sl.index_count as usize;
-                for &vi in &pack.indices[start..end] {
-                    let v = pack.vertices[vi as usize];
+                for i in start..end {
+                    let vi = pack.index_at(i);
+                    let v = pack.vertex_at(vi as usize);
                     assert_ne!(
                         v.tex_id & 0xFFFF,
                         0,
@@ -5980,6 +6255,7 @@ mod tests {
             &mats,
             SpecialMatAssets::default(),
             &mut textures,
+            0,
             &mut materials,
             &mut vtf_cache,
             &mut mat_cache,
@@ -6004,5 +6280,102 @@ mod tests {
             "security_fence_light01_on must load $selfillummask"
         );
         assert_ne!(fence_mat.fx_slots[0], 0);
+    }
+
+    #[test]
+    fn char_fast_index_extend_from_base_matches_full_build_bit_exact() {
+        let fast_mat = GpuModelMaterial::default();
+        let mut slow_mat = GpuModelMaterial::default();
+        slow_mat.tex_slots[2] = MAT_EXTRA_UNLIT;
+        let mut scroll_mat = GpuModelMaterial::default();
+        scroll_mat.scroll_vel = [0.5, 0.0, 0.0, 0.0];
+
+        let base_mats = vec![fast_mat, slow_mat, fast_mat];
+        let delta_mats = vec![fast_mat, scroll_mat];
+        let mut all_mats = base_mats.clone();
+        all_mats.extend_from_slice(&delta_mats);
+
+        let mk_v = |mat_id: u32| ModelVertex {
+            pos: [0.0; 3],
+            normal: [0.0, 0.0, 1.0],
+            uv: [0.0; 2],
+            tex_id: 1,
+            flags: mat_id << 16,
+            bone_ids: [0; 4],
+            bone_weights: [255, 0, 0, 0],
+        };
+
+        for &(base_tris, delta_tris) in &[(0usize, 150usize), (128, 0), (64, 130), (65, 1), (73, 211)] {
+            let mut base_verts = Vec::with_capacity(base_tris * 3);
+            let mut base_inds = Vec::with_capacity(base_tris * 3);
+            for t in 0..base_tris {
+                let m = if t % 17 == 3 { 1 } else { 0 };
+                for k in 0..3 {
+                    let vi = (t * 3 + k) as u32;
+                    base_verts.push(mk_v(if k == 1 { m } else { 0 }));
+                    base_inds.push(vi);
+                }
+            }
+            let base_v = base_verts.len() as u32;
+            let mut delta_verts = Vec::with_capacity(delta_tris * 3);
+            let mut delta_inds = Vec::with_capacity(delta_tris * 3);
+            for t in 0..delta_tris {
+                // Mix base material 1 (slow), delta material 4 (scroll/slow), and fast materials 0/3
+                let m = match t % 19 {
+                    2 => 1,
+                    7 => 4,
+                    _ => if t % 2 == 0 { 3 } else { 0 },
+                };
+                for k in 0..3 {
+                    let local_vi = (t * 3 + k) as u32;
+                    delta_verts.push(mk_v(if k == 2 { m } else { 3 }));
+                    // Also test referencing a base vertex on every 11th delta triangle
+                    if k == 0 && base_v > 0 && t % 11 == 0 {
+                        delta_inds.push((t as u32) % base_v);
+                    } else {
+                        delta_inds.push(base_v + local_vi);
+                    }
+                }
+            }
+
+            let base_idx = CharFastIndex::build(&base_verts, &base_inds, &base_mats);
+            let extended = CharFastIndex::extend_from_base(
+                &base_idx,
+                &base_verts,
+                &delta_verts,
+                base_inds.len(),
+                &delta_inds,
+                &base_mats,
+                &delta_mats,
+            );
+
+            let mut all_verts = base_verts.clone();
+            all_verts.extend_from_slice(&delta_verts);
+            let mut all_inds = base_inds.clone();
+            all_inds.extend_from_slice(&delta_inds);
+            let expected = CharFastIndex::build(&all_verts, &all_inds, &all_mats);
+
+            assert_eq!(extended.n_tris, expected.n_tris, "case ({base_tris}, {delta_tris})");
+            assert_eq!(&*extended.slow_bits, &*expected.slow_bits, "slow_bits case ({base_tris}, {delta_tris})");
+            assert_eq!(&*extended.word_prefix, &*expected.word_prefix, "word_prefix case ({base_tris}, {delta_tris})");
+
+            // Verify slice_is_fast across boundaries straddling base -> delta & 64-tri word edges!
+            let total_tris = base_tris + delta_tris;
+            for start in (0..total_tris).step_by(7) {
+                for len in [1usize, 3, 19, 64, 95] {
+                    if start + len <= total_tris {
+                        let sl = MeshSlice {
+                            first_index: (start * 3) as u32,
+                            index_count: (len * 3) as u32,
+                        };
+                        assert_eq!(
+                            extended.slice_is_fast(sl),
+                            expected.slice_is_fast(sl),
+                            "slice_is_fast mismatch at ({start}, {len}) for ({base_tris}, {delta_tris})"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

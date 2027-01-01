@@ -1068,7 +1068,7 @@ fn flush_streak(
     });
 }
 
-fn build_clip_windows(highlights: &[Highlight], pad_before: i32, pad_after: i32) -> Vec<ClipWindow> {
+pub(crate) fn build_clip_windows(highlights: &[Highlight], pad_before: i32, pad_after: i32) -> Vec<ClipWindow> {
     let mut clips: Vec<ClipWindow> = Vec::new();
     for h in highlights {
         let start = (h.start_tick - pad_before).max(0);

@@ -18,8 +18,8 @@ use demforge::demo::peek_header_file;
 use demforge::export::{render_json, render_sequence_json, render_sequence_vdm, render_vdm};
 use demforge::fxhash::FxHashMap;
 use demforge::gui::{
-    build_ui, configure_style, resolve_active_camera, CameraMode, CameraPoseInput, GuiState,
-    LeftTab, LoadedMapStats, RightTab, SPEEDS,
+    build_ui, configure_style, resolve_active_camera, CameraMode, CameraPoseInput, ClipReadyState,
+    GuiState, LeftTab, LoadedMapStats, RightTab, TimelineViewMode, SPEEDS,
 };
 use demforge::hud_assets::{PreloadedHudAssets, Tf2HudAssets};
 use demforge::math::{
@@ -55,7 +55,7 @@ use demforge::vk_renderer::{
     PlayerShadowCaster, PortraitPass, Sky3dView, SkyCamBasis, SubmodelDraw, VkRenderer,
     MAX_BONE_MATRICES, MAX_DYNAMIC_LIGHTS,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -385,7 +385,6 @@ fn compute_demo_model_cache_fp(
     demo_path: &Path,
     bsp_path: Option<&Path>,
     tf_dir: Option<&Path>,
-    pov_only: bool,
 ) -> Option<u64> {
     let dfp = demforge::cache::file_fingerprint(demo_path)?;
     let mut h = demforge::cache::Hasher64::new();
@@ -398,7 +397,6 @@ fn compute_demo_model_cache_fp(
     if let Some(tf) = tf_dir {
         h.write_u64(demforge::cache::tf_dir_fingerprint(tf));
     }
-    h.write_bool(pov_only);
     Some(h.finish())
 }
 
@@ -444,7 +442,6 @@ fn spawn_streaming_demo_load(
                 &demo_path,
                 resolved_bsp_path.as_deref(),
                 tf_dir.as_deref(),
-                pov_only,
             );
             let bsp_path = if same_map { None } else { resolved_bsp_path };
 
@@ -572,9 +569,7 @@ fn spawn_streaming_demo_load(
                     dp_ref,
                     pov_only,
                     Some(tl_lease),
-                    move |batch| {
-                        let _ = batch_tx.send(batch);
-                    },
+                    move |batch| batch_tx.send(batch).is_ok(),
                     || {
                         demforge::prof::mark("bundle.tl_models_ready", t_tl);
                     },
@@ -686,6 +681,647 @@ struct BatchScanResult {
     elapsed_ms: f64,
 }
 
+/// Fully prefetched & Frame-1 pre-warmed Sequence clip state so multi-demo & multi-map NLE cuts
+/// execute in **0.0 ms** with zero `device_wait_idle()`, zero ragdoll/decal warmup hitch, and
+/// zero dropped frames!
+struct PreparedClipState {
+    clip_id: u64,
+    demo_path: PathBuf,
+    demo_fp: Option<u64>,
+    pov_only: bool,
+    start_tick: i32,
+    map_name: String,
+    demo_cache_fp: u64,
+    timeline: Arc<DemoTimeline>,
+    model_pack: Arc<ClassModelPack>,
+    /// Owned ONLY until `VkRenderer::begin_standby_world` takes it (dropped once resident on GPU).
+    pending_world: Option<Arc<BspWorld>>,
+    has_bsp: bool,
+    map_pak: Option<Arc<ZipPak>>,
+    map_stats: LoadedMapStats,
+    seed_submodel_suppress_tick: Vec<i32>,
+    seed_prop_suppress_tick: Vec<i32>,
+    ragdoll_cache: FxHashMap<usize, CachedBakedRagdoll>,
+    decal_cache: WorldDecalCache,
+    particle_mgr: Option<ParticleWorldManager>,
+}
+
+struct ActivePrefetchJob {
+    clip_id: u64,
+    demo_path: PathBuf,
+    start_tick: i32,
+    pov_only: bool,
+    rx: Receiver<Result<PreparedClipState, String>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_clip_prefetch(
+    clip_id: u64,
+    demo_path: PathBuf,
+    start_tick: i32,
+    pov_only: bool,
+    tf_dir: Option<PathBuf>,
+    map_override: Option<PathBuf>,
+    resident_base_tex_count: usize,
+    cl_interp_secs: f32,
+    fov_deg: f32,
+    vm_fov_deg: f32,
+    particle_bank: Arc<ParticleBank>,
+    existing_timeline: Option<Arc<DemoTimeline>>,
+    existing_pack: Option<(u64, Arc<ClassModelPack>)>,
+    existing_map: Option<(String, Arc<BspTree>, BspEnvironment, Option<Arc<ZipPak>>, LoadedMapStats)>,
+) -> ActivePrefetchJob {
+    let (tx, rx) = mpsc::channel();
+    let job_path = demo_path.clone();
+    std::thread::Builder::new()
+        .name(format!("df-prefetch-{clip_id}"))
+        .spawn(move || {
+            let _guard = demforge::sched::restrict_worker_live();
+            let res = run_clip_prefetch(
+                clip_id,
+                demo_path,
+                start_tick,
+                pov_only,
+                tf_dir,
+                map_override,
+                resident_base_tex_count,
+                cl_interp_secs,
+                fov_deg,
+                vm_fov_deg,
+                particle_bank,
+                existing_timeline,
+                existing_pack,
+                existing_map,
+            );
+            let _ = tx.send(res);
+        })
+        .expect("spawn clip prefetch worker");
+    ActivePrefetchJob {
+        clip_id,
+        demo_path: job_path,
+        start_tick,
+        pov_only,
+        rx,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_clip_prefetch(
+    clip_id: u64,
+    demo_path: PathBuf,
+    start_tick: i32,
+    pov_only: bool,
+    tf_dir: Option<PathBuf>,
+    map_override: Option<PathBuf>,
+    resident_base_tex_count: usize,
+    cl_interp_secs: f32,
+    fov_deg: f32,
+    vm_fov_deg: f32,
+    particle_bank: Arc<ParticleBank>,
+    existing_timeline: Option<Arc<DemoTimeline>>,
+    existing_pack: Option<(u64, Arc<ClassModelPack>)>,
+    existing_map: Option<(String, Arc<BspTree>, BspEnvironment, Option<Arc<ZipPak>>, LoadedMapStats)>,
+) -> Result<PreparedClipState, String> {
+    let demo_fp = demforge::cache::file_fingerprint(&demo_path);
+    let peeked_map = existing_timeline
+        .as_ref()
+        .map(|tl| tl.header.map_name.clone())
+        .or_else(|| peek_header_file(&demo_path).ok().map(|h| h.map_name));
+    let resolved_bsp_path = peeked_map.as_deref().and_then(|m| {
+        map_override
+            .clone()
+            .or_else(|| tf_dir.as_deref().and_then(|tf| locate_map_bsp(tf, m)))
+            .filter(|p| p.exists())
+    });
+    let demo_cache_fp =
+        compute_demo_model_cache_fp(&demo_path, resolved_bsp_path.as_deref(), tf_dir.as_deref())
+            .unwrap_or(0);
+
+    // 1. Reuse already-resident map (or load full BspWorld + merged lightmap from zero-copy cache)
+    let reuse_map = existing_map
+        .as_ref()
+        .is_some_and(|(m, _, _, _, _)| peeked_map.as_deref() == Some(m.as_str()));
+    let reuse_pack = existing_pack
+        .as_ref()
+        .is_some_and(|(fp, p)| *fp == demo_cache_fp && *fp != 0 && p.has_models());
+
+    let (pak_tx, pak_rx) = mpsc::channel::<Option<Arc<ZipPak>>>();
+    let (batch_tx, batch_rx) = mpsc::channel::<ModelStreamBatch>();
+
+    if reuse_map {
+        let (_, tree, _, pak, _) = existing_map.as_ref().unwrap();
+        let _ = pak_tx.send(pak.clone());
+        if !reuse_pack {
+            let seeds = tree.collect_seed_model_requests();
+            if !seeds.is_empty() {
+                let _ = batch_tx.send(ModelStreamBatch {
+                    seed_props: seeds,
+                    ..ModelStreamBatch::default()
+                });
+            }
+        }
+    } else if resolved_bsp_path.is_none() || tf_dir.is_none() {
+        let _ = pak_tx.send(None);
+    }
+
+    let mut pending_world: Option<Arc<BspWorld>> = None;
+    let mut loaded_map_pak: Option<Arc<ZipPak>> = None;
+    let mut loaded_map_stats: Option<LoadedMapStats> = None;
+    let mut bsp_tree_env: Option<(Arc<BspTree>, BspEnvironment)> = None;
+    let mut timeline_res: Result<Arc<DemoTimeline>, String> =
+        Err("Prefetch timeline missing".into());
+    let mut model_pack: Arc<ClassModelPack> = existing_pack
+        .as_ref()
+        .filter(|_| reuse_pack)
+        .map(|(_, p)| Arc::clone(p))
+        .unwrap_or_else(|| Arc::new(ClassModelPack::empty()));
+
+    std::thread::scope(|s| {
+        let h_bsp = if !reuse_map {
+            if let (Some(bp), Some(tf), Some(map_c)) = (
+                resolved_bsp_path.as_deref(),
+                tf_dir.as_deref(),
+                peeked_map.clone(),
+            ) {
+                let bsp_batch_tx = batch_tx.clone();
+                Some(s.spawn(move || {
+                    let _g = demforge::sched::restrict_worker_live();
+                    let pak_tx_opt = Mutex::new(Some(pak_tx));
+                    let mut world_slot: Option<Arc<BspWorld>> = None;
+                    let mut lm_slot: Option<ReadyLightmap> = None;
+                    let pak_res = load_bsp_streaming_ex(
+                        bp,
+                        tf,
+                        None,
+                        |pak| {
+                            if let Some(tx) = pak_tx_opt.lock().unwrap().take() {
+                                let _ = tx.send(pak);
+                            }
+                        },
+                        Some(move |reqs: Vec<(String, i32)>| {
+                            if !reqs.is_empty() {
+                                let _ = bsp_batch_tx.send(ModelStreamBatch {
+                                    seed_props: reqs,
+                                    ..ModelStreamBatch::default()
+                                });
+                            }
+                        }),
+                        None::<fn(Vec<Arc<DecodedVtf>>)>,
+                        |w| {
+                            world_slot = Some(w);
+                        },
+                        |lm| {
+                            lm_slot = Some(lm);
+                        },
+                    );
+                    if let Some(tx) = pak_tx_opt.lock().unwrap().take() {
+                        let _ = tx.send(None);
+                    }
+                    let pak = pak_res.ok().flatten();
+                    if let Some(w_arc) = world_slot {
+                        let w_final = if let Some(lm) = lm_slot {
+                            match Arc::try_unwrap(w_arc) {
+                                Ok(mut w) => {
+                                    w.lightmap_width = lm.width;
+                                    w.lightmap_height = lm.height;
+                                    w.lightmap_b10g11r11 = Arc::try_unwrap(lm.pixels)
+                                        .unwrap_or_else(|a| (*a).clone())
+                                        .into();
+                                    Arc::new(w)
+                                }
+                                Err(a) => a,
+                            }
+                        } else {
+                            w_arc
+                        };
+                        let stats = LoadedMapStats {
+                            map_name: map_c,
+                            has_bsp: true,
+                            triangles: w_final.indices.len() / 3,
+                            textures: w_final.textures.len().max(w_final.streamed_texture_count),
+                            static_props: w_final.static_props,
+                            missing_textures: w_final.missing_textures.len(),
+                        };
+                        Some((w_final, pak, stats))
+                    } else {
+                        None
+                    }
+                }))
+            } else {
+                drop(pak_tx);
+                None
+            }
+        } else {
+            drop(pak_tx);
+            None
+        };
+
+        let h_mods = if !reuse_pack {
+            tf_dir.as_deref().map(|tf| {
+                s.spawn(move || {
+                    let (pack, _) = ClassModelPack::load_streaming_arc_cached(
+                        tf,
+                        pak_rx,
+                        batch_rx,
+                        (demo_cache_fp != 0).then_some(demo_cache_fp),
+                        resident_base_tex_count,
+                        None::<fn(Vec<Arc<DecodedVtf>>, bool)>,
+                    );
+                    pack
+                })
+            })
+        } else {
+            drop(pak_rx);
+            drop(batch_rx);
+            None
+        };
+
+        if let Some(tl) = existing_timeline {
+            if !reuse_pack && batch_tx.send(ModelStreamBatch::default()).is_ok() {
+                let mut vm_seqs = Vec::new();
+                for (arm_mi, seqs) in &tl.used_models.vm_seqs_by_arm_mi {
+                    for &sq in seqs {
+                        vm_seqs.push((*arm_mi, sq));
+                    }
+                }
+                let batch = ModelStreamBatch {
+                    model_precache: Some(tl.model_precache.clone()),
+                    dynamic_models: if tl.dynamic_models.is_empty() {
+                        None
+                    } else {
+                        Some(tl.dynamic_models.clone())
+                    },
+                    weapons: tl.used_models.weapons.clone(),
+                    wearables: tl.used_models.wearables.clone(),
+                    projs: tl.used_models.projs.clone(),
+                    props: tl.used_models.props.clone(),
+                    seed_props: Vec::new(),
+                    vm_seqs,
+                    weapon_cosmetics: tl.used_models.weapon_cosmetics.clone(),
+                    pov_classes: tl.used_models.pov_classes,
+                };
+                if !batch.is_empty() {
+                    let _ = batch_tx.send(batch);
+                }
+            }
+            drop(batch_tx);
+            timeline_res = Ok(tl);
+        } else {
+            let dp_ref = demo_path.as_path();
+            timeline_res = DemoTimeline::load_with_model_stream_arc(
+                dp_ref,
+                pov_only,
+                None,
+                move |batch| batch_tx.send(batch).is_ok(),
+                || {},
+            )
+            .map_err(|e| e.to_string());
+        }
+
+        if let Some(h) = h_mods {
+            if let Ok(p) = h.join() {
+                model_pack = p;
+            }
+        }
+        if let Some(h) = h_bsp {
+            if let Ok(Some((w, pak, stats))) = h.join() {
+                bsp_tree_env = Some((Arc::clone(&w.bsp_tree), w.env));
+                loaded_map_pak = pak;
+                loaded_map_stats = Some(stats);
+                pending_world = Some(w);
+            }
+        }
+    });
+
+    let timeline = timeline_res?;
+    let map_name = timeline.header.map_name.clone();
+    let (has_bsp, map_pak, map_stats) = if reuse_map {
+        let (_, tree, env, pak, stats) = existing_map.unwrap();
+        bsp_tree_env = Some((tree, env));
+        (stats.has_bsp, pak, stats)
+    } else if let Some(stats) = loaded_map_stats {
+        (true, loaded_map_pak, stats)
+    } else {
+        (
+            false,
+            None,
+            LoadedMapStats {
+                map_name: map_name.clone(),
+                has_bsp: false,
+                triangles: 0,
+                textures: 0,
+                static_props: 0,
+                missing_textures: 0,
+            },
+        )
+    };
+
+    // 2. Pre-warm exact Frame-1 state at `start_tick` on this background thread!
+    //    (BSP seed tables + in-range XPBD ragdolls + world decals + PCF particle systems)
+    let clamped_start = start_tick.clamp(timeline.min_tick(), timeline.max_tick());
+    let (
+        seed_submodel_suppress_tick,
+        seed_prop_suppress_tick,
+        ragdoll_cache,
+        decal_cache,
+        particle_mgr,
+    ) = if let Some((ref tree, env)) = bsp_tree_env {
+        prewarm_clip_frame1(
+            &timeline,
+            &model_pack,
+            tree,
+            env,
+            &particle_bank,
+            clamped_start,
+            cl_interp_secs,
+            fov_deg,
+            vm_fov_deg,
+        )
+    } else {
+        (
+            Vec::new(),
+            Vec::new(),
+            FxHashMap::default(),
+            WorldDecalCache::default(),
+            None,
+        )
+    };
+
+    Ok(PreparedClipState {
+        clip_id,
+        demo_path,
+        demo_fp,
+        pov_only,
+        start_tick,
+        map_name,
+        demo_cache_fp,
+        timeline,
+        model_pack,
+        pending_world,
+        has_bsp,
+        map_pak,
+        map_stats,
+        seed_submodel_suppress_tick,
+        seed_prop_suppress_tick,
+        ragdoll_cache,
+        decal_cache,
+        particle_mgr,
+    })
+}
+
+/// Precompute BSP seed suppression tables + exact Frame-1 ragdolls, scorch/blood decals, and PCF
+/// particle systems at `start_tick` off the main thread so cuts hit 0.0 ms Frame-1 warmup!
+#[allow(clippy::too_many_arguments)]
+fn prewarm_clip_frame1(
+    tl: &DemoTimeline,
+    model_pack: &ClassModelPack,
+    bsp_tree: &BspTree,
+    bsp_env: BspEnvironment,
+    particle_bank: &ParticleBank,
+    start_tick: i32,
+    cl_interp_secs: f32,
+    fov_deg: f32,
+    vm_fov_deg: f32,
+) -> (
+    Vec<i32>,
+    Vec<i32>,
+    FxHashMap<usize, CachedBakedRagdoll>,
+    WorldDecalCache,
+    Option<ParticleWorldManager>,
+) {
+    let (seed_sub, seed_prop) = compute_bsp_seed_tables(tl, bsp_tree);
+
+    let tick_f = start_tick as f64;
+    let tick_interval = tl.tick_interval.max(0.005);
+    let mut sampled = SampledFrame::default();
+    tl.sample_into_with_interp(tick_f, cl_interp_secs, &mut sampled);
+
+    let cam_mode = if tl.is_stv {
+        CameraMode::Free
+    } else {
+        CameraMode::Pov
+    };
+    let free_pos = if sampled.pov_origin != [0.0; 3] {
+        sampled.pov_origin
+    } else {
+        [0.0, 0.0, 128.0]
+    };
+    let (cam_pos, cam_pitch, cam_yaw, active_fov, _) = resolve_active_camera(
+        cam_mode,
+        &sampled,
+        1,
+        CameraPoseInput {
+            free_pos,
+            free_pitch: sampled.pov_angles[0],
+            free_yaw: sampled.pov_angles[1],
+        },
+        fov_deg,
+    );
+    let cam_fwd = source_angles_forward(cam_pitch, cam_yaw);
+    let mut cam_right = cross3(cam_fwd, [0.0, 0.0, 1.0]);
+    let rlen = len3(cam_right);
+    if rlen < 1e-5 {
+        cam_right = [0.0, -1.0, 0.0];
+    } else {
+        cam_right = [cam_right[0] / rlen, cam_right[1] / rlen, cam_right[2] / rlen];
+    }
+    let cam_up = cross3(cam_right, cam_fwd);
+
+    // 1. Pre-bake up to 28 in-range XPBD ragdolls active at `start_tick`
+    let mut ragdoll_cache: FxHashMap<usize, CachedBakedRagdoll> = FxHashMap::default();
+    if model_pack.has_models() && !tl.ragdolls.is_empty() {
+        let cur_tick_i = start_tick;
+        let max_age_ticks = (15.0 / tick_interval).ceil() as i32;
+        let end_idx = tl.ragdolls.partition_point(|r| r.tick <= cur_tick_i);
+        let start_idx = tl.ragdolls[..end_idx]
+            .partition_point(|r| r.tick < cur_tick_i.saturating_sub(max_age_ticks));
+        let mut baked_count = 0usize;
+        for (rel_rev_i, rg) in tl.ragdolls[start_idx..end_idx].iter().rev().enumerate() {
+            if baked_count >= 28 {
+                break;
+            }
+            let cid = rg.class_id as usize;
+            if cid >= 10
+                || model_pack.class_anims[cid].is_none()
+                || model_pack.class_ragdolls[cid].is_none()
+            {
+                continue;
+            }
+            let age_s = ((tick_f - rg.tick as f64) * tick_interval as f64) as f32;
+            if age_s < -0.02
+                || age_s > 15.0
+                || (rg.is_gib() && age_s > 8.0)
+                || (rg.is_plasma_dissolve() && age_s > 2.0)
+            {
+                continue;
+            }
+            let v_sq = rg.vel[0] * rg.vel[0] + rg.vel[1] * rg.vel[1] + rg.vel[2] * rg.vel[2];
+            let f_sq =
+                rg.force[0] * rg.force[0] + rg.force[1] * rg.force[1] + rg.force[2] * rg.force[2];
+            let est_speed = (v_sq.sqrt() + f_sq.sqrt() * 0.035).min(1600.0);
+            let max_travel = (est_speed * age_s.min(3.0) + 280.0).min(1400.0);
+            let cull_r = 2400.0 + max_travel;
+            let dx = rg.origin[0] - cam_pos[0];
+            let dy = rg.origin[1] - cam_pos[1];
+            let dz = rg.origin[2] - cam_pos[2];
+            if dx * dx + dy * dy + dz * dz > cull_r * cull_r {
+                continue;
+            }
+            let global_rg_idx = end_idx - 1 - rel_rev_i;
+            let anim = model_pack.class_anims[cid].as_ref().unwrap();
+            let rig = model_pack.class_ragdolls[cid].as_ref().unwrap();
+            let entry = bake_ragdoll_from_timeline(
+                tl,
+                rg,
+                cid,
+                tick_interval,
+                anim,
+                rig,
+                model_pack,
+                bsp_tree,
+                1,
+            );
+            ragdoll_cache.insert(global_rg_idx, entry);
+            baked_count += 1;
+        }
+    }
+
+    // 2. Pre-resolve visible world scorch & blood decals (inline on prefetch thread -> 0 extra threads)
+    let mut decal_cache = WorldDecalCache::default();
+    let mut inline_pool = FrameWorkerPool::new_inline();
+    let mut fx_scratch = Vec::new();
+    emit_world_decals(
+        tl,
+        tick_f,
+        cam_pos,
+        cam_fwd,
+        bsp_tree,
+        &bsp_env,
+        particle_bank.decal_tex_ids,
+        &mut decal_cache,
+        &mut inline_pool,
+        &mut fx_scratch,
+    );
+
+    // 3. Pre-warm PCF particle manager at `start_tick`
+    let mut particle_mgr = None;
+    if !particle_bank.systems.is_empty() {
+        let time_secs = (start_tick as f32) * tl.tick_interval.max(0.001);
+        let empty_muzzle: [Option<ControlPoint0>; 128] = [None; 128];
+        let empty_burn_yaws = [0.0f32; 128];
+        let mut trail_pts = Vec::new();
+        let mut vm_fx_scratch = Vec::new();
+        let mut dlights = Vec::new();
+        let mut pmgr = ParticleWorldManager::new();
+        fx_scratch.clear();
+        emit_combat_fx(
+            tl,
+            &sampled,
+            tick_f,
+            time_secs,
+            cam_mode,
+            1,
+            cam_pos,
+            cam_fwd,
+            cam_right,
+            cam_up,
+            cam_pitch,
+            cam_yaw,
+            active_fov,
+            source_fov_43_to_fov_y(vm_fov_deg),
+            16.0 / 9.0,
+            bsp_tree,
+            &empty_muzzle,
+            &[],
+            0u128,
+            &empty_burn_yaws,
+            particle_bank,
+            &mut pmgr,
+            &mut trail_pts,
+            &mut fx_scratch,
+            &mut vm_fx_scratch,
+            &mut dlights,
+        );
+        particle_mgr = Some(pmgr);
+    }
+
+    (seed_sub, seed_prop, ragdoll_cache, decal_cache, particle_mgr)
+}
+
+/// Pure BSP `LUMP_ENTITIES` seed suppression table builder shared by both live loads and
+/// background Sequence clip pre-warming.
+fn compute_bsp_seed_tables(tl: &DemoTimeline, bsp_tree: &BspTree) -> (Vec<i32>, Vec<i32>) {
+    let mut seed_submodel_suppress_tick = vec![i32::MAX; bsp_tree.seed_submodels.len()];
+    let mut seed_prop_suppress_tick = vec![i32::MAX; bsp_tree.seed_props.len()];
+
+    // 1. Match `*N` dynamic brush submodel seeds by exact submodel index
+    for seed_obs in tl.observed_prop_seeds.iter() {
+        let mi = seed_obs.model_index;
+        let first_tick = seed_obs.first_tick;
+        let Some(mpath) = resolve_model_path(&tl.model_precache, &tl.dynamic_models, mi) else {
+            continue;
+        };
+        if let Some(sub_str) = mpath.strip_prefix('*') {
+            if let Ok(model_idx) = sub_str.parse::<usize>() {
+                for (si, seed) in bsp_tree.seed_submodels.iter().enumerate() {
+                    if seed.model_idx == model_idx {
+                        let cur = &mut seed_submodel_suppress_tick[si];
+                        if first_tick < *cur {
+                            *cur = first_tick;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. 1-to-1 greedy nearest-distance match for `.mdl` BSP seed props
+    let mut candidates: Vec<(f32, usize, usize, i32)> = Vec::new();
+    for (obs_idx, seed_obs) in tl.observed_prop_seeds.iter().enumerate() {
+        let mi = seed_obs.model_index;
+        let first_tick = seed_obs.first_tick;
+        let obs_orig = seed_obs.origin;
+        let Some(mpath) = resolve_model_path(&tl.model_precache, &tl.dynamic_models, mi) else {
+            continue;
+        };
+        if mpath.starts_with('*') {
+            continue;
+        }
+        let lower = mpath.trim().replace('\\', "/").to_ascii_lowercase();
+        for (si, seed) in bsp_tree.seed_props.iter().enumerate() {
+            let model_match = seed.model == lower
+                || seed
+                    .cp_models
+                    .as_ref()
+                    .is_some_and(|cms| cms.iter().any(|m| m == &lower));
+            if !model_match {
+                continue;
+            }
+            let max_r = match seed.kind {
+                BspSeedKind::DoorParentedProp => 220.0f32,
+                _ => 18.0f32,
+            };
+            let dx = obs_orig[0] - seed.origin[0];
+            let dy = obs_orig[1] - seed.origin[1];
+            let dz = obs_orig[2] - seed.origin[2];
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if d2 <= max_r * max_r {
+                candidates.push((d2, obs_idx, si, first_tick));
+            }
+        }
+    }
+    candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.3.cmp(&b.3)));
+    let mut obs_used = vec![false; tl.observed_prop_seeds.len()];
+    for (_, obs_idx, si, first_tick) in candidates {
+        if !obs_used[obs_idx] && seed_prop_suppress_tick[si] == i32::MAX {
+            obs_used[obs_idx] = true;
+            seed_prop_suppress_tick[si] = first_tick;
+        }
+    }
+
+    (seed_submodel_suppress_tick, seed_prop_suppress_tick)
+}
+
 struct ViewerApp {
     map_override: Option<PathBuf>,
     loaded_map_name: String,
@@ -701,6 +1337,15 @@ struct ViewerApp {
     current_demo_pov: bool,
     timeline_lru: Vec<(PathBuf, u64, bool, Arc<DemoTimeline>)>,
     models_lru: Vec<(PathBuf, u64, Arc<ClassModelPack>)>,
+    /// Per-map PAK + Inspector stats cached across `MapGpuSlot` swaps so 0.0 ms map cuts
+    /// also restore embedded BSP audio & VGUI HUD assets cleanly.
+    map_meta_cache: HashMap<String, (Option<Arc<ZipPak>>, LoadedMapStats)>,
+    /// Pre-loaded & Frame-1 pre-warmed Sequence clips ready for 0.0 ms multi-demo cuts.
+    prepared_clips: HashMap<u64, PreparedClipState>,
+    /// Single background Sequence prefetcher worker (never contends with active playback).
+    active_prefetch: Option<ActivePrefetchJob>,
+    /// Failed clip `(demo_path, start_tick)` guard so corrupt/missing demos never spin-retry.
+    failed_prefetch_clips: HashMap<u64, (PathBuf, i32)>,
 
     // Startup streaming / preload channels (all launched at t = 0 before EventLoop!)
     startup_t0: Instant,
@@ -909,17 +1554,36 @@ impl FrameWorkerPool {
         }
     }
 
+    /// Single-threaded inline pool that never spawns helper threads (for background pre-warming).
+    fn new_inline() -> Self {
+        Self {
+            shared: Arc::new(FramePoolShared {
+                lock: Mutex::new(FramePoolState {
+                    generation: 0,
+                    shutdown: false,
+                    num_active_target: 0,
+                    task: None,
+                }),
+                cv: Condvar::new(),
+                active_workers: AtomicUsize::new(0),
+            }),
+            handles: Vec::new(),
+            started: true,
+        }
+    }
+
     fn ensure_started(&mut self) {
         if self.started {
             return;
         }
         self.started = true;
-        // Cap to at most 3 helper threads (4 cores total including main) so shared-TDP laptop APUs
-        // keep full GPU boost headroom while crowded 24..64-player scenes still speed up ~3.2x.
+        // Spawn up to 7 persistent helpers: steady-state per-frame passes (`player_pre_jobs`)
+        // pass `max_helpers <= 3` to preserve APU GPU boost headroom, while cold Frame-1/seek
+        // bursts (parallel ragdoll XPBD baking & world decal raycasts) fan out across up to 8 cores!
         let n_helpers = std::thread::available_parallelism()
             .map(|n| n.get().saturating_sub(1))
             .unwrap_or(0)
-            .clamp(0, 3);
+            .clamp(0, 7);
         self.handles.reserve(n_helpers);
         for wi in 0..n_helpers {
             let shared = Arc::clone(&self.shared);
@@ -1050,6 +1714,7 @@ fn sample_cached_lighting(
     (amb_top, amb_bot, sun_vis, cubemap_id)
 }
 
+#[derive(Clone)]
 struct CachedBakedRagdoll {
     baked: Option<BakedRagdoll>,
     gibs: Option<BakedGibCluster>,
@@ -1470,7 +2135,7 @@ struct ResolvedDecalSurface {
     verts: [FxVertex; 6],
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct WorldDecalCache {
     scorch: FxHashMap<usize, Option<ResolvedDecalSurface>>,
     blood: FxHashMap<usize, Option<ResolvedDecalSurface>>,
@@ -1627,6 +2292,11 @@ impl ViewerApp {
             next_clip_id: 1,
             playing_sequence: false,
             seq_play_index: 0,
+            timeline_mode: TimelineViewMode::Demo,
+            clip_ready_states: HashMap::new(),
+            gpu_slot_stats: (0, 4, 0, 6),
+            seq_timeline_zoom: 1.0,
+            seq_timeline_scroll: 0.0,
             timeline_zoom: 1.0,
             timeline_scroll: 0.0,
             timeline_follow_playhead: true,
@@ -1662,8 +2332,12 @@ impl ViewerApp {
             vm_particle_mgr: ParticleWorldManager::new(),
             current_demo_fp: None,
             current_demo_pov: opts.pov_highlights_only,
-            timeline_lru: Vec::with_capacity(4),
-            models_lru: Vec::with_capacity(3),
+            timeline_lru: Vec::with_capacity(6),
+            models_lru: Vec::with_capacity(6),
+            map_meta_cache: HashMap::new(),
+            prepared_clips: HashMap::new(),
+            active_prefetch: None,
+            failed_prefetch_clips: HashMap::new(),
             startup_t0,
             startup_demo_path: opts.demo_path.clone(),
             sync_preload,
@@ -1814,75 +2488,11 @@ impl ViewerApp {
             return;
         };
         let bsp_tree = renderer.bsp_tree();
-        self.seed_submodel_suppress_tick
-            .resize(bsp_tree.seed_submodels.len(), i32::MAX);
-        self.seed_prop_suppress_tick
-            .resize(bsp_tree.seed_props.len(), i32::MAX);
+        let (sub_t, prop_t) = compute_bsp_seed_tables(tl, bsp_tree);
+        self.seed_submodel_suppress_tick = sub_t;
+        self.seed_prop_suppress_tick = prop_t;
         self.seed_prop_light_cache
             .resize(bsp_tree.seed_props.len(), EntityLightCache::default());
-
-        // 1. Match `*N` dynamic brush submodel seeds by exact submodel index
-        for &(mi, first_tick, _) in &tl.observed_prop_seeds {
-            let Some(mpath) = resolve_model_path(&tl.model_precache, &tl.dynamic_models, mi) else {
-                continue;
-            };
-            if let Some(sub_str) = mpath.strip_prefix('*') {
-                if let Ok(model_idx) = sub_str.parse::<usize>() {
-                    for (si, seed) in bsp_tree.seed_submodels.iter().enumerate() {
-                        if seed.model_idx == model_idx {
-                            let cur = &mut self.seed_submodel_suppress_tick[si];
-                            if first_tick < *cur {
-                                *cur = first_tick;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // 2. 1-to-1 greedy nearest-distance match for `.mdl` BSP seed props
-        //    (handles adjacent identical door panels cleanly without double-claiming!)
-        let mut candidates: Vec<(f32, usize, usize, i32)> = Vec::new();
-        for (obs_idx, &(mi, first_tick, obs_orig)) in tl.observed_prop_seeds.iter().enumerate() {
-            let Some(mpath) = resolve_model_path(&tl.model_precache, &tl.dynamic_models, mi) else {
-                continue;
-            };
-            if mpath.starts_with('*') {
-                continue;
-            }
-            let lower = mpath.trim().replace('\\', "/").to_ascii_lowercase();
-            for (si, seed) in bsp_tree.seed_props.iter().enumerate() {
-                let model_match = seed.model == lower
-                    || seed
-                        .cp_models
-                        .as_ref()
-                        .is_some_and(|cms| cms.iter().any(|m| m == &lower));
-                if !model_match {
-                    continue;
-                }
-                let max_r = match seed.kind {
-                    BspSeedKind::DoorParentedProp => 220.0f32,
-                    _ => 18.0f32,
-                };
-                let dx = obs_orig[0] - seed.origin[0];
-                let dy = obs_orig[1] - seed.origin[1];
-                let dz = obs_orig[2] - seed.origin[2];
-                let d2 = dx * dx + dy * dy + dz * dz;
-                if d2 <= max_r * max_r {
-                    candidates.push((d2, obs_idx, si, first_tick));
-                }
-            }
-        }
-        candidates.sort_by(|a, b| {
-            a.0.total_cmp(&b.0).then_with(|| a.3.cmp(&b.3))
-        });
-        let mut obs_used = vec![false; tl.observed_prop_seeds.len()];
-        for (_, obs_idx, si, first_tick) in candidates {
-            if !obs_used[obs_idx] && self.seed_prop_suppress_tick[si] == i32::MAX {
-                obs_used[obs_idx] = true;
-                self.seed_prop_suppress_tick[si] = first_tick;
-            }
-        }
     }
 
     fn navigate_browser(&mut self, dir: PathBuf) {
@@ -1899,7 +2509,7 @@ impl ViewerApp {
         self.timeline_lru
             .retain(|(p, f, pv, _)| !(p == &path && *f == fp && *pv == pov_only));
         self.timeline_lru.push((path, fp, pov_only, tl));
-        if self.timeline_lru.len() > 4 {
+        if self.timeline_lru.len() > 8 {
             self.timeline_lru.remove(0);
         }
     }
@@ -1908,7 +2518,7 @@ impl ViewerApp {
         self.models_lru
             .retain(|(p, f, _)| !(p == &path && *f == cache_fp));
         self.models_lru.push((path, cache_fp, pack));
-        if self.models_lru.len() > 3 {
+        if self.models_lru.len() > 6 {
             self.models_lru.remove(0);
         }
     }
@@ -2014,7 +2624,7 @@ impl ViewerApp {
             return;
         }
 
-        // 1. Sub-millisecond / ultra-fast in-memory LRU hit for same-map demo switching!
+        // 1. Zero-delay O(1) GPU slot / in-memory LRU hit (same-map OR resident standby `MapGpuSlot`!)
         if let Some(fp) = demo_fp {
             if let Some(tl_pos) = self
                 .timeline_lru
@@ -2022,9 +2632,15 @@ impl ViewerApp {
                 .position(|(p, f, pv, _)| p == &path && *f == fp && *pv == pov_only)
             {
                 let cached_tl = Arc::clone(&self.timeline_lru[tl_pos].3);
-                let map_name = cached_tl.header.map_name.as_str();
-                let same_map = !self.loaded_map_name.is_empty() && self.loaded_map_name == map_name;
-                if same_map {
+                let map_name = cached_tl.header.map_name.clone();
+                let same_map =
+                    !self.loaded_map_name.is_empty() && self.loaded_map_name == map_name;
+                let world_slot_hot = !same_map
+                    && self
+                        .renderer
+                        .as_ref()
+                        .is_some_and(|r| r.has_world_slot(&map_name));
+                if same_map || world_slot_hot {
                     let resolved_bsp = self
                         .map_override
                         .clone()
@@ -2032,14 +2648,13 @@ impl ViewerApp {
                             self.gui
                                 .tf_dir
                                 .as_deref()
-                                .and_then(|tf| locate_map_bsp(tf, map_name))
+                                .and_then(|tf| locate_map_bsp(tf, &map_name))
                         })
                         .filter(|p| p.exists());
                     let model_fp = compute_demo_model_cache_fp(
                         &path,
                         resolved_bsp.as_deref(),
                         self.gui.tf_dir.as_deref(),
-                        pov_only,
                     );
                     if let Some(mfp) = model_fp {
                         if let Some(m_pos) = self
@@ -2050,12 +2665,39 @@ impl ViewerApp {
                             let cached_pack = Arc::clone(&self.models_lru[m_pos].2);
                             self.active_stream = None;
                             self.gui.loading_message = None;
-                            if !Arc::ptr_eq(&cached_pack, &self.model_pack)
-                                && cached_pack.has_models()
-                            {
+                            if world_slot_hot {
                                 if let Some(r) = self.renderer.as_mut() {
-                                    if let Err(e) = r.upload_class_models(&cached_pack) {
-                                        eprintln!("LRU model pack upload error: {e}");
+                                    if matches!(r.activate_world_slot(&map_name), Ok(true)) {
+                                        self.loaded_map_name = map_name.clone();
+                                        if let Some((pak, stats)) =
+                                            self.map_meta_cache.get(&map_name).cloned()
+                                        {
+                                            self.loaded_map_pak = pak;
+                                            self.gui.map_stats = stats;
+                                        } else {
+                                            self.loaded_map_pak = None;
+                                        }
+                                        self.audio.set_map_pak(self.loaded_map_pak.clone());
+                                        if let Some(vgui) = self.vgui_hud.as_mut() {
+                                            vgui.set_bsp_pak(self.loaded_map_pak.clone());
+                                        }
+                                        self.light_cache_gen =
+                                            self.light_cache_gen.wrapping_add(1).max(1);
+                                    }
+                                }
+                            }
+                            if cached_pack.has_models() {
+                                if let Some(r) = self.renderer.as_mut() {
+                                    if r.has_demo_slot(mfp) {
+                                        if let Err(e) = r.activate_demo_slot(mfp) {
+                                            eprintln!("LRU demo slot activate error: {e}");
+                                        }
+                                    } else if !Arc::ptr_eq(&cached_pack, &self.model_pack) {
+                                        if let Err(e) = r.upload_class_models(&cached_pack) {
+                                            eprintln!("LRU model pack upload error: {e}");
+                                        } else {
+                                            r.set_active_demo_cache_fp(mfp, &cached_pack);
+                                        }
                                     }
                                 }
                                 self.model_pack = cached_pack;
@@ -2104,10 +2746,15 @@ impl ViewerApp {
                 .filter(|p| p.exists())
         });
         let demo_cache_fp =
-            compute_demo_model_cache_fp(&path, resolved_bsp.as_deref(), tf_dir.as_deref(), pov_only);
+            compute_demo_model_cache_fp(&path, resolved_bsp.as_deref(), tf_dir.as_deref());
 
-        // Stream textures straight to GPU when viewport has no live demo yet; otherwise swap
-        // atomically on `Done` so the currently visible demo never flashes mid-switch!
+        // Discard any un-committed shadow-staged textures from a superseded switch
+        if let Some(r) = self.renderer.as_mut() {
+            r.discard_staged_textures();
+        }
+        // Stream textures straight to live GPU descriptors when viewport has no live demo yet;
+        // otherwise shadow-stage them into private VRAM slabs and swap atomically on `Done`
+        // so Studio demo switches get 100% CPU <-> GPU overlap with zero visual flashing!
         let stream_to_gpu = self.timeline.is_none();
         let rx = spawn_streaming_demo_load(
             path.clone(),
@@ -2118,7 +2765,7 @@ impl ViewerApp {
             cur_loaded_pak,
             cur_seed_models,
             resident_base_tex_count,
-            stream_to_gpu,
+            true,
         );
         self.active_stream = Some(ActiveStreamLoad {
             path,
@@ -2159,6 +2806,14 @@ impl ViewerApp {
             }
             let mut vgui = loaded.hud;
             vgui.set_bsp_pak(self.loaded_map_pak.clone());
+            let pre_uploads = vgui.take_pending_uploads();
+            if !pre_uploads.is_empty() {
+                if let Some(r) = self.renderer.as_mut() {
+                    if let Err(e) = r.update_vgui_textures(&pre_uploads) {
+                        eprintln!("vgui preload texture upload error: {e}");
+                    }
+                }
+            }
             self.vgui_hud = Some(vgui);
             self.gui.vgui_hud_active = true;
             if let Some(msg) = loaded.toast {
@@ -2200,8 +2855,49 @@ impl ViewerApp {
             let mut pending_dyn_model_tex: Vec<Arc<DecodedVtf>> = Vec::new();
             let mut done_ms: Option<f64> = None;
 
+            // During interactive startup (`self.timeline.is_none()`), briefly drain the stream
+            // channel up to ~10 ms per frame so incoming texture chunks & `Done` commit immediately
+            // without waiting 16.6 ms per VSync present!
+            let drain_budget = if self.timeline.is_none() {
+                Some(Instant::now() + std::time::Duration::from_millis(10))
+            } else {
+                None
+            };
             loop {
-                match st.rx.try_recv() {
+                let msg = match st.rx.try_recv() {
+                    Ok(m) => Ok(m),
+                    Err(mpsc::TryRecvError::Empty) => {
+                        if !pending_world_tex.is_empty()
+                            || !pending_base_model_tex.is_empty()
+                            || !pending_dyn_model_tex.is_empty()
+                            || st.pending_world.is_some()
+                            || st.pending_models.is_some()
+                        {
+                            // Flush already-arrived chunks to GPU immediately before waiting!
+                            break;
+                        }
+                        if let Some(deadline) = drain_budget {
+                            let now_d = Instant::now();
+                            if now_d < deadline {
+                                let rem = (deadline - now_d)
+                                    .min(std::time::Duration::from_millis(2));
+                                match st.rx.recv_timeout(rem) {
+                                    Ok(m) => Ok(m),
+                                    Err(mpsc::RecvTimeoutError::Timeout) => break,
+                                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                        Err(mpsc::TryRecvError::Disconnected)
+                                    }
+                                }
+                            } else {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => Err(mpsc::TryRecvError::Disconnected),
+                };
+                match msg {
                     Ok(StreamLoadMsg::WorldTextures(chunk)) => {
                         pending_world_tex.extend(chunk);
                     }
@@ -2243,7 +2939,9 @@ impl ViewerApp {
                 }
             }
 
-            // When streaming straight to GPU (startup / empty viewport), upload every chunk immediately!
+            // When streaming straight to GPU (startup / empty viewport), upload every chunk directly;
+            // when a live demo is visible (Studio switch), shadow-stage texture chunks into private
+            // VRAM slabs for zero-flash atomic commit on `Done`!
             if st.stream_to_gpu {
                 if let Some(r) = self.renderer.as_mut() {
                     if !pending_world_tex.is_empty() {
@@ -2268,14 +2966,17 @@ impl ViewerApp {
                                 Ok(w) => {
                                     st.world_stats = WorldPrintStats::from_world(&w);
                                     st.has_bsp = true;
-                                    st.loaded_map_name = map_name;
+                                    st.loaded_map_name = map_name.clone();
                                     st.loaded_pak = pak;
                                     if let Err(e) = r.replace_world(&w) {
                                         self.gui.set_toast(format!("Vulkan upload error: {e}"));
+                                    } else {
+                                        r.set_active_map_name(map_name);
                                     }
                                 }
                                 Err(_) => {
                                     let _ = r.replace_world(&BspWorld::empty());
+                                    r.set_active_map_name(String::new());
                                     st.has_bsp = false;
                                     st.loaded_map_name = map_name;
                                     st.loaded_pak = None;
@@ -2298,6 +2999,8 @@ impl ViewerApp {
                                     r.finalize_class_models(&pack, streamed_tex_count)
                                 {
                                     eprintln!("stream models finalize error: {e}");
+                                } else if let Some(mfp) = st.demo_cache_fp {
+                                    r.set_active_demo_cache_fp(mfp, &pack);
                                 }
                                 if let Some(mfp) = st.demo_cache_fp {
                                     self.push_models_lru(
@@ -2310,6 +3013,22 @@ impl ViewerApp {
                                 self.ragdoll_cache.clear();
                             }
                         }
+                    }
+                }
+            } else if let Some(r) = self.renderer.as_mut() {
+                if !pending_world_tex.is_empty() {
+                    if let Err(e) = r.stage_world_textures(&pending_world_tex) {
+                        eprintln!("stage world tex error: {e}");
+                    }
+                }
+                if !pending_base_model_tex.is_empty() {
+                    if let Err(e) = r.stage_char_base_textures(&pending_base_model_tex) {
+                        eprintln!("stage base model tex error: {e}");
+                    }
+                }
+                if !pending_dyn_model_tex.is_empty() {
+                    if let Err(e) = r.stage_char_textures(&pending_dyn_model_tex) {
+                        eprintln!("stage model tex error: {e}");
                     }
                 }
             }
@@ -2347,15 +3066,20 @@ impl ViewerApp {
                                 if let Err(e) = r.replace_world(&new_bsp) {
                                     self.gui.set_toast(format!("Vulkan upload error: {e}"));
                                 } else {
+                                    r.set_active_map_name(new_map.clone());
                                     if let Some(lm) = st.pending_lm.take() {
                                         let _ = r.update_lightmap(lm.width, lm.height, &lm.pixels);
                                     }
-                                    self.loaded_map_name = new_map;
+                                    self.loaded_map_name = new_map.clone();
                                     self.loaded_map_pak = pak;
                                     self.audio.set_map_pak(self.loaded_map_pak.clone());
                                     if let Some(vgui) = self.vgui_hud.as_mut() {
                                         vgui.set_bsp_pak(self.loaded_map_pak.clone());
                                     }
+                                    self.map_meta_cache.insert(
+                                        new_map,
+                                        (self.loaded_map_pak.clone(), stats.clone()),
+                                    );
                                     self.gui.map_stats = stats;
                                     self.light_cache_gen = self.light_cache_gen.wrapping_add(1).max(1);
                                     self.decal_cache.clear();
@@ -2366,6 +3090,7 @@ impl ViewerApp {
                         Err(_) => {
                             if let Some(r) = self.renderer.as_mut() {
                                 let _ = r.replace_world(&BspWorld::empty());
+                                r.set_active_map_name(String::new());
                             }
                             self.loaded_map_name.clear();
                             self.loaded_map_pak = None;
@@ -2412,6 +3137,12 @@ impl ViewerApp {
                     static_props: st.world_stats.static_props,
                     missing_textures: st.world_stats.missing_textures,
                 };
+                if st.has_bsp && !self.loaded_map_name.is_empty() {
+                    self.map_meta_cache.insert(
+                        self.loaded_map_name.clone(),
+                        (self.loaded_map_pak.clone(), self.gui.map_stats.clone()),
+                    );
+                }
                 self.light_cache_gen = self.light_cache_gen.wrapping_add(1).max(1);
             }
 
@@ -2419,7 +3150,7 @@ impl ViewerApp {
                 if let Some((pack, streamed_tex_count)) = st.pending_models.take() {
                     if pack.has_models() {
                         if let Some(r) = self.renderer.as_mut() {
-                            let res = if st.stream_to_gpu && streamed_tex_count > 0 {
+                            let res = if streamed_tex_count > 0 {
                                 r.finalize_class_models(&pack, streamed_tex_count)
                             } else {
                                 // `upload_class_models` preserves resident base TF2 class textures!
@@ -2427,6 +3158,8 @@ impl ViewerApp {
                             };
                             if let Err(e) = res {
                                 eprintln!("demo model pack upload error: {e}");
+                            } else if let Some(mfp) = st.demo_cache_fp {
+                                r.set_active_demo_cache_fp(mfp, &pack);
                             }
                         }
                         if let Some(mfp) = st.demo_cache_fp {
@@ -2733,19 +3466,714 @@ impl ViewerApp {
         self.gui.set_toast(format!("Added '{label}' to Sequence"));
     }
 
-    fn jump_to_sequence_clip(&mut self, clip_id: u64) {
-        let Some(clip) = self.gui.sequence.iter().find(|c| c.id == clip_id).cloned() else {
+    /// Drive background CPU prefetching, Frame-1 pre-warming, and paced per-frame standby GPU
+    /// uploads (~20 MiB/frame) for all upcoming Sequence clips inside the sliding VRAM window.
+    fn tick_sequence_prefetch(&mut self) {
+        if let Some(r) = self.renderer.as_ref() {
+            self.gui.gpu_slot_stats = r.gpu_slot_counts();
+        }
+        let pov_only = self.gui.pov_highlights_only;
+
+        // 1. Prune stale prepared/failed entries if clips were deleted, edited, or POV filter changed
+        let valid_ids: HashMap<u64, (&PathBuf, i32)> = self
+            .gui
+            .sequence
+            .iter()
+            .map(|c| (c.id, (&c.demo_path, c.start_tick)))
+            .collect();
+        self.prepared_clips.retain(|cid, prep| {
+            valid_ids.get(cid).is_some_and(|&(p, st)| {
+                p == &prep.demo_path && st == prep.start_tick && prep.pov_only == pov_only
+            })
+        });
+        self.failed_prefetch_clips.retain(|cid, (p, st)| {
+            valid_ids
+                .get(cid)
+                .is_some_and(|&(vp, vst)| vp == p && vst == *st)
+        });
+
+        // 2. Reap completed background CPU prefetch job
+        if let Some(res) = self
+            .active_prefetch
+            .as_ref()
+            .and_then(|j| j.rx.try_recv().ok())
+        {
+            let job = self.active_prefetch.take().unwrap();
+            let still_valid = self.gui.sequence.iter().any(|c| {
+                c.id == job.clip_id
+                    && c.demo_path == job.demo_path
+                    && c.start_tick == job.start_tick
+            }) && job.pov_only == pov_only;
+            if still_valid {
+                match res {
+                    Ok(mut prep) => {
+                        if let Some(fp) = prep.demo_fp {
+                            self.push_timeline_lru(
+                                prep.demo_path.clone(),
+                                fp,
+                                prep.pov_only,
+                                Arc::clone(&prep.timeline),
+                            );
+                        }
+                        if prep.model_pack.has_models() && prep.demo_cache_fp != 0 {
+                            self.push_models_lru(
+                                prep.demo_path.clone(),
+                                prep.demo_cache_fp,
+                                Arc::clone(&prep.model_pack),
+                            );
+                        }
+                        if prep.has_bsp && !prep.map_name.is_empty() {
+                            self.map_meta_cache.insert(
+                                prep.map_name.clone(),
+                                (prep.map_pak.clone(), prep.map_stats.clone()),
+                            );
+                            if self
+                                .renderer
+                                .as_ref()
+                                .is_some_and(|r| r.has_world_slot(&prep.map_name))
+                            {
+                                prep.pending_world = None;
+                            }
+                        }
+                        self.prepared_clips.insert(prep.clip_id, prep);
+                        self.egui_dirty = true;
+                    }
+                    Err(e) => {
+                        eprintln!("Sequence prefetch skipped ({}): {e}", job.demo_path.display());
+                        self.failed_prefetch_clips
+                            .insert(job.clip_id, (job.demo_path, job.start_tick));
+                    }
+                }
+            }
+        }
+
+        if self.gui.sequence.is_empty() {
+            if !self.gui.clip_ready_states.is_empty() {
+                self.gui.clip_ready_states.clear();
+                self.egui_dirty = true;
+            }
             return;
+        }
+
+        // Never contend with an active user-triggered demo stream load!
+        if self.active_stream.is_none() && self.renderer.is_some() {
+            let n = self.gui.sequence.len();
+            let base = self.gui.seq_play_index.min(n - 1);
+            let (_, max_maps, _, max_demos) = self.gui.gpu_slot_stats;
+
+            // Working-set window starting at `base` (protects the currently playing clip from
+            // eviction while letting sliding-window playback stream montages of ANY length!)
+            let mut window_order: Vec<usize> = Vec::with_capacity(n);
+            for off in 0..n {
+                window_order.push((base + off) % n);
+            }
+            let mut hot_maps: HashSet<String> = HashSet::with_capacity(max_maps);
+            let mut hot_demos: HashSet<PathBuf> = HashSet::with_capacity(max_demos);
+            if !self.loaded_map_name.is_empty() {
+                hot_maps.insert(self.loaded_map_name.clone());
+            }
+            if let Some(cur_p) = &self.gui.current_demo_path {
+                hot_demos.insert(cur_p.clone());
+            }
+            for &ci in &window_order {
+                let c = &self.gui.sequence[ci];
+                if hot_maps.len() < max_maps && !c.map_name.is_empty() {
+                    hot_maps.insert(c.map_name.clone());
+                }
+                if hot_demos.len() < max_demos {
+                    hot_demos.insert(c.demo_path.clone());
+                }
+            }
+
+            // Priority order for uploading/prefetching: NEXT cut (`base+1`), `base+2`, `base`, then rest!
+            let mut prio_order: Vec<usize> = Vec::with_capacity(n);
+            if n >= 2 {
+                prio_order.push((base + 1) % n);
+            }
+            if n >= 3 {
+                prio_order.push((base + 2) % n);
+            }
+            prio_order.push(base);
+            for off in 3..n {
+                prio_order.push((base + off) % n);
+            }
+
+            // If an already-prepared clip inside `hot_maps` had its GPU world evicted earlier
+            // (after a long multi-map sequence wrapped around), re-arm its prefetch cleanly.
+            if let Some(r) = self.renderer.as_ref() {
+                let evicted_ids: Vec<u64> = self
+                    .prepared_clips
+                    .iter()
+                    .filter(|(_, prep)| {
+                        prep.has_bsp
+                            && !prep.map_name.is_empty()
+                            && hot_maps.contains(&prep.map_name)
+                            && prep.pending_world.is_none()
+                            && !r.has_world_slot(&prep.map_name)
+                            && r.standby_world_map_name() != Some(prep.map_name.as_str())
+                    })
+                    .map(|(&cid, _)| cid)
+                    .collect();
+                for cid in evicted_ids {
+                    self.prepared_clips.remove(&cid);
+                }
+            }
+
+            // 3. Pump AT MOST ONE paced standby GPU chunk (~20 MiB) per frame -> 0 dropped frames!
+            const STANDBY_CHUNK_BYTES: usize = 20 * 1024 * 1024;
+            let mut pumped_this_frame = false;
+            let mut finished_world_map: Option<String> = None;
+            if let Some(r) = self.renderer.as_mut() {
+                if let Some(wname) = r.standby_world_map_name().map(str::to_owned) {
+                    pumped_this_frame = true;
+                    match r.pump_standby_world(STANDBY_CHUNK_BYTES) {
+                        Ok(true) => {
+                            finished_world_map = Some(wname);
+                            self.egui_dirty = true;
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            eprintln!("Standby world GPU pump error: {e}");
+                            r.cancel_standby_world();
+                        }
+                    }
+                } else if r.standby_demo_cache_fp().is_some() {
+                    pumped_this_frame = true;
+                    match r.pump_standby_demo(STANDBY_CHUNK_BYTES) {
+                        Ok(true) => {
+                            self.egui_dirty = true;
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            eprintln!("Standby demo GPU pump error: {e}");
+                            r.cancel_standby_demo();
+                        }
+                    }
+                }
+            }
+            if let Some(done_map) = finished_world_map {
+                for prep in self.prepared_clips.values_mut() {
+                    if prep.map_name == done_map {
+                        prep.pending_world = None;
+                    }
+                }
+            }
+
+            // 4. If GPU standby channel is idle, queue the highest-priority prepared map or demo!
+            //    The immediate next cut (`prio_rank == 0`) ALWAYS uploads (evicting behind-playhead
+            //    LRU slots if needed); deeper lookahead uploads only while standby VRAM has headroom
+            //    so low-VRAM GPUs can never thrash `base+1`!
+            if !pumped_this_frame {
+                let mut start_world: Option<(String, Arc<BspWorld>)> = None;
+                let mut start_demo: Option<(u64, Arc<ClassModelPack>)> = None;
+                if let Some(r) = self.renderer.as_ref() {
+                    let (used_vram, budget_vram) = r.standby_vram_headroom();
+                    for (prio_rank, &ci) in prio_order.iter().enumerate() {
+                        let cid = self.gui.sequence[ci].id;
+                        let Some(prep) = self.prepared_clips.get(&cid) else {
+                            continue;
+                        };
+                        let is_immediate_next = prio_rank == 0;
+                        if prep.has_bsp
+                            && !prep.map_name.is_empty()
+                            && hot_maps.contains(&prep.map_name)
+                            && !r.has_world_slot(&prep.map_name)
+                            && prep.pending_world.is_some()
+                        {
+                            let w = prep.pending_world.as_ref().unwrap();
+                            let est_w = w.textures.iter().map(|t| t.data.len() as u64).sum::<u64>()
+                                + (w.vertices.len() * 64 + w.indices.len() * 4) as u64;
+                            if is_immediate_next || used_vram.saturating_add(est_w) <= budget_vram {
+                                start_world = Some((prep.map_name.clone(), Arc::clone(w)));
+                                break;
+                            }
+                        }
+                        if prep.model_pack.has_models()
+                            && prep.demo_cache_fp != 0
+                            && hot_demos.contains(&prep.demo_path)
+                            && !r.has_demo_slot(prep.demo_cache_fp)
+                        {
+                            let base_t = prep
+                                .model_pack
+                                .base_tex_count
+                                .min(prep.model_pack.textures.len());
+                            let est_d = prep.model_pack.textures[base_t..]
+                                .iter()
+                                .map(|t| t.data.len() as u64)
+                                .sum::<u64>()
+                                + 8 * 1024 * 1024;
+                            if is_immediate_next || used_vram.saturating_add(est_d) <= budget_vram {
+                                start_demo =
+                                    Some((prep.demo_cache_fp, Arc::clone(&prep.model_pack)));
+                                break;
+                            }
+                        }
+                    }
+                }
+                if let Some((map_name, world)) = start_world {
+                    for prep in self.prepared_clips.values_mut() {
+                        if prep.map_name == map_name {
+                            prep.pending_world = None;
+                        }
+                    }
+                    if let Some(r) = self.renderer.as_mut() {
+                        r.begin_standby_world(map_name, world);
+                        let _ = r.pump_standby_world(STANDBY_CHUNK_BYTES);
+                    }
+                    self.egui_dirty = true;
+                } else if let Some((cache_fp, pack)) = start_demo {
+                    if let Some(r) = self.renderer.as_mut() {
+                        r.begin_standby_demo(cache_fp, pack);
+                        if r.standby_demo_cache_fp().is_some() {
+                            let _ = r.pump_standby_demo(STANDBY_CHUNK_BYTES);
+                            self.egui_dirty = true;
+                        }
+                    }
+                }
+            }
+
+            // 5. Spawn next background CPU prefetch & Frame-1 pre-warm job (up to 12 clips in window)
+            if self.active_prefetch.is_none() {
+                let mut target_clip: Option<SequenceClip> = None;
+                let mut checked = 0usize;
+                for &ci in &prio_order {
+                    let clip = &self.gui.sequence[ci];
+                    if !hot_demos.contains(&clip.demo_path) {
+                        continue;
+                    }
+                    checked += 1;
+                    if checked > 12 {
+                        break;
+                    }
+                    if self.prepared_clips.contains_key(&clip.id)
+                        || self.failed_prefetch_clips.contains_key(&clip.id)
+                    {
+                        continue;
+                    }
+                    target_clip = Some(clip.clone());
+                    break;
+                }
+
+                if let Some(clip) = target_clip {
+                    let demo_fp = demforge::cache::file_fingerprint(&clip.demo_path);
+                    let existing_timeline = if self.gui.current_demo_path.as_deref()
+                        == Some(clip.demo_path.as_path())
+                        && self.current_demo_fp == demo_fp
+                        && self.current_demo_pov == pov_only
+                    {
+                        self.timeline.clone()
+                    } else if let Some(fp) = demo_fp {
+                        self.timeline_lru
+                            .iter()
+                            .find(|(p, f, pv, _)| p == &clip.demo_path && *f == fp && *pv == pov_only)
+                            .map(|(_, _, _, tl)| Arc::clone(tl))
+                            .or_else(|| {
+                                self.prepared_clips
+                                    .values()
+                                    .find(|pr| {
+                                        pr.demo_path == clip.demo_path
+                                            && pr.demo_fp == Some(fp)
+                                            && pr.pov_only == pov_only
+                                    })
+                                    .map(|pr| Arc::clone(&pr.timeline))
+                            })
+                    } else {
+                        None
+                    };
+
+                    let map_hint = existing_timeline
+                        .as_ref()
+                        .map(|t| t.header.map_name.clone())
+                        .or_else(|| {
+                            if !clip.map_name.is_empty() {
+                                Some(clip.map_name.clone())
+                            } else {
+                                None
+                            }
+                        });
+                    let resolved_bsp = map_hint.as_deref().and_then(|m| {
+                        self.map_override
+                            .clone()
+                            .or_else(|| {
+                                self.gui
+                                    .tf_dir
+                                    .as_deref()
+                                    .and_then(|tf| locate_map_bsp(tf, m))
+                            })
+                            .filter(|p| p.exists())
+                    });
+                    let target_mfp = compute_demo_model_cache_fp(
+                        &clip.demo_path,
+                        resolved_bsp.as_deref(),
+                        self.gui.tf_dir.as_deref(),
+                    )
+                    .unwrap_or(0);
+
+                    let existing_pack = if target_mfp != 0 {
+                        if self
+                            .renderer
+                            .as_ref()
+                            .is_some_and(|r| r.active_demo_cache_fp() == target_mfp)
+                            && self.model_pack.has_models()
+                        {
+                            Some((target_mfp, Arc::clone(&self.model_pack)))
+                        } else if let Some((_, fp, p)) = self
+                            .models_lru
+                            .iter()
+                            .find(|(_, f, p)| *f == target_mfp && p.has_models())
+                        {
+                            Some((*fp, Arc::clone(p)))
+                        } else {
+                            self.prepared_clips
+                                .values()
+                                .find(|pr| {
+                                    pr.demo_cache_fp == target_mfp && pr.model_pack.has_models()
+                                })
+                                .map(|pr| (pr.demo_cache_fp, Arc::clone(&pr.model_pack)))
+                        }
+                    } else {
+                        None
+                    };
+
+                    let existing_map = map_hint.as_deref().and_then(|m| {
+                        let (tree, env) = self
+                            .renderer
+                            .as_ref()
+                            .and_then(|r| r.world_slot_tree_and_env(m))
+                            .or_else(|| {
+                                self.prepared_clips.values().find_map(|pr| {
+                                    if pr.map_name == m {
+                                        pr.pending_world
+                                            .as_ref()
+                                            .map(|w| (Arc::clone(&w.bsp_tree), w.env))
+                                    } else {
+                                        None
+                                    }
+                                })
+                            })?;
+                        let (pak, stats) =
+                            self.map_meta_cache.get(m).cloned().unwrap_or_else(|| {
+                                (
+                                    if self.loaded_map_name == m {
+                                        self.loaded_map_pak.clone()
+                                    } else {
+                                        None
+                                    },
+                                    LoadedMapStats {
+                                        map_name: m.to_owned(),
+                                        has_bsp: true,
+                                        ..LoadedMapStats::default()
+                                    },
+                                )
+                            });
+                        Some((m.to_owned(), tree, env, pak, stats))
+                    });
+
+                    let resident_base_tex_count = self
+                        .renderer
+                        .as_ref()
+                        .map(|r| r.resident_base_char_tex_count())
+                        .unwrap_or(0);
+                    self.active_prefetch = Some(spawn_clip_prefetch(
+                        clip.id,
+                        clip.demo_path,
+                        clip.start_tick,
+                        pov_only,
+                        self.gui.tf_dir.clone(),
+                        self.map_override.clone(),
+                        resident_base_tex_count,
+                        self.cl_interp_secs,
+                        self.gui.fov_deg,
+                        self.gui.vm_fov_deg,
+                        Arc::clone(&self.particle_bank),
+                        existing_timeline,
+                        existing_pack,
+                        existing_map,
+                    ));
+                    self.egui_dirty = true;
+                }
+            }
+        }
+
+        // 6. Refresh live per-clip VRAM readiness states for the NLE Sequence Timeline & panel
+        let mut changed = self.gui.clip_ready_states.len() != self.gui.sequence.len();
+        let mut new_states: HashMap<u64, ClipReadyState> =
+            HashMap::with_capacity(self.gui.sequence.len());
+        let r_ref = self.renderer.as_ref();
+        for clip in &self.gui.sequence {
+            let state = if let Some(prep) = self.prepared_clips.get(&clip.id) {
+                let world_ok = !prep.has_bsp
+                    || prep.map_name.is_empty()
+                    || r_ref.is_some_and(|r| r.has_world_slot(&prep.map_name));
+                let demo_ok = !prep.model_pack.has_models()
+                    || prep.demo_cache_fp == 0
+                    || r_ref.is_some_and(|r| r.has_demo_slot(prep.demo_cache_fp));
+                if world_ok && demo_ok {
+                    ClipReadyState::Ready
+                } else if r_ref.is_some_and(|r| {
+                    r.standby_world_map_name() == Some(prep.map_name.as_str())
+                        || r.standby_demo_cache_fp() == Some(prep.demo_cache_fp)
+                }) || prep.pending_world.is_some()
+                    || (!demo_ok && prep.model_pack.has_models())
+                {
+                    ClipReadyState::Uploading
+                } else {
+                    ClipReadyState::Cold
+                }
+            } else if self
+                .active_prefetch
+                .as_ref()
+                .is_some_and(|j| j.clip_id == clip.id)
+            {
+                ClipReadyState::Loading
+            } else if self.active_stream.is_none()
+                && self.timeline.is_some()
+                && self.gui.current_demo_path.as_deref() == Some(clip.demo_path.as_path())
+            {
+                ClipReadyState::Ready
+            } else {
+                ClipReadyState::Cold
+            };
+            if self.gui.clip_ready_states.get(&clip.id).copied() != Some(state) {
+                changed = true;
+            }
+            new_states.insert(clip.id, state);
+        }
+        if changed {
+            self.gui.clip_ready_states = new_states;
+            self.egui_dirty = true;
+        }
+        if let Some(r) = self.renderer.as_ref() {
+            self.gui.gpu_slot_stats = r.gpu_slot_counts();
+        }
+    }
+
+    /// Attempt an instant **0.0 ms** zero-`device_wait_idle()` Sequence cut into `clip_idx` at
+    /// `target_tick`. Returns `true` when executed atomically on GPU + CPU, or `false` when the
+    /// clip is still Cold/Loading (caller falls back cleanly to `request_load_demo`).
+    fn try_activate_prepared_clip(&mut self, clip_idx: usize, target_tick: f64) -> bool {
+        let Some(clip) = self.gui.sequence.get(clip_idx).cloned() else {
+            return false;
         };
-        if self.gui.current_demo_path.as_ref() == Some(&clip.demo_path) {
+        let pov_only = self.gui.pov_highlights_only;
+
+        // Fast path A: Same demo already live in the viewport!
+        if self.active_stream.is_none()
+            && self.timeline.is_some()
+            && self.gui.current_demo_path.as_deref() == Some(clip.demo_path.as_path())
+            && self.current_demo_pov == pov_only
+        {
+            let clamped = {
+                let tl = self.timeline.as_ref().unwrap();
+                target_tick.clamp(tl.min_tick() as f64, tl.max_tick() as f64)
+            };
+            let jumped = (clamped - self.cur_tick).abs() > 4.0;
+            if jumped {
+                self.audio.stop_all();
+                self.player_anim_states = [PlayerAnimState::default(); 128];
+                self.pov_barrel_vel = 0.0;
+                self.pov_barrel_angle = 0.0;
+                self.pov_barrel_last_tick_f = -1e9;
+                self.pov_barrel_eid = 0;
+            }
+            if let Some(prep) = self.prepared_clips.get_mut(&clip.id) {
+                if (clamped - prep.start_tick as f64).abs() <= 4.0 {
+                    self.ragdoll_cache = prep.ragdoll_cache.clone();
+                    self.decal_cache = prep.decal_cache.clone();
+                    if let Some(pm) = prep.particle_mgr.take() {
+                        self.particle_mgr = pm;
+                    } else if jumped {
+                        self.particle_mgr.clear();
+                    }
+                    self.vm_particle_mgr.clear();
+                } else if jumped {
+                    self.particle_mgr.clear();
+                    self.vm_particle_mgr.clear();
+                }
+            } else if jumped {
+                self.particle_mgr.clear();
+                self.vm_particle_mgr.clear();
+            }
+            self.cur_tick = clamped;
+            self.gui.seq_play_index = clip_idx;
+            self.gui.selected_clip_id = Some(clip.id);
             if let Some(tl) = &self.timeline {
-                self.cur_tick = (clip.start_tick as f64)
-                    .clamp(tl.min_tick() as f64, tl.max_tick() as f64);
                 tl.sample_into_with_interp(self.cur_tick, self.cl_interp_secs, &mut self.sampled);
             }
-        } else {
-            self.request_load_demo(clip.demo_path, Some(clip.start_tick as f64));
+            self.egui_dirty = true;
+            return true;
         }
+
+        // Fast path B: Cross-demo / cross-map 0.0 ms GPU Scene Bank swap!
+        let can_activate = {
+            let Some(prep) = self.prepared_clips.get(&clip.id) else {
+                return false;
+            };
+            if prep.demo_path != clip.demo_path
+                || prep.start_tick != clip.start_tick
+                || prep.pov_only != pov_only
+            {
+                return false;
+            }
+            let Some(r) = self.renderer.as_ref() else {
+                return false;
+            };
+            let world_ok = !prep.has_bsp
+                || prep.map_name.is_empty()
+                || r.has_world_slot(&prep.map_name);
+            let demo_ok = !prep.model_pack.has_models()
+                || prep.demo_cache_fp == 0
+                || r.has_demo_slot(prep.demo_cache_fp);
+            world_ok && demo_ok
+        };
+        if !can_activate {
+            return false;
+        }
+
+        // Cancel any superseded streaming load before swapping slots
+        if self.active_stream.take().is_some() {
+            if let Some(r) = self.renderer.as_mut() {
+                r.discard_staged_textures();
+            }
+            self.gui.loading_message = None;
+        }
+        self.audio.stop_all();
+
+        let prep = self.prepared_clips.get_mut(&clip.id).unwrap();
+        let map_name = prep.map_name.clone();
+        let has_bsp = prep.has_bsp;
+        let demo_cache_fp = prep.demo_cache_fp;
+        let has_models = prep.model_pack.has_models();
+        let map_changed = has_bsp && !map_name.is_empty() && self.loaded_map_name != map_name;
+
+        if let Some(r) = self.renderer.as_mut() {
+            if has_bsp && !map_name.is_empty() {
+                if let Err(e) = r.activate_world_slot(&map_name) {
+                    eprintln!("0ms world slot activate error: {e}");
+                    return false;
+                }
+            }
+            if has_models && demo_cache_fp != 0 {
+                if let Err(e) = r.activate_demo_slot(demo_cache_fp) {
+                    eprintln!("0ms demo slot activate error: {e}");
+                    return false;
+                }
+            }
+        }
+
+        if map_changed {
+            self.loaded_map_name = map_name.clone();
+            self.loaded_map_pak = prep.map_pak.clone();
+            self.audio.set_map_pak(self.loaded_map_pak.clone());
+            if let Some(vgui) = self.vgui_hud.as_mut() {
+                vgui.set_bsp_pak(self.loaded_map_pak.clone());
+            }
+            self.gui.map_stats = prep.map_stats.clone();
+            self.light_cache_gen = self.light_cache_gen.wrapping_add(1).max(1);
+            if let Some(win) = &self.window {
+                win.set_title(&format!("DemForge Studio — {map_name}"));
+            }
+        }
+        if has_models {
+            self.model_pack = Arc::clone(&prep.model_pack);
+        }
+
+        let tl = Arc::clone(&prep.timeline);
+        let clamped_tick = target_tick.clamp(tl.min_tick() as f64, tl.max_tick() as f64);
+        let near_start = (clamped_tick - prep.start_tick as f64).abs() <= 4.0;
+        let is_stv = tl.is_stv;
+        self.current_demo_fp = prep.demo_fp;
+        self.current_demo_pov = prep.pov_only;
+        self.seed_submodel_suppress_tick = prep.seed_submodel_suppress_tick.clone();
+        self.seed_prop_suppress_tick = prep.seed_prop_suppress_tick.clone();
+        self.seed_prop_light_cache.clear();
+        self.seed_prop_light_cache
+            .resize(self.seed_prop_suppress_tick.len(), EntityLightCache::default());
+        self.pov_pvs_cluster = -2;
+        self.pov_pvs_bits.clear();
+        if near_start {
+            self.ragdoll_cache = prep.ragdoll_cache.clone();
+            self.decal_cache = prep.decal_cache.clone();
+            if let Some(pm) = prep.particle_mgr.take() {
+                self.particle_mgr = pm;
+            } else {
+                self.particle_mgr.clear();
+            }
+        } else {
+            self.ragdoll_cache.clear();
+            self.decal_cache.clear();
+            self.particle_mgr.clear();
+        }
+        self.vm_particle_mgr.clear();
+        self.player_anim_states = [PlayerAnimState::default(); 128];
+        self.pov_barrel_vel = 0.0;
+        self.pov_barrel_angle = 0.0;
+        self.pov_barrel_last_tick_f = -1e9;
+        self.pov_barrel_eid = 0;
+        self.cur_tick = clamped_tick;
+        self.highlight_cursor = -1;
+        self.gui.seq_play_index = clip_idx;
+        self.gui.selected_clip_id = Some(clip.id);
+        self.gui.current_demo_path = Some(clip.demo_path.clone());
+        self.cam_mode = if is_stv {
+            CameraMode::Free
+        } else {
+            CameraMode::Pov
+        };
+        tl.sample_into_with_interp(self.cur_tick, self.cl_interp_secs, &mut self.sampled);
+        if self.sampled.pov_origin != [0.0; 3] {
+            self.free_pos = self.sampled.pov_origin;
+            self.free_pitch = self.sampled.pov_angles[0];
+            self.free_yaw = self.sampled.pov_angles[1];
+        }
+        self.timeline = Some(tl);
+        self.egui_dirty = true;
+        true
+    }
+
+    /// Seek to `(clip_idx, target_tick)` in the Sequence montage — 0.0 ms when hot in VRAM,
+    /// seamlessly falling back to the async streaming loader when Cold.
+    fn seek_sequence_position(&mut self, clip_idx: usize, target_tick: f64) {
+        if clip_idx >= self.gui.sequence.len() {
+            return;
+        }
+        self.gui.seq_play_index = clip_idx;
+        self.gui.selected_clip_id = Some(self.gui.sequence[clip_idx].id);
+        if !self.try_activate_prepared_clip(clip_idx, target_tick) {
+            let path = self.gui.sequence[clip_idx].demo_path.clone();
+            self.request_load_demo(path, Some(target_tick));
+        }
+    }
+
+    /// Spacebar / transport Play-Pause aware of both single-Demo and unified Sequence Timeline mode.
+    fn toggle_play_or_sequence(&mut self) {
+        if self.gui.timeline_mode == TimelineViewMode::Sequence && !self.gui.sequence.is_empty() {
+            if self.gui.playing_sequence && self.playing {
+                self.playing = false;
+            } else {
+                let idx = self.gui.seq_play_index.min(self.gui.sequence.len() - 1);
+                let clip = self.gui.sequence[idx].clone();
+                let on_clip = self.gui.current_demo_path.as_ref() == Some(&clip.demo_path)
+                    && self.cur_tick >= clip.start_tick as f64 - 2.0
+                    && self.cur_tick < clip.end_tick as f64 - 1.0;
+                self.gui.playing_sequence = true;
+                self.playing = true;
+                if !on_clip {
+                    self.seek_sequence_position(idx, clip.start_tick as f64);
+                }
+            }
+        } else {
+            self.playing = !self.playing;
+        }
+        self.egui_dirty = true;
+    }
+
+    fn jump_to_sequence_clip(&mut self, clip_id: u64) {
+        let Some(idx) = self.gui.sequence.iter().position(|c| c.id == clip_id) else {
+            return;
+        };
+        let start_tick = self.gui.sequence[idx].start_tick as f64;
+        self.seek_sequence_position(idx, start_tick);
     }
 
     fn export_current_vdm(&mut self) {
@@ -2858,7 +4286,11 @@ impl ViewerApp {
         }
 
         self.poll_async_workers();
+        self.tick_sequence_prefetch();
 
+        if self.gui.sequence.is_empty() && self.gui.playing_sequence {
+            self.gui.playing_sequence = false;
+        }
         // Advance playback (Sequence mode or normal continuous playback)
         if let Some(tl) = &self.timeline {
             if self.gui.playing_sequence && !self.gui.sequence.is_empty() {
@@ -2866,18 +4298,27 @@ impl ViewerApp {
                 let clip = self.gui.sequence[idx].clone();
                 if self.gui.current_demo_path.as_ref() == Some(&clip.demo_path) {
                     if self.playing {
-                        self.cur_tick +=
-                            (dt * clip.speed as f64) / tl.tick_interval.max(0.001) as f64;
+                        let tick_dt = tl.tick_interval.max(0.001) as f64;
+                        self.cur_tick += (dt * clip.speed as f64) / tick_dt;
                         if self.cur_tick >= clip.end_tick as f64 {
+                            let overshoot_s = ((self.cur_tick - clip.end_tick as f64) * tick_dt)
+                                / clip.speed.max(0.05) as f64;
                             let next_idx = idx + 1;
                             if next_idx < self.gui.sequence.len() {
-                                self.gui.seq_play_index = next_idx;
-                                let next_id = self.gui.sequence[next_idx].id;
-                                self.jump_to_sequence_clip(next_id);
+                                let next_clip = &self.gui.sequence[next_idx];
+                                let next_tick = (next_clip.start_tick as f64
+                                    + (overshoot_s * next_clip.speed as f64) / tick_dt)
+                                    .clamp(
+                                        next_clip.start_tick as f64,
+                                        next_clip.end_tick as f64,
+                                    );
+                                self.seek_sequence_position(next_idx, next_tick);
                             } else {
+                                self.cur_tick = clip.end_tick as f64;
                                 self.gui.playing_sequence = false;
                                 self.playing = false;
                                 self.gui.set_toast("Sequence playback finished");
+                                self.egui_dirty = true;
                             }
                         }
                     }
@@ -3026,8 +4467,12 @@ impl ViewerApp {
                 tl.sample_into_with_interp(self.cur_tick, self.cl_interp_secs, &mut self.sampled);
             }
         }
+        if let Some((clip_idx, target_tick)) = actions.seek_sequence_pos {
+            self.egui_dirty = true;
+            self.seek_sequence_position(clip_idx, target_tick);
+        }
         if actions.toggle_play {
-            self.playing = !self.playing;
+            self.toggle_play_or_sequence();
         }
         if let Some(idx) = actions.set_speed_idx {
             self.speed_idx = idx.min(SPEEDS.len() - 1);
@@ -3146,6 +4591,8 @@ impl ViewerApp {
                 .set_toast("Copied Custom preset .cfg diff to clipboard");
         }
         if actions.toggle_pov_filter {
+            self.prepared_clips.clear();
+            self.active_prefetch = None;
             if let Some(p) = self.gui.current_demo_path.clone() {
                 if let Ok(tl_new) = DemoTimeline::load_arc(&p, self.gui.pov_highlights_only) {
                     let fp = demforge::cache::file_fingerprint(&p);
@@ -3179,7 +4626,13 @@ impl ViewerApp {
         }
         if let Some(new_tf) = actions.set_tf_dir {
             self.models_lru.clear();
+            self.map_meta_cache.clear();
+            self.prepared_clips.clear();
+            self.failed_prefetch_clips.clear();
+            self.active_prefetch = None;
             if let Some(r) = self.renderer.as_mut() {
+                r.cancel_standby_world();
+                r.cancel_standby_demo();
                 r.reset_base_char_cache();
             }
             self.hud_rx = Some(spawn_hud_preload(new_tf.clone()));
@@ -3337,15 +4790,18 @@ impl ViewerApp {
             self.jump_to_sequence_clip(cid);
         }
         if actions.toggle_play_sequence {
-            if self.gui.playing_sequence {
+            if self.gui.playing_sequence && self.playing {
                 self.gui.playing_sequence = false;
+                self.playing = false;
             } else if !self.gui.sequence.is_empty() {
+                self.gui.timeline_mode = TimelineViewMode::Sequence;
                 self.gui.playing_sequence = true;
                 self.gui.seq_play_index = 0;
                 self.playing = true;
-                let first_id = self.gui.sequence[0].id;
-                self.jump_to_sequence_clip(first_id);
+                let start_tick = self.gui.sequence[0].start_tick as f64;
+                self.seek_sequence_position(0, start_tick);
             }
+            self.egui_dirty = true;
         }
         if let Some(new_demo) = actions.load_demo {
             self.gui.playing_sequence = false;
@@ -3613,7 +5069,7 @@ impl ViewerApp {
                         continue;
                     }
                     let g = &mut player_gestures[eid];
-                    match ev.kind {
+                    match ev.kind() {
                         PlayerAnimEventKind::Jump => {
                             g.jump_elapsed = Some(elapsed);
                         }
@@ -3892,7 +5348,7 @@ impl ViewerApp {
                                                         if ev.entity_id as usize != eid_slot {
                                                             continue;
                                                         }
-                                                        match ev.kind {
+                                                        match ev.kind() {
                                                             PlayerAnimEventKind::AttackPrimary
                                                             | PlayerAnimEventKind::AttackPrimarySuper => {
                                                                 burst_start = ev.tick;
@@ -4377,7 +5833,7 @@ impl ViewerApp {
                                                         if ev.entity_id as usize != eid {
                                                             continue;
                                                         }
-                                                        match ev.kind {
+                                                        match ev.kind() {
                                                             PlayerAnimEventKind::AttackPrimary
                                                             | PlayerAnimEventKind::AttackPrimarySuper => {
                                                                 burst_start = ev.tick;
@@ -5071,10 +6527,20 @@ impl ViewerApp {
                         let end_idx = tl.ragdolls.partition_point(|r| r.tick <= rg_tick_i);
                         let min_tick = rg_tick_i - max_age_ticks;
                         let start_idx = tl.ragdolls[..end_idx].partition_point(|r| r.tick < min_tick);
+
+                        // Pass 1: Pre-cull ragdolls BEFORE running XPBD baking so distant off-map
+                        // deaths from the last 15s never burn CPU on Frame 1 / highlight jumps!
+                        struct RgCandidate {
+                            global_idx: usize,
+                            cid: usize,
+                            age_s: f32,
+                            needs_bake: bool,
+                        }
+                        let mut candidates: Vec<RgCandidate> = Vec::with_capacity(28);
+                        let mut uncached_count = 0usize;
                         let mut seen_player_mask: u128 = 0;
-                        let mut drawn_ragdolls = 0usize;
                         for (rel_rev_i, rg) in tl.ragdolls[start_idx..end_idx].iter().rev().enumerate() {
-                            if drawn_ragdolls >= 20 {
+                            if candidates.len() >= 28 {
                                 break;
                             }
                             if rg.player_id > 0 && rg.player_id < 128 {
@@ -5089,13 +6555,11 @@ impl ViewerApp {
                             if class_slice.index_count == 0 {
                                 continue;
                             }
-                            let (Some(anim), Some(rig)) = (
-                                self.model_pack.class_anims[cid].as_ref(),
-                                self.model_pack.class_ragdolls[cid].as_ref(),
-                            ) else {
+                            if self.model_pack.class_anims[cid].is_none()
+                                || self.model_pack.class_ragdolls[cid].is_none()
+                            {
                                 continue;
-                            };
-                            let global_rg_idx = end_idx - 1 - rel_rev_i;
+                            }
                             let age_s = ((rg_clock - rg.tick as f64) * tick_interval as f64)
                                 .clamp(0.0, 15.0) as f32;
                             // Exact Valve `C_TFRagdoll::ClientThink` (`c_tf_player.cpp:1652-1710`):
@@ -5107,9 +6571,79 @@ impl ViewerApp {
                                 continue;
                             }
 
-                            // Lazily bake deterministic XPBD trajectory on first sight (cached for O(1) scrubbing!)
-                            if !self.ragdoll_cache.contains_key(&global_rg_idx) {
-                                // Keep LRU cache bounded (~96 ragdolls ≈ 5 MiB) on long STV demos
+                            // Conservative ballistic reach bound around `rg.origin`: if even max
+                            // possible travel cannot reach the 2400 HU draw radius, skip baking!
+                            let global_rg_idx = end_idx - 1 - rel_rev_i;
+                            let needs_bake = !self.ragdoll_cache.contains_key(&global_rg_idx);
+                            if needs_bake {
+                                let v_sq = rg.vel[0] * rg.vel[0]
+                                    + rg.vel[1] * rg.vel[1]
+                                    + rg.vel[2] * rg.vel[2];
+                                let f_sq = rg.force[0] * rg.force[0]
+                                    + rg.force[1] * rg.force[1]
+                                    + rg.force[2] * rg.force[2];
+                                let est_speed = (v_sq.sqrt() + f_sq.sqrt() * 0.035).min(1600.0);
+                                let max_travel = (est_speed * age_s.min(3.0) + 280.0).min(1400.0);
+                                let cull_r = 2400.0 + max_travel;
+                                let dx = rg.origin[0] - cam_pos[0];
+                                let dy = rg.origin[1] - cam_pos[1];
+                                let dz = rg.origin[2] - cam_pos[2];
+                                if dx * dx + dy * dy + dz * dz > cull_r * cull_r {
+                                    continue;
+                                }
+                                uncached_count += 1;
+                            }
+                            candidates.push(RgCandidate {
+                                global_idx: global_rg_idx,
+                                cid,
+                                age_s,
+                                needs_bake,
+                            });
+                        }
+
+                        // Pass 2: Bake all uncached ragdolls IN PARALLEL across `frame_pool`!
+                        // Eliminates 4-8x of the Frame-1 / highlight-jump XPBD physics stall with
+                        // 100.000% bit-exact deterministic trajectories.
+                        if uncached_count >= 2 {
+                            let jobs: Vec<(usize, usize)> = candidates
+                                .iter()
+                                .filter(|c| c.needs_bake)
+                                .map(|c| (c.global_idx, c.cid))
+                                .collect();
+                            let mut baked_out: Vec<Option<(usize, CachedBakedRagdoll)>> =
+                                (0..jobs.len()).map(|_| None).collect();
+                            let next_job = AtomicUsize::new(0);
+                            let out_ptr = SyncMutPtr(baked_out.as_mut_ptr());
+                            let jobs_ref = &jobs;
+                            let model_pack_ref = &self.model_pack;
+                            let cache_gen = self.ragdoll_cache_gen;
+                            let n_helpers = (jobs.len() - 1).min(7);
+                            self.frame_pool.scope_run(n_helpers, || loop {
+                                let ji = next_job.fetch_add(1, Ordering::Relaxed);
+                                if ji >= jobs_ref.len() {
+                                    break;
+                                }
+                                let (gidx, cid) = jobs_ref[ji];
+                                let rg = &tl.ragdolls[gidx];
+                                let anim = model_pack_ref.class_anims[cid].as_ref().unwrap();
+                                let rig = model_pack_ref.class_ragdolls[cid].as_ref().unwrap();
+                                let entry = bake_ragdoll_from_timeline(
+                                    tl,
+                                    rg,
+                                    cid,
+                                    tick_interval,
+                                    anim,
+                                    rig,
+                                    model_pack_ref,
+                                    bsp_tree,
+                                    cache_gen,
+                                );
+                                // SAFETY: `ji` is strictly unique across threads and `< baked_out.len()`.
+                                unsafe {
+                                    *out_ptr.get_mut(ji) = Some((gidx, entry));
+                                }
+                            });
+                            for item in baked_out.into_iter().flatten() {
                                 if self.ragdoll_cache.len() >= 96 {
                                     if let Some((&evict_k, _)) = self
                                         .ragdoll_cache
@@ -5119,10 +6653,26 @@ impl ViewerApp {
                                         self.ragdoll_cache.remove(&evict_k);
                                     }
                                 }
+                                self.ragdoll_cache.insert(item.0, item.1);
+                            }
+                        } else if uncached_count == 1 {
+                            if let Some(c) = candidates.iter().find(|c| c.needs_bake) {
+                                if self.ragdoll_cache.len() >= 96 {
+                                    if let Some((&evict_k, _)) = self
+                                        .ragdoll_cache
+                                        .iter()
+                                        .min_by_key(|(_, v)| v.last_used_gen)
+                                    {
+                                        self.ragdoll_cache.remove(&evict_k);
+                                    }
+                                }
+                                let rg = &tl.ragdolls[c.global_idx];
+                                let anim = self.model_pack.class_anims[c.cid].as_ref().unwrap();
+                                let rig = self.model_pack.class_ragdolls[c.cid].as_ref().unwrap();
                                 let baked_entry = bake_ragdoll_from_timeline(
                                     tl,
                                     rg,
-                                    cid,
+                                    c.cid,
                                     tick_interval,
                                     anim,
                                     rig,
@@ -5130,8 +6680,23 @@ impl ViewerApp {
                                     bsp_tree,
                                     self.ragdoll_cache_gen,
                                 );
-                                self.ragdoll_cache.insert(global_rg_idx, baked_entry);
+                                self.ragdoll_cache.insert(c.global_idx, baked_entry);
                             }
+                        }
+
+                        // Pass 3: Render visible baked ragdolls & gibs in exact deterministic order
+                        let mut drawn_ragdolls = 0usize;
+                        for cand in candidates {
+                            if drawn_ragdolls >= 20 {
+                                break;
+                            }
+                            let global_rg_idx = cand.global_idx;
+                            let cid = cand.cid;
+                            let age_s = cand.age_s;
+                            let rg = &tl.ragdolls[global_rg_idx];
+                            let class_slice = renderer.class_mesh(rg.class_id, rg.team, false);
+                            let anim = self.model_pack.class_anims[cid].as_ref().unwrap();
+                            let rig = self.model_pack.class_ragdolls[cid].as_ref().unwrap();
 
                             let cached = self.ragdoll_cache.get_mut(&global_rg_idx).unwrap();
                             cached.last_used_gen = self.ragdoll_cache_gen;
@@ -5707,7 +7272,7 @@ impl ViewerApp {
                 && !pov_zoomed
                 && self.gui.show_viewmodel
                 && self.gui.show_class_models
-                && self.sampled.pov_viewmodel.visible
+                && self.sampled.pov_viewmodel.is_visible()
             {
                 let vm = self.sampled.pov_viewmodel;
                 let pov_player = if self.sampled.pov_obs_mode == 4 && self.sampled.pov_obs_target != 0
@@ -6127,8 +7692,9 @@ impl ViewerApp {
                                             if ev.tick > max_tick {
                                                 break;
                                             }
+                                            let ev_style = ev.style();
                                             if ev.entity_id != pp.entity_id
-                                                || ev.style == MuzzleFlashStyle::None
+                                                || ev_style == MuzzleFlashStyle::None
                                             {
                                                 continue;
                                             }
@@ -6138,13 +7704,13 @@ impl ViewerApp {
                                             if age_secs < 0.0 {
                                                 continue;
                                             }
-                                            if ev.style == MuzzleFlashStyle::Minigun {
+                                            if ev_style == MuzzleFlashStyle::Minigun {
                                                 if age_secs <= 0.14 {
                                                     pov_minigun = true;
                                                 }
                                                 continue;
                                             }
-                                            if age_secs > ev.style.max_burst_age_secs() {
+                                            if age_secs > ev_style.max_burst_age_secs() {
                                                 continue;
                                             }
                                             let abs_idx = start + rel_i;
@@ -6153,7 +7719,7 @@ impl ViewerApp {
                                                     .wrapping_mul(11400714819323198485),
                                             );
                                             if has_pcf {
-                                                if let Some(sys_name) = ev.style.pcf_system_name() {
+                                                if let Some(sys_name) = ev_style.pcf_system_name() {
                                                     self.vm_particle_mgr.update_burst(
                                                         &self.particle_bank,
                                                         EffectKey::MuzzleFlash(abs_idx),
@@ -6183,7 +7749,7 @@ impl ViewerApp {
                                                 );
                                             }
                                             if let Some((dur, radius, intensity)) =
-                                                ev.style.dlight_params()
+                                                ev_style.dlight_params()
                                             {
                                                 if age_secs < dur {
                                                     let fl = (1.0 - age_secs / dur).clamp(0.0, 1.0);
@@ -6895,6 +8461,7 @@ impl ViewerApp {
                         &bsp_env,
                         self.particle_bank.decal_tex_ids,
                         &mut self.decal_cache,
+                        &mut self.frame_pool,
                         &mut self.fx_verts,
                     );
                     if let Some(t) = t_dec {
@@ -7777,7 +9344,6 @@ impl ApplicationHandler for ViewerApp {
                     &demo_path,
                     resolved_bsp.as_deref(),
                     self.gui.tf_dir.as_deref(),
-                    self.gui.pov_highlights_only,
                 );
                 let fname = demo_path
                     .file_name()
@@ -7828,7 +9394,14 @@ impl ApplicationHandler for ViewerApp {
             }
             if let Some(vrx) = self.vgui_rx.take() {
                 if let Ok(loaded) = vrx.recv() {
-                    self.vgui_hud = Some(loaded.hud);
+                    let mut vgui = loaded.hud;
+                    let pre_uploads = vgui.take_pending_uploads();
+                    if !pre_uploads.is_empty() {
+                        if let Err(e) = renderer.update_vgui_textures(&pre_uploads) {
+                            eprintln!("vgui preload texture upload error: {e}");
+                        }
+                    }
+                    self.vgui_hud = Some(vgui);
                     self.gui.vgui_hud_active = true;
                 }
             }
@@ -8061,6 +9634,45 @@ impl ApplicationHandler for ViewerApp {
                 static_props: world_stats.static_props,
                 missing_textures: world_stats.missing_textures,
             };
+            if has_bsp && !self.loaded_map_name.is_empty() {
+                renderer.set_active_map_name(self.loaded_map_name.clone());
+                self.map_meta_cache.insert(
+                    self.loaded_map_name.clone(),
+                    (self.loaded_map_pak.clone(), self.gui.map_stats.clone()),
+                );
+            }
+            if let Some(p) = self.startup_demo_path.clone() {
+                let sfp = demforge::cache::file_fingerprint(&p);
+                self.current_demo_fp = sfp;
+                if let Some(fp) = sfp {
+                    self.push_timeline_lru(
+                        p.clone(),
+                        fp,
+                        self.gui.pov_highlights_only,
+                        Arc::clone(&tl),
+                    );
+                }
+                if self.model_pack.has_models() {
+                    let resolved_bsp = self
+                        .map_override
+                        .clone()
+                        .or_else(|| {
+                            self.gui
+                                .tf_dir
+                                .as_deref()
+                                .and_then(|tf| locate_map_bsp(tf, &tl.header.map_name))
+                        })
+                        .filter(|bp| bp.exists());
+                    if let Some(mfp) = compute_demo_model_cache_fp(
+                        &p,
+                        resolved_bsp.as_deref(),
+                        self.gui.tf_dir.as_deref(),
+                    ) {
+                        renderer.set_active_demo_cache_fp(mfp, &self.model_pack);
+                        self.push_models_lru(p, mfp, Arc::clone(&self.model_pack));
+                    }
+                }
+            }
             self.gui.left_tab = LeftTab::Highlights;
             self.gui.current_demo_path = self.startup_demo_path.clone();
             if let Some(ref p) = self.startup_demo_path {
@@ -8246,9 +9858,9 @@ impl ApplicationHandler for ViewerApp {
                                 self.set_cursor_grab(!self.mouse_look_locked);
                             }
                             KeyCode::Space if self.cam_mode != CameraMode::Free => {
-                                self.playing = !self.playing;
+                                self.toggle_play_or_sequence();
                             }
-                            KeyCode::KeyK => self.playing = !self.playing,
+                            KeyCode::KeyK => self.toggle_play_or_sequence(),
                             KeyCode::KeyJ | KeyCode::Minus => {
                                 self.speed_idx = self.speed_idx.saturating_sub(1);
                             }
@@ -9282,7 +10894,7 @@ fn emit_combat_fx(
             // Dynamic point light illuminating nearby walls, stairs, rocks, & players!
             if age_secs < 0.30 {
                 let lf = (1.0 - age_secs / 0.30).powf(1.4);
-                let lcol = if ev.is_crit {
+                let lcol = if ev.is_crit() {
                     if ev.team == 3 {
                         [0.85 * lf, 1.75 * lf, 3.2 * lf]
                     } else {
@@ -9303,7 +10915,20 @@ fn emit_combat_fx(
             }
 
             if has_pcf {
-                let sys_name = match ev.kind {
+                let key = EffectKey::Explosion(abs_idx);
+                if !pmgr.has_effect(key) {
+                    let dx = ev.pos[0] - cam_pos[0];
+                    let dy = ev.pos[1] - cam_pos[1];
+                    let dz = ev.pos[2] - cam_pos[2];
+                    let d2 = dx * dx + dy * dy + dz * dz;
+                    let fwd_dot = dx * cam_fwd[0] + dy * cam_fwd[1] + dz * cam_fwd[2];
+                    // Skip spawning & 150-step warm-simulating distant or far-behind-camera
+                    // explosions across the map on highlight jumps / Frame 1!
+                    if d2 > 3200.0 * 3200.0 || (d2 > 700.0 * 700.0 && fwd_dot < -450.0) {
+                        continue;
+                    }
+                }
+                let sys_name = match ev.kind() {
                     ExplosionKind::Wall => "explosioncore_wall",
                     ExplosionKind::MidAir => "explosioncore_midair",
                     ExplosionKind::Flare => "explosioncore_midair_flare",
@@ -9314,7 +10939,7 @@ fn emit_combat_fx(
                 let cp0 = ControlPoint0::from_normal(ev.pos, ev.normal);
                 pmgr.update_burst(
                     pbank,
-                    EffectKey::Explosion(abs_idx),
+                    key,
                     sys_name,
                     cp0,
                     age_secs,
@@ -9358,7 +10983,7 @@ fn emit_combat_fx(
             if ev.tick > max_t {
                 break;
             }
-            if ev.kind != CombatTextKind::Damage || (!ev.is_crit && !ev.is_minicrit) {
+            if ev.kind() != CombatTextKind::Damage || (!ev.is_crit() && !ev.is_minicrit()) {
                 continue;
             }
             if let Some(weid) = watched_eid {
@@ -9370,7 +10995,7 @@ fn emit_combat_fx(
             if !(0.0..=2.0).contains(&age_secs) {
                 continue;
             }
-            let sys_name = if ev.is_crit {
+            let sys_name = if ev.is_crit() {
                 "crit_text"
             } else {
                 "minicrit_text"
@@ -9424,18 +11049,19 @@ fn emit_combat_fx(
             if ev.tick > max_tr_tick {
                 break;
             }
-            if ev.style == BulletTracerStyle::None {
+            let ev_style = ev.style();
+            if ev_style == BulletTracerStyle::None {
                 continue;
             }
             let age_secs = ((cur_tick - ev.tick as f64) * tick_dt) as f32;
             if !(0.0..=1.15).contains(&age_secs) {
                 continue;
             }
-            let (n_bullets, default_spread, tracer_freq) = ev.style.firing_params();
+            let (n_bullets, default_spread, tracer_freq) = ev_style.firing_params();
             if n_bullets == 0 || tracer_freq == 0 {
                 continue;
             }
-            let Some(sys_name) = ev.style.pcf_system_name(ev.team, ev.is_crit) else {
+            let Some(sys_name) = ev_style.pcf_system_name(ev.team, ev.is_crit()) else {
                 continue;
             };
             let spread = if ev.spread > 0.0 {
@@ -9445,6 +11071,25 @@ fn emit_combat_fx(
             };
             let abs_idx = start + rel_i;
             let is_pov_shot = Some(ev.entity_id) == pov_eid;
+            // Pre-cull distant/behind-camera uncached bullet shots before spawning & raycasting!
+            if !is_pov_shot {
+                let dx = ev.origin[0] - cam_pos[0];
+                let dy = ev.origin[1] - cam_pos[1];
+                let dz = ev.origin[2] - cam_pos[2];
+                let d2 = dx * dx + dy * dy + dz * dz;
+                if d2 > 800.0 * 800.0 {
+                    let fwd = source_angles_forward(ev.pitch, ev.yaw);
+                    let to_cam_dot = (-dx) * fwd[0] + (-dy) * fwd[1] + (-dz) * fwd[2];
+                    let cam_fwd_dot = dx * cam_fwd[0] + dy * cam_fwd[1] + dz * cam_fwd[2];
+                    let away_far = d2 > 3600.0 * 3600.0 && to_cam_dot < 0.0;
+                    let behind_away = cam_fwd_dot < -600.0 && (fwd[0] * cam_fwd[0] + fwd[1] * cam_fwd[1] + fwd[2] * cam_fwd[2]) < 0.15;
+                    if (away_far || behind_away)
+                        && !pmgr.has_effect(EffectKey::BulletTracer(abs_idx, 0))
+                    {
+                        continue;
+                    }
+                }
+            }
 
             for i_bullet in 0..n_bullets {
                 if (ev.shot_seq.wrapping_add(i_bullet as u32)) % (tracer_freq as u32) != 0 {
@@ -9556,7 +11201,7 @@ fn emit_combat_fx(
                                 cp0.pos[1] + dir[1] * head_dist,
                                 cp0.pos[2] + dir[2] * head_dist,
                             ];
-                            let col = if ev.is_crit {
+                            let col = if ev.is_crit() {
                                 if ev.team == 3 {
                                     [0.35, 0.95, 2.5, 0.0]
                                 } else {
@@ -9565,7 +11210,7 @@ fn emit_combat_fx(
                             } else {
                                 [1.8, 1.45, 0.72, 0.0]
                             };
-                            let w = if ev.is_crit { 3.0 } else { 1.2 };
+                            let w = if ev.is_crit() { 3.0 } else { 1.2 };
                             push_fx_ribbon(&[p0, p1], w * 0.4, w, cam_pos, col, 3, out);
                         }
                     }
@@ -9597,7 +11242,7 @@ fn emit_combat_fx(
                 (1.0 - (age_secs - 0.75) / 0.5).clamp(0.0, 1.0)
             };
             let w_u = (age_secs / 0.30).clamp(0.0, 1.0);
-            let width = if rail.is_classic {
+            let width = if rail.is_classic() {
                 2.2 * (0.6 + 0.4 * fade)
             } else {
                 (6.0 - 5.0 * w_u.powf(0.15)) * 0.55
@@ -9627,7 +11272,7 @@ fn emit_combat_fx(
                     rail.start_pos[2] + dz * s_frac,
                 ];
             }
-            let col = if rail.is_classic {
+            let col = if rail.is_classic() {
                 [0.75 * fade, 0.80 * fade, 0.88 * fade, 0.25 * fade]
             } else if rail.team == 3 {
                 [0.52 * fade, 0.65 * fade, 1.75 * fade, 0.0]
@@ -9677,14 +11322,15 @@ fn emit_combat_fx(
             if ev.tick > max_mf_tick {
                 break;
             }
-            if ev.style == MuzzleFlashStyle::None || Some(ev.entity_id) == pov_eid {
+            let ev_style = ev.style();
+            if ev_style == MuzzleFlashStyle::None || Some(ev.entity_id) == pov_eid {
                 continue;
             }
             let age_secs = ((cur_tick - ev.tick as f64) * tick_dt) as f32;
             if age_secs < 0.0 {
                 continue;
             }
-            if ev.style == MuzzleFlashStyle::Minigun {
+            if ev_style == MuzzleFlashStyle::Minigun {
                 if age_secs <= 0.14 {
                     let idx = ev.entity_id as usize;
                     if idx < 128 {
@@ -9693,7 +11339,7 @@ fn emit_combat_fx(
                 }
                 continue;
             }
-            if age_secs > ev.style.max_burst_age_secs() {
+            if age_secs > ev_style.max_burst_age_secs() {
                 continue;
             }
             let Some(cp0) = resolve_cp0(ev.entity_id) else {
@@ -9703,7 +11349,7 @@ fn emit_combat_fx(
             let seed =
                 0x4D5A_u64.wrapping_add((abs_idx as u64).wrapping_mul(11400714819323198485));
             if has_pcf {
-                if let Some(sys_name) = ev.style.pcf_system_name() {
+                if let Some(sys_name) = ev_style.pcf_system_name() {
                     pmgr.update_burst(
                         pbank,
                         EffectKey::MuzzleFlash(abs_idx),
@@ -9731,7 +11377,7 @@ fn emit_combat_fx(
                     out,
                 );
             }
-            if let Some((dur, radius, intensity)) = ev.style.dlight_params() {
+            if let Some((dur, radius, intensity)) = ev_style.dlight_params() {
                 if age_secs < dur {
                     let fl = (1.0 - age_secs / dur).clamp(0.0, 1.0);
                     let k = fl * fl * intensity;
@@ -10109,6 +11755,7 @@ fn emit_world_decals(
     bsp_env: &BspEnvironment,
     decal_tex_ids: [u32; 5],
     cache: &mut WorldDecalCache,
+    frame_pool: &mut FrameWorkerPool,
     out: &mut Vec<FxVertex>,
 ) {
     let scorch_tex = decal_tex_ids[4];
@@ -10175,6 +11822,102 @@ fn emit_world_decals(
         }
     };
 
+    let finalize_surface_quad = |surf: &mut ResolvedDecalSurface,
+                                 idx: u32,
+                                 base_radius: f32,
+                                 rot_rad: f32,
+                                 alpha: f32,
+                                 is_blood: bool,
+                                 check_edges: bool,
+                                 tex_id: u32| {
+        if surf.last_idx == idx {
+            return;
+        }
+        let hit_pos = surf.hit_pos;
+        let hit_n = surf.hit_n;
+        let (sr, cr) = rot_rad.sin_cos();
+        let u0 = surf.u0;
+        let v0 = surf.v0;
+        let u = [
+            u0[0] * cr - v0[0] * sr,
+            u0[1] * cr - v0[1] * sr,
+            u0[2] * cr - v0[2] * sr,
+        ];
+        let v = [
+            u0[0] * sr + v0[0] * cr,
+            u0[1] * sr + v0[1] * cr,
+            u0[2] * sr + v0[2] * cr,
+        ];
+
+        let mut radius = base_radius;
+        let mut supported_ok = true;
+        if check_edges {
+            let check_r = radius * 0.72;
+            let dirs = [
+                [u[0] * check_r, u[1] * check_r, u[2] * check_r],
+                [-u[0] * check_r, -u[1] * check_r, -u[2] * check_r],
+                [v[0] * check_r, v[1] * check_r, v[2] * check_r],
+                [-v[0] * check_r, -v[1] * check_r, -v[2] * check_r],
+            ];
+            let mut supported = 0u32;
+            for d in dirs {
+                let pa = [
+                    hit_pos[0] + d[0] + hit_n[0] * 3.0,
+                    hit_pos[1] + d[1] + hit_n[1] * 3.0,
+                    hit_pos[2] + d[2] + hit_n[2] * 3.0,
+                ];
+                let pb = [
+                    hit_pos[0] + d[0] - hit_n[0] * 4.5,
+                    hit_pos[1] + d[1] - hit_n[1] * 4.5,
+                    hit_pos[2] + d[2] - hit_n[2] * 4.5,
+                ];
+                if let Some((frac, pn)) = bsp_tree.trace_brush_ray(pa, pb) {
+                    if frac > 0.05 && frac < 0.98 {
+                        let nd = pn[0] * hit_n[0] + pn[1] * hit_n[1] + pn[2] * hit_n[2];
+                        if nd > 0.85 {
+                            supported += 1;
+                        }
+                    }
+                }
+            }
+            if supported < 3 {
+                radius *= 0.55;
+                if supported < 2 {
+                    supported_ok = false;
+                }
+            }
+        }
+        surf.last_idx = idx;
+        surf.supported_ok = supported_ok;
+        surf.radius = radius;
+        if supported_ok {
+            let cx = hit_pos[0] + hit_n[0] * 0.65;
+            let cy = hit_pos[1] + hit_n[1] * 0.65;
+            let cz = hit_pos[2] + hit_n[2] * 0.65;
+            let rx = [u[0] * radius, u[1] * radius, u[2] * radius];
+            let ry = [v[0] * radius, v[1] * radius, v[2] * radius];
+            let c0 = [cx - rx[0] - ry[0], cy - rx[1] - ry[1], cz - rx[2] - ry[2]];
+            let c1 = [cx + rx[0] - ry[0], cy + rx[1] - ry[1], cz + rx[2] - ry[2]];
+            let c2 = [cx + rx[0] + ry[0], cy + rx[1] + ry[1], cz + rx[2] + ry[2]];
+            let c3 = [cx - rx[0] + ry[0], cy - rx[1] + ry[1], cz - rx[2] + ry[2]];
+            let col = [surf.lit[0], surf.lit[1], surf.lit[2], alpha];
+            let kind = (8u32 << 24) | (tex_id & 0x00FF_FFFF);
+            let mk = |pos: [f32; 3], uv: [f32; 2]| FxVertex {
+                pos,
+                uv,
+                uv1: uv,
+                color: col,
+                params: [if is_blood { 1.0 } else { 0.0 }, 1.0, 0.0, 0.0],
+                kind,
+            };
+            let v0 = mk(c0, [0.0, 1.0]);
+            let v1 = mk(c1, [1.0, 1.0]);
+            let v2 = mk(c2, [1.0, 0.0]);
+            let v3 = mk(c3, [0.0, 0.0]);
+            surf.verts = [v0, v1, v2, v0, v2, v3];
+        }
+    };
+
     let emit_cached_surface = |surf: &mut ResolvedDecalSurface,
                                idx: u32,
                                base_radius: f32,
@@ -10208,279 +11951,315 @@ fn emit_world_decals(
             return;
         }
 
-        if surf.last_idx != idx {
-            let (sr, cr) = rot_rad.sin_cos();
-            let u0 = surf.u0;
-            let v0 = surf.v0;
-            let u = [
-                u0[0] * cr - v0[0] * sr,
-                u0[1] * cr - v0[1] * sr,
-                u0[2] * cr - v0[2] * sr,
-            ];
-            let v = [
-                u0[0] * sr + v0[0] * cr,
-                u0[1] * sr + v0[1] * cr,
-                u0[2] * sr + v0[2] * cr,
-            ];
-
-            let mut radius = base_radius;
-            let mut supported_ok = true;
-            if check_edges {
-                let check_r = radius * 0.72;
-                let dirs = [
-                    [u[0] * check_r, u[1] * check_r, u[2] * check_r],
-                    [-u[0] * check_r, -u[1] * check_r, -u[2] * check_r],
-                    [v[0] * check_r, v[1] * check_r, v[2] * check_r],
-                    [-v[0] * check_r, -v[1] * check_r, -v[2] * check_r],
-                ];
-                let mut supported = 0u32;
-                for d in dirs {
-                    let pa = [
-                        hit_pos[0] + d[0] + hit_n[0] * 3.0,
-                        hit_pos[1] + d[1] + hit_n[1] * 3.0,
-                        hit_pos[2] + d[2] + hit_n[2] * 3.0,
-                    ];
-                    let pb = [
-                        hit_pos[0] + d[0] - hit_n[0] * 4.5,
-                        hit_pos[1] + d[1] - hit_n[1] * 4.5,
-                        hit_pos[2] + d[2] - hit_n[2] * 4.5,
-                    ];
-                    if let Some((frac, pn)) = bsp_tree.trace_brush_ray(pa, pb) {
-                        if frac > 0.05 && frac < 0.98 {
-                            let nd = pn[0] * hit_n[0] + pn[1] * hit_n[1] + pn[2] * hit_n[2];
-                            if nd > 0.85 {
-                                supported += 1;
-                            }
-                        }
-                    }
-                }
-                if supported < 3 {
-                    radius *= 0.55;
-                    if supported < 2 {
-                        supported_ok = false;
-                    }
-                }
-            }
-            surf.last_idx = idx;
-            surf.supported_ok = supported_ok;
-            surf.radius = radius;
-            if supported_ok {
-                let cx = hit_pos[0] + hit_n[0] * 0.65;
-                let cy = hit_pos[1] + hit_n[1] * 0.65;
-                let cz = hit_pos[2] + hit_n[2] * 0.65;
-                let rx = [u[0] * radius, u[1] * radius, u[2] * radius];
-                let ry = [v[0] * radius, v[1] * radius, v[2] * radius];
-                let c0 = [cx - rx[0] - ry[0], cy - rx[1] - ry[1], cz - rx[2] - ry[2]];
-                let c1 = [cx + rx[0] - ry[0], cy + rx[1] - ry[1], cz + rx[2] - ry[2]];
-                let c2 = [cx + rx[0] + ry[0], cy + rx[1] + ry[1], cz + rx[2] + ry[2]];
-                let c3 = [cx - rx[0] + ry[0], cy - rx[1] + ry[1], cz - rx[2] + ry[2]];
-                let col = [surf.lit[0], surf.lit[1], surf.lit[2], alpha];
-                let kind = (8u32 << 24) | (tex_id & 0x00FF_FFFF);
-                let mk = |pos: [f32; 3], uv: [f32; 2]| FxVertex {
-                    pos,
-                    uv,
-                    uv1: uv,
-                    color: col,
-                    params: [if is_blood { 1.0 } else { 0.0 }, 1.0, 0.0, 0.0],
-                    kind,
-                };
-                let v0 = mk(c0, [0.0, 1.0]);
-                let v1 = mk(c1, [1.0, 1.0]);
-                let v2 = mk(c2, [1.0, 0.0]);
-                let v3 = mk(c3, [0.0, 0.0]);
-                surf.verts = [v0, v1, v2, v0, v2, v3];
-            }
-        }
+        finalize_surface_quad(surf, idx, base_radius, rot_rad, alpha, is_blood, check_edges, tex_id);
         if surf.supported_ok {
             out.extend_from_slice(&surf.verts);
         }
     };
 
-    // 1. Blast scorch decals (`decals/scorch1`) from recent explosions
-    if scorch_tex != 0 && !tl.explosions.is_empty() {
+    let resolve_scorch = |ex: &demforge::timeline::ExplosionEvent, idx: u32| -> Option<ResolvedDecalSurface> {
+        let nlen = (ex.normal[0] * ex.normal[0]
+            + ex.normal[1] * ex.normal[1]
+            + ex.normal[2] * ex.normal[2])
+            .sqrt();
+        let dir = if ex.kind() == ExplosionKind::Wall && nlen > 0.5 {
+            [-ex.normal[0] / nlen, -ex.normal[1] / nlen, -ex.normal[2] / nlen]
+        } else {
+            [0.0, 0.0, -1.0]
+        };
+        let p_a = [
+            ex.pos[0] - dir[0] * 6.0,
+            ex.pos[1] - dir[1] * 6.0,
+            ex.pos[2] - dir[2] * 6.0,
+        ];
+        let p_b = [
+            ex.pos[0] + dir[0] * 42.0,
+            ex.pos[1] + dir[1] * 42.0,
+            ex.pos[2] + dir[2] * 42.0,
+        ];
+        let hit_opt = if let Some((frac, hn)) = bsp_tree.trace_brush_ray(p_a, p_b) {
+            if frac > 0.01 && frac < 0.99 {
+                let hlen = (hn[0] * hn[0] + hn[1] * hn[1] + hn[2] * hn[2]).sqrt();
+                if hlen > 0.5 {
+                    Some((
+                        [
+                            p_a[0] + (p_b[0] - p_a[0]) * frac,
+                            p_a[1] + (p_b[1] - p_a[1]) * frac,
+                            p_a[2] + (p_b[2] - p_a[2]) * frac,
+                        ],
+                        [hn[0] / hlen, hn[1] / hlen, hn[2] / hlen],
+                        true,
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else if ex.kind() == ExplosionKind::Wall && nlen > 0.5 {
+            let hn = [ex.normal[0] / nlen, ex.normal[1] / nlen, ex.normal[2] / nlen];
+            Some((
+                [
+                    ex.pos[0] + hn[0] * 2.2,
+                    ex.pos[1] + hn[1] * 2.2,
+                    ex.pos[2] + hn[2] * 2.2,
+                ],
+                hn,
+                false,
+            ))
+        } else {
+            None
+        };
+        hit_opt.map(|(hit_p, hit_n, is_brush)| {
+            let mut surf = build_surface(hit_p, hit_n, is_brush);
+            let h = ((ex.tick as u32).wrapping_mul(2654435761) ^ idx) as f32;
+            let rot = (h * 0.001).rem_euclid(std::f32::consts::TAU);
+            let base_r = if surf.is_brush { 42.0 } else { 32.0 };
+            finalize_surface_quad(
+                &mut surf,
+                idx,
+                base_r * ex.radius_scale.clamp(0.5, 1.3),
+                rot,
+                0.56,
+                false,
+                is_brush,
+                scorch_tex,
+            );
+            surf
+        })
+    };
+
+    let resolve_blood = |be: &demforge::timeline::BloodEvent, idx: u32| -> Option<ResolvedDecalSurface> {
+        let nlen = (be.normal[0] * be.normal[0]
+            + be.normal[1] * be.normal[1]
+            + be.normal[2] * be.normal[2])
+            .sqrt();
+        let mut best: Option<([f32; 3], [f32; 3], f32)> = None;
+        if nlen > 0.25 {
+            // Valve `tf_player.cpp:10861`: `TE_TFBlood(..., -vecDir, ...)` encodes
+            // `m_vecNormal = -vecDir`, so exit-spray blood decals trace along `-d`.
+            // Start at `be.pos` with `frac > 0.02` so floor-level blast self-damage blood
+            // (which never calls `TraceBleed` in TF2) doesn't paint phantom puddles.
+            let d = [-be.normal[0] / nlen, -be.normal[1] / nlen, -be.normal[2] / nlen];
+            let pa = be.pos;
+            let pb = [
+                be.pos[0] + d[0] * 128.0,
+                be.pos[1] + d[1] * 128.0,
+                be.pos[2] + d[2] * 128.0,
+            ];
+            if let Some((frac, hn)) = bsp_tree.trace_brush_ray(pa, pb) {
+                if frac > 0.02 && frac < 0.99 {
+                    let hlen = (hn[0] * hn[0] + hn[1] * hn[1] + hn[2] * hn[2]).sqrt();
+                    if hlen > 0.5 {
+                        best = Some((
+                            [
+                                pa[0] + (pb[0] - pa[0]) * frac,
+                                pa[1] + (pb[1] - pa[1]) * frac,
+                                pa[2] + (pb[2] - pa[2]) * frac,
+                            ],
+                            [hn[0] / hlen, hn[1] / hlen, hn[2] / hlen],
+                            frac,
+                        ));
+                    }
+                }
+            }
+        }
+        if best.is_none() && nlen <= 0.25 {
+            let pa = [be.pos[0], be.pos[1], be.pos[2] + 6.0];
+            let pb = [be.pos[0], be.pos[1], be.pos[2] - 122.0];
+            if let Some((frac, hn)) = bsp_tree.trace_brush_ray(pa, pb) {
+                if frac > 0.001 && frac < 0.99 {
+                    let hlen = (hn[0] * hn[0] + hn[1] * hn[1] + hn[2] * hn[2]).sqrt();
+                    if hlen > 0.5 {
+                        best = Some((
+                            [
+                                pa[0] + (pb[0] - pa[0]) * frac,
+                                pa[1] + (pb[1] - pa[1]) * frac,
+                                pa[2] + (pb[2] - pa[2]) * frac,
+                            ],
+                            [hn[0] / hlen, hn[1] / hlen, hn[2] / hlen],
+                            frac,
+                        ));
+                    }
+                }
+            }
+        }
+        best.map(|(hit_p, hit_n, _)| {
+            let mut surf = build_surface(hit_p, hit_n, true);
+            let h = (be.tick as u32)
+                .wrapping_mul(2654435761)
+                .wrapping_add((be.entity_id as u32) * 97 + idx);
+            let mut tex_id = decal_tex_ids[(h & 3) as usize];
+            if tex_id == 0 {
+                tex_id = decal_tex_ids[0..4]
+                    .iter()
+                    .copied()
+                    .find(|&t| t != 0)
+                    .unwrap_or(0);
+            }
+            let rot = ((h >> 4) as f32 * 0.017).rem_euclid(std::f32::consts::TAU);
+            let rad = 16.0 + ((h >> 8) & 15) as f32 * 0.55;
+            if tex_id != 0 {
+                finalize_surface_quad(&mut surf, idx, rad, rot, 0.88, true, true, tex_id);
+            }
+            surf
+        })
+    };
+
+    // Pre-gather uncached in-range front-hemisphere decals and batch-resolve them in parallel
+    // on `frame_pool` so jumping into a heavy firefight (highlights!) incurs minimal Frame-1 cost!
+    let scorch_span = if scorch_tex != 0 && !tl.explosions.is_empty() {
         let end_i = tl.explosions.partition_point(|e| e.tick <= cur_tick_i);
         let start_i = tl.explosions[..end_i].partition_point(|e| e.tick < min_tick);
         let slice = &tl.explosions[start_i..end_i];
         let skip = slice.len().saturating_sub(64);
-        let base_global = start_i + skip;
-        for (idx, ex) in slice[skip..].iter().enumerate() {
-            if matches!(ex.kind, ExplosionKind::Jumper | ExplosionKind::Sapper) {
-                continue;
-            }
-            let global_i = base_global + idx;
-            if !cache.scorch.contains_key(&global_i) {
-                let dx = ex.pos[0] - cam_pos[0];
-                let dy = ex.pos[1] - cam_pos[1];
-                let dz = ex.pos[2] - cam_pos[2];
-                if dx * dx + dy * dy + dz * dz > 1860.0 * 1860.0 {
-                    continue;
-                }
-            }
-            let entry = cache.scorch.entry(global_i).or_insert_with(|| {
-                let nlen = (ex.normal[0] * ex.normal[0]
-                    + ex.normal[1] * ex.normal[1]
-                    + ex.normal[2] * ex.normal[2])
-                    .sqrt();
-                let dir = if ex.kind == ExplosionKind::Wall && nlen > 0.5 {
-                    [-ex.normal[0] / nlen, -ex.normal[1] / nlen, -ex.normal[2] / nlen]
-                } else {
-                    [0.0, 0.0, -1.0]
-                };
-                let p_a = [
-                    ex.pos[0] - dir[0] * 6.0,
-                    ex.pos[1] - dir[1] * 6.0,
-                    ex.pos[2] - dir[2] * 6.0,
-                ];
-                let p_b = [
-                    ex.pos[0] + dir[0] * 42.0,
-                    ex.pos[1] + dir[1] * 42.0,
-                    ex.pos[2] + dir[2] * 42.0,
-                ];
-                let hit_opt = if let Some((frac, hn)) = bsp_tree.trace_brush_ray(p_a, p_b) {
-                    if frac > 0.01 && frac < 0.99 {
-                        let hlen = (hn[0] * hn[0] + hn[1] * hn[1] + hn[2] * hn[2]).sqrt();
-                        if hlen > 0.5 {
-                            Some((
-                                [
-                                    p_a[0] + (p_b[0] - p_a[0]) * frac,
-                                    p_a[1] + (p_b[1] - p_a[1]) * frac,
-                                    p_a[2] + (p_b[2] - p_a[2]) * frac,
-                                ],
-                                [hn[0] / hlen, hn[1] / hlen, hn[2] / hlen],
-                                true,
-                            ))
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else if ex.kind == ExplosionKind::Wall && nlen > 0.5 {
-                    let hn = [ex.normal[0] / nlen, ex.normal[1] / nlen, ex.normal[2] / nlen];
-                    Some((
-                        [
-                            ex.pos[0] + hn[0] * 2.2,
-                            ex.pos[1] + hn[1] * 2.2,
-                            ex.pos[2] + hn[2] * 2.2,
-                        ],
-                        hn,
-                        false,
-                    ))
-                } else {
-                    None
-                };
-                hit_opt.map(|(hit_p, hit_n, is_brush)| build_surface(hit_p, hit_n, is_brush))
-            });
-            if let Some(surf) = entry.as_mut() {
-                let h = ((ex.tick as u32).wrapping_mul(2654435761) ^ (idx as u32)) as f32;
-                let rot = (h * 0.001).rem_euclid(std::f32::consts::TAU);
-                let base_r = if surf.is_brush { 42.0 } else { 32.0 };
-                let is_brush = surf.is_brush;
-                emit_cached_surface(
-                    surf,
-                    idx as u32,
-                    base_r * ex.radius_scale.clamp(0.5, 1.3),
-                    rot,
-                    0.56,
-                    false,
-                    is_brush,
-                    scorch_tex,
-                    out,
-                );
-            }
-        }
-    }
-
-    // 2. Projected world blood splatters (`decals/blood1..4`) from `CTETFBlood`
-    if has_blood && !tl.blood_events.is_empty() {
+        Some((start_i + skip, end_i))
+    } else {
+        None
+    };
+    let blood_span = if has_blood && !tl.blood_events.is_empty() {
         let end_i = tl.blood_events.partition_point(|e| e.tick <= cur_tick_i);
         let start_i = tl.blood_events[..end_i].partition_point(|e| e.tick < min_tick);
         let slice = &tl.blood_events[start_i..end_i];
         let skip = slice.len().saturating_sub(96);
-        let base_global = start_i + skip;
-        for (idx, be) in slice[skip..].iter().enumerate() {
+        Some((start_i + skip, end_i))
+    } else {
+        None
+    };
+
+    // `(is_blood, global_idx, rel_idx)`
+    let mut cold_jobs: Vec<(bool, usize, u32)> = Vec::new();
+    if let Some((base_global, end_i)) = scorch_span {
+        for (idx, ex) in tl.explosions[base_global..end_i].iter().enumerate() {
+            if matches!(ex.kind(), ExplosionKind::Jumper | ExplosionKind::Sapper) {
+                continue;
+            }
             let global_i = base_global + idx;
-            if !cache.blood.contains_key(&global_i) {
-                let dx = be.pos[0] - cam_pos[0];
-                let dy = be.pos[1] - cam_pos[1];
-                let dz = be.pos[2] - cam_pos[2];
-                if dx * dx + dy * dy + dz * dz > 1910.0 * 1910.0 {
-                    continue;
-                }
+            if cache.scorch.contains_key(&global_i) {
+                continue;
             }
-            let entry = cache.blood.entry(global_i).or_insert_with(|| {
-                let nlen = (be.normal[0] * be.normal[0]
-                    + be.normal[1] * be.normal[1]
-                    + be.normal[2] * be.normal[2])
-                    .sqrt();
-                let mut best: Option<([f32; 3], [f32; 3], f32)> = None;
-                if nlen > 0.25 {
-                    // Valve `tf_player.cpp:10861`: `TE_TFBlood(..., -vecDir, ...)` encodes
-                    // `m_vecNormal = -vecDir`, so exit-spray blood decals trace along `-d`.
-                    // Start at `be.pos` with `frac > 0.02` so floor-level blast self-damage blood
-                    // (which never calls `TraceBleed` in TF2) doesn't paint phantom puddles.
-                    let d = [-be.normal[0] / nlen, -be.normal[1] / nlen, -be.normal[2] / nlen];
-                    let pa = be.pos;
-                    let pb = [
-                        be.pos[0] + d[0] * 128.0,
-                        be.pos[1] + d[1] * 128.0,
-                        be.pos[2] + d[2] * 128.0,
-                    ];
-                    if let Some((frac, hn)) = bsp_tree.trace_brush_ray(pa, pb) {
-                        if frac > 0.02 && frac < 0.99 {
-                            let hlen = (hn[0] * hn[0] + hn[1] * hn[1] + hn[2] * hn[2]).sqrt();
-                            if hlen > 0.5 {
-                                best = Some((
-                                    [
-                                        pa[0] + (pb[0] - pa[0]) * frac,
-                                        pa[1] + (pb[1] - pa[1]) * frac,
-                                        pa[2] + (pb[2] - pa[2]) * frac,
-                                    ],
-                                    [hn[0] / hlen, hn[1] / hlen, hn[2] / hlen],
-                                    frac,
-                                ));
-                            }
-                        }
-                    }
-                }
-                if best.is_none() && nlen <= 0.25 {
-                    let pa = [be.pos[0], be.pos[1], be.pos[2] + 6.0];
-                    let pb = [be.pos[0], be.pos[1], be.pos[2] - 122.0];
-                    if let Some((frac, hn)) = bsp_tree.trace_brush_ray(pa, pb) {
-                        if frac > 0.001 && frac < 0.99 {
-                            let hlen = (hn[0] * hn[0] + hn[1] * hn[1] + hn[2] * hn[2]).sqrt();
-                            if hlen > 0.5 {
-                                best = Some((
-                                    [
-                                        pa[0] + (pb[0] - pa[0]) * frac,
-                                        pa[1] + (pb[1] - pa[1]) * frac,
-                                        pa[2] + (pb[2] - pa[2]) * frac,
-                                    ],
-                                    [hn[0] / hlen, hn[1] / hlen, hn[2] / hlen],
-                                    frac,
-                                ));
-                            }
-                        }
-                    }
-                }
-                best.map(|(hit_p, hit_n, _)| build_surface(hit_p, hit_n, true))
-            });
-            if let Some(surf) = entry.as_mut() {
-                let h = (be.tick as u32)
-                    .wrapping_mul(2654435761)
-                    .wrapping_add((be.entity_id as u32) * 97 + idx as u32);
-                let mut tex_id = decal_tex_ids[(h & 3) as usize];
-                if tex_id == 0 {
-                    tex_id = decal_tex_ids[0..4]
-                        .iter()
-                        .copied()
-                        .find(|&t| t != 0)
-                        .unwrap_or(0);
-                }
-                let rot = ((h >> 4) as f32 * 0.017).rem_euclid(std::f32::consts::TAU);
-                let rad = 16.0 + ((h >> 8) & 15) as f32 * 0.55;
-                emit_cached_surface(surf, idx as u32, rad, rot, 0.88, true, true, tex_id, out);
+            let dx = ex.pos[0] - cam_pos[0];
+            let dy = ex.pos[1] - cam_pos[1];
+            let dz = ex.pos[2] - cam_pos[2];
+            if dx * dx + dy * dy + dz * dz > 1860.0 * 1860.0 {
+                continue;
             }
+            // Conservative behind-camera cull (scorch ray <= 42 HU, radius <= 55 HU)
+            if dx * cam_fwd[0] + dy * cam_fwd[1] + dz * cam_fwd[2] < -160.0 {
+                continue;
+            }
+            cold_jobs.push((false, global_i, idx as u32));
+        }
+    }
+    if let Some((base_global, end_i)) = blood_span {
+        for (idx, be) in tl.blood_events[base_global..end_i].iter().enumerate() {
+            let global_i = base_global + idx;
+            if cache.blood.contains_key(&global_i) {
+                continue;
+            }
+            let dx = be.pos[0] - cam_pos[0];
+            let dy = be.pos[1] - cam_pos[1];
+            let dz = be.pos[2] - cam_pos[2];
+            if dx * dx + dy * dy + dz * dz > 1910.0 * 1910.0 {
+                continue;
+            }
+            // Conservative behind-camera cull (blood ray <= 128 HU, radius <= 25 HU)
+            if dx * cam_fwd[0] + dy * cam_fwd[1] + dz * cam_fwd[2] < -200.0 {
+                continue;
+            }
+            cold_jobs.push((true, global_i, idx as u32));
+        }
+    }
+    if cold_jobs.len() >= 6 {
+        let mut results: Vec<Option<ResolvedDecalSurface>> = vec![None; cold_jobs.len()];
+        let next = AtomicUsize::new(0);
+        let jobs_ref = &cold_jobs;
+        let out_ptr = SyncMutPtr(results.as_mut_ptr());
+        let n_helpers = ((cold_jobs.len() + 3) / 4).min(7);
+        frame_pool.scope_run(n_helpers, || loop {
+            let ji = next.fetch_add(1, Ordering::Relaxed);
+            if ji >= jobs_ref.len() {
+                break;
+            }
+            let (is_blood, global_i, rel_idx) = jobs_ref[ji];
+            let res = if is_blood {
+                resolve_blood(&tl.blood_events[global_i], rel_idx)
+            } else {
+                resolve_scorch(&tl.explosions[global_i], rel_idx)
+            };
+            // SAFETY: `ji` is unique across threads and `< results.len()`.
+            unsafe {
+                *out_ptr.get_mut(ji) = res;
+            }
+        });
+        for ((is_blood, global_i, _), surf_opt) in cold_jobs.into_iter().zip(results.into_iter()) {
+            if is_blood {
+                cache.blood.insert(global_i, surf_opt);
+            } else {
+                cache.scorch.insert(global_i, surf_opt);
+            }
+        }
+    } else {
+        for (is_blood, global_i, rel_idx) in cold_jobs {
+            if is_blood {
+                let res = resolve_blood(&tl.blood_events[global_i], rel_idx);
+                cache.blood.insert(global_i, res);
+            } else {
+                let res = resolve_scorch(&tl.explosions[global_i], rel_idx);
+                cache.scorch.insert(global_i, res);
+            }
+        }
+    }
+
+    // 1. Blast scorch decals (`decals/scorch1`) from recent explosions
+    if let Some((base_global, end_i)) = scorch_span {
+        for (idx, ex) in tl.explosions[base_global..end_i].iter().enumerate() {
+            if matches!(ex.kind(), ExplosionKind::Jumper | ExplosionKind::Sapper) {
+                continue;
+            }
+            let global_i = base_global + idx;
+            let Some(Some(surf)) = cache.scorch.get_mut(&global_i) else {
+                continue;
+            };
+            let h = ((ex.tick as u32).wrapping_mul(2654435761) ^ (idx as u32)) as f32;
+            let rot = (h * 0.001).rem_euclid(std::f32::consts::TAU);
+            let base_r = if surf.is_brush { 42.0 } else { 32.0 };
+            let is_brush = surf.is_brush;
+            emit_cached_surface(
+                surf,
+                idx as u32,
+                base_r * ex.radius_scale.clamp(0.5, 1.3),
+                rot,
+                0.56,
+                false,
+                is_brush,
+                scorch_tex,
+                out,
+            );
+        }
+    }
+
+    // 2. Projected world blood splatters (`decals/blood1..4`) from `CTETFBlood`
+    if let Some((base_global, end_i)) = blood_span {
+        for (idx, be) in tl.blood_events[base_global..end_i].iter().enumerate() {
+            let global_i = base_global + idx;
+            let Some(Some(surf)) = cache.blood.get_mut(&global_i) else {
+                continue;
+            };
+            let h = (be.tick as u32)
+                .wrapping_mul(2654435761)
+                .wrapping_add((be.entity_id as u32) * 97 + idx as u32);
+            let mut tex_id = decal_tex_ids[(h & 3) as usize];
+            if tex_id == 0 {
+                tex_id = decal_tex_ids[0..4]
+                    .iter()
+                    .copied()
+                    .find(|&t| t != 0)
+                    .unwrap_or(0);
+            }
+            let rot = ((h >> 4) as f32 * 0.017).rem_euclid(std::f32::consts::TAU);
+            let rad = 16.0 + ((h >> 8) & 15) as f32 * 0.55;
+            emit_cached_surface(surf, idx as u32, rad, rot, 0.88, true, true, tex_id, out);
         }
     }
 }

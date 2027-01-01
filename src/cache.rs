@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
-pub const CACHE_ABI_VERSION: u32 = 3;
+pub const CACHE_ABI_VERSION: u32 = 4;
 pub const CACHE_FLAGS: u32 = 0xDFCA_CE01;
 pub const HEADER_SIZE: usize = 32;
 

@@ -1038,7 +1038,7 @@ impl AudioEngine {
             let ae_lo = tl.anim_events.partition_point(|e| e.tick <= prev_i);
             let ae_hi = tl.anim_events.partition_point(|e| e.tick <= cur_i);
             for a in &tl.anim_events[ae_lo..ae_hi] {
-                if a.entity_id == pov_eid && a.kind == PlayerAnimEventKind::AttackPrimary {
+                if a.entity_id == pov_eid && a.kind() == PlayerAnimEventKind::AttackPrimary {
                     shot_tick = Some((a.tick, false));
                     break;
                 }
@@ -1070,7 +1070,7 @@ impl AudioEngine {
         let tr_lo = tl.tracers.partition_point(|t| t.tick < st - 1);
         let tr_hi = tl.tracers.partition_point(|t| t.tick <= st + 1);
         for t in &tl.tracers[tr_lo..tr_hi] {
-            if t.entity_id == pov_eid && t.is_crit {
+            if t.entity_id == pov_eid && t.is_crit() {
                 is_crit = true;
                 break;
             }
@@ -1315,8 +1315,8 @@ impl AudioEngine {
         let d_hi = tl.damage_numbers.partition_point(|d| d.tick <= cur_i);
         for d in &tl.damage_numbers[d_lo..d_hi] {
             if d.attacker_entity == viewer_eid
-                && !d.victim_stealthed
-                && matches!(d.kind, CombatTextKind::Damage | CombatTextKind::BuildingDamage)
+                && !d.victim_stealthed()
+                && matches!(d.kind(), CombatTextKind::Damage | CombatTextKind::BuildingDamage)
                 && d.damage > 0
             {
                 if (d.damage as i32) > max_dmg {

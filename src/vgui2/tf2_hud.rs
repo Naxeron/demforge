@@ -385,8 +385,25 @@ impl Tf2VguiHud {
         crate::prof::mark("vgui2.scheme_loc_anim_modtex", t1);
         let t3 = std::time::Instant::now();
         let fonts = VguiFontManager::load(&fs, &scheme);
-        let surface = VguiSurface::new(fonts);
+        let mut surface = VguiSurface::new(fonts);
         crate::prof::mark("vgui2.fonts", t3);
+        // Preload killfeed icon atlases & common combat HUD textures on this background thread
+        // so jumping directly to a highlight tick on Frame 1 pays 0 ms VPK/VTF decode latency!
+        let t_pre = std::time::Instant::now();
+        surface.preload_vgui_textures(
+            &fs,
+            &[
+                ("hud/d_images_v3", false),
+                ("hud/dneg_images_v3", false),
+                ("hud/d_images_v2", false),
+                ("hud/dneg_images_v2", false),
+                ("hud/d_images", false),
+                ("hud/dneg_images", false),
+                ("vgui/damageindicator", false),
+                ("sprites/crosshairs", false),
+            ],
+        );
+        crate::prof::mark("vgui2.preload_atlases", t_pre);
 
         let mut hudlayout = load_kv_file(&fs, "scripts/hudlayout.res")
             .unwrap_or_else(|| KvNode::new_section("Resource/HudLayout.res"));
@@ -1208,6 +1225,11 @@ impl Tf2VguiHud {
     pub fn set_bsp_pak(&mut self, pak: Option<Arc<ZipPak>>) {
         self.fs.set_bsp_pak(pak);
         self.surface.clear_missing_tex_cache();
+    }
+
+    /// Drain any preloaded VGUI2 textures so `VkRenderer` can batch-upload them immediately.
+    pub fn take_pending_uploads(&mut self) -> Vec<VguiTextureUpload> {
+        self.surface.take_pending_uploads()
     }
 
     /// Build a complete VGUI2 GPU frame batch for viewport `(vp_x, vp_y, vp_w, vp_h)` inside
@@ -2556,7 +2578,7 @@ impl Tf2VguiHud {
             }
             if ev.attacker_entity == pov.entity_id
                 && ev.damage > 0
-                && matches!(ev.kind, CombatTextKind::Damage | CombatTextKind::BuildingDamage)
+                && matches!(ev.kind(), CombatTextKind::Damage | CombatTextKind::BuildingDamage)
             {
                 last_dmg = Some(ev.damage);
             }
@@ -2808,7 +2830,7 @@ impl Tf2VguiHud {
             if ev.damage <= 0 {
                 continue;
             }
-            let is_dmg = matches!(ev.kind, CombatTextKind::Damage | CombatTextKind::BuildingDamage);
+            let is_dmg = matches!(ev.kind(), CombatTextKind::Damage | CombatTextKind::BuildingDamage);
             if let Some(owner) = filter_owner {
                 if is_dmg {
                     if ev.attacker_entity != owner && heal_target != Some(ev.attacker_entity) {
@@ -2818,7 +2840,7 @@ impl Tf2VguiHud {
                     continue;
                 }
             }
-            if is_dmg && ev.victim_stealthed && strict_alive {
+            if is_dmg && ev.victim_stealthed() && strict_alive {
                 continue;
             }
             if is_dmg {
@@ -2859,8 +2881,8 @@ impl Tf2VguiHud {
                 victim_origin: ev.victim_origin,
                 victim_scale: ev.victim_scale,
                 damage: ev.damage as i32,
-                is_large: ev.is_large,
-                kind: ev.kind,
+                is_large: ev.is_large(),
+                kind: ev.kind(),
             });
         }
 
@@ -4847,9 +4869,9 @@ impl Tf2VguiHud {
 
         // Determine if POV player is currently standing on a CP (`controlpoint_starttouch` / fallback)
         let active_touch_cp: Option<usize> = {
-            let idx = timeline.pov_cp_touch.partition_point(|&(t, _)| t <= cur_tick);
+            let idx = timeline.pov_cp_touch.partition_point(|e| e.tick <= cur_tick);
             let from_ev = if idx > 0 {
-                let cp_i = timeline.pov_cp_touch[idx - 1].1;
+                let cp_i = timeline.pov_cp_touch[idx - 1].cp;
                 if cp_i >= 0 && (cp_i as usize) < count {
                     Some(cp_i as usize)
                 } else {
