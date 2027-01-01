@@ -14,10 +14,7 @@ use crate::bsp::{
 };
 use crate::math::{cross3, dot3, len3, Mat4};
 use crate::models::{
-    ClassModelPack, GpuModelMaterial, MeshSlice, ModelBlendPass, ModelVertex,
-    MAT_EXTRA_ANIM_BASE, MAT_EXTRA_ANIM_BUMP, MAT_EXTRA_DETAIL_ADDITIVE_SELFILLUM,
-    MAT_EXTRA_INVULN_PROXY, MAT_EXTRA_SELFILLUM_FRESNEL, MAT_EXTRA_SINE_ALPHA,
-    MAT_EXTRA_SINE_COLOR, MAT_EXTRA_TWO_TEXTURE, MAT_EXTRA_UNLIT, MAX_CHAR_CUBEMAPS,
+    ClassModelPack, GpuModelMaterial, MeshSlice, ModelBlendPass, ModelVertex, MAX_CHAR_CUBEMAPS,
     MAX_CHAR_TEXTURES,
 };
 use crate::rt::{RtCapabilities, VkRtContext, REQUIRED_RT_EXTENSIONS};
@@ -1169,99 +1166,7 @@ struct GpuImage {
     view: vk::ImageView,
 }
 
-/// O(1) exact per-triangle oracle determining whether a `ClassModelPack` index slice is
-/// 100% safe for the specialized `MODEL_FAST` shader (zero unlit/two-texture/sine/scroll/
-/// anim-base/anim-bump/selfillum-fresnel/invuln-proxy/detail-add-si/char-cubemap materials).
-#[derive(Default)]
-struct CharFastIndex {
-    slow_bits: Vec<u64>,
-    word_prefix: Vec<u32>,
-    n_tris: usize,
-}
-
-impl CharFastIndex {
-    fn build(pack: &ClassModelPack) -> Self {
-        const SLOW_EXTRA: u32 = MAT_EXTRA_UNLIT
-            | MAT_EXTRA_TWO_TEXTURE
-            | MAT_EXTRA_SINE_COLOR
-            | MAT_EXTRA_SINE_ALPHA
-            | MAT_EXTRA_SELFILLUM_FRESNEL
-            | MAT_EXTRA_INVULN_PROXY
-            | MAT_EXTRA_ANIM_BUMP
-            | MAT_EXTRA_DETAIL_ADDITIVE_SELFILLUM
-            | MAT_EXTRA_ANIM_BASE;
-        let mat_slow: Vec<bool> = pack
-            .materials
-            .iter()
-            .map(|m| {
-                (m.tex_slots[2] & SLOW_EXTRA) != 0
-                    || m.fx_slots[1] != 0
-                    || m.scroll_vel != [0.0; 4]
-            })
-            .collect();
-        let n_tris = pack.indices.len() / 3;
-        let n_words = (n_tris + 63) >> 6;
-        let mut slow_bits = vec![0u64; n_words];
-        let verts = &pack.vertices;
-        let mat_len = mat_slow.len();
-        for (ti, tri) in pack.indices.chunks_exact(3).enumerate() {
-            let mut is_slow = false;
-            for &vi in tri {
-                let mid = (verts[vi as usize].flags >> 16) as usize;
-                if mid >= mat_len || mat_slow[mid] {
-                    is_slow = true;
-                    break;
-                }
-            }
-            if is_slow {
-                slow_bits[ti >> 6] |= 1u64 << (ti & 63);
-            }
-        }
-        let mut word_prefix = Vec::with_capacity(n_words + 1);
-        word_prefix.push(0u32);
-        let mut acc = 0u32;
-        for &w in &slow_bits {
-            acc += (w != 0) as u32;
-            word_prefix.push(acc);
-        }
-        Self {
-            slow_bits,
-            word_prefix,
-            n_tris,
-        }
-    }
-
-    #[inline]
-    fn slice_is_fast(&self, slice: MeshSlice) -> bool {
-        if slice.index_count == 0
-            || (slice.first_index % 3) != 0
-            || (slice.index_count % 3) != 0
-        {
-            return false;
-        }
-        let t0 = (slice.first_index / 3) as usize;
-        let t1 = t0 + (slice.index_count / 3) as usize;
-        if t1 > self.n_tris {
-            return false;
-        }
-        let w0 = t0 >> 6;
-        let w1 = (t1 - 1) >> 6;
-        let lo_mask = !0u64 << (t0 & 63);
-        let hi_rem = t1 & 63;
-        let hi_mask = if hi_rem == 0 {
-            !0u64
-        } else {
-            (1u64 << hi_rem) - 1
-        };
-        if w0 == w1 {
-            (self.slow_bits[w0] & lo_mask & hi_mask) == 0
-        } else {
-            (self.slow_bits[w0] & lo_mask) == 0
-                && (self.slow_bits[w1] & hi_mask) == 0
-                && self.word_prefix[w1] == self.word_prefix[w0 + 1]
-        }
-    }
-}
+use crate::models::CharFastIndex;
 
 struct PreparedFrame {
     frustum: Frustum,
@@ -1487,15 +1392,11 @@ fn pipeline_cache_path(props: &vk::PhysicalDeviceProperties) -> Option<std::path
     )))
 }
 
-unsafe fn load_disk_pipeline_cache(
+unsafe fn load_disk_pipeline_cache_from_bytes(
     device: &ash::Device,
-    props: &vk::PhysicalDeviceProperties,
+    path: Option<std::path::PathBuf>,
+    initial: Vec<u8>,
 ) -> (vk::PipelineCache, Option<std::path::PathBuf>, usize) {
-    let path = pipeline_cache_path(props);
-    let initial = path
-        .as_ref()
-        .and_then(|p| std::fs::read(p).ok())
-        .unwrap_or_default();
     let initial_len = initial.len();
     let ci = vk::PipelineCacheCreateInfo::default().initial_data(&initial);
     let cache = unsafe {
@@ -1696,6 +1597,9 @@ pub struct VkRenderer {
     char_mat_buf: GpuBuffer,
     char_textures: Vec<GpuImage>,
     char_image_slabs: Vec<vk::DeviceMemory>,
+    /// Leading `BaseModelCache` character textures & slabs kept resident across demo switches!
+    base_char_tex_count: usize,
+    base_char_slab_count: usize,
     char_cubemaps: Vec<GpuImage>,
     char_cubemap_slabs: Vec<vk::DeviceMemory>,
     invuln_overlay_normal_img: GpuImage,
@@ -1947,12 +1851,17 @@ impl VkRenderer {
                 .enabled_extension_names(&dev_exts)
                 .push_next(&mut features2);
 
+            // Read `vk_pipe_cache_*.bin` (~3.8 MiB) on a helper thread DURING `vkCreateDevice` (~20 ms)!
+            let pipe_cache_path_pre = pipeline_cache_path(&phys_props);
+            let pipe_cache_read_h = pipe_cache_path_pre.clone().map(|p| {
+                std::thread::spawn(move || std::fs::read(p).unwrap_or_default())
+            });
+
             let device = instance
                 .create_device(phys_device, &dev_info, None)
                 .map_err(|e| format!("vkCreateDevice: {e}"))?;
-            let (pipeline_cache, pipeline_cache_path, pipeline_cache_init_len) =
-                load_disk_pipeline_cache(&device, &phys_props);
-            let _pipe_cache_guard = PipelineCacheScope::enter(pipeline_cache);
+            crate::prof::mark("vk.init.create_device", t_vk_init);
+            let t_vk_sc = std::time::Instant::now();
             let queue = device.get_device_queue(queue_family, 0);
             let swapchain_loader = ash::khr::swapchain::Device::new(&instance, &device);
 
@@ -1962,6 +1871,21 @@ impl VkRenderer {
             let cmd_pool = device
                 .create_command_pool(&pool_info, None)
                 .map_err(|e| format!("create command pool: {e}"))?;
+
+            // Allocate persistent 2x32 MiB StagingRing NOW and pre-fault all PTEs asynchronously
+            // on a background thread WHILE `vkCreatePipelineCache` + `create_swapchain` +
+            // `descriptors_and_pipelines` run (~0.0 ms blocking stall on `warm_staging_ring()`!).
+            let mut early_staging_ring = StagingRing::new(&device, &mem_props, cmd_pool).ok();
+            if let Some(ref mut ring) = early_staging_ring {
+                ring.start_async_pre_fault();
+            }
+
+            let pipe_cache_bytes = pipe_cache_read_h
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            let (pipeline_cache, pipeline_cache_path, pipeline_cache_init_len) =
+                load_disk_pipeline_cache_from_bytes(&device, pipe_cache_path_pre, pipe_cache_bytes);
+            let _pipe_cache_guard = PipelineCacheScope::enter(pipeline_cache);
 
             // Create initial swapchain + reverse-Z depth buffer
             let size = window.inner_size();
@@ -1977,6 +1901,8 @@ impl VkRenderer {
                     vsync,
                     vk::SwapchainKHR::null(),
                 )?;
+            crate::prof::mark("vk.init.swapchain", t_vk_sc);
+            let t_vk_tgt = std::time::Instant::now();
             let render_finished_sems: Vec<vk::Semaphore> = (0..swapchain_images.len())
                 .map(|_| {
                     device
@@ -2031,6 +1957,8 @@ impl VkRenderer {
                 &custom_lut_img,
                 &identity_lut32_rgba(),
             )?;
+            crate::prof::mark("vk.init.targets_and_lut", t_vk_tgt);
+            let t_vk_fr = std::time::Instant::now();
 
             // Allocate per-frame sync + persistently mapped ReBAR (or GTT fallback) dynamic buffers
             let cmd_alloc = vk::CommandBufferAllocateInfo::default()
@@ -2213,6 +2141,7 @@ impl VkRenderer {
                 }
             };
             let init_mats_len = init_pack.materials.len().max(1);
+            crate::prof::mark("vk.init.frames_and_barriers", t_vk_fr);
             crate::prof::mark("vk.init_device_swapchain", t_vk_init);
             let t_vk_up = std::time::Instant::now();
             let uploaded = upload_world_and_models_batched(
@@ -2245,7 +2174,7 @@ impl VkRenderer {
                 invuln_overlay_normal_img,
                 invuln_overlay_tint_img,
                 invuln_overlay_slabs,
-            ) = upload_char_extras(&device, &mem_props, cmd_pool, queue, init_pack)?;
+            ) = upload_char_extras(&device, &mem_props, cmd_pool, queue, None, init_pack)?;
             let invuln_extras_loaded =
                 init_pack.cubemaps.len() > 1 || init_pack.invuln_overlay_normal.is_some();
 
@@ -2964,7 +2893,7 @@ impl VkRenderer {
             let composite_custom_pipeline = post_pipes.composite_custom;
             let composite_fast_pipeline = post_pipes.composite_fast;
             let composite_fast_agx_pipeline = post_pipes.composite_fast_agx;
-            let char_fast_idx = CharFastIndex::build(init_pack);
+            let char_fast_idx = init_pack.char_fast_idx.clone();
 
             let (hud_pipe_layout, hud_pipeline) =
                 create_hud_pipeline(&device, swapchain_format)?;
@@ -3171,7 +3100,7 @@ impl VkRenderer {
                 last_exposure_time: -1.0,
                 exposure_reset_pending: true,
                 cmd_pool,
-                staging_ring: None,
+                staging_ring: early_staging_ring,
                 frames,
                 frame_idx: 0,
                 has_rendered_frame: false,
@@ -3250,6 +3179,8 @@ impl VkRenderer {
                 char_mat_buf,
                 char_textures,
                 char_image_slabs,
+                base_char_tex_count: 0,
+                base_char_slab_count: 0,
                 char_cubemaps,
                 char_cubemap_slabs,
                 invuln_overlay_normal_img,
@@ -3751,8 +3682,20 @@ impl VkRenderer {
             for mem in self.invuln_overlay_slabs.drain(..) {
                 self.device.free_memory(mem, None);
             }
-            let (cubemaps, cm_slabs, ov_nrm, ov_tint, ov_slabs) =
-                upload_char_extras(&self.device, &self.mem_props, self.cmd_pool, self.queue, pack)?;
+            let ring = ensure_staging_ring(
+                &mut self.staging_ring,
+                &self.device,
+                &self.mem_props,
+                self.cmd_pool,
+            )?;
+            let (cubemaps, cm_slabs, ov_nrm, ov_tint, ov_slabs) = upload_char_extras(
+                &self.device,
+                &self.mem_props,
+                self.cmd_pool,
+                self.queue,
+                Some(ring),
+                pack,
+            )?;
             self.char_cubemaps = cubemaps;
             self.char_cubemap_slabs = cm_slabs;
             self.invuln_overlay_normal_img = ov_nrm;
@@ -3805,7 +3748,37 @@ impl VkRenderer {
         }
     }
 
+    /// Clear cached base character textures (call when the user switches `tf_dir` in Inspector).
+    pub fn reset_base_char_cache(&mut self) {
+        self.base_char_tex_count = 0;
+        self.base_char_slab_count = 0;
+    }
+
+    /// True if the immutable `BaseModelCache` textures are already resident in VRAM.
+    #[inline]
+    pub fn has_resident_base_char_textures(&self, base_tex_count: usize) -> bool {
+        base_tex_count > 0
+            && self.base_char_tex_count == base_tex_count
+            && self.char_textures.len() >= base_tex_count
+            && self.char_image_slabs.len() >= self.base_char_slab_count
+    }
+
+    /// Number of immutable `BaseModelCache` textures currently resident in VRAM (`0` if none).
+    #[inline]
+    pub fn resident_base_char_tex_count(&self) -> usize {
+        if self.base_char_tex_count > 0
+            && self.char_textures.len() >= self.base_char_tex_count
+            && self.char_image_slabs.len() >= self.base_char_slab_count
+        {
+            self.base_char_tex_count
+        } else {
+            0
+        }
+    }
+
     /// Upload the 9 RED/BLU TF2 mercenary class models + rocket once (persists across map swaps).
+    /// When `BaseModelCache` textures are already resident in VRAM for this `tf_dir`, preserves
+    /// `char_textures[0..base_char_tex_count]` (161+ MiB!) and uploads ONLY demo-specific tail textures!
     pub fn upload_class_models(&mut self, pack: &ClassModelPack) -> Result<(), String> {
         if !pack.has_models() {
             return Ok(());
@@ -3822,12 +3795,26 @@ impl VkRenderer {
             destroy_buffer(&self.device, &self.char_vb);
             destroy_buffer(&self.device, &self.char_ib);
             destroy_buffer(&self.device, &self.char_mat_buf);
-            for t in &self.char_textures {
-                destroy_image(&self.device, t);
-            }
-            self.char_textures.clear();
-            for mem in self.char_image_slabs.drain(..) {
-                self.device.free_memory(mem, None);
+
+            let reuse_base = self.has_resident_base_char_textures(pack.base_tex_count)
+                && pack.base_tex_count <= pack.textures.len();
+            if reuse_base {
+                for t in self.char_textures.drain(self.base_char_tex_count..) {
+                    destroy_image(&self.device, &t);
+                }
+                for mem in self.char_image_slabs.drain(self.base_char_slab_count..) {
+                    self.device.free_memory(mem, None);
+                }
+            } else {
+                self.base_char_tex_count = 0;
+                self.base_char_slab_count = 0;
+                for t in &self.char_textures {
+                    destroy_image(&self.device, t);
+                }
+                self.char_textures.clear();
+                for mem in self.char_image_slabs.drain(..) {
+                    self.device.free_memory(mem, None);
+                }
             }
 
             let mats_len = pack.materials.len().max(1);
@@ -3837,14 +3824,38 @@ impl VkRenderer {
                 &self.mem_props,
                 self.cmd_pool,
             )?;
-            let (vb, ib, mat_buf, textures, slabs) = upload_models_batched(
+
+            let mut tex_start = if reuse_base { pack.base_tex_count } else { 0 };
+            if !reuse_base && pack.base_tex_count > 0 && pack.base_tex_count <= pack.textures.len() {
+                // Upload base textures into dedicated leading slabs so future demo switches reuse them!
+                let base_refs: Vec<&crate::vtf::DecodedVtf> = pack.textures[..pack.base_tex_count]
+                    .iter()
+                    .map(|a| a.as_ref())
+                    .collect();
+                let (base_imgs, base_slabs) = upload_textures_chunk_ring(
+                    &self.device,
+                    &self.mem_props,
+                    self.cmd_pool,
+                    self.queue,
+                    ring,
+                    &base_refs,
+                    "char_base_tex",
+                )?;
+                self.base_char_tex_count = base_imgs.len();
+                self.base_char_slab_count = base_slabs.len();
+                self.char_textures = base_imgs;
+                self.char_image_slabs = base_slabs;
+                tex_start = self.base_char_tex_count;
+            }
+
+            let (vb, ib, mat_buf, tail_textures, tail_slabs) = upload_models_batched(
                 &self.device,
                 &self.mem_props,
                 self.cmd_pool,
                 self.queue,
                 Some(ring),
                 pack,
-                0,
+                tex_start,
                 self.rt_caps.supported,
             )?;
             self.char_vb = vb;
@@ -3853,8 +3864,13 @@ impl VkRenderer {
             if let Some(ref rt) = self.rt_ctx {
                 rt.update_char_buffers(&self.device, self.char_vb.buffer, self.char_ib.buffer);
             }
-            self.char_textures = textures;
-            self.char_image_slabs = slabs;
+            if reuse_base || tex_start > 0 {
+                self.char_textures.extend(tail_textures);
+                self.char_image_slabs.extend(tail_slabs);
+            } else {
+                self.char_textures = tail_textures;
+                self.char_image_slabs = tail_slabs;
+            }
             let infos: Vec<vk::DescriptorImageInfo> = self
                 .char_textures
                 .iter()
@@ -3889,7 +3905,7 @@ impl VkRenderer {
             self.rocket_mesh = pack.rocket_mesh;
             self.burn_detail_tex_id = pack.burn_detail_tex_id;
             self.burn_detail_meta = pack.burn_detail_meta;
-            self.char_fast_idx = CharFastIndex::build(pack);
+            self.char_fast_idx = pack.char_fast_idx.clone();
             self.portrait_cache_valid = false;
             self.portrait_cache_sync_left = 0;
             self.sync_char_extras(pack)?;
@@ -3921,6 +3937,45 @@ impl VkRenderer {
         &mut self,
         new_textures: &[std::sync::Arc<crate::vtf::DecodedVtf>],
     ) -> Result<(), String> {
+        self.append_char_textures_inner(new_textures, false)
+    }
+
+    /// Same as `append_char_textures`, marking this initial chunk as the immutable `BaseModelCache`
+    /// prefix so future demo switches in the same session reuse these VRAM slabs with 0 upload cost!
+    pub fn append_char_base_textures(
+        &mut self,
+        base_textures: &[std::sync::Arc<crate::vtf::DecodedVtf>],
+    ) -> Result<(), String> {
+        if self.has_resident_base_char_textures(base_textures.len()) {
+            // Base textures are ALREADY resident in VRAM! Just trim any previous demo's tail
+            // and activate streaming mode starting right after the base prefix!
+            unsafe {
+                if !self.char_tex_streaming_active {
+                    if let Some(ref mut ring) = self.staging_ring {
+                        ring.wait_all(&self.device)?;
+                    }
+                    if self.has_rendered_frame {
+                        let _ = self.device.device_wait_idle();
+                    }
+                    for t in self.char_textures.drain(self.base_char_tex_count..) {
+                        destroy_image(&self.device, &t);
+                    }
+                    for mem in self.char_image_slabs.drain(self.base_char_slab_count..) {
+                        self.device.free_memory(mem, None);
+                    }
+                    self.char_tex_streaming_active = true;
+                }
+            }
+            return Ok(());
+        }
+        self.append_char_textures_inner(base_textures, true)
+    }
+
+    fn append_char_textures_inner(
+        &mut self,
+        new_textures: &[std::sync::Arc<crate::vtf::DecodedVtf>],
+        mark_as_base: bool,
+    ) -> Result<(), String> {
         if new_textures.is_empty() {
             return Ok(());
         }
@@ -3933,12 +3988,26 @@ impl VkRenderer {
                 if self.has_rendered_frame {
                     let _ = self.device.device_wait_idle();
                 }
-                for t in &self.char_textures {
-                    destroy_image(&self.device, t);
-                }
-                self.char_textures.clear();
-                for mem in self.char_image_slabs.drain(..) {
-                    self.device.free_memory(mem, None);
+                if !mark_as_base && self.base_char_tex_count > 0
+                    && self.char_textures.len() >= self.base_char_tex_count
+                    && self.char_image_slabs.len() >= self.base_char_slab_count
+                {
+                    for t in self.char_textures.drain(self.base_char_tex_count..) {
+                        destroy_image(&self.device, &t);
+                    }
+                    for mem in self.char_image_slabs.drain(self.base_char_slab_count..) {
+                        self.device.free_memory(mem, None);
+                    }
+                } else {
+                    self.base_char_tex_count = 0;
+                    self.base_char_slab_count = 0;
+                    for t in &self.char_textures {
+                        destroy_image(&self.device, t);
+                    }
+                    self.char_textures.clear();
+                    for mem in self.char_image_slabs.drain(..) {
+                        self.device.free_memory(mem, None);
+                    }
                 }
                 self.char_tex_streaming_active = true;
             }
@@ -3969,6 +4038,10 @@ impl VkRenderer {
                 .collect();
             self.char_textures.extend(imgs);
             self.char_image_slabs.extend(slabs);
+            if mark_as_base && start_idx == 0 {
+                self.base_char_tex_count = self.char_textures.len();
+                self.base_char_slab_count = self.char_image_slabs.len();
+            }
             for &cds in &self.char_desc_sets {
                 self.device.update_descriptor_sets(
                     &[vk::WriteDescriptorSet::default()
@@ -3989,7 +4062,7 @@ impl VkRenderer {
     /// DURING BSP Stage 3 using the persistent double-buffered `StagingRing`!
     pub fn append_world_textures(
         &mut self,
-        new_textures: &[crate::vtf::DecodedVtf],
+        new_textures: &[Arc<crate::vtf::DecodedVtf>],
     ) -> Result<(), String> {
         if new_textures.is_empty() {
             return Ok(());
@@ -4019,7 +4092,8 @@ impl VkRenderer {
                 &self.mem_props,
                 self.cmd_pool,
             )?;
-            let refs: Vec<&crate::vtf::DecodedVtf> = new_textures.iter().collect();
+            let refs: Vec<&crate::vtf::DecodedVtf> =
+                new_textures.iter().map(|t| t.as_ref()).collect();
             let (imgs, slabs) = upload_textures_chunk_ring(
                 &self.device,
                 &self.mem_props,
@@ -4229,7 +4303,7 @@ impl VkRenderer {
             self.rocket_mesh = pack.rocket_mesh;
             self.burn_detail_tex_id = pack.burn_detail_tex_id;
             self.burn_detail_meta = pack.burn_detail_meta;
-            self.char_fast_idx = CharFastIndex::build(pack);
+            self.char_fast_idx = pack.char_fast_idx.clone();
             self.portrait_cache_valid = false;
             self.portrait_cache_sync_left = 0;
             self.sync_char_extras(pack)?;
@@ -4273,7 +4347,14 @@ impl VkRenderer {
         pack: &ClassModelPack,
     ) -> Result<(), String> {
         if pack.has_models() {
-            self.replace_world_inner(bsp, Some(pack))
+            // If immutable BaseModelCache textures (161+ MiB) are already resident in VRAM,
+            // keep them alive across the map switch instead of destroying & re-uploading them!
+            if self.has_resident_base_char_textures(pack.base_tex_count) {
+                self.replace_world_inner(bsp, None)?;
+                self.upload_class_models(pack)
+            } else {
+                self.replace_world_inner(bsp, Some(pack))
+            }
         } else {
             self.replace_world_inner(bsp, None)
         }
@@ -4366,13 +4447,13 @@ impl VkRenderer {
                     &vk::DependencyInfo::default().image_memory_barriers(&to_read),
                 );
             };
-            if (lm_bytes.len() as u64) <= STAGING_SLOT_SIZE {
-                let ring = ensure_staging_ring(
-                    &mut self.staging_ring,
-                    &self.device,
-                    &self.mem_props,
-                    self.cmd_pool,
-                )?;
+            let ring = ensure_staging_ring(
+                &mut self.staging_ring,
+                &self.device,
+                &self.mem_props,
+                self.cmd_pool,
+            )?;
+            if (lm_bytes.len() as u64) <= ring.slot_size {
                 let slot = ring.acquire_slot(&self.device)?;
                 let mut copies = Vec::with_capacity(8);
                 enqueue_direct_copy(&mut copies, lm_bytes, ring.bufs[slot].mapped);
@@ -4456,6 +4537,8 @@ impl VkRenderer {
 
             if models_opt.is_some() {
                 self.char_tex_streaming_active = false;
+                self.base_char_tex_count = 0;
+                self.base_char_slab_count = 0;
                 destroy_buffer(&self.device, &self.char_vb);
                 destroy_buffer(&self.device, &self.char_ib);
                 destroy_buffer(&self.device, &self.char_mat_buf);
@@ -4645,7 +4728,7 @@ impl VkRenderer {
                 self.rocket_mesh = pack.rocket_mesh;
                 self.burn_detail_tex_id = pack.burn_detail_tex_id;
                 self.burn_detail_meta = pack.burn_detail_meta;
-                self.char_fast_idx = CharFastIndex::build(pack);
+                self.char_fast_idx = pack.char_fast_idx.clone();
                 self.portrait_cache_valid = false;
                 self.portrait_cache_sync_left = 0;
                 self.sync_char_extras(pack)?;
@@ -12126,11 +12209,13 @@ unsafe fn update_post_descriptors(
 
 /// Upload Ubercharge studio cubemaps (`effects/invun_red`, `effects/cubemapper`) and POV
 /// invulnerability `Refract` overlay textures (~215 KiB total) in a single tiny transfer.
+/// When `ring_opt` is `Some`, submits asynchronously via `StagingRing` (zero `vkQueueWaitIdle` stall!).
 unsafe fn upload_char_extras(
     device: &ash::Device,
     mem_props: &vk::PhysicalDeviceMemoryProperties,
     cmd_pool: vk::CommandPool,
     queue: vk::Queue,
+    mut ring_opt: Option<&mut StagingRing>,
     pack: &ClassModelPack,
 ) -> Result<(Vec<GpuImage>, Vec<vk::DeviceMemory>, GpuImage, GpuImage, Vec<vk::DeviceMemory>), String> {
     unsafe {
@@ -12184,7 +12269,29 @@ unsafe fn upload_char_extras(
         for cm in pack.cubemaps.iter().take(cm_count) {
             total_sz += align64(cm.data.len() as u64);
         }
-        let (staging, _) = create_staging_buffer(device, mem_props, total_sz.max(64))?;
+        let req_sz = total_sz.max(64);
+        let use_ring_slot = if let Some(ref mut ring) = ring_opt {
+            if req_sz <= ring.slot_size {
+                Some(ring.acquire_slot(device)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let owned_staging = if use_ring_slot.is_none() {
+            Some(create_staging_buffer(device, mem_props, req_sz)?.0)
+        } else {
+            None
+        };
+        let (staging_buffer, staging_mapped) = if let Some(slot) = use_ring_slot {
+            let r = ring_opt.as_ref().unwrap();
+            (r.bufs[slot].buffer, r.bufs[slot].mapped)
+        } else {
+            let s = owned_staging.as_ref().unwrap();
+            (s.buffer, s.mapped)
+        };
+
         let mut offset = 0u64;
         let mut copies: Vec<(vk::Image, u32, u32, Vec<vk::BufferImageCopy>)> =
             Vec::with_capacity(cm_count + 2);
@@ -12193,7 +12300,7 @@ unsafe fn upload_char_extras(
             let mip_cnt = (cm.mips.len() as u32).max(1);
             std::ptr::copy_nonoverlapping(
                 cm.data.as_ptr(),
-                staging.mapped.add(offset as usize),
+                staging_mapped.add(offset as usize),
                 cm.data.len(),
             );
             let regs: Vec<vk::BufferImageCopy> = cm
@@ -12224,7 +12331,7 @@ unsafe fn upload_char_extras(
             let mip_cnt = (vtf.mips.len() as u32).max(1);
             std::ptr::copy_nonoverlapping(
                 vtf.data.as_ptr(),
-                staging.mapped.add(offset as usize),
+                staging_mapped.add(offset as usize),
                 vtf.data.len(),
             );
             let regs: Vec<vk::BufferImageCopy> = vtf
@@ -12251,7 +12358,7 @@ unsafe fn upload_char_extras(
             offset += align64(vtf.data.len() as u64);
         }
 
-        one_shot(device, cmd_pool, queue, |cmd| {
+        let record_extras = |cmd: vk::CommandBuffer| {
             let to_dst: Vec<_> = copies
                 .iter()
                 .map(|&(img, mips, layers, _)| {
@@ -12275,7 +12382,7 @@ unsafe fn upload_char_extras(
             for (img, _, _, regs) in &copies {
                 device.cmd_copy_buffer_to_image(
                     cmd,
-                    staging.buffer,
+                    staging_buffer,
                     *img,
                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                     regs,
@@ -12301,8 +12408,17 @@ unsafe fn upload_char_extras(
                 cmd,
                 &vk::DependencyInfo::default().image_memory_barriers(&to_read),
             );
-        })?;
-        destroy_buffer(device, &staging);
+        };
+        if let Some(slot) = use_ring_slot {
+            ring_opt
+                .unwrap()
+                .submit_slot(device, queue, slot, record_extras)?;
+        } else {
+            one_shot(device, cmd_pool, queue, record_extras)?;
+            if let Some(ref s) = owned_staging {
+                destroy_buffer(device, s);
+            }
+        }
 
         Ok((
             char_cubemaps,
@@ -12778,7 +12894,24 @@ struct UploadedWorldBatch {
 }
 
 const STAGING_RING_SLOTS: usize = 2;
-const STAGING_SLOT_SIZE: u64 = 32 * 1024 * 1024; // 32 MiB per slot (2x32 MiB persistent ring)
+const STAGING_SLOT_SIZE_BASE: u64 = 32 * 1024 * 1024; // 32 MiB floor
+
+fn pick_staging_slot_size(mem_props: &vk::PhysicalDeviceMemoryProperties) -> u64 {
+    let mut max_vram = 0u64;
+    for i in 0..mem_props.memory_heap_count as usize {
+        let h = mem_props.memory_heaps[i];
+        if h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) {
+            max_vram = max_vram.max(h.size);
+        }
+    }
+    if max_vram >= 12 * 1024 * 1024 * 1024 {
+        96 * 1024 * 1024 // Fits 80.6 MiB citadel world lightmap+cubemaps in ONE async ring slot!
+    } else if max_vram >= 6 * 1024 * 1024 * 1024 {
+        64 * 1024 * 1024
+    } else {
+        STAGING_SLOT_SIZE_BASE
+    }
+}
 
 /// Persistent double-buffered mapped Vulkan staging ring with reusable command buffers & fences.
 /// Eliminates repeated `vkAllocateMemory`/`vkMapMemory`/`vkFreeMemory` (`ttm_bo_vm_fault` storms
@@ -12790,7 +12923,8 @@ struct StagingRing {
     in_flight: [bool; STAGING_RING_SLOTS],
     cur: usize,
     slot_size: u64,
-    pre_faulted: bool,
+    pre_faulted: [bool; STAGING_RING_SLOTS],
+    pre_fault_handles: [Option<std::thread::JoinHandle<()>>; STAGING_RING_SLOTS],
 }
 
 impl StagingRing {
@@ -12800,13 +12934,24 @@ impl StagingRing {
         cmd_pool: vk::CommandPool,
     ) -> Result<Self, String> {
         unsafe {
-            let (b0, _) = create_staging_buffer(device, mem_props, STAGING_SLOT_SIZE)?;
-            let (b1, _) = match create_staging_buffer(device, mem_props, STAGING_SLOT_SIZE) {
-                Ok(pair) => pair,
-                Err(e) => {
-                    destroy_buffer(device, &b0);
-                    return Err(e);
+            let mut slot_size = pick_staging_slot_size(mem_props);
+            let alloc_pair = |sz: u64| -> Result<(GpuBuffer, GpuBuffer), String> {
+                let (b0, _) = create_staging_buffer(device, mem_props, sz)?;
+                match create_staging_buffer(device, mem_props, sz) {
+                    Ok((b1, _)) => Ok((b0, b1)),
+                    Err(e) => {
+                        destroy_buffer(device, &b0);
+                        Err(e)
+                    }
                 }
+            };
+            let (b0, b1) = match alloc_pair(slot_size) {
+                Ok(pair) => pair,
+                Err(_) if slot_size > STAGING_SLOT_SIZE_BASE => {
+                    slot_size = STAGING_SLOT_SIZE_BASE;
+                    alloc_pair(slot_size)?
+                }
+                Err(e) => return Err(e),
             };
             let cmds_vec = device
                 .allocate_command_buffers(
@@ -12828,17 +12973,66 @@ impl StagingRing {
                 fences: [f0, f1],
                 in_flight: [false; STAGING_RING_SLOTS],
                 cur: 0,
-                slot_size: STAGING_SLOT_SIZE,
-                pre_faulted: false,
+                slot_size,
+                pre_faulted: [false; STAGING_RING_SLOTS],
+                pre_fault_handles: [None, None],
             })
         }
     }
 
-    /// Touch 1 byte per 4 KiB page on a single thread while the main thread is idle at startup,
-    /// populating all TTM/ReBAR PTEs before texture chunks arrive (turns first 64 MiB copy from
-    /// 30-45 ms down to ~2.5-3.5 ms with zero multi-thread `mmap_lock` contention!).
+    /// Spawn one background thread per distinct `vkMapMemory` VMA (`bufs[0]` and `bufs[1]`) to
+    /// fault all TTM/ReBAR PTEs in parallel (zero VMA lock contention!) while swapchain + pipelines
+    /// initialize. `acquire_slot(s)` joins ONLY slot `s` so slot 0 never blocks on slot 1!
+    fn start_async_pre_fault(&mut self) {
+        if self.any_in_flight() {
+            return;
+        }
+        let len = self.slot_size as usize;
+        for s in 0..STAGING_RING_SLOTS {
+            if self.pre_faulted[s] || self.pre_fault_handles[s].is_some() {
+                continue;
+            }
+            let p_addr = self.bufs[s].mapped as usize;
+            if p_addr == 0 {
+                self.pre_faulted[s] = true;
+                continue;
+            }
+            self.pre_fault_handles[s] = Some(std::thread::spawn(move || {
+                let _g = crate::sched::restrict_worker_live();
+                let t0 = std::time::Instant::now();
+                unsafe {
+                    let ptr = p_addr as *mut u8;
+                    let mut off = 0usize;
+                    while off < len {
+                        std::ptr::write_volatile(ptr.add(off), 0);
+                        off += 4096;
+                    }
+                }
+                if s == 0 {
+                    crate::prof::mark("vk.pre_fault_staging_ring_bg", t0);
+                }
+            }));
+        }
+    }
+
+    fn join_pre_fault_slot(&mut self, slot: usize) {
+        if let Some(h) = self.pre_fault_handles[slot].take() {
+            let _ = h.join();
+            self.pre_faulted[slot] = true;
+        }
+    }
+
+    fn join_pre_fault(&mut self) {
+        for s in 0..STAGING_RING_SLOTS {
+            self.join_pre_fault_slot(s);
+        }
+    }
+
+    /// Touch 1 byte per 4 KiB page while the main thread is idle at startup,
+    /// populating all TTM/ReBAR PTEs before texture chunks arrive (or join the async pre-fault!).
     unsafe fn pre_fault(&mut self, device: &ash::Device) {
-        if self.pre_faulted {
+        self.join_pre_fault();
+        if self.pre_faulted[0] && self.pre_faulted[1] {
             return;
         }
         // Never touch host-mapped staging pages while a DMA copy is reading from them!
@@ -12848,7 +13042,11 @@ impl StagingRing {
         let t0 = std::time::Instant::now();
         let len = self.slot_size as usize;
         unsafe {
-            for b in &self.bufs {
+            for s in 0..STAGING_RING_SLOTS {
+                if self.pre_faulted[s] {
+                    continue;
+                }
+                let b = &self.bufs[s];
                 if !b.mapped.is_null() {
                     let mut off = 0usize;
                     while off < len {
@@ -12856,9 +13054,9 @@ impl StagingRing {
                         off += 4096;
                     }
                 }
+                self.pre_faulted[s] = true;
             }
         }
-        self.pre_faulted = true;
         crate::prof::mark("vk.pre_fault_staging_ring", t0);
     }
 
@@ -12883,6 +13081,7 @@ impl StagingRing {
     }
 
     unsafe fn wait_all(&mut self, device: &ash::Device) -> Result<(), String> {
+        self.join_pre_fault();
         unsafe {
             for s in 0..STAGING_RING_SLOTS {
                 self.wait_slot(device, s)?;
@@ -12892,17 +13091,20 @@ impl StagingRing {
     }
 
     unsafe fn acquire_slot(&mut self, device: &ash::Device) -> Result<usize, String> {
+        let s = self.cur;
+        self.join_pre_fault_slot(s);
         unsafe {
-            let s = self.cur;
             self.wait_slot(device, s)?;
             Ok(s)
         }
     }
 
-    unsafe fn submit_slot<F: FnOnce(vk::CommandBuffer)>(
-        &mut self,
+    /// Record transfer commands into `self.cmds[slot]` WITHOUT submitting (safe to run concurrently
+    /// with CPU memcpy writing pixel data into `self.bufs[slot].mapped` since recording only uses
+    /// `vk::Buffer`/`vk::Image` handles and integer offsets!).
+    unsafe fn record_slot<F: FnOnce(vk::CommandBuffer)>(
+        &self,
         device: &ash::Device,
-        queue: vk::Queue,
         slot: usize,
         record: F,
     ) -> Result<(), String> {
@@ -12922,7 +13124,20 @@ impl StagingRing {
             device
                 .end_command_buffer(cmd)
                 .map_err(|e| format!("staging ring end cmd: {e}"))?;
-            let cmds = [cmd];
+            Ok(())
+        }
+    }
+
+    /// Submit a previously recorded `self.cmds[slot]` after all host writes into `self.bufs[slot]`
+    /// have completed.
+    unsafe fn submit_recorded_slot(
+        &mut self,
+        device: &ash::Device,
+        queue: vk::Queue,
+        slot: usize,
+    ) -> Result<(), String> {
+        unsafe {
+            let cmds = [self.cmds[slot]];
             let sub = [vk::SubmitInfo::default().command_buffers(&cmds)];
             device
                 .queue_submit(queue, &sub, self.fences[slot])
@@ -12930,6 +13145,19 @@ impl StagingRing {
             self.in_flight[slot] = true;
             self.cur = (slot + 1) % STAGING_RING_SLOTS;
             Ok(())
+        }
+    }
+
+    unsafe fn submit_slot<F: FnOnce(vk::CommandBuffer)>(
+        &mut self,
+        device: &ash::Device,
+        queue: vk::Queue,
+        slot: usize,
+        record: F,
+    ) -> Result<(), String> {
+        unsafe {
+            self.record_slot(device, slot, record)?;
+            self.submit_recorded_slot(device, queue, slot)
         }
     }
 
@@ -13202,46 +13430,204 @@ fn enqueue_direct_copy(copies: &mut Vec<DirectCopy>, data: &[u8], dst: *mut u8) 
     }
 }
 
-/// Copy disjoint source slices into mapped ReBAR / staging destinations in parallel across up to 6 CPU threads!
-/// Restricts workers off critical cores so concurrent GPU uploads never slow down pinned LZMA / DemoTimeline.
+/// Persistent worker pool for parallel staging/ReBAR memcpy (eliminates ~200 `pthread_create` +
+/// `pthread_join` syscalls per demo load AND participates with the calling thread as worker 0!).
+struct CopyPoolState {
+    epoch: u64,
+    copies_ptr: usize,
+    copies_len: usize,
+    active_helpers: usize,
+    finished_helpers: usize,
+}
+
+struct CopyPool {
+    run_lock: std::sync::Mutex<()>,
+    shared: std::sync::Arc<CopyPoolShared>,
+    max_helpers: usize,
+}
+
+struct CopyPoolShared {
+    mtx: std::sync::Mutex<CopyPoolState>,
+    cv_start: std::sync::Condvar,
+    cv_done: std::sync::Condvar,
+    next_idx: std::sync::atomic::AtomicUsize,
+}
+
+impl CopyPool {
+    fn global() -> &'static Self {
+        static POOL: std::sync::OnceLock<CopyPool> = std::sync::OnceLock::new();
+        POOL.get_or_init(|| {
+            let hw = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4);
+            let max_helpers = hw.saturating_sub(1).clamp(1, 9);
+            let shared = std::sync::Arc::new(CopyPoolShared {
+                mtx: std::sync::Mutex::new(CopyPoolState {
+                    epoch: 0,
+                    copies_ptr: 0,
+                    copies_len: 0,
+                    active_helpers: 0,
+                    finished_helpers: 0,
+                }),
+                cv_start: std::sync::Condvar::new(),
+                cv_done: std::sync::Condvar::new(),
+                next_idx: std::sync::atomic::AtomicUsize::new(0),
+            });
+            for wid in 0..max_helpers {
+                let sh = std::sync::Arc::clone(&shared);
+                let _ = std::thread::Builder::new()
+                    .name(format!("demforge-cp-{wid}"))
+                    .spawn(move || {
+                        let mut seen_gen = 0u64;
+                        let mut last_crit = u8::MAX;
+                        loop {
+                            let (ptr, len, participates) = {
+                                let mut st = sh.mtx.lock().unwrap();
+                                while st.epoch == seen_gen {
+                                    st = sh.cv_start.wait(st).unwrap();
+                                }
+                                seen_gen = st.epoch;
+                                (st.copies_ptr, st.copies_len, wid < st.active_helpers)
+                            };
+                            if !participates {
+                                continue;
+                            }
+                            let cur_crit = crate::sched::critical_active_mask();
+                            if cur_crit != last_crit {
+                                crate::sched::refresh_worker_live();
+                                last_crit = cur_crit;
+                            }
+                            let slice_ptr = ptr as *const DirectCopy;
+                            loop {
+                                let i = sh
+                                    .next_idx
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if i >= len {
+                                    break;
+                                }
+                                unsafe {
+                                    let c = *slice_ptr.add(i);
+                                    std::ptr::copy_nonoverlapping(
+                                        c.src as *const u8,
+                                        c.dst as *mut u8,
+                                        c.len,
+                                    );
+                                }
+                            }
+                            let mut st = sh.mtx.lock().unwrap();
+                            st.finished_helpers += 1;
+                            if st.finished_helpers >= st.active_helpers {
+                                sh.cv_done.notify_one();
+                            }
+                        }
+                    });
+            }
+            CopyPool {
+                run_lock: std::sync::Mutex::new(()),
+                shared,
+                max_helpers,
+            }
+        })
+    }
+
+    /// Launch helper threads to memcpy `copies` while the calling main thread concurrently runs
+    /// `concurrent_work` (e.g. Vulkan `vkCmdCopyBufferToImage` command buffer recording!).
+    /// Once `concurrent_work` finishes, the calling thread joins work-stealing on any remaining
+    /// copies and blocks until ALL helpers complete before returning.
+    fn execute_with_concurrent<R, F: FnOnce() -> R>(
+        &self,
+        copies: &[DirectCopy],
+        total_workers: usize,
+        concurrent_work: F,
+    ) -> R {
+        let _run_guard = self.run_lock.lock().unwrap();
+        let active_helpers = total_workers.saturating_sub(1).min(self.max_helpers);
+        if active_helpers == 0 {
+            unsafe {
+                for c in copies {
+                    std::ptr::copy_nonoverlapping(c.src as *const u8, c.dst as *mut u8, c.len);
+                }
+            }
+            return concurrent_work();
+        }
+        self.shared
+            .next_idx
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        {
+            let mut st = self.shared.mtx.lock().unwrap();
+            st.copies_ptr = copies.as_ptr() as usize;
+            st.copies_len = copies.len();
+            st.active_helpers = active_helpers;
+            st.finished_helpers = 0;
+            st.epoch = st.epoch.wrapping_add(1);
+            self.shared.cv_start.notify_all();
+        }
+        // Main thread runs concurrent work (e.g. RADV command recording) while helpers saturate PCIe!
+        let res = concurrent_work();
+        // Main thread then steals any remaining copies so nothing is left idle!
+        let len = copies.len();
+        loop {
+            let i = self
+                .shared
+                .next_idx
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if i >= len {
+                break;
+            }
+            let c = copies[i];
+            unsafe {
+                std::ptr::copy_nonoverlapping(c.src as *const u8, c.dst as *mut u8, c.len);
+            }
+        }
+        let mut st = self.shared.mtx.lock().unwrap();
+        while st.finished_helpers < active_helpers {
+            st = self.shared.cv_done.wait(st).unwrap();
+        }
+        res
+    }
+}
+
+/// Copy disjoint source slices into mapped ReBAR / staging destinations in parallel across up to 10 CPU threads!
+/// Uses persistent worker threads (zero `pthread_create` overhead!) and respects active critical-core pins.
 /// SAFETY: All destination ranges `[dst, dst + len)` must be strictly disjoint and mapped, and all `src`
 /// slices must remain live for the duration.
 unsafe fn parallel_stage_copy_direct(copies: &[DirectCopy], total_bytes: u64) {
-    parallel_stage_copy_direct_capped(copies, total_bytes, 4);
+    let live = crate::sched::worker_threads_live();
+    let cap = if live >= 12 {
+        10
+    } else if live >= 8 {
+        6
+    } else {
+        4
+    };
+    parallel_stage_copy_direct_capped(copies, total_bytes, cap);
 }
 
 fn parallel_stage_copy_direct_capped(copies: &[DirectCopy], total_bytes: u64, max_workers: usize) {
+    parallel_stage_copy_direct_with_concurrent(copies, total_bytes, max_workers, || {});
+}
+
+fn parallel_stage_copy_direct_with_concurrent<R, F: FnOnce() -> R>(
+    copies: &[DirectCopy],
+    total_bytes: u64,
+    max_workers: usize,
+    concurrent_work: F,
+) -> R {
     if copies.is_empty() {
-        return;
+        return concurrent_work();
     }
-    if total_bytes < 4 * 1024 * 1024 || copies.len() <= 1 || max_workers <= 1 {
+    if total_bytes < 2 * 1024 * 1024 || copies.len() <= 1 || max_workers <= 1 {
         unsafe {
             for c in copies {
                 std::ptr::copy_nonoverlapping(c.src as *const u8, c.dst as *mut u8, c.len);
             }
         }
-        return;
+        return concurrent_work();
     }
-    let _worker_guard = crate::sched::restrict_worker_live();
     let workers = crate::sched::worker_threads_live()
         .clamp(2, max_workers.max(2))
         .min(copies.len());
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    std::thread::scope(|s| {
-        let next_ref = &next;
-        for _ in 0..workers {
-            s.spawn(move || loop {
-                let i = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if i >= copies.len() {
-                    break;
-                }
-                let c = copies[i];
-                unsafe {
-                    std::ptr::copy_nonoverlapping(c.src as *const u8, c.dst as *mut u8, c.len);
-                }
-            });
-        }
-    });
+    CopyPool::global().execute_with_concurrent(copies, workers, concurrent_work)
 }
 
 /// Create a 2D array `TRANSFER_DST | SAMPLED` image with its own dedicated `DEVICE_LOCAL` allocation
@@ -13712,7 +14098,7 @@ unsafe fn upload_world_and_models_batched(
             let mats_slice = if pack.materials.is_empty() {
                 std::slice::from_ref(&default_mat)
             } else {
-                &pack.materials
+                pack.materials.as_slice()
             };
             let char_vb = alloc_static_buf(
                 device,
@@ -14037,12 +14423,6 @@ unsafe fn upload_world_and_models_batched(
 
         crate::prof::mark("vk.up.create_and_bind_slabs", t_slabs);
         let t_memcpy = std::time::Instant::now();
-        parallel_stage_copy_direct(&direct_copies, total_staging + total_direct_bytes);
-        for mem in unmap_after {
-            device.unmap_memory(mem);
-        }
-        crate::prof::mark("vk.up.parallel_stage_copy", t_memcpy);
-        let t_oneshot = std::time::Instant::now();
 
         let record_all = |cmd: vk::CommandBuffer| {
             for &(dst_buf, reg) in &buf_copies {
@@ -14104,17 +14484,43 @@ unsafe fn upload_world_and_models_batched(
         };
 
         if let Some(slot) = use_ring_slot {
-            ring_opt
-                .unwrap()
-                .submit_slot(device, queue, slot, record_all)?;
+            let ring = ring_opt.unwrap();
+            let live = crate::sched::worker_threads_live();
+            let cap = if live >= 12 {
+                10
+            } else if live >= 8 {
+                6
+            } else {
+                4
+            };
+            // Overlap 223 MiB ReBAR+staging memcpy on helper threads with 4.9ms RADV command recording!
+            let rec_res = parallel_stage_copy_direct_with_concurrent(
+                &direct_copies,
+                total_staging + total_direct_bytes,
+                cap,
+                || ring.record_slot(device, slot, record_all),
+            );
+            for mem in unmap_after {
+                device.unmap_memory(mem);
+            }
+            rec_res?;
+            crate::prof::mark("vk.up.parallel_stage_copy", t_memcpy);
+            let t_oneshot = std::time::Instant::now();
+            ring.submit_recorded_slot(device, queue, slot)?;
+            crate::prof::mark("vk.up.one_shot_gpu_copy", t_oneshot);
         } else {
+            parallel_stage_copy_direct(&direct_copies, total_staging + total_direct_bytes);
+            for mem in unmap_after {
+                device.unmap_memory(mem);
+            }
+            crate::prof::mark("vk.up.parallel_stage_copy", t_memcpy);
+            let t_oneshot = std::time::Instant::now();
             one_shot(device, cmd_pool, queue, record_all)?;
             if let Some(ref st) = owned_staging {
                 destroy_buffer(device, st);
             }
+            crate::prof::mark("vk.up.one_shot_gpu_copy", t_oneshot);
         }
-
-        crate::prof::mark("vk.up.one_shot_gpu_copy", t_oneshot);
         Ok(UploadedWorldBatch {
             world_vb,
             world_ib,
@@ -14293,61 +14699,78 @@ unsafe fn upload_textures_chunk_ring(
             }
 
             let t_cp = std::time::Instant::now();
-            parallel_stage_copy_direct_capped(&direct_copies, batch_bytes, 2);
+            let live = crate::sched::worker_threads_live();
+            let cp_workers = if live >= 12 {
+                10
+            } else if live >= 8 {
+                6
+            } else {
+                2
+            };
+            // Overlap helper-thread 96 MiB staging memcpy with main-thread RADV command recording!
+            let rec_res = parallel_stage_copy_direct_with_concurrent(
+                &direct_copies,
+                batch_bytes,
+                cp_workers,
+                || {
+                    ring.record_slot(device, slot, |cmd| {
+                        let to_dst: Vec<_> = copies
+                            .iter()
+                            .map(|&(img, mips, _)| {
+                                image_barrier_range(
+                                    img,
+                                    vk::ImageLayout::UNDEFINED,
+                                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                    vk::PipelineStageFlags2::TOP_OF_PIPE,
+                                    vk::AccessFlags2::NONE,
+                                    vk::PipelineStageFlags2::COPY,
+                                    vk::AccessFlags2::TRANSFER_WRITE,
+                                    mips,
+                                    1,
+                                )
+                            })
+                            .collect();
+                        device.cmd_pipeline_barrier2(
+                            cmd,
+                            &vk::DependencyInfo::default().image_memory_barriers(&to_dst),
+                        );
+                        for (img, _, regs) in &copies {
+                            device.cmd_copy_buffer_to_image(
+                                cmd,
+                                src_buf,
+                                *img,
+                                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                regs,
+                            );
+                        }
+                        let to_read: Vec<_> = copies
+                            .iter()
+                            .map(|&(img, mips, _)| {
+                                image_barrier_range(
+                                    img,
+                                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                                    vk::PipelineStageFlags2::COPY,
+                                    vk::AccessFlags2::TRANSFER_WRITE,
+                                    vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                                    vk::AccessFlags2::SHADER_SAMPLED_READ,
+                                    mips,
+                                    1,
+                                )
+                            })
+                            .collect();
+                        device.cmd_pipeline_barrier2(
+                            cmd,
+                            &vk::DependencyInfo::default().image_memory_barriers(&to_read),
+                        );
+                    })
+                },
+            );
+            rec_res?;
             crate::prof::mark("vk.chunk.stage_copy", t_cp);
 
             let t_os = std::time::Instant::now();
-            ring.submit_slot(device, queue, slot, |cmd| {
-                let to_dst: Vec<_> = copies
-                    .iter()
-                    .map(|&(img, mips, _)| {
-                        image_barrier_range(
-                            img,
-                            vk::ImageLayout::UNDEFINED,
-                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                            vk::PipelineStageFlags2::TOP_OF_PIPE,
-                            vk::AccessFlags2::NONE,
-                            vk::PipelineStageFlags2::COPY,
-                            vk::AccessFlags2::TRANSFER_WRITE,
-                            mips,
-                            1,
-                        )
-                    })
-                    .collect();
-                device.cmd_pipeline_barrier2(
-                    cmd,
-                    &vk::DependencyInfo::default().image_memory_barriers(&to_dst),
-                );
-                for (img, _, regs) in &copies {
-                    device.cmd_copy_buffer_to_image(
-                        cmd,
-                        src_buf,
-                        *img,
-                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                        regs,
-                    );
-                }
-                let to_read: Vec<_> = copies
-                    .iter()
-                    .map(|&(img, mips, _)| {
-                        image_barrier_range(
-                            img,
-                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                            vk::PipelineStageFlags2::COPY,
-                            vk::AccessFlags2::TRANSFER_WRITE,
-                            vk::PipelineStageFlags2::FRAGMENT_SHADER,
-                            vk::AccessFlags2::SHADER_SAMPLED_READ,
-                            mips,
-                            1,
-                        )
-                    })
-                    .collect();
-                device.cmd_pipeline_barrier2(
-                    cmd,
-                    &vk::DependencyInfo::default().image_memory_barriers(&to_read),
-                );
-            })?;
+            ring.submit_recorded_slot(device, queue, slot)?;
             crate::prof::mark("vk.chunk.one_shot", t_os);
 
             idx = end;
@@ -14375,7 +14798,7 @@ unsafe fn upload_models_batched(
         let mats_slice = if pack.materials.is_empty() {
             std::slice::from_ref(&default_mat)
         } else {
-            &pack.materials
+            pack.materials.as_slice()
         };
         let tex_slice = &pack.textures[tex_start.min(pack.textures.len())..];
         let vb_bytes = as_bytes(&pack.vertices);

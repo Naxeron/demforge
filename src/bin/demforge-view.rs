@@ -353,48 +353,63 @@ impl WorldPrintStats {
 enum StreamLoadMsg {
     /// Emitted incrementally as BSP world/prop/skybox textures decode during Stage 3
     /// so Vulkan uploads them in parallel with BSP Stage 3 / prop baking!
-    WorldTextures(Vec<DecodedVtf>),
+    WorldTextures(Vec<Arc<DecodedVtf>>),
     /// Emitted as soon as BSP geometry + cubemaps (and any unstreamed textures) are ready
     /// (with real lightmap if LZMA already finished, or 1x1 placeholder while LZMA finishes).
     WorldBase {
         map_name: String,
-        world: Result<BspWorld, String>,
+        world: Result<Arc<BspWorld>, String>,
         pak: Option<Arc<ZipPak>>,
     },
     /// Emitted once `LUMP_LIGHTING_HDR` LZMA finishes (only when `WorldBase` used a placeholder).
     Lightmap(ReadyLightmap),
     /// Emitted incrementally as base + dynamic model textures decode during `tl.frame_loop`
     /// so Vulkan uploads them while the GPU would otherwise sit idle!
-    ModelTextures(Vec<Arc<DecodedVtf>>),
+    ModelTextures {
+        chunk: Vec<Arc<DecodedVtf>>,
+        is_base: bool,
+    },
     /// Emitted as soon as streaming model loading completes (`streamed_tex_count` textures were
     /// already emitted via `ModelTextures` in exact prefix order).
     Models {
-        pack: ClassModelPack,
+        pack: Arc<ClassModelPack>,
         streamed_tex_count: usize,
     },
     /// Emitted as soon as timeline parsing + parallel smoothing completes.
-    Timeline(Result<DemoTimeline, String>),
+    Timeline(Result<Arc<DemoTimeline>, String>),
     /// Always emitted last after every subtask completes.
     Done { elapsed_ms: f64 },
 }
 
-struct LoadedDemoBundle {
-    timeline: Result<DemoTimeline, String>,
-    bsp: Option<(String, Result<BspWorld, String>)>,
-    pak: Option<Arc<ZipPak>>,
-    models: Option<ClassModelPack>,
-    elapsed_ms: f64,
+fn compute_demo_model_cache_fp(
+    demo_path: &Path,
+    bsp_path: Option<&Path>,
+    tf_dir: Option<&Path>,
+    pov_only: bool,
+) -> Option<u64> {
+    let dfp = demforge::cache::file_fingerprint(demo_path)?;
+    let mut h = demforge::cache::Hasher64::new();
+    h.write_u64(dfp);
+    if let Some(bp) = bsp_path {
+        if let Some(bfp) = demforge::cache::file_fingerprint(bp) {
+            h.write_u64(bfp);
+        }
+    }
+    if let Some(tf) = tf_dir {
+        h.write_u64(demforge::cache::tf_dir_fingerprint(tf));
+    }
+    h.write_bool(pov_only);
+    Some(h.finish())
 }
 
 /// Spawn a fully pipelined, streaming demo + BSP + dynamic model loader on a background
 /// coordinator thread:
 /// - Peeks the 1072-byte `HL2DEMO` header (~0.05 ms) to learn `map_name` immediately
-/// - Runs `DemoTimeline::load_with_model_stream`, `load_bsp_streaming`, and
-///   `ClassModelPack::load_streaming` simultaneously across CPU cores
-/// - Streams `ModelStreamBatch`es incrementally DURING `DemoTimeline`'s frame loop so ~95% of
-///   dynamic weapons/wearables/props decode while the demo is still being parsed
-/// - Emits `WorldBase` BEFORE joining `LUMP_LIGHTING_HDR` LZMA so Vulkan uploads world meshes
-///   and textures DURING the LZMA wait, followed by a ~1-2.5 ms `Lightmap` swap!
+/// - Runs `DemoTimeline::load_with_model_stream_arc`, `load_bsp_streaming_ex`, and
+///   `ClassModelPack::load_streaming_arc_cached` simultaneously across CPU cores
+/// - Checks zero-copy binary disk caches (`tl_*.dftl`, `bsp_*.dfbsp`, `base_*.dfbase`, `dmod_*.dfmod`)
+/// - Pauses background disk cache writes until `Done` so cold loads get 0% CPU/IO contention!
+#[allow(clippy::too_many_arguments)]
 fn spawn_streaming_demo_load(
     demo_path: PathBuf,
     pov_only: bool,
@@ -403,6 +418,7 @@ fn spawn_streaming_demo_load(
     cur_loaded_map: String,
     cur_loaded_pak: Option<Arc<ZipPak>>,
     cur_seed_models: Vec<(String, i32)>,
+    resident_base_tex_count: usize,
     stream_model_textures: bool,
 ) -> Receiver<StreamLoadMsg> {
     // Reserve BOTH critical physical cores SYNCHRONOUSLY before returning to `main()` so
@@ -413,19 +429,24 @@ fn spawn_streaming_demo_load(
 
     let (out_tx, out_rx) = mpsc::channel();
     std::thread::spawn(move || {
+        // Hold background cache writes until this load completes so cold loads face zero contention!
+        let _pause_bg = demforge::cache::pause_bg_saves();
         let t0 = Instant::now();
         let peeked_map = peek_header_file(&demo_path).ok().map(|h| h.map_name);
 
         if let Some(ref map_name) = peeked_map {
             let same_map = !cur_loaded_map.is_empty() && map_name.as_str() == cur_loaded_map;
-            let bsp_path = if same_map {
-                None
-            } else {
-                map_override
-                    .clone()
-                    .or_else(|| tf_dir.as_deref().and_then(|tf| locate_map_bsp(tf, map_name)))
-                    .filter(|p| p.exists())
-            };
+            let resolved_bsp_path = map_override
+                .clone()
+                .or_else(|| tf_dir.as_deref().and_then(|tf| locate_map_bsp(tf, map_name)))
+                .filter(|p| p.exists());
+            let demo_cache_fp = compute_demo_model_cache_fp(
+                &demo_path,
+                resolved_bsp_path.as_deref(),
+                tf_dir.as_deref(),
+                pov_only,
+            );
+            let bsp_path = if same_map { None } else { resolved_bsp_path };
 
             let (pak_tx, pak_rx) = mpsc::channel::<Option<Arc<ZipPak>>>();
             let (batch_tx, batch_rx) = mpsc::channel::<ModelStreamBatch>();
@@ -479,7 +500,7 @@ fn spawn_streaming_demo_load(
                                 });
                             }),
                             if stream_model_textures {
-                                Some(move |chunk: Vec<DecodedVtf>| {
+                                Some(move |chunk: Vec<Arc<DecodedVtf>>| {
                                     let _ = out_ref.send(StreamLoadMsg::WorldTextures(chunk));
                                 })
                             } else {
@@ -523,18 +544,21 @@ fn spawn_streaming_demo_load(
                     let mod_tx = out_tx.clone();
                     s.spawn(move || {
                         let t_m = Instant::now();
-                        let (pack, streamed_tex_count) = if stream_model_textures {
-                            ClassModelPack::load_streaming_with_tex_hook(
-                                tf,
-                                pak_rx,
-                                batch_rx,
-                                move |chunk| {
-                                    let _ = mod_tx.send(StreamLoadMsg::ModelTextures(chunk));
-                                },
-                            )
-                        } else {
-                            (ClassModelPack::load_streaming(tf, pak_rx, batch_rx), 0)
-                        };
+                        let (pack, streamed_tex_count) = ClassModelPack::load_streaming_arc_cached(
+                            tf,
+                            pak_rx,
+                            batch_rx,
+                            demo_cache_fp,
+                            resident_base_tex_count,
+                            if stream_model_textures {
+                                Some(move |chunk: Vec<Arc<DecodedVtf>>, is_base: bool| {
+                                    let _ = mod_tx
+                                        .send(StreamLoadMsg::ModelTextures { chunk, is_base });
+                                })
+                            } else {
+                                None
+                            },
+                        );
                         demforge::prof::mark("bundle.demo_models", t_m);
                         let _ = out_ref.send(StreamLoadMsg::Models {
                             pack,
@@ -544,7 +568,7 @@ fn spawn_streaming_demo_load(
                 });
 
                 let t_tl = Instant::now();
-                let tl_res = DemoTimeline::load_with_model_stream_and_lease(
+                let tl_res = DemoTimeline::load_with_model_stream_arc(
                     dp_ref,
                     pov_only,
                     Some(tl_lease),
@@ -570,7 +594,7 @@ fn spawn_streaming_demo_load(
             // Header peek failed (corrupt or missing demo file) — release leases cleanly
             drop(lit_lease);
             drop(tl_lease);
-            let tl_res = DemoTimeline::load(&demo_path, pov_only).map_err(|e| e.to_string());
+            let tl_res = DemoTimeline::load_arc(&demo_path, pov_only).map_err(|e| e.to_string());
             let _ = out_tx.send(StreamLoadMsg::Timeline(tl_res));
         }
 
@@ -579,59 +603,6 @@ fn spawn_streaming_demo_load(
         });
     });
     out_rx
-}
-
-/// Drain a `spawn_streaming_demo_load` stream into a complete atomic `LoadedDemoBundle`
-/// (used for interactive demo switching so the viewport never flashes an unlit placeholder frame).
-fn collect_streaming_demo_load(rx: Receiver<StreamLoadMsg>) -> LoadedDemoBundle {
-    let mut timeline: Option<Result<DemoTimeline, String>> = None;
-    let mut bsp: Option<(String, Result<BspWorld, String>)> = None;
-    let mut pak: Option<Arc<ZipPak>> = None;
-    let mut models: Option<ClassModelPack> = None;
-    let mut pending_lm: Option<ReadyLightmap> = None;
-    let mut elapsed_ms = 0.0;
-
-    while let Ok(msg) = rx.recv() {
-        match msg {
-            StreamLoadMsg::WorldTextures(_) => {}
-            StreamLoadMsg::WorldBase {
-                map_name,
-                world,
-                pak: p,
-            } => {
-                pak = p;
-                bsp = Some((map_name, world));
-            }
-            StreamLoadMsg::Lightmap(lm) => {
-                pending_lm = Some(lm);
-            }
-            StreamLoadMsg::ModelTextures(_) => {}
-            StreamLoadMsg::Models { pack, .. } => {
-                models = Some(pack);
-            }
-            StreamLoadMsg::Timeline(tl) => {
-                timeline = Some(tl);
-            }
-            StreamLoadMsg::Done { elapsed_ms: ms } => {
-                elapsed_ms = ms;
-                break;
-            }
-        }
-    }
-
-    if let (Some((_, Ok(w))), Some(lm)) = (&mut bsp, pending_lm.take()) {
-        w.lightmap_width = lm.width;
-        w.lightmap_height = lm.height;
-        w.lightmap_b10g11r11 = lm.pixels;
-    }
-
-    LoadedDemoBundle {
-        timeline: timeline.unwrap_or_else(|| Err("Demo loader exited unexpectedly".into())),
-        bsp,
-        pak,
-        models,
-        elapsed_ms,
-    }
 }
 
 fn spawn_hud_preload(tf_dir: PathBuf) -> Receiver<PreloadedHudAssets> {
@@ -663,11 +634,11 @@ fn spawn_vgui_preload(
     rx
 }
 
-fn spawn_particle_preload(tf_dir: PathBuf) -> Receiver<ParticleBank> {
+fn spawn_particle_preload(tf_dir: PathBuf) -> Receiver<Arc<ParticleBank>> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let _guard = demforge::sched::restrict_worker_live();
-        let bank = ParticleBank::load_from_tf_dir(&tf_dir);
+        let bank = ParticleBank::load_from_tf_dir_arc(&tf_dir);
         let _ = tx.send(bank);
     });
     rx
@@ -685,14 +656,29 @@ fn spawn_browser_scan(browser_dir: PathBuf, tf_dir: Option<PathBuf>) -> Receiver
     rx
 }
 
-struct AsyncLoadResult {
+/// Active non-blocking streaming demo load (used for both interactive `demforge-view demo.dem`
+/// startup with live GPU texture streaming AND interactive Studio demo switching!).
+struct ActiveStreamLoad {
     path: PathBuf,
-    timeline: Result<DemoTimeline, String>,
-    bsp: Option<(String, Result<BspWorld, String>)>,
-    pak: Option<Arc<ZipPak>>,
-    models: Option<ClassModelPack>,
-    elapsed_ms: f64,
+    demo_fp: Option<u64>,
+    demo_cache_fp: Option<u64>,
+    pov_only: bool,
     jump_to_tick: Option<f64>,
+    /// True when the viewport has no active demo yet -> stream WorldTextures & ModelTextures
+    /// straight into Vulkan incrementally as they arrive (0-stall CPU <-> GPU overlap!).
+    stream_to_gpu: bool,
+    rx: Receiver<StreamLoadMsg>,
+    pending_world: Option<(String, Result<Arc<BspWorld>, String>, Option<Arc<ZipPak>>)>,
+    pending_lm: Option<ReadyLightmap>,
+    pending_models: Option<(Arc<ClassModelPack>, usize)>,
+    pending_timeline: Option<Result<Arc<DemoTimeline>, String>>,
+    world_uploaded: bool,
+    models_uploaded: bool,
+    world_stats: WorldPrintStats,
+    has_bsp: bool,
+    loaded_map_name: String,
+    loaded_pak: Option<Arc<ZipPak>>,
+    started_at: Instant,
 }
 
 struct BatchScanResult {
@@ -704,20 +690,27 @@ struct ViewerApp {
     map_override: Option<PathBuf>,
     loaded_map_name: String,
     loaded_map_pak: Option<Arc<ZipPak>>,
-    timeline: Option<DemoTimeline>,
-    model_pack: ClassModelPack,
-    particle_bank: ParticleBank,
+    timeline: Option<Arc<DemoTimeline>>,
+    model_pack: Arc<ClassModelPack>,
+    particle_bank: Arc<ParticleBank>,
     particle_mgr: ParticleWorldManager,
     vm_particle_mgr: ParticleWorldManager,
+
+    // In-Studio LRU caches for <1 ms demo switching in Media Pool / Sequence EDL
+    current_demo_fp: Option<u64>,
+    current_demo_pov: bool,
+    timeline_lru: Vec<(PathBuf, u64, bool, Arc<DemoTimeline>)>,
+    models_lru: Vec<(PathBuf, u64, Arc<ClassModelPack>)>,
 
     // Startup streaming / preload channels (all launched at t = 0 before EventLoop!)
     startup_t0: Instant,
     startup_demo_path: Option<PathBuf>,
+    sync_preload: bool,
     startup_stream_rx: Option<Receiver<StreamLoadMsg>>,
     hud_rx: Option<Receiver<PreloadedHudAssets>>,
     vgui_rx: Option<Receiver<LoadedVguiHud>>,
     vgui_hud: Option<Tf2VguiHud>,
-    particle_rx: Option<Receiver<ParticleBank>>,
+    particle_rx: Option<Receiver<Arc<ParticleBank>>>,
     browser_scan_rx: Option<Receiver<FolderScan>>,
 
     // IMPORTANT: `renderer` MUST be declared before `window` so Vulkan destroys
@@ -738,9 +731,9 @@ struct ViewerApp {
     audio: AudioEngine,
 
     // Background worker channels
-    load_rx: Option<Receiver<AsyncLoadResult>>,
+    active_stream: Option<ActiveStreamLoad>,
     scan_rx: Option<Receiver<BatchScanResult>>,
-    models_rx: Option<Receiver<ClassModelPack>>,
+    models_rx: Option<Receiver<Arc<ClassModelPack>>>,
 
     // Playback & timeline state
     cur_tick: f64,
@@ -1533,12 +1526,14 @@ struct BenchFrameProf {
 }
 
 impl ViewerApp {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         startup_t0: Instant,
+        sync_preload: bool,
         startup_stream_rx: Option<Receiver<StreamLoadMsg>>,
         hud_rx: Option<Receiver<PreloadedHudAssets>>,
         vgui_rx: Option<Receiver<LoadedVguiHud>>,
-        particle_rx: Option<Receiver<ParticleBank>>,
+        particle_rx: Option<Receiver<Arc<ParticleBank>>>,
         browser_dir: PathBuf,
         browser_scan_rx: Option<Receiver<FolderScan>>,
         opts: &CliOpts,
@@ -1552,7 +1547,6 @@ impl ViewerApp {
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
         let browser_dir_input = browser_dir.to_string_lossy().into_owned();
-        let sync_preload = startup_stream_rx.is_some();
 
         let gui = GuiState {
             visible: !opts.no_gui,
@@ -1662,12 +1656,17 @@ impl ViewerApp {
             loaded_map_name: String::new(),
             loaded_map_pak: None,
             timeline: None,
-            model_pack: ClassModelPack::empty(),
-            particle_bank: ParticleBank::empty(),
+            model_pack: Arc::new(ClassModelPack::empty()),
+            particle_bank: Arc::new(ParticleBank::empty()),
             particle_mgr: ParticleWorldManager::new(),
             vm_particle_mgr: ParticleWorldManager::new(),
+            current_demo_fp: None,
+            current_demo_pov: opts.pov_highlights_only,
+            timeline_lru: Vec::with_capacity(4),
+            models_lru: Vec::with_capacity(3),
             startup_t0,
             startup_demo_path: opts.demo_path.clone(),
+            sync_preload,
             startup_stream_rx,
             hud_rx,
             vgui_rx,
@@ -1687,7 +1686,7 @@ impl ViewerApp {
             win_height: opts.win_height,
             gui,
             audio,
-            load_rx: None,
+            active_stream: None,
             scan_rx: None,
             models_rx: None,
             cur_tick: 0.0,
@@ -1767,17 +1766,10 @@ impl ViewerApp {
         };
 
         // Only preload standalone base 9 classes when launching directly into the empty Media Pool;
-        // when opening a demo, `spawn_streaming_demo_load` loads base + demo models together!
-        if !sync_preload && opts.demo_path.is_none() {
+        // when opening a demo, `spawn_streaming_demo_load` (already launched at t=0!) loads base + demo models together!
+        if opts.demo_path.is_none() {
             if let Some(tf) = app.gui.tf_dir.clone() {
                 app.spawn_class_model_loader(tf);
-            }
-        }
-
-        // If a demo path was given interactively (not sync_preload), start async load immediately
-        if !sync_preload {
-            if let Some(p) = opts.demo_path.clone() {
-                app.request_load_demo(p, opts.start_tick);
             }
         }
 
@@ -1803,7 +1795,7 @@ impl ViewerApp {
         let (tx, rx) = mpsc::channel();
         self.models_rx = Some(rx);
         std::thread::spawn(move || {
-            let pack = ClassModelPack::load_from_tf_dir(&tf_dir);
+            let pack = Arc::new(ClassModelPack::load_from_tf_dir(&tf_dir));
             let _ = tx.send(pack);
         });
     }
@@ -1903,15 +1895,193 @@ impl ViewerApp {
         self.gui.batch_scan_progress.clear();
     }
 
+    fn push_timeline_lru(&mut self, path: PathBuf, fp: u64, pov_only: bool, tl: Arc<DemoTimeline>) {
+        self.timeline_lru
+            .retain(|(p, f, pv, _)| !(p == &path && *f == fp && *pv == pov_only));
+        self.timeline_lru.push((path, fp, pov_only, tl));
+        if self.timeline_lru.len() > 4 {
+            self.timeline_lru.remove(0);
+        }
+    }
+
+    fn push_models_lru(&mut self, path: PathBuf, cache_fp: u64, pack: Arc<ClassModelPack>) {
+        self.models_lru
+            .retain(|(p, f, _)| !(p == &path && *f == cache_fp));
+        self.models_lru.push((path, cache_fp, pack));
+        if self.models_lru.len() > 3 {
+            self.models_lru.remove(0);
+        }
+    }
+
+    fn activate_loaded_timeline(
+        &mut self,
+        path: PathBuf,
+        demo_fp: Option<u64>,
+        pov_only: bool,
+        tl: Arc<DemoTimeline>,
+        jump_to_tick: Option<f64>,
+        elapsed_ms: f64,
+    ) {
+        let map_name = tl.header.map_name.clone();
+        let start_tick = jump_to_tick
+            .or(self.start_tick_override.take())
+            .or_else(|| {
+                tl.highlights
+                    .first()
+                    .map(|h| (h.start_tick - 132).max(tl.min_tick()) as f64)
+            })
+            .unwrap_or_else(|| tl.min_tick() as f64)
+            .clamp(tl.min_tick() as f64, tl.max_tick() as f64);
+
+        let hl_cnt = tl.highlights.len();
+        let kill_cnt = tl.kills.len() as u32;
+        let is_stv = tl.is_stv;
+        if let Some(fp) = demo_fp {
+            self.push_timeline_lru(path.clone(), fp, pov_only, Arc::clone(&tl));
+        }
+        self.current_demo_fp = demo_fp;
+        self.current_demo_pov = pov_only;
+        self.timeline = Some(tl);
+        self.decal_cache.clear();
+        self.ragdoll_cache.clear();
+        self.rebuild_bsp_seed_tables();
+        self.particle_mgr.clear();
+        self.vm_particle_mgr.clear();
+        self.player_anim_states = [PlayerAnimState::default(); 128];
+        self.pov_barrel_vel = 0.0;
+        self.pov_barrel_angle = 0.0;
+        self.pov_barrel_last_tick_f = -1e9;
+        self.pov_barrel_eid = 0;
+        self.cur_tick = start_tick;
+        self.highlight_cursor = -1;
+        self.gui.mark_in = None;
+        self.gui.mark_out = None;
+        self.gui.timeline_zoom = 1.0;
+        self.gui.timeline_scroll = 0.0;
+        self.cam_mode = if is_stv {
+            CameraMode::Free
+        } else {
+            CameraMode::Pov
+        };
+
+        if let Some(tl_ref) = &self.timeline {
+            tl_ref.sample_into_with_interp(self.cur_tick, self.cl_interp_secs, &mut self.sampled);
+            if self.sampled.pov_origin != [0.0; 3] {
+                self.free_pos = self.sampled.pov_origin;
+                self.free_pitch = self.sampled.pov_angles[0];
+                self.free_yaw = self.sampled.pov_angles[1];
+            }
+        }
+
+        if let Some(entry) = self.gui.demo_entries.iter_mut().find(|e| e.path == path) {
+            entry.scanned_highlights = Some(hl_cnt);
+            entry.scanned_kills = Some(kill_cnt);
+        }
+
+        if let Some(win) = &self.window {
+            win.set_title(&format!("DemForge Studio — {map_name}"));
+        }
+        self.gui.current_demo_path = Some(path);
+        self.gui.left_tab = LeftTab::Highlights;
+        self.gui.set_toast(format!(
+            "Loaded {map_name} ({hl_cnt} highlights) in {:.1} ms",
+            elapsed_ms
+        ));
+        self.egui_dirty = true;
+    }
+
     fn request_load_demo(&mut self, path: PathBuf, jump_to_tick: Option<f64>) {
+        let t_req = Instant::now();
         self.audio.stop_all();
+        let pov_only = self.gui.pov_highlights_only;
+        let demo_fp = demforge::cache::file_fingerprint(&path);
+
+        // 0. Instant 0.0 ms short-circuit if this exact demo is already active!
+        if self.active_stream.is_none()
+            && self.timeline.is_some()
+            && self.gui.current_demo_path.as_deref() == Some(path.as_path())
+            && self.current_demo_fp == demo_fp
+            && self.current_demo_pov == pov_only
+        {
+            if let Some(tick) = jump_to_tick {
+                if let Some(tl) = &self.timeline {
+                    self.cur_tick = tick.clamp(tl.min_tick() as f64, tl.max_tick() as f64);
+                    self.particle_mgr.clear();
+                    self.vm_particle_mgr.clear();
+                }
+            }
+            self.egui_dirty = true;
+            return;
+        }
+
+        // 1. Sub-millisecond / ultra-fast in-memory LRU hit for same-map demo switching!
+        if let Some(fp) = demo_fp {
+            if let Some(tl_pos) = self
+                .timeline_lru
+                .iter()
+                .position(|(p, f, pv, _)| p == &path && *f == fp && *pv == pov_only)
+            {
+                let cached_tl = Arc::clone(&self.timeline_lru[tl_pos].3);
+                let map_name = cached_tl.header.map_name.as_str();
+                let same_map = !self.loaded_map_name.is_empty() && self.loaded_map_name == map_name;
+                if same_map {
+                    let resolved_bsp = self
+                        .map_override
+                        .clone()
+                        .or_else(|| {
+                            self.gui
+                                .tf_dir
+                                .as_deref()
+                                .and_then(|tf| locate_map_bsp(tf, map_name))
+                        })
+                        .filter(|p| p.exists());
+                    let model_fp = compute_demo_model_cache_fp(
+                        &path,
+                        resolved_bsp.as_deref(),
+                        self.gui.tf_dir.as_deref(),
+                        pov_only,
+                    );
+                    if let Some(mfp) = model_fp {
+                        if let Some(m_pos) = self
+                            .models_lru
+                            .iter()
+                            .position(|(p, f, _)| p == &path && *f == mfp)
+                        {
+                            let cached_pack = Arc::clone(&self.models_lru[m_pos].2);
+                            self.active_stream = None;
+                            self.gui.loading_message = None;
+                            if !Arc::ptr_eq(&cached_pack, &self.model_pack)
+                                && cached_pack.has_models()
+                            {
+                                if let Some(r) = self.renderer.as_mut() {
+                                    if let Err(e) = r.upload_class_models(&cached_pack) {
+                                        eprintln!("LRU model pack upload error: {e}");
+                                    }
+                                }
+                                self.model_pack = cached_pack;
+                            }
+                            let elapsed_ms = t_req.elapsed().as_secs_f64() * 1e3;
+                            self.activate_loaded_timeline(
+                                path,
+                                demo_fp,
+                                pov_only,
+                                cached_tl,
+                                jump_to_tick,
+                                elapsed_ms,
+                            );
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
         let fname = path
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.to_string_lossy().into_owned());
         self.gui.loading_message = Some(format!("Loading {fname}..."));
 
-        let pov_only = self.gui.pov_highlights_only;
         let cur_loaded_map = self.loaded_map_name.clone();
         let cur_loaded_pak = self.loaded_map_pak.clone();
         let cur_seed_models = self
@@ -1919,33 +2089,56 @@ impl ViewerApp {
             .as_ref()
             .map(|r| r.bsp_tree().collect_seed_model_requests())
             .unwrap_or_default();
+        let resident_base_tex_count = self
+            .renderer
+            .as_ref()
+            .map(|r| r.resident_base_char_tex_count())
+            .unwrap_or(0);
         let tf_dir = self.gui.tf_dir.clone();
         let map_override = self.map_override.clone();
+        let peeked_map = peek_header_file(&path).ok().map(|h| h.map_name);
+        let resolved_bsp = peeked_map.as_deref().and_then(|m| {
+            map_override
+                .clone()
+                .or_else(|| tf_dir.as_deref().and_then(|tf| locate_map_bsp(tf, m)))
+                .filter(|p| p.exists())
+        });
+        let demo_cache_fp =
+            compute_demo_model_cache_fp(&path, resolved_bsp.as_deref(), tf_dir.as_deref(), pov_only);
 
-        let (tx, rx) = mpsc::channel();
-        self.load_rx = Some(rx);
-
-        std::thread::spawn(move || {
-            let stream_rx = spawn_streaming_demo_load(
-                path.clone(),
-                pov_only,
-                tf_dir,
-                map_override,
-                cur_loaded_map,
-                cur_loaded_pak,
-                cur_seed_models,
-                false,
-            );
-            let bundle = collect_streaming_demo_load(stream_rx);
-            let _ = tx.send(AsyncLoadResult {
-                path,
-                timeline: bundle.timeline,
-                bsp: bundle.bsp,
-                pak: bundle.pak,
-                models: bundle.models,
-                elapsed_ms: bundle.elapsed_ms,
-                jump_to_tick,
-            });
+        // Stream textures straight to GPU when viewport has no live demo yet; otherwise swap
+        // atomically on `Done` so the currently visible demo never flashes mid-switch!
+        let stream_to_gpu = self.timeline.is_none();
+        let rx = spawn_streaming_demo_load(
+            path.clone(),
+            pov_only,
+            tf_dir,
+            map_override,
+            cur_loaded_map,
+            cur_loaded_pak,
+            cur_seed_models,
+            resident_base_tex_count,
+            stream_to_gpu,
+        );
+        self.active_stream = Some(ActiveStreamLoad {
+            path,
+            demo_fp,
+            demo_cache_fp,
+            pov_only,
+            jump_to_tick,
+            stream_to_gpu,
+            rx,
+            pending_world: None,
+            pending_lm: None,
+            pending_models: None,
+            pending_timeline: None,
+            world_uploaded: false,
+            models_uploaded: false,
+            world_stats: WorldPrintStats::empty(),
+            has_bsp: false,
+            loaded_map_name: String::new(),
+            loaded_pak: None,
+            started_at: t_req,
         });
     }
 
@@ -1999,158 +2192,268 @@ impl ViewerApp {
             }
         }
 
-        // 1. Poll demo + BSP loader
-        let load_done = self.load_rx.as_ref().and_then(|rx| rx.try_recv().ok());
-        if let Some(res) = load_done {
-            self.load_rx = None;
-            self.gui.loading_message = None;
-            self.egui_dirty = true;
-            match res.timeline {
-                Ok(tl) => {
-                    let map_name = tl.header.map_name.clone();
-                    let mut models_opt = res.models;
-                    if let Some((new_map, bsp_res)) = res.bsp {
-                        match bsp_res {
-                            Ok(new_bsp) => {
-                                let stats = LoadedMapStats {
-                                    map_name: new_map.clone(),
-                                    has_bsp: true,
-                                    triangles: new_bsp.indices.len() / 3,
-                                    textures: new_bsp.textures.len(),
-                                    static_props: new_bsp.static_props,
-                                    missing_textures: new_bsp.missing_textures.len(),
-                                };
-                                let pack_taken = models_opt.take().filter(|p| p.has_models());
-                                if let Some(r) = self.renderer.as_mut() {
-                                    let up_res = if let Some(ref pack) = pack_taken {
-                                        r.replace_world_and_models(&new_bsp, pack)
-                                    } else {
-                                        r.replace_world(&new_bsp)
-                                    };
-                                    if let Err(e) = up_res {
+        // 1. Poll streaming demo + BSP + models loader incrementally (0-stall CPU <-> GPU overlap!)
+        let mut finished_stream: Option<(ActiveStreamLoad, f64)> = None;
+        if let Some(mut st) = self.active_stream.take() {
+            let mut pending_world_tex: Vec<Arc<DecodedVtf>> = Vec::new();
+            let mut pending_base_model_tex: Vec<Arc<DecodedVtf>> = Vec::new();
+            let mut pending_dyn_model_tex: Vec<Arc<DecodedVtf>> = Vec::new();
+            let mut done_ms: Option<f64> = None;
+
+            loop {
+                match st.rx.try_recv() {
+                    Ok(StreamLoadMsg::WorldTextures(chunk)) => {
+                        pending_world_tex.extend(chunk);
+                    }
+                    Ok(StreamLoadMsg::WorldBase {
+                        map_name,
+                        world,
+                        pak,
+                    }) => {
+                        st.pending_world = Some((map_name, world, pak));
+                    }
+                    Ok(StreamLoadMsg::Lightmap(lm)) => {
+                        st.pending_lm = Some(lm);
+                    }
+                    Ok(StreamLoadMsg::ModelTextures { chunk, is_base }) => {
+                        if is_base {
+                            pending_base_model_tex.extend(chunk);
+                        } else {
+                            pending_dyn_model_tex.extend(chunk);
+                        }
+                    }
+                    Ok(StreamLoadMsg::Models {
+                        pack,
+                        streamed_tex_count,
+                    }) => {
+                        st.pending_models = Some((pack, streamed_tex_count));
+                    }
+                    Ok(StreamLoadMsg::Timeline(tl)) => {
+                        st.pending_timeline = Some(tl);
+                    }
+                    Ok(StreamLoadMsg::Done { elapsed_ms }) => {
+                        done_ms = Some(elapsed_ms);
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        done_ms = Some(st.started_at.elapsed().as_secs_f64() * 1e3);
+                        break;
+                    }
+                }
+            }
+
+            // When streaming straight to GPU (startup / empty viewport), upload every chunk immediately!
+            if st.stream_to_gpu {
+                if let Some(r) = self.renderer.as_mut() {
+                    if !pending_world_tex.is_empty() {
+                        if let Err(e) = r.append_world_textures(&pending_world_tex) {
+                            eprintln!("stream world tex error: {e}");
+                        }
+                    }
+                    if !pending_base_model_tex.is_empty() {
+                        if let Err(e) = r.append_char_base_textures(&pending_base_model_tex) {
+                            eprintln!("stream base model tex error: {e}");
+                        }
+                    }
+                    if !pending_dyn_model_tex.is_empty() {
+                        if let Err(e) = r.append_char_textures(&pending_dyn_model_tex) {
+                            eprintln!("stream model tex error: {e}");
+                        }
+                    }
+                    if !st.world_uploaded {
+                        if let Some((map_name, world_res, pak)) = st.pending_world.take() {
+                            st.world_uploaded = true;
+                            match world_res {
+                                Ok(w) => {
+                                    st.world_stats = WorldPrintStats::from_world(&w);
+                                    st.has_bsp = true;
+                                    st.loaded_map_name = map_name;
+                                    st.loaded_pak = pak;
+                                    if let Err(e) = r.replace_world(&w) {
                                         self.gui.set_toast(format!("Vulkan upload error: {e}"));
-                                    } else {
-                                        self.loaded_map_name = new_map;
-                                        self.loaded_map_pak = res.pak.clone();
-                                        self.audio.set_map_pak(self.loaded_map_pak.clone());
-                                        if let Some(vgui) = self.vgui_hud.as_mut() {
-                                            vgui.set_bsp_pak(self.loaded_map_pak.clone());
-                                        }
-                                        self.gui.map_stats = stats;
-                                        self.light_cache_gen = self.light_cache_gen.wrapping_add(1).max(1);
-                                        self.decal_cache.clear();
-                                        self.ragdoll_cache.clear();
                                     }
                                 }
-                                if let Some(pack) = pack_taken {
-                                    self.model_pack = pack;
+                                Err(_) => {
+                                    let _ = r.replace_world(&BspWorld::empty());
+                                    st.has_bsp = false;
+                                    st.loaded_map_name = map_name;
+                                    st.loaded_pak = None;
+                                }
+                            }
+                        }
+                    }
+                    if st.world_uploaded {
+                        if let Some(lm) = st.pending_lm.take() {
+                            if let Err(e) = r.update_lightmap(lm.width, lm.height, &lm.pixels) {
+                                eprintln!("stream lightmap update error: {e}");
+                            }
+                        }
+                    }
+                    if !st.models_uploaded {
+                        if let Some((pack, streamed_tex_count)) = st.pending_models.take() {
+                            st.models_uploaded = true;
+                            if pack.has_models() {
+                                if let Err(e) =
+                                    r.finalize_class_models(&pack, streamed_tex_count)
+                                {
+                                    eprintln!("stream models finalize error: {e}");
+                                }
+                                if let Some(mfp) = st.demo_cache_fp {
+                                    self.push_models_lru(
+                                        st.path.clone(),
+                                        mfp,
+                                        Arc::clone(&pack),
+                                    );
+                                }
+                                self.model_pack = pack;
+                                self.ragdoll_cache.clear();
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(elapsed_ms) = done_ms {
+                finished_stream = Some((st, elapsed_ms));
+            } else {
+                self.active_stream = Some(st);
+            }
+        }
+
+        if let Some((mut st, elapsed_ms)) = finished_stream {
+            self.gui.loading_message = None;
+            self.egui_dirty = true;
+            let total_ms = st.started_at.elapsed().as_secs_f64() * 1e3;
+            let _ = elapsed_ms;
+
+            // Commit any un-uploaded world / lightmap / models (atomic switch path!)
+            if !st.world_uploaded {
+                if let Some((new_map, bsp_res, pak)) = st.pending_world.take() {
+                    match bsp_res {
+                        Ok(new_bsp) => {
+                            let stats = LoadedMapStats {
+                                map_name: new_map.clone(),
+                                has_bsp: true,
+                                triangles: new_bsp.indices.len() / 3,
+                                textures: new_bsp
+                                    .textures
+                                    .len()
+                                    .max(new_bsp.streamed_texture_count),
+                                static_props: new_bsp.static_props,
+                                missing_textures: new_bsp.missing_textures.len(),
+                            };
+                            if let Some(r) = self.renderer.as_mut() {
+                                if let Err(e) = r.replace_world(&new_bsp) {
+                                    self.gui.set_toast(format!("Vulkan upload error: {e}"));
+                                } else {
+                                    if let Some(lm) = st.pending_lm.take() {
+                                        let _ = r.update_lightmap(lm.width, lm.height, &lm.pixels);
+                                    }
+                                    self.loaded_map_name = new_map;
+                                    self.loaded_map_pak = pak;
+                                    self.audio.set_map_pak(self.loaded_map_pak.clone());
+                                    if let Some(vgui) = self.vgui_hud.as_mut() {
+                                        vgui.set_bsp_pak(self.loaded_map_pak.clone());
+                                    }
+                                    self.gui.map_stats = stats;
+                                    self.light_cache_gen = self.light_cache_gen.wrapping_add(1).max(1);
+                                    self.decal_cache.clear();
                                     self.ragdoll_cache.clear();
                                 }
                             }
-                            Err(_) => {
-                                // Still open demo cleanly in entity-only mode!
-                                if let Some(r) = self.renderer.as_mut() {
-                                    let _ = r.replace_world(&BspWorld::empty());
-                                }
-                                self.loaded_map_name.clear();
-                                self.loaded_map_pak = None;
-                                self.audio.set_map_pak(None);
-                                if let Some(vgui) = self.vgui_hud.as_mut() {
-                                    vgui.set_bsp_pak(None);
-                                }
-                                self.light_cache_gen = self.light_cache_gen.wrapping_add(1).max(1);
-                                self.decal_cache.clear();
-                                self.ragdoll_cache.clear();
-                                self.gui.map_stats = LoadedMapStats {
-                                    map_name: new_map,
-                                    has_bsp: false,
-                                    triangles: 0,
-                                    textures: 0,
-                                    static_props: 0,
-                                    missing_textures: 0,
-                                };
-                            }
                         }
-                    }
-
-                    if let Some(pack) = models_opt {
-                        if pack.has_models() {
+                        Err(_) => {
                             if let Some(r) = self.renderer.as_mut() {
-                                if let Err(e) = r.upload_class_models(&pack) {
-                                    eprintln!("demo model pack upload error: {e}");
-                                }
+                                let _ = r.replace_world(&BspWorld::empty());
                             }
-                            self.model_pack = pack;
+                            self.loaded_map_name.clear();
+                            self.loaded_map_pak = None;
+                            self.audio.set_map_pak(None);
+                            if let Some(vgui) = self.vgui_hud.as_mut() {
+                                vgui.set_bsp_pak(None);
+                            }
+                            self.light_cache_gen = self.light_cache_gen.wrapping_add(1).max(1);
+                            self.decal_cache.clear();
                             self.ragdoll_cache.clear();
+                            self.gui.map_stats = LoadedMapStats {
+                                map_name: new_map,
+                                has_bsp: false,
+                                triangles: 0,
+                                textures: 0,
+                                static_props: 0,
+                                missing_textures: 0,
+                            };
                         }
                     }
+                }
+            } else {
+                // World was already streamed to GPU: finalize metadata + any final lightmap
+                if let Some(lm) = st.pending_lm.take() {
+                    if let Some(r) = self.renderer.as_mut() {
+                        let _ = r.update_lightmap(lm.width, lm.height, &lm.pixels);
+                    }
+                }
+                self.loaded_map_name = if st.has_bsp {
+                    st.loaded_map_name
+                } else {
+                    String::new()
+                };
+                self.loaded_map_pak = st.loaded_pak;
+                self.audio.set_map_pak(self.loaded_map_pak.clone());
+                if let Some(vgui) = self.vgui_hud.as_mut() {
+                    vgui.set_bsp_pak(self.loaded_map_pak.clone());
+                }
+                self.gui.map_stats = LoadedMapStats {
+                    map_name: self.loaded_map_name.clone(),
+                    has_bsp: st.has_bsp,
+                    triangles: st.world_stats.triangles,
+                    textures: st.world_stats.textures,
+                    static_props: st.world_stats.static_props,
+                    missing_textures: st.world_stats.missing_textures,
+                };
+                self.light_cache_gen = self.light_cache_gen.wrapping_add(1).max(1);
+            }
 
-                    let start_tick = res
-                        .jump_to_tick
-                        .or(self.start_tick_override.take())
-                        .or_else(|| {
-                            tl.highlights
-                                .first()
-                                .map(|h| (h.start_tick - 132).max(tl.min_tick()) as f64)
-                        })
-                        .unwrap_or_else(|| tl.min_tick() as f64)
-                        .clamp(tl.min_tick() as f64, tl.max_tick() as f64);
-
-                    let hl_cnt = tl.highlights.len();
-                    let kill_cnt = tl.kills.len() as u32;
-                    let is_stv = tl.is_stv;
-                    self.timeline = Some(tl);
-                    self.decal_cache.clear();
-                    self.ragdoll_cache.clear();
-                    self.rebuild_bsp_seed_tables();
-                    self.particle_mgr.clear();
-                    self.vm_particle_mgr.clear();
-                    self.player_anim_states = [PlayerAnimState::default(); 128];
-                    self.pov_barrel_vel = 0.0;
-                    self.pov_barrel_angle = 0.0;
-                    self.pov_barrel_last_tick_f = -1e9;
-                    self.pov_barrel_eid = 0;
-                    self.cur_tick = start_tick;
-                    self.highlight_cursor = -1;
-                    self.gui.mark_in = None;
-                    self.gui.mark_out = None;
-                    self.gui.timeline_zoom = 1.0;
-                    self.gui.timeline_scroll = 0.0;
-                    self.cam_mode = if is_stv {
-                        CameraMode::Free
-                    } else {
-                        CameraMode::Pov
-                    };
-
-                    if let Some(tl_ref) = &self.timeline {
-                        tl_ref.sample_into_with_interp(
-                            self.cur_tick,
-                            self.cl_interp_secs,
-                            &mut self.sampled,
-                        );
-                        if self.sampled.pov_origin != [0.0; 3] {
-                            self.free_pos = self.sampled.pov_origin;
-                            self.free_pitch = self.sampled.pov_angles[0];
-                            self.free_yaw = self.sampled.pov_angles[1];
+            if !st.models_uploaded {
+                if let Some((pack, streamed_tex_count)) = st.pending_models.take() {
+                    if pack.has_models() {
+                        if let Some(r) = self.renderer.as_mut() {
+                            let res = if st.stream_to_gpu && streamed_tex_count > 0 {
+                                r.finalize_class_models(&pack, streamed_tex_count)
+                            } else {
+                                // `upload_class_models` preserves resident base TF2 class textures!
+                                r.upload_class_models(&pack)
+                            };
+                            if let Err(e) = res {
+                                eprintln!("demo model pack upload error: {e}");
+                            }
                         }
+                        if let Some(mfp) = st.demo_cache_fp {
+                            self.push_models_lru(st.path.clone(), mfp, Arc::clone(&pack));
+                        }
+                        self.model_pack = pack;
+                        self.ragdoll_cache.clear();
                     }
+                }
+            }
 
-                    // Update Media Pool cache badge for this demo
-                    if let Some(entry) = self
-                        .gui
-                        .demo_entries
-                        .iter_mut()
-                        .find(|e| e.path == res.path)
-                    {
-                        entry.scanned_highlights = Some(hl_cnt);
-                        entry.scanned_kills = Some(kill_cnt);
+            match st
+                .pending_timeline
+                .unwrap_or_else(|| Err("Demo loader exited unexpectedly".into()))
+            {
+                Ok(tl) => {
+                    if self.gui.map_stats.map_name.is_empty() {
+                        self.gui.map_stats.map_name = tl.header.map_name.clone();
                     }
-
-                    self.gui.current_demo_path = Some(res.path);
-                    self.gui.set_toast(format!(
-                        "Loaded {map_name} ({hl_cnt} highlights) in {:.0} ms",
-                        res.elapsed_ms
-                    ));
+                    self.activate_loaded_timeline(
+                        st.path,
+                        st.demo_fp,
+                        st.pov_only,
+                        tl,
+                        st.jump_to_tick,
+                        total_ms,
+                    );
                 }
                 Err(e) => {
                     self.gui.set_toast(format!("Failed to load demo: {e}"));
@@ -2669,7 +2972,7 @@ impl ViewerApp {
             let egui_state = self.egui_state.as_mut().unwrap();
             let raw_input = egui_state.take_egui_input(win);
             let mut ui_actions = None;
-            let tl_ref = self.timeline.as_ref();
+            let tl_ref = self.timeline.as_deref();
             let bsp_tree_ref = self.renderer.as_ref().map(|r| r.bsp_tree());
             let free_pose = CameraPoseInput {
                 free_pos: self.free_pos,
@@ -2844,12 +3147,14 @@ impl ViewerApp {
         }
         if actions.toggle_pov_filter {
             if let Some(p) = self.gui.current_demo_path.clone() {
-                if let Ok(tl_new) = DemoTimeline::load(&p, self.gui.pov_highlights_only) {
-                    if let Some(tl) = self.timeline.as_mut() {
-                        tl.highlights = tl_new.highlights;
-                        tl.clips = tl_new.clips;
-                        self.highlight_cursor = -1;
+                if let Ok(tl_new) = DemoTimeline::load_arc(&p, self.gui.pov_highlights_only) {
+                    let fp = demforge::cache::file_fingerprint(&p);
+                    if let Some(f) = fp {
+                        self.push_timeline_lru(p, f, self.gui.pov_highlights_only, Arc::clone(&tl_new));
                     }
+                    self.current_demo_pov = self.gui.pov_highlights_only;
+                    self.timeline = Some(tl_new);
+                    self.highlight_cursor = -1;
                 }
             }
         }
@@ -2873,6 +3178,10 @@ impl ViewerApp {
             self.navigate_browser(dir);
         }
         if let Some(new_tf) = actions.set_tf_dir {
+            self.models_lru.clear();
+            if let Some(r) = self.renderer.as_mut() {
+                r.reset_base_char_cache();
+            }
             self.hud_rx = Some(spawn_hud_preload(new_tf.clone()));
             self.gui.discovered_huds = VguiFs::discover_custom_huds(&new_tf);
             self.vgui_rx = Some(spawn_vgui_preload(
@@ -7442,10 +7751,62 @@ impl ApplicationHandler for ViewerApp {
         self.gui.rt_supported = renderer.rt_supported();
         demforge::prof::mark("resumed.VkRenderer::new", t_vk);
 
-        // Full CPU <-> GPU streaming startup preload (--bench-frames / --screenshot):
-        // Vulkan is now live (~10-13 ms from t=0), so finalize HUD/browser immediately (~t=15 ms)
-        // while CPU loaders run, then upload ModelTextures, WorldBase, Models, and Lightmap
-        // in arrival order WHILE DemoTimeline / LZMA continue running on their isolated cores!
+        // Full CPU <-> GPU streaming startup preload:
+        // - If `sync_preload` (--bench-frames / --screenshot): drain synchronously before Frame 1
+        // - If interactive `demforge-view demo.dem`: hand `startup_stream_rx` straight into
+        //   `self.active_stream` with `stream_to_gpu: true` so the window opens immediately while
+        //   world & model textures stream onto Vulkan at full speed from t=0!
+        if !self.sync_preload {
+            if let (Some(rx), Some(demo_path)) =
+                (self.startup_stream_rx.take(), self.startup_demo_path.clone())
+            {
+                let demo_fp = demforge::cache::file_fingerprint(&demo_path);
+                let peeked_map = peek_header_file(&demo_path).ok().map(|h| h.map_name);
+                let resolved_bsp = peeked_map.as_deref().and_then(|m| {
+                    self.map_override
+                        .clone()
+                        .or_else(|| {
+                            self.gui
+                                .tf_dir
+                                .as_deref()
+                                .and_then(|tf| locate_map_bsp(tf, m))
+                        })
+                        .filter(|p| p.exists())
+                });
+                let demo_cache_fp = compute_demo_model_cache_fp(
+                    &demo_path,
+                    resolved_bsp.as_deref(),
+                    self.gui.tf_dir.as_deref(),
+                    self.gui.pov_highlights_only,
+                );
+                let fname = demo_path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| demo_path.to_string_lossy().into_owned());
+                self.gui.loading_message = Some(format!("Loading {fname}..."));
+                self.active_stream = Some(ActiveStreamLoad {
+                    path: demo_path,
+                    demo_fp,
+                    demo_cache_fp,
+                    pov_only: self.gui.pov_highlights_only,
+                    jump_to_tick: self.start_tick_override.take(),
+                    stream_to_gpu: true,
+                    rx,
+                    pending_world: None,
+                    pending_lm: None,
+                    pending_models: None,
+                    pending_timeline: None,
+                    world_uploaded: false,
+                    models_uploaded: false,
+                    world_stats: WorldPrintStats::empty(),
+                    has_bsp: false,
+                    loaded_map_name: String::new(),
+                    loaded_pak: None,
+                    started_at: self.startup_t0,
+                });
+            }
+        }
+
         if let Some(rx) = self.startup_stream_rx.take() {
             let _upload_guard = demforge::sched::restrict_worker_live();
 
@@ -7471,9 +7832,8 @@ impl ApplicationHandler for ViewerApp {
                     self.gui.vgui_hud_active = true;
                 }
             }
-            // Pre-allocate & single-thread pre-fault the persistent 2x64 MiB StagingRing BEFORE
-            // `upload_fx_textures` / world/model texture chunks so every async DMA copy hits warm PTEs
-            // and `pre_fault` never races with an in-flight staging transfer!
+            // Pre-allocate & join async pre-fault of the persistent 2x64 MiB StagingRing BEFORE
+            // `upload_fx_textures` / world/model texture chunks so every async DMA copy hits warm PTEs!
             let _ = renderer.warm_staging_ring();
             if let Some(prx) = self.particle_rx.take() {
                 if let Ok(bank) = prx.recv() {
@@ -7490,7 +7850,7 @@ impl ApplicationHandler for ViewerApp {
             let mut has_bsp = false;
             let mut loaded_map_name = String::new();
             let mut loaded_pak: Option<Arc<ZipPak>> = None;
-            let mut timeline_opt: Option<Result<DemoTimeline, String>> = None;
+            let mut timeline_opt: Option<Result<Arc<DemoTimeline>, String>> = None;
             let mut done = false;
 
             while !done {
@@ -7498,12 +7858,16 @@ impl ApplicationHandler for ViewerApp {
                     Ok(m) => m,
                     Err(_) => break,
                 };
-                let mut pending_world_tex: Vec<DecodedVtf> = Vec::new();
-                let mut pending_world: Option<(String, Result<BspWorld, String>, Option<Arc<ZipPak>>)> =
-                    None;
+                let mut pending_world_tex: Vec<Arc<DecodedVtf>> = Vec::new();
+                let mut pending_world: Option<(
+                    String,
+                    Result<Arc<BspWorld>, String>,
+                    Option<Arc<ZipPak>>,
+                )> = None;
                 let mut pending_lm: Option<ReadyLightmap> = None;
-                let mut pending_model_tex: Vec<Arc<DecodedVtf>> = Vec::new();
-                let mut pending_models: Option<(ClassModelPack, usize)> = None;
+                let mut pending_base_model_tex: Vec<Arc<DecodedVtf>> = Vec::new();
+                let mut pending_dyn_model_tex: Vec<Arc<DecodedVtf>> = Vec::new();
+                let mut pending_models: Option<(Arc<ClassModelPack>, usize)> = None;
 
                 let mut ingest = |m: StreamLoadMsg| match m {
                     StreamLoadMsg::WorldTextures(chunk) => {
@@ -7519,8 +7883,12 @@ impl ApplicationHandler for ViewerApp {
                     StreamLoadMsg::Lightmap(lm) => {
                         pending_lm = Some(lm);
                     }
-                    StreamLoadMsg::ModelTextures(chunk) => {
-                        pending_model_tex.extend(chunk);
+                    StreamLoadMsg::ModelTextures { chunk, is_base } => {
+                        if is_base {
+                            pending_base_model_tex.extend(chunk);
+                        } else {
+                            pending_dyn_model_tex.extend(chunk);
+                        }
                     }
                     StreamLoadMsg::Models {
                         pack,
@@ -7550,23 +7918,19 @@ impl ApplicationHandler for ViewerApp {
                         .expect("append startup world textures");
                 }
 
-                // 1b. Append any newly decoded model texture chunks immediately (strict prefix order!)
-                if !pending_model_tex.is_empty() {
+                // 1b. Append base & dynamic model texture chunks (pinning base prefix in VRAM!)
+                if !pending_base_model_tex.is_empty() {
                     renderer
-                        .append_char_textures(&pending_model_tex)
+                        .append_char_base_textures(&pending_base_model_tex)
+                        .expect("append startup base model textures");
+                }
+                if !pending_dyn_model_tex.is_empty() {
+                    renderer
+                        .append_char_textures(&pending_dyn_model_tex)
                         .expect("append startup model textures");
                 }
 
-                // 2. If WorldBase and Lightmap both arrived together, embed Lightmap before upload!
-                if let (Some((_, Ok(w), _)), Some(_)) = (&mut pending_world, pending_lm.as_ref()) {
-                    if let Some(lm_owned) = pending_lm.take() {
-                        w.lightmap_width = lm_owned.width;
-                        w.lightmap_height = lm_owned.height;
-                        w.lightmap_b10g11r11 = lm_owned.pixels;
-                    }
-                }
-
-                // 3. Upload WorldBase (combining with unstreamed Models if both arrived together!)
+                // 2. Upload WorldBase (combining with unstreamed Models if both arrived together!)
                 if let Some((map_name, world_res, pak)) = pending_world.take() {
                     match world_res {
                         Ok(w) => {
@@ -7601,7 +7965,7 @@ impl ApplicationHandler for ViewerApp {
                     }
                 }
 
-                // 4. Finalize Models (uploads ONLY unstreamed tail textures + Direct ReBAR buffers!)
+                // 3. Finalize Models (uploads ONLY unstreamed tail textures + Direct ReBAR buffers!)
                 if let Some((pack, streamed_tex_count)) = pending_models.take() {
                     if pack.has_models() {
                         renderer
@@ -7611,7 +7975,7 @@ impl ApplicationHandler for ViewerApp {
                     }
                 }
 
-                // 5. Swap dedicated HDR lightmap if it arrived after WorldBase (~1-2.5 ms!)
+                // 4. Swap dedicated HDR lightmap if it arrived after WorldBase (~1-2.5 ms!)
                 if let Some(lm) = pending_lm.take() {
                     renderer
                         .update_lightmap(lm.width, lm.height, &lm.pixels)
@@ -8007,6 +8371,7 @@ impl ApplicationHandler for ViewerApp {
         self.renderer = None;
         self.egui_state = None;
         self.window = None;
+        demforge::cache::flush_bg_saves();
     }
 }
 
@@ -8038,14 +8403,15 @@ fn main() {
 
     // Only block synchronously before presenting Frame 1 if running automated
     // --screenshot or --bench-frames on an explicit demo file.
-    // Normal launches (including double-click with zero arguments!) open the GUI immediately!
+    // Normal launches (both interactive `demforge-view demo.dem` AND empty Media Pool)
+    // open the GUI immediately — AND interactive `demforge-view demo.dem` ALSO launches
+    // `spawn_streaming_demo_load` at t = 0.0 ms so it overlaps with EventLoop + Vulkan init!
     let sync_preload =
         opts.demo_path.is_some() && (opts.screenshot.is_some() || opts.bench_frames.is_some());
 
     // Launch ALL background work at t = 0.0 ms BEFORE EventLoop + Window + Vulkan initialization!
-    let startup_stream_rx = if sync_preload {
-        let demo_path = opts.demo_path.clone().unwrap();
-        Some(spawn_streaming_demo_load(
+    let startup_stream_rx = opts.demo_path.clone().map(|demo_path| {
+        spawn_streaming_demo_load(
             demo_path,
             opts.pov_highlights_only,
             opts.tf_dir.clone(),
@@ -8053,11 +8419,10 @@ fn main() {
             String::new(),
             None,
             Vec::new(),
+            0,
             true,
-        ))
-    } else {
-        None
-    };
+        )
+    });
 
     let vgui_rx = match (opts.tf_dir.clone(), opts.hud_profile.clone()) {
         (Some(tf), Some(prof)) => Some(spawn_vgui_preload(tf, prof, opts.hud_minmode, None)),
@@ -8085,6 +8450,7 @@ fn main() {
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut app = ViewerApp::new(
         t_startup,
+        sync_preload,
         startup_stream_rx,
         hud_rx,
         vgui_rx,
@@ -8094,6 +8460,7 @@ fn main() {
         &opts,
     );
     event_loop.run_app(&mut app).expect("run event loop");
+    demforge::cache::flush_bg_saves();
 }
 
 /// Exact Valve `FormatViewModelAttachment(..., bInverse=false)` (`c_baseviewmodel.cpp:49-93`):

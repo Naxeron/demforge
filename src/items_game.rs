@@ -5,6 +5,8 @@
 //! and style `additional_hidden_bodygroups` / model bodygroup overrides — matching Valve's
 //! `CEconEntity::UpdateBodygroups` and `CEconItemView::GetSkin`.
 
+use crate::fxhash::FxHashMap;
+use crate::mmap::MappedFile;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -116,6 +118,9 @@ pub struct ItemSchema {
 impl ItemSchema {
     pub fn load_from_tf_dir(tf_dir: &Path) -> Self {
         let path = tf_dir.join("scripts/items/items_game.txt");
+        if let Ok(mapped) = MappedFile::open(&path) {
+            return Self::parse_bytes(&mapped);
+        }
         let Ok(bytes) = std::fs::read(&path) else {
             return Self::default();
         };
@@ -128,7 +133,8 @@ impl ItemSchema {
 
     pub fn parse_bytes(bytes: &[u8]) -> Self {
         let mut p = KvCursor::new(bytes);
-        let mut prefabs: HashMap<String, RawItemEntry> = HashMap::with_capacity(512);
+        let mut prefabs: FxHashMap<String, RawItemEntry> =
+            FxHashMap::with_capacity_and_hasher(512, Default::default());
         let mut raw_items: Vec<(u16, RawItemEntry)> = Vec::with_capacity(4096);
 
         // Expect outer `"items_game" { ... }`
@@ -167,8 +173,8 @@ impl ItemSchema {
         }
         let _ = got_items;
 
-        let mut resolved_prefabs: HashMap<String, ResolvedRaw> =
-            HashMap::with_capacity(prefabs.len());
+        let mut resolved_prefabs: FxHashMap<String, ResolvedRaw> =
+            FxHashMap::with_capacity_and_hasher(prefabs.len(), Default::default());
         let mut items = HashMap::with_capacity(raw_items.len());
         for (def_id, raw) in raw_items {
             let mut acc = ResolvedRaw::default();
@@ -475,8 +481,8 @@ impl ResolvedRaw {
 
 fn resolve_prefab(
     name: &str,
-    prefabs: &HashMap<String, RawItemEntry>,
-    cache: &mut HashMap<String, ResolvedRaw>,
+    prefabs: &FxHashMap<String, RawItemEntry>,
+    cache: &mut FxHashMap<String, ResolvedRaw>,
     depth: u8,
 ) -> ResolvedRaw {
     if depth >= 8 {
@@ -934,6 +940,100 @@ impl<'a> KvCursor<'a> {
             }
         }
         self.i = i;
+    }
+}
+
+impl ItemSchema {
+    pub(crate) fn write_binary<W: std::io::Write>(
+        &self,
+        w: &mut crate::cache::BinWriter<W>,
+    ) -> std::io::Result<()> {
+        w.write_u32(self.items.len() as u32)?;
+        for (&def, info) in &self.items {
+            w.write_u16(def)?;
+            w.write_u32(info.hide_bg_mask)?;
+            w.write_u16(info.used_by_classes)?;
+            w.write_opt(info.skin_red.as_ref(), |w, &v| w.write_i8(v))?;
+            w.write_opt(info.skin_blu.as_ref(), |w, &v| w.write_i8(v))?;
+            w.write_vec(&info.styles, |w, st| {
+                w.write_opt(st.skin_red.as_ref(), |w, &v| w.write_i8(v))?;
+                w.write_opt(st.skin_blu.as_ref(), |w, &v| w.write_i8(v))?;
+                w.write_opt(st.v_skin_red.as_ref(), |w, &v| w.write_i8(v))?;
+                w.write_opt(st.v_skin_blu.as_ref(), |w, &v| w.write_i8(v))?;
+                w.write_u32(st.extra_hide_bg)?;
+                w.write_opt(st.bodygroup_name.as_deref(), |w, s| w.write_str(s))?;
+                w.write_u16(st.bodygroup_submodel)
+            })?;
+            w.write_opt(info.sounds.as_deref(), |w, snd| {
+                w.write_opt(snd.single_shot.as_deref(), |w, s| w.write_str(s))?;
+                w.write_opt(snd.burst.as_deref(), |w, s| w.write_str(s))?;
+                w.write_opt(snd.special1.as_deref(), |w, s| w.write_str(s))?;
+                w.write_opt(snd.melee_miss.as_deref(), |w, s| w.write_str(s))?;
+                w.write_opt(snd.double_shot.as_deref(), |w, s| w.write_str(s))
+            })?;
+            w.write_opt(info.weapon_visuals.as_deref(), |w, wv| {
+                w.write_vec(&wv.attached_models, |w, s| w.write_str(s))?;
+                w.write_vec(&wv.attached_models_festive, |w, s| w.write_str(s))?;
+                w.write_opt(wv.static_paintkit_id.as_ref(), |w, &v| w.write_u16(v))?;
+                w.write_bool(wv.static_is_festivized)?;
+                w.write_bool(wv.static_is_australium)
+            })?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn read_binary(r: &mut crate::cache::BinReader) -> Option<Self> {
+        let count = r.read_u32()? as usize;
+        let mut items = HashMap::with_capacity(count);
+        for _ in 0..count {
+            let def = r.read_u16()?;
+            let hide_bg_mask = r.read_u32()?;
+            let used_by_classes = r.read_u16()?;
+            let skin_red = r.read_opt(|r| r.read_i8())?;
+            let skin_blu = r.read_opt(|r| r.read_i8())?;
+            let styles = r.read_vec(|r| {
+                Some(ItemStyleInfo {
+                    skin_red: r.read_opt(|r| r.read_i8())?,
+                    skin_blu: r.read_opt(|r| r.read_i8())?,
+                    v_skin_red: r.read_opt(|r| r.read_i8())?,
+                    v_skin_blu: r.read_opt(|r| r.read_i8())?,
+                    extra_hide_bg: r.read_u32()?,
+                    bodygroup_name: r.read_opt(|r| r.read_string())?,
+                    bodygroup_submodel: r.read_u16()?,
+                })
+            })?;
+            let sounds = r.read_opt(|r| {
+                Some(Box::new(ItemSoundOverrides {
+                    single_shot: r.read_opt(|r| r.read_string())?,
+                    burst: r.read_opt(|r| r.read_string())?,
+                    special1: r.read_opt(|r| r.read_string())?,
+                    melee_miss: r.read_opt(|r| r.read_string())?,
+                    double_shot: r.read_opt(|r| r.read_string())?,
+                }))
+            })?;
+            let weapon_visuals = r.read_opt(|r| {
+                Some(Box::new(ItemWeaponVisuals {
+                    attached_models: r.read_vec(|r| r.read_string())?,
+                    attached_models_festive: r.read_vec(|r| r.read_string())?,
+                    static_paintkit_id: r.read_opt(|r| r.read_u16())?,
+                    static_is_festivized: r.read_bool()?,
+                    static_is_australium: r.read_bool()?,
+                }))
+            })?;
+            items.insert(
+                def,
+                ItemCosmeticInfo {
+                    hide_bg_mask,
+                    used_by_classes,
+                    skin_red,
+                    skin_blu,
+                    styles,
+                    sounds,
+                    weapon_visuals,
+                },
+            );
+        }
+        Some(Self { items })
     }
 }
 

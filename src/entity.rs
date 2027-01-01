@@ -390,6 +390,9 @@ pub struct WeaponState {
     /// for the 8 tracked attributes `[542, 725, 834, 866, 867, 2025, 2027, 2053]`.
     pub attr_slot: [[u8; 8]; 2],
     pub attr_val: [[u32; 8]; 2],
+    /// Monotonic generation bumped whenever any cosmetic-relevant field changes on this weapon
+    /// (`item_def_index`, `item_id_*`, or tracked attributes) so `DemoTimeline` caches `cosmetic_id` in O(1).
+    pub cosmetic_gen: u32,
 }
 
 impl WeaponState {
@@ -437,6 +440,7 @@ impl Default for WeaponState {
             custom_seed_hi: 0,
             attr_slot: [[u8::MAX; 8]; 2],
             attr_val: [[0; 8]; 2],
+            cosmetic_gen: 0,
         }
     }
 }
@@ -1289,6 +1293,8 @@ pub struct EntityWorld {
     ragdolls: Vec<(u16, RagdollState)>,
     /// Newly entered non-gib `CTFRagdoll` spawns during this packet.
     pub spawned_ragdolls: Vec<RagdollState>,
+    /// Monotonic counter assigned to `WeaponState::cosmetic_gen` on every weapon spawn/baseline/cosmetic update.
+    weapon_cosmetic_gen: u32,
 }
 
 impl Default for EntityWorld {
@@ -1359,6 +1365,7 @@ impl EntityWorld {
             fired_weapons: Vec::new(),
             ragdolls: Vec::new(),
             spawned_ragdolls: Vec::new(),
+            weapon_cosmetic_gen: 1,
         }
     }
 
@@ -1435,6 +1442,7 @@ impl EntityWorld {
             fired_weapons: Vec::with_capacity(8),
             ragdolls: Vec::with_capacity(16),
             spawned_ragdolls: Vec::with_capacity(4),
+            weapon_cosmetic_gen: 1,
         }
     }
 
@@ -2667,6 +2675,8 @@ impl EntityWorld {
         match (kind, bl.payload) {
             (ClassKind::Medigun, OtherBaselinePayload::Medigun(m, mut w)) => {
                 w.active = true;
+                self.weapon_cosmetic_gen = self.weapon_cosmetic_gen.wrapping_add(1).max(1);
+                w.cosmetic_gen = self.weapon_cosmetic_gen;
                 self.mediguns[eid] = Some(m);
                 self.active_mediguns.insert(eid);
                 self.weapons[eid] = w;
@@ -2675,6 +2685,8 @@ impl EntityWorld {
             }
             (ClassKind::Weapon, OtherBaselinePayload::Weapon(mut w)) => {
                 w.active = true;
+                self.weapon_cosmetic_gen = self.weapon_cosmetic_gen.wrapping_add(1).max(1);
+                w.cosmetic_gen = self.weapon_cosmetic_gen;
                 self.weapons[eid] = w;
                 self.active_weapons.insert(eid);
                 true
@@ -2839,16 +2851,20 @@ impl EntityWorld {
                 self.mediguns[eid] = Some(MedigunState::default());
                 self.active_mediguns.insert(eid);
                 if !self.weapons.is_empty() {
+                    self.weapon_cosmetic_gen = self.weapon_cosmetic_gen.wrapping_add(1).max(1);
                     self.weapons[eid] = WeaponState {
                         active: true,
+                        cosmetic_gen: self.weapon_cosmetic_gen,
                         ..WeaponState::default()
                     };
                     self.active_weapons.insert(eid);
                 }
             }
             ClassKind::Weapon => {
+                self.weapon_cosmetic_gen = self.weapon_cosmetic_gen.wrapping_add(1).max(1);
                 self.weapons[eid] = WeaponState {
                     active: true,
+                    cosmetic_gen: self.weapon_cosmetic_gen,
                     ..WeaponState::default()
                 };
                 self.active_weapons.insert(eid);
@@ -3217,6 +3233,7 @@ impl EntityWorld {
         let w = &mut self.weapons[eid];
         let mut count = 0u64;
         let mut muzzle_fired = false;
+        let mut cosmetic_dirty = false;
 
         while let Some(diff) = br.read_prop_index_delta()? {
             prop_idx += 1 + diff as i32;
@@ -3243,7 +3260,16 @@ impl EntityWorld {
                         HotDecoder::IntVarS => br.read_svarint32()?,
                         _ => unreachable!(),
                     };
-                    apply_weapon_i32(w, hp.track, v, tick, record_muzzle, class.muzzle_style, &mut muzzle_fired);
+                    apply_weapon_i32(
+                        w,
+                        hp.track,
+                        v,
+                        tick,
+                        record_muzzle,
+                        class.muzzle_style,
+                        &mut muzzle_fired,
+                        &mut cosmetic_dirty,
+                    );
                 }
                 HotDecoder::Float(fd) => {
                     let v = fd.decode(&mut br)?;
@@ -3257,6 +3283,10 @@ impl EntityWorld {
                     other.skip(&mut br, cold)?;
                 }
             }
+        }
+        if cosmetic_dirty {
+            self.weapon_cosmetic_gen = self.weapon_cosmetic_gen.wrapping_add(1).max(1);
+            self.weapons[eid].cosmetic_gen = self.weapon_cosmetic_gen;
         }
         *r = br;
         self.props_decoded += count;
@@ -3740,16 +3770,22 @@ impl EntityWorld {
                         m.item_def_index = d;
                         if let Some(w) = self.weapons.get_mut(eid) {
                             w.item_def_index = d;
+                            self.weapon_cosmetic_gen = self.weapon_cosmetic_gen.wrapping_add(1).max(1);
+                            w.cosmetic_gen = self.weapon_cosmetic_gen;
                         }
                     }
                     (TrackSlot::ItemIdLow, DecodedValue::Int(v)) => {
                         if let Some(w) = self.weapons.get_mut(eid) {
                             w.item_id_low = v as u32;
+                            self.weapon_cosmetic_gen = self.weapon_cosmetic_gen.wrapping_add(1).max(1);
+                            w.cosmetic_gen = self.weapon_cosmetic_gen;
                         }
                     }
                     (TrackSlot::ItemIdHigh, DecodedValue::Int(v)) => {
                         if let Some(w) = self.weapons.get_mut(eid) {
                             w.item_id_high = v as u32;
+                            self.weapon_cosmetic_gen = self.weapon_cosmetic_gen.wrapping_add(1).max(1);
+                            w.cosmetic_gen = self.weapon_cosmetic_gen;
                         }
                     }
                     (TrackSlot::OwnerEntity, DecodedValue::Int(h)) => {
@@ -3780,16 +3816,22 @@ impl EntityWorld {
                     (TrackSlot::AttrLen(list), DecodedValue::Int(len)) => {
                         if let Some(w) = self.weapons.get_mut(eid) {
                             apply_weapon_attr_len(w, list, len);
+                            self.weapon_cosmetic_gen = self.weapon_cosmetic_gen.wrapping_add(1).max(1);
+                            w.cosmetic_gen = self.weapon_cosmetic_gen;
                         }
                     }
                     (TrackSlot::AttrDefIndex(packed), DecodedValue::Int(def_id)) => {
                         if let Some(w) = self.weapons.get_mut(eid) {
                             apply_weapon_attr_def(w, packed, def_id);
+                            self.weapon_cosmetic_gen = self.weapon_cosmetic_gen.wrapping_add(1).max(1);
+                            w.cosmetic_gen = self.weapon_cosmetic_gen;
                         }
                     }
                     (TrackSlot::AttrRawVal(packed), DecodedValue::Int(raw_i)) => {
                         if let Some(w) = self.weapons.get_mut(eid) {
                             apply_weapon_attr_val(w, packed, raw_i as u32);
+                            self.weapon_cosmetic_gen = self.weapon_cosmetic_gen.wrapping_add(1).max(1);
+                            w.cosmetic_gen = self.weapon_cosmetic_gen;
                         }
                     }
                     _ => {}
@@ -3806,12 +3848,18 @@ impl EntityWorld {
                     }
                     (TrackSlot::ItemDefIndex, DecodedValue::Int(id)) => {
                         w.item_def_index = id.clamp(0, u16::MAX as i32) as u16;
+                        self.weapon_cosmetic_gen = self.weapon_cosmetic_gen.wrapping_add(1).max(1);
+                        w.cosmetic_gen = self.weapon_cosmetic_gen;
                     }
                     (TrackSlot::ItemIdLow, DecodedValue::Int(v)) => {
                         w.item_id_low = v as u32;
+                        self.weapon_cosmetic_gen = self.weapon_cosmetic_gen.wrapping_add(1).max(1);
+                        w.cosmetic_gen = self.weapon_cosmetic_gen;
                     }
                     (TrackSlot::ItemIdHigh, DecodedValue::Int(v)) => {
                         w.item_id_high = v as u32;
+                        self.weapon_cosmetic_gen = self.weapon_cosmetic_gen.wrapping_add(1).max(1);
+                        w.cosmetic_gen = self.weapon_cosmetic_gen;
                     }
                     (TrackSlot::WeaponClip1, DecodedValue::Int(c)) => {
                         w.clip1 = (c - 1).clamp(-1, 999) as i16;
@@ -3836,12 +3884,18 @@ impl EntityWorld {
                     }
                     (TrackSlot::AttrLen(list), DecodedValue::Int(len)) => {
                         apply_weapon_attr_len(w, list, len);
+                        self.weapon_cosmetic_gen = self.weapon_cosmetic_gen.wrapping_add(1).max(1);
+                        w.cosmetic_gen = self.weapon_cosmetic_gen;
                     }
                     (TrackSlot::AttrDefIndex(packed), DecodedValue::Int(def_id)) => {
                         apply_weapon_attr_def(w, packed, def_id);
+                        self.weapon_cosmetic_gen = self.weapon_cosmetic_gen.wrapping_add(1).max(1);
+                        w.cosmetic_gen = self.weapon_cosmetic_gen;
                     }
                     (TrackSlot::AttrRawVal(packed), DecodedValue::Int(raw_i)) => {
                         apply_weapon_attr_val(w, packed, raw_i as u32);
+                        self.weapon_cosmetic_gen = self.weapon_cosmetic_gen.wrapping_add(1).max(1);
+                        w.cosmetic_gen = self.weapon_cosmetic_gen;
                     }
                     _ => {}
                 }
@@ -5475,13 +5529,23 @@ fn apply_weapon_i32(
     record_muzzle: bool,
     muzzle_style: MuzzleFlashStyle,
     muzzle_fired: &mut bool,
+    cosmetic_dirty: &mut bool,
 ) {
     match track {
         TrackSlot::WorldModelIndex => w.world_model_index = encode_model_index(v),
         TrackSlot::ModelIndex => w.model_index = encode_model_index(v),
-        TrackSlot::ItemDefIndex => w.item_def_index = v.clamp(0, u16::MAX as i32) as u16,
-        TrackSlot::ItemIdLow => w.item_id_low = v as u32,
-        TrackSlot::ItemIdHigh => w.item_id_high = v as u32,
+        TrackSlot::ItemDefIndex => {
+            w.item_def_index = v.clamp(0, u16::MAX as i32) as u16;
+            *cosmetic_dirty = true;
+        }
+        TrackSlot::ItemIdLow => {
+            w.item_id_low = v as u32;
+            *cosmetic_dirty = true;
+        }
+        TrackSlot::ItemIdHigh => {
+            w.item_id_high = v as u32;
+            *cosmetic_dirty = true;
+        }
         TrackSlot::OwnerEntity => {
             let h = v as u32;
             w.owner_entity = if h == 0 || h == 0x1F_FFFF || (h & 0x7FF) == 0x7FF {
@@ -5505,9 +5569,18 @@ fn apply_weapon_i32(
                 }
             }
         }
-        TrackSlot::AttrLen(list) => apply_weapon_attr_len(w, list, v),
-        TrackSlot::AttrDefIndex(packed) => apply_weapon_attr_def(w, packed, v),
-        TrackSlot::AttrRawVal(packed) => apply_weapon_attr_val(w, packed, v as u32),
+        TrackSlot::AttrLen(list) => {
+            apply_weapon_attr_len(w, list, v);
+            *cosmetic_dirty = true;
+        }
+        TrackSlot::AttrDefIndex(packed) => {
+            apply_weapon_attr_def(w, packed, v);
+            *cosmetic_dirty = true;
+        }
+        TrackSlot::AttrRawVal(packed) => {
+            apply_weapon_attr_val(w, packed, v as u32);
+            *cosmetic_dirty = true;
+        }
         _ => {}
     }
 }

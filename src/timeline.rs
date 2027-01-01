@@ -20,6 +20,7 @@ use crate::netmsg::{read_net_message_fast, NetMessage};
 use crate::stringtable::StringTableStore;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 const EF_BONEMERGE: u16 = 0x0001;
 const EF_NODRAW: u16 = 0x0020;
@@ -82,27 +83,32 @@ impl WeaponCosmeticSpec {
     }
 }
 
+#[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct PlayerSnapshot {
-    pub entity_id: u8,
-    pub team: u8,     // 2 = RED, 3 = BLU
-    pub class_id: u8, // 1..=9
-    pub flags: u16,   // bit0=alive, bit1=airborne, bit2=is_pov, bit3=ducking, bit4=jumping, bit5=airwalk, bit6=air_dashing, bit7=flamethrowing, bit8=carrying_object, bit9=flamethrower_crit, bit10=phlogistinator
+    pub origin: [f32; 3],
+    pub vel: [f32; 3],
+    pub pitch: f32,
+    pub yaw: f32,
+    pub cond: u32, // TF_COND_* bitmask (bits 0..31)
+    pub flags: u16, // bit0=alive, bit1=airborne, bit2=is_pov, bit3=ducking, bit4=jumping, bit5=airwalk, bit6=air_dashing, bit7=flamethrowing, bit8=carrying_object, bit9=flamethrower_crit, bit10=phlogistinator
     pub health: i16,
-    pub uber_pct: u8,
-    /// Valve `CTFPlayerShared::m_flInvisibility` quantized to `0..=255` (`0.0..=1.0`).
-    pub invis_pct: u8,
     pub weapon_model_index: u16,
     /// Index into `DemoTimeline::weapon_cosmetics` (`0` = stock / no item def).
     pub weapon_cosmetic_id: u16,
     pub body: u16,
     pub clip1: i16,
-    pub cond: u32,    // TF_COND_* bitmask (bits 0..31)
-    pub origin: [f32; 3],
-    pub vel: [f32; 3],
-    pub pitch: f32,
-    pub yaw: f32,
+    pub entity_id: u8,
+    pub team: u8,     // 2 = RED, 3 = BLU
+    pub class_id: u8, // 1..=9
+    pub uber_pct: u8,
+    /// Valve `CTFPlayerShared::m_flInvisibility` quantized to `0..=255` (`0.0..=1.0`).
+    pub invis_pct: u8,
+    pub _pad: [u8; 3],
 }
+
+const _: () = assert!(std::mem::size_of::<PlayerSnapshot>() == 56);
+unsafe impl crate::cache::Pod for PlayerSnapshot {}
 
 impl PlayerSnapshot {
     #[inline]
@@ -290,18 +296,23 @@ pub struct DynamicPropSnapshot {
 }
 
 /// Compact player cosmetic / hat / shield / backpack snapshot (`CTFWearable` bone-merged onto player).
+#[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct WearableSnapshot {
+    /// Resolved paint color `0x00RRGGBB` for this wearable's team (`0` = unpainted).
+    pub paint_rgb: u32,
+    pub model_index: u16,
+    pub item_def_index: u16,
+    pub body: u16,
     pub owner_entity: u8,
     pub team: u8,
     pub skin: i8,
     pub item_style: u8,
-    pub model_index: u16,
-    pub item_def_index: u16,
-    pub body: u16,
-    /// Resolved paint color `0x00RRGGBB` for this wearable's team (`0` = unpainted).
-    pub paint_rgb: u32,
+    pub _pad: [u8; 2],
 }
+
+const _: () = assert!(std::mem::size_of::<WearableSnapshot>() == 16);
+unsafe impl crate::cache::Pod for WearableSnapshot {}
 
 /// Resolve TF2 cosmetic paint color matching `CEconItemView::GetModifiedRGBValue(bAltColor)`
 /// (`econ_item_view.cpp:1565-1635`): attr 142 (`set item tint RGB`), attr 261 (`set item tint RGB 2`),
@@ -329,6 +340,7 @@ pub const MEDIBEAM_FLAG_CUSTOM_OVERHEAL: u8 = 1 << 2; // Kritzkrieg (35) / Quick
 /// Active Medigun healing beam (and/or full-charge muzzle spark state) for a live Medic.
 /// When `target_entity == 0`, the Medic is not actively healing anyone, only holding a charged
 /// unholstered Medigun (`MEDIBEAM_FLAG_FULL_CHARGE`) emitting `medicgun_invulnstatus_fullcharge_*`.
+#[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct MediBeamSnapshot {
     pub healer_entity: u8,
@@ -337,6 +349,9 @@ pub struct MediBeamSnapshot {
     pub uber_pct: u8,
     pub flags: u8,
 }
+
+const _: () = assert!(std::mem::size_of::<MediBeamSnapshot>() == 5);
+unsafe impl crate::cache::Pod for MediBeamSnapshot {}
 
 impl MediBeamSnapshot {
     #[inline]
@@ -372,6 +387,7 @@ pub struct PovViewModelSnapshot {
 }
 
 /// Compact precomputed Valve `BobState_t` checkpoint at a demo tick (`tf_weaponbase.h:70-86`).
+#[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PovBobKey {
     /// Speed-integrated `m_flBobTime` wrapped into `[0, 2 * cl_bobcycle)` (`1.6s`) so phase
@@ -380,6 +396,9 @@ pub struct PovBobKey {
     /// Slew-rate-limited horizontal speed `m_flLastSpeed` clamped to `[-320, 320]` HU/s.
     pub last_speed: f32,
 }
+
+const _: () = assert!(std::mem::size_of::<PovBobKey>() == 8);
+unsafe impl crate::cache::Pod for PovBobKey {}
 
 /// Evaluated Valve `CalcViewModelBobHelper` output at an arbitrary continuous demo tick
 /// (`game/shared/tf/tf_weaponbase.cpp:4720-4803`).
@@ -453,6 +472,7 @@ pub const DEMO_SOUND_AMBIENT: u8 = 1 << 0;
 pub const DEMO_SOUND_SENTENCE: u8 = 1 << 1;
 
 /// Compact 32-byte server-emitted `svc_Sounds` event decoded bit-for-bit from `SoundInfo_t::ReadDelta`.
+#[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct DemoSoundEvent {
     pub tick: i32,
@@ -470,6 +490,468 @@ pub struct DemoSoundEvent {
     pub volume: u8,
     pub meta: u8,
     pub origin: [f32; 3],
+}
+
+const _: () = assert!(std::mem::size_of::<DemoSoundEvent>() == 32);
+unsafe impl crate::cache::Pod for DemoSoundEvent {}
+
+/// Zero-padding `Pod` wire/storage layout for `ProjectileSnapshot` (`PodBuf::Mmap` zero-copy load!).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct PackedProjectile {
+    pub origin: [f32; 3],
+    pub dir: [f32; 3],
+    pub angles: [f32; 3],
+    pub entity_id: u16,
+    pub serial: u16,
+    pub model_index: u16,
+    pub team: u8,
+    pub critical: u8,
+    pub flags: u8,
+    pub sim_lead: i8,
+    pub _pad: [u8; 2],
+}
+
+const _: () = assert!(std::mem::size_of::<PackedProjectile>() == 48);
+unsafe impl crate::cache::Pod for PackedProjectile {}
+
+impl PackedProjectile {
+    #[inline]
+    pub fn from_snap(p: ProjectileSnapshot) -> Self {
+        Self {
+            origin: p.origin,
+            dir: p.dir,
+            angles: p.angles,
+            entity_id: p.entity_id,
+            serial: p.serial,
+            model_index: p.model_index,
+            team: p.team,
+            critical: p.critical as u8,
+            flags: p.flags,
+            sim_lead: p.sim_lead,
+            _pad: [0; 2],
+        }
+    }
+
+    #[inline]
+    pub fn to_snap(self) -> ProjectileSnapshot {
+        ProjectileSnapshot {
+            entity_id: self.entity_id,
+            serial: self.serial,
+            model_index: self.model_index,
+            team: self.team,
+            critical: self.critical != 0,
+            flags: self.flags,
+            sim_lead: self.sim_lead,
+            origin: self.origin,
+            dir: self.dir,
+            angles: self.angles,
+        }
+    }
+}
+
+/// Zero-padding `Pod` wire/storage layout for `Option<DynamicPropSnapshot>` (`PodBuf::Mmap` zero-copy!).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PackedPropState {
+    pub origin: [f32; 3],
+    pub angles: [f32; 3],
+    pub pose_params: [f32; 4],
+    pub ov_cycle: [f32; 4],
+    pub ov_weight: [f32; 4],
+    pub seq_start_tick: i32,
+    pub playback_rate: f32,
+    pub cycle: f32,
+    pub scale: f32,
+    pub ov_sequence: [u16; 4],
+    pub entity_id: u16,
+    pub model_index: u16,
+    pub body: u16,
+    pub health: i16,
+    pub max_health: i16,
+    pub item_def_index: u16,
+    pub sequence: u16,
+    pub ov_order: [u8; 4],
+    pub skin: i8,
+    pub team: u8,
+    pub obj_kind: u8,
+    pub upgrade_level: u8,
+    pub obj_mode: u8,
+    pub builder_entity: u8,
+    pub pose_loop_mask: u8,
+    pub present: u8,
+    pub client_side_anim: u8,
+    pub _pad: [u8; 1],
+}
+
+const _: () = assert!(std::mem::size_of::<PackedPropState>() == 124);
+unsafe impl crate::cache::Pod for PackedPropState {}
+
+impl PackedPropState {
+    pub const NONE: Self = Self {
+        origin: [0.0; 3],
+        angles: [0.0; 3],
+        pose_params: [0.0; 4],
+        ov_cycle: [0.0; 4],
+        ov_weight: [0.0; 4],
+        seq_start_tick: 0,
+        playback_rate: 0.0,
+        cycle: 0.0,
+        scale: 0.0,
+        ov_sequence: [0; 4],
+        entity_id: 0,
+        model_index: 0,
+        body: 0,
+        health: 0,
+        max_health: 0,
+        item_def_index: 0,
+        sequence: 0,
+        ov_order: [15; 4],
+        skin: 0,
+        team: 0,
+        obj_kind: 0,
+        upgrade_level: 0,
+        obj_mode: 0,
+        builder_entity: 0,
+        pose_loop_mask: 0,
+        present: 0,
+        client_side_anim: 0,
+        _pad: [0; 1],
+    };
+
+    #[inline]
+    pub fn from_opt(opt: Option<DynamicPropSnapshot>) -> Self {
+        let Some(s) = opt else {
+            return Self::NONE;
+        };
+        Self {
+            origin: s.origin,
+            angles: s.angles,
+            pose_params: s.pose_params,
+            ov_cycle: [
+                s.overlays[0].cycle,
+                s.overlays[1].cycle,
+                s.overlays[2].cycle,
+                s.overlays[3].cycle,
+            ],
+            ov_weight: [
+                s.overlays[0].weight,
+                s.overlays[1].weight,
+                s.overlays[2].weight,
+                s.overlays[3].weight,
+            ],
+            seq_start_tick: s.seq_start_tick,
+            playback_rate: s.playback_rate,
+            cycle: s.cycle,
+            scale: s.scale,
+            ov_sequence: [
+                s.overlays[0].sequence,
+                s.overlays[1].sequence,
+                s.overlays[2].sequence,
+                s.overlays[3].sequence,
+            ],
+            entity_id: s.entity_id,
+            model_index: s.model_index,
+            body: s.body,
+            health: s.health,
+            max_health: s.max_health,
+            item_def_index: s.item_def_index,
+            sequence: s.sequence,
+            ov_order: [
+                s.overlays[0].order,
+                s.overlays[1].order,
+                s.overlays[2].order,
+                s.overlays[3].order,
+            ],
+            skin: s.skin,
+            team: s.team,
+            obj_kind: s.obj_kind,
+            upgrade_level: s.upgrade_level,
+            obj_mode: s.obj_mode,
+            builder_entity: s.builder_entity,
+            pose_loop_mask: s.pose_loop_mask,
+            present: 1,
+            client_side_anim: s.client_side_anim as u8,
+            _pad: [0; 1],
+        }
+    }
+
+    #[inline]
+    pub fn to_opt(self) -> Option<DynamicPropSnapshot> {
+        if self.present == 0 {
+            return None;
+        }
+        Some(DynamicPropSnapshot {
+            entity_id: self.entity_id,
+            model_index: self.model_index,
+            skin: self.skin,
+            body: self.body,
+            team: self.team,
+            obj_kind: self.obj_kind,
+            health: self.health,
+            max_health: self.max_health,
+            upgrade_level: self.upgrade_level,
+            obj_mode: self.obj_mode,
+            builder_entity: self.builder_entity,
+            item_def_index: self.item_def_index,
+            sequence: self.sequence,
+            seq_start_tick: self.seq_start_tick,
+            playback_rate: self.playback_rate,
+            cycle: self.cycle,
+            client_side_anim: self.client_side_anim != 0,
+            pose_loop_mask: self.pose_loop_mask,
+            scale: self.scale,
+            origin: self.origin,
+            angles: self.angles,
+            pose_params: self.pose_params,
+            overlays: std::array::from_fn(|k| PropAnimOverlay {
+                sequence: self.ov_sequence[k],
+                order: self.ov_order[k],
+                cycle: self.ov_cycle[k],
+                weight: self.ov_weight[k],
+            }),
+        })
+    }
+}
+
+/// Zero-padding `Pod` wire/storage layout for `PovHudSnapshot` (`PodBuf::Mmap` zero-copy load!).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct PackedPovHud {
+    pub active_fov_43: f32,
+    pub b_constructed: [f32; 4],
+    pub b_tele_recharge_time: [f32; 4],
+    pub reserve_ammo: i16,
+    pub metal: u16,
+    pub item_def_index: u16,
+    pub max_health: i16,
+    pub disguise_health: i16,
+    pub killstreak_count: u16,
+    pub healer_medigun_def: u16,
+    pub b_health: [i16; 4],
+    pub b_max_health: [i16; 4],
+    pub b_ammo_shells: [u16; 4],
+    pub b_kills: [u16; 4],
+    pub b_tele_times_used: [u16; 4],
+    pub b_disp_metal: [u16; 4],
+    pub b_upgrade_level: [u8; 4],
+    pub b_ammo_rockets: [u8; 4],
+    pub b_flags: [u8; 4],
+    pub active_ammo_type: i8,
+    pub weapon_hud_flags: u8,
+    pub active_pipes: u8,
+    pub cloak_pct: u8,
+    pub effect_meter_pct: u8,
+    pub charge_pct: u8,
+    pub medigun_target: u8,
+    pub disguise_team: u8,
+    pub disguise_class: u8,
+    pub disguise_target: u8,
+    pub healer_entity: u8,
+    pub healer_uber_pct: u8,
+    pub bool_flags: u8,
+    pub _pad: [u8; 1],
+}
+
+const _: () = assert!(std::mem::size_of::<PackedPovHud>() == 124);
+unsafe impl crate::cache::Pod for PackedPovHud {}
+
+impl PackedPovHud {
+    pub fn from_snap(h: PovHudSnapshot) -> Self {
+        let mut bool_flags = 0u8;
+        if h.has_pipebomb_launcher {
+            bool_flags |= 1 << 0;
+        }
+        if h.has_demoman_shield {
+            bool_flags |= 1 << 1;
+        }
+        if h.has_active_charge {
+            bool_flags |= 1 << 2;
+        }
+        if h.has_killstreak_weapon {
+            bool_flags |= 1 << 3;
+        }
+        Self {
+            active_fov_43: h.active_fov_43,
+            b_constructed: std::array::from_fn(|i| h.buildings[i].constructed),
+            b_tele_recharge_time: std::array::from_fn(|i| h.buildings[i].tele_recharge_time),
+            reserve_ammo: h.reserve_ammo,
+            metal: h.metal,
+            item_def_index: h.item_def_index,
+            max_health: h.max_health,
+            disguise_health: h.disguise_health,
+            killstreak_count: h.killstreak_count,
+            healer_medigun_def: h.healer_medigun_def,
+            b_health: std::array::from_fn(|i| h.buildings[i].health),
+            b_max_health: std::array::from_fn(|i| h.buildings[i].max_health),
+            b_ammo_shells: std::array::from_fn(|i| h.buildings[i].ammo_shells),
+            b_kills: std::array::from_fn(|i| h.buildings[i].kills),
+            b_tele_times_used: std::array::from_fn(|i| h.buildings[i].tele_times_used),
+            b_disp_metal: std::array::from_fn(|i| h.buildings[i].disp_metal),
+            b_upgrade_level: std::array::from_fn(|i| h.buildings[i].upgrade_level),
+            b_ammo_rockets: std::array::from_fn(|i| h.buildings[i].ammo_rockets),
+            b_flags: std::array::from_fn(|i| {
+                (h.buildings[i].active as u8)
+                    | ((h.buildings[i].has_sapper as u8) << 1)
+                    | ((h.buildings[i].is_building as u8) << 2)
+            }),
+            active_ammo_type: h.active_ammo_type,
+            weapon_hud_flags: h.weapon_hud_flags,
+            active_pipes: h.active_pipes,
+            cloak_pct: h.cloak_pct,
+            effect_meter_pct: h.effect_meter_pct,
+            charge_pct: h.charge_pct,
+            medigun_target: h.medigun_target,
+            disguise_team: h.disguise_team,
+            disguise_class: h.disguise_class,
+            disguise_target: h.disguise_target,
+            healer_entity: h.healer_entity,
+            healer_uber_pct: h.healer_uber_pct,
+            bool_flags,
+            _pad: [0; 1],
+        }
+    }
+
+    #[inline]
+    pub fn to_snap(self) -> PovHudSnapshot {
+        PovHudSnapshot {
+            reserve_ammo: self.reserve_ammo,
+            metal: self.metal,
+            active_ammo_type: self.active_ammo_type,
+            weapon_hud_flags: self.weapon_hud_flags,
+            item_def_index: self.item_def_index,
+            active_pipes: self.active_pipes,
+            cloak_pct: self.cloak_pct,
+            effect_meter_pct: self.effect_meter_pct,
+            charge_pct: self.charge_pct,
+            medigun_target: self.medigun_target,
+            max_health: self.max_health,
+            disguise_team: self.disguise_team,
+            disguise_class: self.disguise_class,
+            disguise_target: self.disguise_target,
+            disguise_health: self.disguise_health,
+            has_pipebomb_launcher: (self.bool_flags & (1 << 0)) != 0,
+            has_demoman_shield: (self.bool_flags & (1 << 1)) != 0,
+            has_active_charge: (self.bool_flags & (1 << 2)) != 0,
+            killstreak_count: self.killstreak_count,
+            has_killstreak_weapon: (self.bool_flags & (1 << 3)) != 0,
+            healer_entity: self.healer_entity,
+            healer_uber_pct: self.healer_uber_pct,
+            healer_medigun_def: self.healer_medigun_def,
+            active_fov_43: self.active_fov_43,
+            buildings: std::array::from_fn(|i| crate::entity::BuildingHudSlot {
+                active: (self.b_flags[i] & (1 << 0)) != 0,
+                health: self.b_health[i],
+                max_health: self.b_max_health[i],
+                constructed: self.b_constructed[i],
+                upgrade_level: self.b_upgrade_level[i],
+                ammo_shells: self.b_ammo_shells[i],
+                ammo_rockets: self.b_ammo_rockets[i],
+                kills: self.b_kills[i],
+                has_sapper: (self.b_flags[i] & (1 << 1)) != 0,
+                is_building: (self.b_flags[i] & (1 << 2)) != 0,
+                tele_recharge_time: self.b_tele_recharge_time[i],
+                tele_times_used: self.b_tele_times_used[i],
+                disp_metal: self.b_disp_metal[i],
+            }),
+        }
+    }
+}
+
+/// Zero-padding `Pod` wire layout for bulk `TimelineTick` cache serialization (~1 ms load vs 15+ ms).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PackedTimelineTick {
+    tick: i32,
+    pov_origin: [f32; 3],
+    pov_angles: [f32; 3],
+    pov_punch: [f32; 3],
+    pov_obs_vz: f32,
+    proj_start: u32,
+    wearable_start: u32,
+    beam_start: u32,
+    pov_hud_idx: u32,
+    vm_seq_start_tick: i32,
+    vm_seq_change_tick: i32,
+    vm_playback_rate: f32,
+    proj_len: u16,
+    wearable_len: u16,
+    beam_len: u16,
+    vm_arms_model_index: u16,
+    vm_weapon_model_index: u16,
+    vm_weapon_cosmetic_id: u16,
+    vm_sequence: u16,
+    pov_obs_mode: u8,
+    pov_obs_target: u8,
+    vm_skin: i8,
+    vm_visible: u8,
+    _pad: [u8; 2],
+}
+
+const _: () = assert!(std::mem::size_of::<PackedTimelineTick>() == 92);
+unsafe impl crate::cache::Pod for PackedTimelineTick {}
+
+impl PackedTimelineTick {
+    #[inline]
+    fn from_tick(t: TimelineTick) -> Self {
+        Self {
+            tick: t.tick,
+            pov_origin: t.pov_origin,
+            pov_angles: t.pov_angles,
+            pov_punch: t.pov_punch,
+            pov_obs_vz: t.pov_obs_vz,
+            proj_start: t.proj_start,
+            wearable_start: t.wearable_start,
+            beam_start: t.beam_start,
+            pov_hud_idx: t.pov_hud_idx,
+            vm_seq_start_tick: t.vm.seq_start_tick,
+            vm_seq_change_tick: t.vm.seq_change_tick,
+            vm_playback_rate: t.vm.playback_rate,
+            proj_len: t.proj_len,
+            wearable_len: t.wearable_len,
+            beam_len: t.beam_len,
+            vm_arms_model_index: t.vm.arms_model_index,
+            vm_weapon_model_index: t.vm.weapon_model_index,
+            vm_weapon_cosmetic_id: t.vm.weapon_cosmetic_id,
+            vm_sequence: t.vm.sequence,
+            pov_obs_mode: t.pov_obs_mode,
+            pov_obs_target: t.pov_obs_target,
+            vm_skin: t.vm.skin,
+            vm_visible: t.vm.visible as u8,
+            _pad: [0; 2],
+        }
+    }
+
+    #[inline]
+    fn to_tick(self) -> TimelineTick {
+        TimelineTick {
+            tick: self.tick,
+            pov_origin: self.pov_origin,
+            pov_angles: self.pov_angles,
+            pov_punch: self.pov_punch,
+            pov_obs_vz: self.pov_obs_vz,
+            proj_start: self.proj_start,
+            proj_len: self.proj_len,
+            wearable_start: self.wearable_start,
+            wearable_len: self.wearable_len,
+            beam_start: self.beam_start,
+            beam_len: self.beam_len,
+            pov_obs_mode: self.pov_obs_mode,
+            pov_obs_target: self.pov_obs_target,
+            pov_hud_idx: self.pov_hud_idx,
+            vm: PovViewModelSnapshot {
+                arms_model_index: self.vm_arms_model_index,
+                weapon_model_index: self.vm_weapon_model_index,
+                weapon_cosmetic_id: self.vm_weapon_cosmetic_id,
+                sequence: self.vm_sequence,
+                skin: self.vm_skin,
+                visible: self.vm_visible != 0,
+                seq_start_tick: self.vm_seq_start_tick,
+                seq_change_tick: self.vm_seq_change_tick,
+                playback_rate: self.vm_playback_rate,
+            },
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -917,24 +1399,24 @@ pub struct PlayerTrack {
     pub entity_id: u8,
     pub min_tick: i32,
     pub max_tick: i32,
-    pub ticks: Vec<i32>,
-    pub samples: Vec<PlayerSnapshot>,
+    pub ticks: crate::cache::PodBuf<i32>,
+    pub samples: crate::cache::PodBuf<PlayerSnapshot>,
     /// Per-sample lead of the smoothed `m_flSimulationTime` coordinate over `NetMessage::Tick`
     /// (`(demo_tick + cur_shift) - server_tick`, clamped to `-16..=24` ticks). Used when
     /// `--cl-interp > 0` to reproduce Valve's exact `C_BaseEntity::Interpolate` lookup by
     /// `m_flSimulationTime`!
-    pub sim_lead: Vec<i8>,
+    pub sim_lead: crate::cache::PodBuf<i8>,
     /// Precomputed contiguous burning intervals `(start_tick, valid_end_tick)` for O(1) `burn_level_at`.
     pub burn_runs: Vec<(i32, i32)>,
 }
 
-/// Sparse per-entity dynamic prop track storing only state change-points `(tick, Option<snapshot>)`.
+/// Sparse per-entity dynamic prop track storing only state change-points `(tick, PackedPropState)`.
 pub struct DynamicPropTrack {
     pub entity_id: u16,
     pub min_tick: i32,
     pub max_tick: i32,
-    pub ticks: Vec<i32>,
-    pub states: Vec<Option<DynamicPropSnapshot>>,
+    pub ticks: crate::cache::PodBuf<i32>,
+    pub states: crate::cache::PodBuf<PackedPropState>,
 }
 
 /// Interpolated scene state sampled at an arbitrary continuous demo tick `f64`.
@@ -1036,15 +1518,15 @@ pub struct DemoTimeline {
     /// Precached `"soundprecache"` string table indexed by `DemoSoundEvent::sound_index`.
     pub sound_precache: Vec<String>,
     /// All server-emitted `svc_Sounds` events ordered chronologically by tick.
-    pub sounds: Vec<DemoSoundEvent>,
+    pub sounds: crate::cache::PodBuf<DemoSoundEvent>,
     pub ticks: Vec<TimelineTick>,
     /// Deduplicated POV HUD telemetry states indexed by `TimelineTick::pov_hud_idx`.
-    pub pov_hud_states: Vec<PovHudSnapshot>,
-    pub pov_bob_keys: Vec<PovBobKey>,
+    pub pov_hud_states: crate::cache::PodBuf<PackedPovHud>,
+    pub pov_bob_keys: crate::cache::PodBuf<PovBobKey>,
     pub player_tracks: Vec<PlayerTrack>,
     /// Direct O(1) lookup from `entity_id (0..128)` -> index in `player_tracks` (`u16::MAX` = absent).
     pub player_track_by_eid: [u16; 128],
-    pub projectiles_flat: Vec<ProjectileSnapshot>,
+    pub projectiles_flat: crate::cache::PodBuf<PackedProjectile>,
     pub prop_tracks: Vec<DynamicPropTrack>,
     /// Earliest `(model_index, first_tick, world_origin)` observed on the wire for each networked
     /// `DynamicProp` edict (including ones first seen hidden / `EF_NODRAW`) to suppress BSP seeds.
@@ -1055,8 +1537,8 @@ pub struct DemoTimeline {
     /// Sparse change-points of `MatchHudState` (`CTFPlayerResource`, round/KOTH timers, payload cart).
     pub match_hud_ticks: Vec<i32>,
     pub match_hud_states: Vec<MatchHudState>,
-    pub wearables_flat: Vec<WearableSnapshot>,
-    pub medibeams_flat: Vec<MediBeamSnapshot>,
+    pub wearables_flat: crate::cache::PodBuf<WearableSnapshot>,
+    pub medibeams_flat: crate::cache::PodBuf<MediBeamSnapshot>,
     pub explosions: Vec<ExplosionEvent>,
     pub blood_events: Vec<BloodEvent>,
     pub ragdolls: Vec<RagdollEvent>,
@@ -1227,6 +1709,78 @@ impl DemoTimeline {
         Self::load_inner(path, pov_only_highlights, tl_lease, on_batch, None::<fn(Vec<String>, Vec<String>, UsedDemoModels)>, on_stream_done)
     }
 
+    /// Load (or zero-copy hit binary cache `tl_<fp>.dftl`) and return `Arc<DemoTimeline>`,
+    /// persisting cold loads to disk on a background thread with zero memory cloning.
+    pub fn load_with_model_stream_arc<B, D>(
+        path: &Path,
+        pov_only_highlights: bool,
+        tl_lease: Option<crate::sched::CriticalSlotLease>,
+        mut on_batch: B,
+        on_stream_done: D,
+    ) -> Result<Arc<Self>, DemoError>
+    where
+        B: FnMut(ModelStreamBatch),
+        D: FnOnce(),
+    {
+        let cache_key = Self::cache_key(path, pov_only_highlights);
+        if let Some((ref cpath, fp)) = cache_key {
+            let t_hit = std::time::Instant::now();
+            if let Some(tl) = Self::load_cached(cpath, fp) {
+                crate::prof::mark("tl.cache_hit", t_hit);
+                // Emit a single complete ModelStreamBatch in case ClassModelPack missed its delta cache
+                let mut vm_seqs = Vec::new();
+                for (arm_mi, seqs) in &tl.used_models.vm_seqs_by_arm_mi {
+                    for &sq in seqs {
+                        vm_seqs.push((*arm_mi, sq));
+                    }
+                }
+                let batch = ModelStreamBatch {
+                    model_precache: Some(tl.model_precache.clone()),
+                    dynamic_models: if tl.dynamic_models.is_empty() {
+                        None
+                    } else {
+                        Some(tl.dynamic_models.clone())
+                    },
+                    weapons: tl.used_models.weapons.clone(),
+                    wearables: tl.used_models.wearables.clone(),
+                    projs: tl.used_models.projs.clone(),
+                    props: tl.used_models.props.clone(),
+                    seed_props: Vec::new(),
+                    vm_seqs,
+                    weapon_cosmetics: tl.used_models.weapon_cosmetics.clone(),
+                    pov_classes: tl.used_models.pov_classes,
+                };
+                if !batch.is_empty() {
+                    on_batch(batch);
+                }
+                on_stream_done();
+                return Ok(Arc::new(tl));
+            }
+        }
+
+        let tl = Arc::new(Self::load_inner(
+            path,
+            pov_only_highlights,
+            tl_lease,
+            on_batch,
+            None::<fn(Vec<String>, Vec<String>, UsedDemoModels)>,
+            on_stream_done,
+        )?);
+        if let Some((cpath, fp)) = cache_key {
+            let save_arc = Arc::clone(&tl);
+            let save_key = cpath.clone();
+            crate::cache::enqueue_bg_save(save_key, move || {
+                save_arc.save_cached(&cpath, fp);
+            });
+        }
+        Ok(tl)
+    }
+
+    /// Cache-aware `Arc<DemoTimeline>` loader without model streaming callbacks.
+    pub fn load_arc(path: &Path, pov_only_highlights: bool) -> Result<Arc<Self>, DemoError> {
+        Self::load_with_model_stream_arc(path, pov_only_highlights, None, |_| {}, || {})
+    }
+
     fn load_inner<B, F, D>(
         path: &Path,
         pov_only_highlights: bool,
@@ -1286,7 +1840,7 @@ impl DemoTimeline {
             (0..128).map(|_| PlayerTrackBuilder::new()).collect();
         let mut projectiles_flat: Vec<ProjectileSnapshot> = Vec::with_capacity(est_ticks * 2);
         let mut proj_meta: Vec<u8> = Vec::with_capacity(est_ticks * 2);
-        let mut prop_tracks: Vec<DynamicPropTrack> = Vec::with_capacity(128);
+        let mut prop_tracks: Vec<(u16, Vec<i32>, Vec<PackedPropState>)> = Vec::with_capacity(128);
         let mut prop_track_idx: Vec<u16> = vec![u16::MAX; 2048];
         let mut prop_ever_observed: Vec<bool> = vec![false; 2048];
         let mut observed_prop_seeds: Vec<(u16, i32, [f32; 3])> = Vec::with_capacity(128);
@@ -1355,6 +1909,9 @@ impl DemoTimeline {
         let mut weapon_cosmetics: Vec<WeaponCosmeticSpec> = vec![WeaponCosmeticSpec::default()];
         let mut weapon_cosmetic_intern: FxHashMap<WeaponCosmeticSpec, u16> = FxHashMap::default();
         let mut weapon_cosmetic_used_seen: FxHashMap<(u16, u16, u8), ()> = FxHashMap::default();
+        // L1D-resident per-weapon-edict cache `(cosmetic_gen, cid, last_wmi, seen_team_mask)`
+        // eliminating ~3M HashMap lookups per demo when active weapon cosmetics are unchanged.
+        let mut weapon_cos_cache: Vec<(u32, u16, u16, u8)> = vec![(0, 0, 0, 0); 2048];
 
         while let Some(frame) = iter.next_frame()? {
             match frame {
@@ -2899,44 +3456,69 @@ impl DemoTimeline {
                             } else {
                                 0
                             };
-                            let weapon_cosmetic_id = world
-                                .weapon_state_from_ehandle(p.active_weapon_ehandle)
-                                .and_then(WeaponCosmeticSpec::from_weapon)
-                                .map(|spec| {
-                                    let cid = if let Some(&id) = weapon_cosmetic_intern.get(&spec) {
-                                        id
-                                    } else if weapon_cosmetics.len() < u16::MAX as usize {
-                                        let id = weapon_cosmetics.len() as u16;
-                                        weapon_cosmetics.push(spec);
-                                        weapon_cosmetic_intern.insert(spec, id);
-                                        id
-                                    } else {
-                                        0
-                                    };
-                                    if cid != 0 && weapon_model_index != 0 {
-                                        let tm = if p.team == 3 { 3u8 } else { 2u8 };
-                                        if weapon_cosmetic_used_seen
-                                            .insert((cid, weapon_model_index, tm), ())
-                                            .is_none()
-                                        {
-                                            used_models.weapon_cosmetics.push((
-                                                cid,
-                                                weapon_model_index,
-                                                tm,
-                                                spec,
-                                            ));
-                                            pending_batch.weapon_cosmetics.push((
-                                                cid,
-                                                weapon_model_index,
-                                                tm,
-                                                spec,
-                                            ));
-                                            pending_has_new = true;
+                            let weapon_cosmetic_id = if p.active_weapon_ehandle != 0
+                                && p.active_weapon_ehandle != 0x1F_FFFF
+                            {
+                                let weid = (p.active_weapon_ehandle & 0x7FF) as usize;
+                                if weid < world.weapons.len() && world.weapons[weid].active {
+                                    let w = &world.weapons[weid];
+                                    let tm = if p.team == 3 { 3u8 } else { 2u8 };
+                                    let tm_bit = 1u8 << (tm - 2);
+                                    let ce = &mut weapon_cos_cache[weid];
+                                    if ce.0 == w.cosmetic_gen
+                                        && (ce.1 == 0
+                                            || weapon_model_index == 0
+                                            || (ce.2 == weapon_model_index && (ce.3 & tm_bit) != 0))
+                                    {
+                                        ce.1
+                                    } else if let Some(spec) = WeaponCosmeticSpec::from_weapon(w) {
+                                        let cid = if ce.0 == w.cosmetic_gen {
+                                            ce.1
+                                        } else if let Some(&id) = weapon_cosmetic_intern.get(&spec) {
+                                            id
+                                        } else if weapon_cosmetics.len() < u16::MAX as usize {
+                                            let id = weapon_cosmetics.len() as u16;
+                                            weapon_cosmetics.push(spec);
+                                            weapon_cosmetic_intern.insert(spec, id);
+                                            id
+                                        } else {
+                                            0
+                                        };
+                                        if ce.0 != w.cosmetic_gen || ce.2 != weapon_model_index {
+                                            *ce = (w.cosmetic_gen, cid, weapon_model_index, 0);
                                         }
+                                        if cid != 0 && weapon_model_index != 0 {
+                                            ce.3 |= tm_bit;
+                                            if weapon_cosmetic_used_seen
+                                                .insert((cid, weapon_model_index, tm), ())
+                                                .is_none()
+                                            {
+                                                used_models.weapon_cosmetics.push((
+                                                    cid,
+                                                    weapon_model_index,
+                                                    tm,
+                                                    spec,
+                                                ));
+                                                pending_batch.weapon_cosmetics.push((
+                                                    cid,
+                                                    weapon_model_index,
+                                                    tm,
+                                                    spec,
+                                                ));
+                                                pending_has_new = true;
+                                            }
+                                        }
+                                        cid
+                                    } else {
+                                        *ce = (w.cosmetic_gen, 0, weapon_model_index, 0x3);
+                                        0
                                     }
-                                    cid
-                                })
-                                .unwrap_or(0);
+                                } else {
+                                    0
+                                }
+                            } else {
+                                0
+                            };
                             p_builders[eid].push(
                                 tick,
                                 if p.has_sim_tick { p.sim_tick } else { i32::MIN },
@@ -2957,6 +3539,7 @@ impl DemoTimeline {
                                     vel: p.velocity,
                                     pitch,
                                     yaw,
+                                    _pad: [0; 3],
                                 },
                                 if is_pov { est_ticks } else { remote_est_ticks },
                             );
@@ -3132,34 +3715,33 @@ impl DemoTimeline {
                                 };
 
                                 let ti = prop_track_idx[eid];
+                                let packed_new = PackedPropState::from_opt(new_state);
                                 let record_model = if ti == u16::MAX {
                                     if let Some(snap) = new_state {
                                         let idx = prop_tracks.len() as u16;
                                         prop_track_idx[eid] = idx;
-                                        prop_tracks.push(DynamicPropTrack {
-                                            entity_id: eid as u16,
-                                            min_tick: tick,
-                                            max_tick: i32::MAX,
-                                            ticks: vec![tick],
-                                            states: vec![Some(snap)],
-                                        });
+                                        prop_tracks.push((
+                                            eid as u16,
+                                            vec![tick],
+                                            vec![packed_new],
+                                        ));
                                         Some(snap)
                                     } else {
                                         None
                                     }
                                 } else {
-                                    let tr = &mut prop_tracks[ti as usize];
-                                    let changed = if tr.ticks.last() == Some(&tick) {
-                                        let last = tr.states.last_mut().unwrap();
-                                        if *last != new_state {
-                                            *last = new_state;
+                                    let (_, tr_ticks, tr_states) = &mut prop_tracks[ti as usize];
+                                    let changed = if tr_ticks.last() == Some(&tick) {
+                                        let last = tr_states.last_mut().unwrap();
+                                        if *last != packed_new {
+                                            *last = packed_new;
                                             true
                                         } else {
                                             false
                                         }
-                                    } else if *tr.states.last().unwrap() != new_state {
-                                        tr.ticks.push(tick);
-                                        tr.states.push(new_state);
+                                    } else if *tr_states.last().unwrap() != packed_new {
+                                        tr_ticks.push(tick);
+                                        tr_states.push(packed_new);
                                         true
                                     } else {
                                         false
@@ -3273,6 +3855,7 @@ impl DemoTimeline {
                                         wr.paint_rgb2,
                                         team,
                                     ),
+                                    _pad: [0; 2],
                                 });
                             }
                             let wl = (wearables_flat.len() as u32 - ws) as u16;
@@ -3397,12 +3980,21 @@ impl DemoTimeline {
                                         .get(actor_eid as usize)
                                         .map(|p| if p.team == 3 { 3u8 } else { 2u8 })
                                         .unwrap_or(2u8);
-                                    let vm_cosmetic_id = world
-                                        .weapons
-                                        .get(weid)
-                                        .and_then(WeaponCosmeticSpec::from_weapon)
-                                        .map(|spec| {
-                                            let cid = if let Some(&id) =
+                                    let vm_cosmetic_id = if weid < world.weapons.len() {
+                                        let w = &world.weapons[weid];
+                                        let tm_bit = 1u8 << (actor_team - 2);
+                                        let ce = &mut weapon_cos_cache[weid];
+                                        if ce.0 == w.cosmetic_gen
+                                            && (ce.1 == 0
+                                                || wmi == 0
+                                                || (ce.2 == wmi && (ce.3 & tm_bit) != 0))
+                                        {
+                                            ce.1
+                                        } else if let Some(spec) = WeaponCosmeticSpec::from_weapon(w)
+                                        {
+                                            let cid = if ce.0 == w.cosmetic_gen {
+                                                ce.1
+                                            } else if let Some(&id) =
                                                 weapon_cosmetic_intern.get(&spec)
                                             {
                                                 id
@@ -3414,28 +4006,38 @@ impl DemoTimeline {
                                             } else {
                                                 0
                                             };
-                                            if cid != 0 && wmi != 0
-                                                && weapon_cosmetic_used_seen
+                                            if ce.0 != w.cosmetic_gen || ce.2 != wmi {
+                                                *ce = (w.cosmetic_gen, cid, wmi, 0);
+                                            }
+                                            if cid != 0 && wmi != 0 {
+                                                ce.3 |= tm_bit;
+                                                if weapon_cosmetic_used_seen
                                                     .insert((cid, wmi, actor_team), ())
                                                     .is_none()
-                                            {
-                                                used_models.weapon_cosmetics.push((
-                                                    cid,
-                                                    wmi,
-                                                    actor_team,
-                                                    spec,
-                                                ));
-                                                pending_batch.weapon_cosmetics.push((
-                                                    cid,
-                                                    wmi,
-                                                    actor_team,
-                                                    spec,
-                                                ));
-                                                pending_has_new = true;
+                                                {
+                                                    used_models.weapon_cosmetics.push((
+                                                        cid,
+                                                        wmi,
+                                                        actor_team,
+                                                        spec,
+                                                    ));
+                                                    pending_batch.weapon_cosmetics.push((
+                                                        cid,
+                                                        wmi,
+                                                        actor_team,
+                                                        spec,
+                                                    ));
+                                                    pending_has_new = true;
+                                                }
                                             }
                                             cid
-                                        })
-                                        .unwrap_or(0);
+                                        } else {
+                                            *ce = (w.cosmetic_gen, 0, wmi, 0x3);
+                                            0
+                                        }
+                                    } else {
+                                        0
+                                    };
                                     if vm.last_muzzle_tick == tick {
                                         let mut style =
                                             world.weapon_muzzle_style_from_ehandle(vm.weapon_ehandle);
@@ -3942,14 +4544,26 @@ impl DemoTimeline {
         }
         let _ = ClassKind::Other;
 
-        for tr in &mut prop_tracks {
-            tr.min_tick = tr.ticks.first().copied().unwrap_or(i32::MAX);
-            tr.max_tick = match tr.states.last() {
-                Some(None) => tr.ticks.last().copied().unwrap_or(i32::MIN).saturating_sub(1),
-                Some(Some(_)) => i32::MAX,
-                None => i32::MIN,
-            };
-        }
+        let mut prop_tracks: Vec<DynamicPropTrack> = prop_tracks
+            .into_iter()
+            .map(|(entity_id, ticks, states)| {
+                let min_tick = ticks.first().copied().unwrap_or(i32::MAX);
+                let max_tick = match states.last() {
+                    Some(s) if s.present == 0 => {
+                        ticks.last().copied().unwrap_or(i32::MIN).saturating_sub(1)
+                    }
+                    Some(_) => i32::MAX,
+                    None => i32::MIN,
+                };
+                DynamicPropTrack {
+                    entity_id,
+                    min_tick,
+                    max_tick,
+                    ticks: ticks.into(),
+                    states: states.into(),
+                }
+            })
+            .collect();
         prop_tracks.sort_unstable_by_key(|tr| tr.entity_id);
 
         // Compact per-entity player tracks (flush remaining micro-batches; already sorted by ascending entity_id!)
@@ -3969,9 +4583,9 @@ impl DemoTimeline {
                 entity_id: eid as u8,
                 min_tick,
                 max_tick,
-                ticks: ticks_v,
-                samples: samples_v,
-                sim_lead: Vec::new(),
+                ticks: ticks_v.into(),
+                samples: samples_v.into(),
+                sim_lead: crate::cache::PodBuf::new(),
                 burn_runs: Vec::new(),
             });
             track_sim_ticks.push(sims_v);
@@ -4083,6 +4697,14 @@ impl DemoTimeline {
             }
         }
 
+        let packed_hud: Vec<PackedPovHud> = pov_hud_states
+            .into_iter()
+            .map(PackedPovHud::from_snap)
+            .collect();
+        let packed_projs: Vec<PackedProjectile> = projectiles_flat
+            .into_iter()
+            .map(PackedProjectile::from_snap)
+            .collect();
         Ok(Self {
             header,
             tick_interval,
@@ -4093,21 +4715,21 @@ impl DemoTimeline {
             dynamic_models: st.dynamic_models,
             materials: st.materials,
             sound_precache: st.sound_precache,
-            sounds,
+            sounds: sounds.into(),
             ticks,
-            pov_hud_states,
-            pov_bob_keys,
+            pov_hud_states: packed_hud.into(),
+            pov_bob_keys: pov_bob_keys.into(),
             player_tracks,
             player_track_by_eid,
-            projectiles_flat,
+            projectiles_flat: packed_projs.into(),
             prop_tracks,
             observed_prop_seeds,
             objective_ticks,
             objective_states,
             match_hud_ticks,
             match_hud_states,
-            wearables_flat,
-            medibeams_flat,
+            wearables_flat: wearables_flat.into(),
+            medibeams_flat: medibeams_flat.into(),
             explosions,
             blood_events,
             ragdolls,
@@ -4455,11 +5077,11 @@ impl DemoTimeline {
             out.pov_bob = eval_tf2_viewmodel_bob(bob_time, speed);
         }
 
-        let lerp_proj = |sa: ProjectileSnapshot,
-                         pr_next: &[ProjectileSnapshot],
+        let lerp_proj = |sa: PackedProjectile,
+                         pr_next: &[PackedProjectile],
                          t_al: f32|
          -> ProjectileSnapshot {
-            let mut snap = sa;
+            let mut snap = sa.to_snap();
             if let Some(&sb) = pr_next
                 .iter()
                 .find(|x| x.entity_id == sa.entity_id && x.serial == sa.serial)
@@ -4536,7 +5158,7 @@ impl DemoTimeline {
                             break;
                         }
                     }
-                    out.projectiles.push(earliest);
+                    out.projectiles.push(earliest.to_snap());
                 }
             } else {
                 out.projectiles.push(lerp_proj(sa, prb, e_alpha));
@@ -4572,7 +5194,7 @@ impl DemoTimeline {
                     pos - 1
                 }
             };
-            let Some(sa) = tr.states[ia] else {
+            let Some(sa) = tr.states[ia].to_opt() else {
                 continue;
             };
             let mut snap = sa;
@@ -4585,7 +5207,7 @@ impl DemoTimeline {
                 while ib + 1 < tr.ticks.len() && tr.ticks[ib + 1] <= eb.tick {
                     ib += 1;
                 }
-                if let Some(sb) = tr.states[ib] {
+                if let Some(sb) = tr.states[ib].to_opt() {
                     if dist3_sq(sa.origin, sb.origin) < 256.0 * 256.0 {
                         snap.origin = lerp3(sa.origin, sb.origin, e_alpha);
                         snap.angles = [
@@ -4604,7 +5226,7 @@ impl DemoTimeline {
                 let tb = tr.ticks[ia + 1];
                 let dt_prop = tb - ta;
                 if dt_prop > 0 && dt_prop <= 12 {
-                    if let Some(sb) = tr.states[ia + 1] {
+                    if let Some(sb) = tr.states[ia + 1].to_opt() {
                         if sa.model_index == sb.model_index {
                             let t_prop =
                                 ((entity_clamped - ta as f64) / dt_prop as f64).clamp(0.0, 1.0)
@@ -4664,7 +5286,7 @@ impl DemoTimeline {
         let hud_a = self
             .pov_hud_states
             .get(a.pov_hud_idx as usize)
-            .copied()
+            .map(|h| h.to_snap())
             .unwrap_or_default();
         out.pov_hud = hud_a;
         if alpha > 0.0
@@ -4675,7 +5297,7 @@ impl DemoTimeline {
             let hud_b = self
                 .pov_hud_states
                 .get(b.pov_hud_idx as usize)
-                .copied()
+                .map(|h| h.to_snap())
                 .unwrap_or_default();
             let fa = hud_a.active_fov_43;
             let fb = hud_b.active_fov_43;
@@ -5385,20 +6007,21 @@ fn smooth_and_finalize_player_tracks(
         let mut scratch = SmoothScratch::default();
         for (tr, sims) in player_tracks.iter_mut().zip(track_sim_ticks.iter()) {
             let eid = tr.entity_id as usize;
-            tr.sim_lead.resize(tr.samples.len(), 0);
+            let n = tr.samples.len();
+            tr.sim_lead.make_mut().resize(n, 0);
             smooth_entity_track(
                 &tr.ticks,
-                &mut tr.samples,
+                tr.samples.make_mut(),
                 sims,
                 demo_srv_ticks,
-                &mut tr.sim_lead,
+                tr.sim_lead.make_mut(),
                 tick_interval,
                 &mut scratch,
             );
             finalize_entity_track_jumps(
                 eid,
                 &tr.ticks,
-                &mut tr.samples,
+                tr.samples.make_mut(),
                 &jump_ev_ticks[eid],
                 &djump_ev_ticks[eid],
                 tick_interval,
@@ -5441,20 +6064,21 @@ fn smooth_and_finalize_player_tracks(
                         let mut tr = locked[idx].lock().unwrap();
                         let eid = tr.entity_id as usize;
                         let tr_ref: &mut PlayerTrack = &mut tr;
-                        tr_ref.sim_lead.resize(tr_ref.samples.len(), 0);
+                        let n = tr_ref.samples.len();
+                        tr_ref.sim_lead.make_mut().resize(n, 0);
                         smooth_entity_track(
                             &tr_ref.ticks,
-                            &mut tr_ref.samples,
+                            tr_ref.samples.make_mut(),
                             &track_sim_ticks[idx],
                             demo_srv_ticks,
-                            &mut tr_ref.sim_lead,
+                            tr_ref.sim_lead.make_mut(),
                             tick_interval,
                             &mut scratch,
                         );
                         finalize_entity_track_jumps(
                             eid,
                             &tr_ref.ticks,
-                            &mut tr_ref.samples,
+                            tr_ref.samples.make_mut(),
                             &jump_ref[eid],
                             &djump_ref[eid],
                             tick_interval,
@@ -6282,8 +6906,11 @@ fn finalize_pov_predicted_zoom(
         if (ti_cmd..=ti_srv).any(|k| ticks[k].pov_obs_mode != 0) {
             continue;
         }
-        for k in start_p..i {
-            tr.samples[k].cond |= 1 << 1;
+        {
+            let sm = tr.samples.make_mut();
+            for k in start_p..i {
+                sm[k].cond |= 1 << 1;
+            }
         }
         let max_end_tick = t_srv + zoom_spline_ticks;
         let mut p_cursor = start_p;
@@ -6603,6 +7230,1006 @@ pub(crate) fn classify_player_anim_event(event: u8, ev_data: u16) -> Option<Play
     }
 }
 
+// =============================================================================
+// BINARY DISK CACHE (`tl_<fp>.dftl`) FOR INSTANT DEMO TIMELINE RELOAD
+// =============================================================================
+
+const TIMELINE_CACHE_MAGIC: &[u8; 8] = b"DFTL0001";
+
+impl DemoTimeline {
+    fn cache_key(path: &Path, pov_only_highlights: bool) -> Option<(std::path::PathBuf, u64)> {
+        if !crate::cache::enabled() {
+            return None;
+        }
+        let file_fp = crate::cache::file_fingerprint(path)?;
+        let mut h = crate::cache::Hasher64::new();
+        h.write_u64(file_fp);
+        h.write_bool(pov_only_highlights);
+        let fp = h.finish();
+        let cpath = crate::cache::cache_path("tl", fp, "dftl")?;
+        Some((cpath, fp))
+    }
+
+    pub(crate) fn save_cached(&self, path: &Path, fp: u64) {
+        let _ = crate::cache::save_atomic(
+            path,
+            TIMELINE_CACHE_MAGIC,
+            crate::cache::CACHE_ABI_VERSION,
+            fp,
+            |w| self.write_binary(w),
+        );
+    }
+
+    pub(crate) fn load_cached(path: &Path, fp: u64) -> Option<Self> {
+        let mut r = crate::cache::BinReader::open(
+            path,
+            TIMELINE_CACHE_MAGIC,
+            crate::cache::CACHE_ABI_VERSION,
+            fp,
+        )?;
+        let tl = Self::read_binary(&mut r)?;
+        if !r.is_eof() {
+            return None;
+        }
+        Some(tl)
+    }
+
+    fn write_binary<W: std::io::Write>(
+        &self,
+        w: &mut crate::cache::BinWriter<W>,
+    ) -> std::io::Result<()> {
+        // Header
+        w.write_i32(self.header.demo_protocol)?;
+        w.write_i32(self.header.network_protocol)?;
+        w.write_str(&self.header.server_name)?;
+        w.write_str(&self.header.client_name)?;
+        w.write_str(&self.header.map_name)?;
+        w.write_str(&self.header.game_directory)?;
+        w.write_f32(self.header.playback_time)?;
+        w.write_i32(self.header.playback_ticks)?;
+        w.write_i32(self.header.playback_frames)?;
+        w.write_i32(self.header.signon_length)?;
+
+        w.write_f32(self.tick_interval)?;
+        w.write_bool(self.is_stv)?;
+        w.write_opt(self.pov_entity_id.as_ref(), |w, &v| w.write_u16(v))?;
+
+        w.write_vec(&self.player_names, |w, s| w.write_str(s))?;
+        w.write_vec(&self.model_precache, |w, s| w.write_str(s))?;
+        w.write_vec(&self.dynamic_models, |w, s| w.write_str(s))?;
+        w.write_vec(&self.materials, |w, s| w.write_str(s))?;
+        w.write_vec(&self.sound_precache, |w, s| w.write_str(s))?;
+
+        // Sounds (zero-copy POD!)
+        w.write_pod_slice(&self.sounds)?;
+
+        // Ticks (packed bulk POD!)
+        let packed_ticks: Vec<PackedTimelineTick> = self
+            .ticks
+            .iter()
+            .copied()
+            .map(PackedTimelineTick::from_tick)
+            .collect();
+        w.write_pod_slice(&packed_ticks)?;
+
+        // POV HUD states (zero-copy POD!)
+        w.write_pod_slice(&self.pov_hud_states)?;
+
+        // Bob keys (POD)
+        w.write_pod_slice(&self.pov_bob_keys)?;
+
+        // Player tracks (POD bulk arrays!)
+        w.write_vec(&self.player_tracks, |w, tr| {
+            w.write_u8(tr.entity_id)?;
+            w.write_i32(tr.min_tick)?;
+            w.write_i32(tr.max_tick)?;
+            w.write_pod_slice(&tr.ticks)?;
+            w.write_pod_slice(&tr.samples)?;
+            w.write_pod_slice(&tr.sim_lead)?;
+            w.write_vec(&tr.burn_runs, |w, &(a, b)| {
+                w.write_i32(a)?;
+                w.write_i32(b)
+            })
+        })?;
+        w.write_pod(&self.player_track_by_eid)?;
+
+        // Projectiles (zero-copy POD!)
+        w.write_pod_slice(&self.projectiles_flat)?;
+
+        // Dynamic prop tracks (zero-copy POD!)
+        w.write_vec(&self.prop_tracks, |w, tr| {
+            w.write_u16(tr.entity_id)?;
+            w.write_i32(tr.min_tick)?;
+            w.write_i32(tr.max_tick)?;
+            w.write_pod_slice(&tr.ticks)?;
+            w.write_pod_slice(&tr.states)
+        })?;
+
+        w.write_vec(&self.observed_prop_seeds, |w, &(mi, tk, pos)| {
+            w.write_u16(mi)?;
+            w.write_i32(tk)?;
+            w.write_f32x3(pos)
+        })?;
+
+        // Objective resource
+        w.write_pod_slice(&self.objective_ticks)?;
+        w.write_vec(&self.objective_states, |w, o| {
+            w.write_bool(o.valid)?;
+            w.write_u8(o.num_control_points)?;
+            w.write_pod(&o.owner)?;
+            w.write_pod(&o.capping_team)?;
+            w.write_u8(o.cp_locked)?;
+            w.write_u8(o.cp_visible)?;
+            w.write_u8(o.cp_in_mini_round)?;
+            w.write_pod(&o.path_distance)?;
+            w.write_pod(&o.lazy_cap_perc)?;
+            w.write_u8(o.cp_blocked)?;
+            w.write_pod(&o.num_team_members)?;
+            w.write_pod(&o.team_icons)?;
+            w.write_pod(&o.team_overlays)?;
+            w.write_pod(&o.unlock_times)?;
+            w.write_pod(&o.cp_timer_times)?;
+            w.write_pod(&o.cap_layout)?;
+            w.write_u8(o.cap_layout_len)?;
+            w.write_f32(o.custom_pos_x)?;
+            w.write_f32(o.custom_pos_y)?;
+            w.write_pod(&o.team_can_cap)?;
+            w.write_bool(o.team_can_cap_valid)?;
+            w.write_pod(&o.prev_points)
+        })?;
+
+        // Match HUD
+        w.write_pod_slice(&self.match_hud_ticks)?;
+        let write_rt = |w: &mut crate::cache::BinWriter<W>,
+                        t: &crate::entity::RoundTimerState|
+         -> std::io::Result<()> {
+            w.write_bool(t.active)?;
+            w.write_f32(t.end_time)?;
+            w.write_f32(t.time_remaining)?;
+            w.write_i16(t.max_length)?;
+            w.write_bool(t.paused)?;
+            w.write_bool(t.is_disabled)?;
+            w.write_bool(t.in_setup)?;
+            w.write_bool(t.show_in_hud)?;
+            w.write_u8(t.state)
+        };
+        let write_tw = |w: &mut crate::cache::BinWriter<W>,
+                        t: &crate::entity::TrainWatcherState|
+         -> std::io::Result<()> {
+            w.write_bool(t.active)?;
+            w.write_f32(t.progress)?;
+            w.write_i8(t.speed_level)?;
+            w.write_u8(t.num_cappers)?;
+            w.write_f32(t.recede_time)?;
+            w.write_u16(t.glow_ent)?;
+            w.write_u8(t.team)
+        };
+        w.write_vec(&self.match_hud_states, |w, m| {
+            w.write_bool(m.valid)?;
+            w.write_bool(m.is_koth)?;
+            w.write_bool(m.in_setup)?;
+            w.write_bool(m.in_overtime)?;
+            w.write_u8(m.round_state)?;
+            w.write_i8(m.match_group_type)?;
+            w.write_i32(m.server_tick_offset)?;
+            write_rt(w, &m.main_timer)?;
+            write_rt(w, &m.red_koth_timer)?;
+            write_rt(w, &m.blu_koth_timer)?;
+            write_tw(w, &m.escort)?;
+            write_tw(w, &m.escort_red)?;
+            w.write_i16(m.red_score)?;
+            w.write_i16(m.blu_score)?;
+            for fl in &m.flags {
+                w.write_bool(fl.active)?;
+                w.write_u8(fl.team)?;
+                w.write_u8(fl.status)?;
+                w.write_u8(fl.owner_entity)?;
+                w.write_f32x3(fl.origin)?;
+            }
+            w.write_u64(m.pr_connected_mask)?;
+            w.write_pod(&m.pr_team)?;
+            w.write_pod(&m.pr_class)?;
+            w.write_u64(m.pr_alive_mask)?;
+            w.write_pod(&m.pr_health)?;
+            w.write_pod(&m.pr_max_health)?;
+            w.write_pod(&m.pr_respawn_time)?;
+            w.write_pod(&m.pr_score)?;
+            w.write_pod(&m.pr_streaks)?;
+            w.write_f32(m.map_reset_time)?;
+            w.write_i16(m.mp_timelimit_mins)?;
+            w.write_u8(m.mp_winlimit)?;
+            w.write_bool(m.is_attack_defend_map)
+        })?;
+
+        // Flat POD wearables & medibeams
+        w.write_pod_slice(&self.wearables_flat)?;
+        w.write_pod_slice(&self.medibeams_flat)?;
+
+        // Events
+        w.write_vec(&self.explosions, |w, e| {
+            w.write_i32(e.tick)?;
+            w.write_f32x3(e.pos)?;
+            w.write_f32x3(e.normal)?;
+            w.write_u8(e.team)?;
+            w.write_bool(e.is_crit)?;
+            w.write_f32(e.radius_scale)?;
+            w.write_u8(e.kind as u8)?;
+            w.write_u16(e.weapon_id)?;
+            w.write_i16(e.item_def_index)?;
+            w.write_u8(e.sound_type)
+        })?;
+        w.write_vec(&self.blood_events, |w, b| {
+            w.write_i32(b.tick)?;
+            w.write_f32x3(b.pos)?;
+            w.write_f32x3(b.normal)?;
+            w.write_u16(b.entity_id)
+        })?;
+        w.write_vec(&self.ragdolls, |w, r| {
+            w.write_i32(r.tick)?;
+            w.write_f32x3(r.origin)?;
+            w.write_f32x3(r.force)?;
+            w.write_f32x3(r.vel)?;
+            w.write_f32(r.yaw)?;
+            w.write_u8(r.player_id)?;
+            w.write_u8(r.class_id)?;
+            w.write_u8(r.team)?;
+            w.write_i16(r.force_bone)?;
+            w.write_u8(r.damage_custom)?;
+            w.write_f32(r.head_scale)?;
+            w.write_f32(r.hand_scale)?;
+            w.write_u8(r.flags)
+        })?;
+        w.write_vec(&self.damage_numbers, |w, d| {
+            w.write_i32(d.tick)?;
+            w.write_u8(d.attacker_entity)?;
+            w.write_u16(d.victim_entity)?;
+            w.write_f32x3(d.victim_origin)?;
+            w.write_f32x3(d.victim_center)?;
+            w.write_f32(d.victim_scale)?;
+            w.write_i16(d.damage)?;
+            w.write_bool(d.is_large)?;
+            w.write_bool(d.is_crit)?;
+            w.write_bool(d.is_minicrit)?;
+            w.write_bool(d.victim_stealthed)?;
+            w.write_u8(d.kind as u8)
+        })?;
+        w.write_vec(&self.airblasts, |w, a| {
+            w.write_i32(a.tick)?;
+            w.write_u8(a.entity_id)?;
+            w.write_f32x3(a.origin)?;
+            w.write_f32x3(a.angles)
+        })?;
+        w.write_vec(&self.muzzle_flashes, |w, m| {
+            w.write_i32(m.tick)?;
+            w.write_u8(m.entity_id)?;
+            w.write_u8(m.style as u8)
+        })?;
+        w.write_vec(&self.tracers, |w, t| {
+            w.write_i32(t.tick)?;
+            w.write_u8(t.entity_id)?;
+            w.write_u8(t.team)?;
+            w.write_u8(t.style as u8)?;
+            w.write_f32x3(t.origin)?;
+            w.write_f32(t.pitch)?;
+            w.write_f32(t.yaw)?;
+            w.write_f32(t.spread)?;
+            w.write_u8(t.seed)?;
+            w.write_bool(t.is_crit)?;
+            w.write_bool(t.from_te)?;
+            w.write_u32(t.shot_seq)
+        })?;
+        w.write_vec(&self.sniper_rails, |w, s| {
+            w.write_i32(s.tick)?;
+            w.write_f32x3(s.start_pos)?;
+            w.write_f32x3(s.end_pos)?;
+            w.write_u8(s.team)?;
+            w.write_bool(s.is_classic)
+        })?;
+        w.write_vec(&self.kills, |w, k| {
+            w.write_i32(k.tick)?;
+            w.write_str(&k.attacker)?;
+            w.write_str(&k.assister)?;
+            w.write_str(&k.victim)?;
+            w.write_str(&k.weapon)?;
+            w.write_u8(k.attacker_entity)?;
+            w.write_u8(k.assister_entity)?;
+            w.write_u8(k.victim_entity)?;
+            w.write_u8(k.attacker_team)?;
+            w.write_u8(k.assister_team)?;
+            w.write_u8(k.victim_team)?;
+            w.write_i32(k.custom_kill)?;
+            w.write_i32(k.damage_bits)?;
+            w.write_i32(k.death_flags)?;
+            w.write_i32(k.crit_type)?;
+            w.write_u16(k.kill_streak_wep)?;
+            w.write_u16(k.kill_streak_total)?;
+            w.write_u16(k.kill_streak_victim)?;
+            w.write_u8(k.penetrate_count)?;
+            w.write_bool(k.silent_kill)
+        })?;
+        w.write_vec(&self.feed_events, |w, f| {
+            w.write_i32(f.tick)?;
+            w.write_u8(f.kind as u8)?;
+            w.write_str(&f.killer_name)?;
+            w.write_str(&f.assister_name)?;
+            w.write_str(&f.victim_name)?;
+            w.write_str(&f.weapon_or_info)?;
+            w.write_u8(f.killer_entity)?;
+            w.write_u8(f.assister_entity)?;
+            w.write_u8(f.victim_entity)?;
+            w.write_u8(f.killer_team)?;
+            w.write_u8(f.assister_team)?;
+            w.write_u8(f.victim_team)?;
+            w.write_bool(f.local_involved)?;
+            w.write_i32(f.custom_kill)?;
+            w.write_i32(f.damage_bits)?;
+            w.write_i32(f.death_flags)?;
+            w.write_i32(f.crit_type)?;
+            w.write_u16(f.streak_count)?;
+            w.write_u8(f.penetrate_count)?;
+            w.write_bool(f.silent_kill)?;
+            w.write_i32(f.extra_int)
+        })?;
+        w.write_vec(&self.damage_indicators, |w, d| {
+            w.write_i32(d.tick)?;
+            w.write_i16(d.damage)?;
+            w.write_f32x3(d.dir)
+        })?;
+        let write_wcs = |w: &mut crate::cache::BinWriter<W>,
+                         s: &WeaponCosmeticSpec|
+         -> std::io::Result<()> {
+            w.write_u16(s.item_def_index)?;
+            w.write_u16(s.paintkit_id)?;
+            w.write_u8(s.paintkit_wear)?;
+            w.write_u8(s.item_style)?;
+            w.write_u8(s.flags)?;
+            w.write_u64(s.paintkit_seed)
+        };
+        w.write_vec(&self.weapon_cosmetics, |w, s| write_wcs(w, s))?;
+        w.write_vec(&self.pov_cp_touch, |w, &(tk, cp)| {
+            w.write_i32(tk)?;
+            w.write_i8(cp)
+        })?;
+        w.write_vec(&self.anim_events, |w, a| {
+            w.write_i32(a.tick)?;
+            w.write_u8(a.entity_id)?;
+            w.write_u8(a.kind as u8)?;
+            w.write_u16(a.data)
+        })?;
+        w.write_vec(&self.highlights, |w, h| {
+            let kind_u8: u8 = match h.kind {
+                crate::analyzer::HighlightKind::MultiKill => 0,
+                crate::analyzer::HighlightKind::Airshot => 1,
+                crate::analyzer::HighlightKind::AirHeadshot => 2,
+                crate::analyzer::HighlightKind::UberDrop => 3,
+                crate::analyzer::HighlightKind::FlickHeadshot => 4,
+                crate::analyzer::HighlightKind::LongRangeDirect => 5,
+                crate::analyzer::HighlightKind::MarketGarden => 6,
+            };
+            w.write_u8(kind_u8)?;
+            w.write_u32(h.score)?;
+            w.write_i32(h.start_tick)?;
+            w.write_i32(h.peak_tick)?;
+            w.write_i32(h.end_tick)?;
+            w.write_str(&h.attacker)?;
+            w.write_u16(h.attacker_userid)?;
+            w.write_str(&h.victim)?;
+            w.write_str(&h.weapon)?;
+            w.write_str(&h.detail)?;
+            w.write_opt(h.attacker_pos.as_ref(), |w, &v| w.write_f32x3(v))?;
+            w.write_opt(h.victim_pos.as_ref(), |w, &v| w.write_f32x3(v))?;
+            w.write_opt(h.distance_hu.as_ref(), |w, &v| w.write_f32(v))?;
+            w.write_opt(h.airtime_ticks.as_ref(), |w, &v| w.write_u32(v))?;
+            w.write_opt(h.air_height_hu.as_ref(), |w, &v| w.write_f32(v))?;
+            w.write_opt(h.flick_deg.as_ref(), |w, &v| w.write_f32(v))?;
+            w.write_opt(h.uber_pct.as_ref(), |w, &v| w.write_f32(v))
+        })?;
+        w.write_vec(&self.clips, |w, c| {
+            w.write_i32(c.start_tick)?;
+            w.write_i32(c.peak_tick)?;
+            w.write_i32(c.end_tick)?;
+            w.write_u32(c.max_score)?;
+            w.write_str(&c.attacker)?;
+            w.write_u16(c.attacker_userid)?;
+            w.write_vec(&c.labels, |w, s| w.write_str(s))
+        })?;
+
+        // UsedDemoModels
+        w.write_pod_slice(&self.used_models.weapons)?;
+        w.write_pod_slice(&self.used_models.wearables)?;
+        w.write_vec(&self.used_models.projs, |w, &(mi, sk)| {
+            w.write_u16(mi)?;
+            w.write_i32(sk)
+        })?;
+        w.write_vec(&self.used_models.props, |w, &(mi, sk)| {
+            w.write_u16(mi)?;
+            w.write_i32(sk)
+        })?;
+        w.write_vec(&self.used_models.vm_seqs_by_arm_mi, |w, (mi, seqs)| {
+            w.write_u16(*mi)?;
+            w.write_pod_slice(seqs)
+        })?;
+        w.write_vec(
+            &self.used_models.weapon_cosmetics,
+            |w, (cid, mi, team, spec)| {
+                w.write_u16(*cid)?;
+                w.write_u16(*mi)?;
+                w.write_u8(*team)?;
+                write_wcs(w, spec)
+            },
+        )?;
+        for &b in &self.used_models.pov_classes {
+            w.write_bool(b)?;
+        }
+        Ok(())
+    }
+
+    fn read_binary(r: &mut crate::cache::BinReader) -> Option<Self> {
+        let header = DemoHeader {
+            demo_protocol: r.read_i32()?,
+            network_protocol: r.read_i32()?,
+            server_name: r.read_string()?,
+            client_name: r.read_string()?,
+            map_name: r.read_string()?,
+            game_directory: r.read_string()?,
+            playback_time: r.read_f32()?,
+            playback_ticks: r.read_i32()?,
+            playback_frames: r.read_i32()?,
+            signon_length: r.read_i32()?,
+        };
+        let tick_interval = r.read_f32()?;
+        let is_stv = r.read_bool()?;
+        let pov_entity_id = r.read_opt(|r| r.read_u16())?;
+        let player_names = r.read_vec(|r| r.read_string())?;
+        let model_precache = r.read_vec(|r| r.read_string())?;
+        let dynamic_models = r.read_vec(|r| r.read_string())?;
+        let materials = r.read_vec(|r| r.read_string())?;
+        let sound_precache = r.read_vec(|r| r.read_string())?;
+
+        let sounds: crate::cache::PodBuf<DemoSoundEvent> = r.read_pod_buf()?;
+
+        let packed_ticks: crate::cache::PodBuf<PackedTimelineTick> = r.read_pod_buf()?;
+        let ticks: Vec<TimelineTick> = packed_ticks.iter().map(|pt| pt.to_tick()).collect();
+
+        let pov_hud_states: crate::cache::PodBuf<PackedPovHud> = r.read_pod_buf()?;
+
+        let pov_bob_keys: crate::cache::PodBuf<PovBobKey> = r.read_pod_buf()?;
+
+        let player_tracks = r.read_vec(|r| {
+            let entity_id = r.read_u8()?;
+            let min_tick = r.read_i32()?;
+            let max_tick = r.read_i32()?;
+            let ticks: crate::cache::PodBuf<i32> = r.read_pod_buf()?;
+            let samples: crate::cache::PodBuf<PlayerSnapshot> = r.read_pod_buf()?;
+            let sim_lead: crate::cache::PodBuf<i8> = r.read_pod_buf()?;
+            let burn_runs = r.read_vec(|r| Some((r.read_i32()?, r.read_i32()?)))?;
+            if ticks.len() != samples.len() {
+                return None;
+            }
+            Some(PlayerTrack {
+                entity_id,
+                min_tick,
+                max_tick,
+                ticks,
+                samples,
+                sim_lead,
+                burn_runs,
+            })
+        })?;
+        let player_track_by_eid: [u16; 128] = r.read_pod()?;
+
+        let projectiles_flat: crate::cache::PodBuf<PackedProjectile> = r.read_pod_buf()?;
+
+        let prop_tracks = r.read_vec(|r| {
+            let entity_id = r.read_u16()?;
+            let min_tick = r.read_i32()?;
+            let max_tick = r.read_i32()?;
+            let ticks: crate::cache::PodBuf<i32> = r.read_pod_buf()?;
+            let states: crate::cache::PodBuf<PackedPropState> = r.read_pod_buf()?;
+            if ticks.len() != states.len() {
+                return None;
+            }
+            Some(DynamicPropTrack {
+                entity_id,
+                min_tick,
+                max_tick,
+                ticks,
+                states,
+            })
+        })?;
+
+        let observed_prop_seeds =
+            r.read_vec(|r| Some((r.read_u16()?, r.read_i32()?, r.read_f32x3()?)))?;
+
+        let objective_ticks: Vec<i32> = r.read_pod_vec()?;
+        let objective_states = r.read_vec(|r| {
+            Some(ObjectiveResourceState {
+                valid: r.read_bool()?,
+                num_control_points: r.read_u8()?,
+                owner: r.read_pod()?,
+                capping_team: r.read_pod()?,
+                cp_locked: r.read_u8()?,
+                cp_visible: r.read_u8()?,
+                cp_in_mini_round: r.read_u8()?,
+                path_distance: r.read_pod()?,
+                lazy_cap_perc: r.read_pod()?,
+                cp_blocked: r.read_u8()?,
+                num_team_members: r.read_pod()?,
+                team_icons: r.read_pod()?,
+                team_overlays: r.read_pod()?,
+                unlock_times: r.read_pod()?,
+                cp_timer_times: r.read_pod()?,
+                cap_layout: r.read_pod()?,
+                cap_layout_len: r.read_u8()?,
+                custom_pos_x: r.read_f32()?,
+                custom_pos_y: r.read_f32()?,
+                team_can_cap: r.read_pod()?,
+                team_can_cap_valid: r.read_bool()?,
+                prev_points: r.read_pod()?,
+            })
+        })?;
+
+        let match_hud_ticks: Vec<i32> = r.read_pod_vec()?;
+        let read_rt = |r: &mut crate::cache::BinReader| -> Option<crate::entity::RoundTimerState> {
+            Some(crate::entity::RoundTimerState {
+                active: r.read_bool()?,
+                end_time: r.read_f32()?,
+                time_remaining: r.read_f32()?,
+                max_length: r.read_i16()?,
+                paused: r.read_bool()?,
+                is_disabled: r.read_bool()?,
+                in_setup: r.read_bool()?,
+                show_in_hud: r.read_bool()?,
+                state: r.read_u8()?,
+            })
+        };
+        let read_tw =
+            |r: &mut crate::cache::BinReader| -> Option<crate::entity::TrainWatcherState> {
+                Some(crate::entity::TrainWatcherState {
+                    active: r.read_bool()?,
+                    progress: r.read_f32()?,
+                    speed_level: r.read_i8()?,
+                    num_cappers: r.read_u8()?,
+                    recede_time: r.read_f32()?,
+                    glow_ent: r.read_u16()?,
+                    team: r.read_u8()?,
+                })
+            };
+        let match_hud_states = r.read_vec(|r| {
+            let valid = r.read_bool()?;
+            let is_koth = r.read_bool()?;
+            let in_setup = r.read_bool()?;
+            let in_overtime = r.read_bool()?;
+            let round_state = r.read_u8()?;
+            let match_group_type = r.read_i8()?;
+            let server_tick_offset = r.read_i32()?;
+            let main_timer = read_rt(r)?;
+            let red_koth_timer = read_rt(r)?;
+            let blu_koth_timer = read_rt(r)?;
+            let escort = read_tw(r)?;
+            let escort_red = read_tw(r)?;
+            let red_score = r.read_i16()?;
+            let blu_score = r.read_i16()?;
+            let mut flags = [crate::entity::CaptureFlagState::default(); 2];
+            for fl in &mut flags {
+                *fl = crate::entity::CaptureFlagState {
+                    active: r.read_bool()?,
+                    team: r.read_u8()?,
+                    status: r.read_u8()?,
+                    owner_entity: r.read_u8()?,
+                    origin: r.read_f32x3()?,
+                };
+            }
+            Some(MatchHudState {
+                valid,
+                is_koth,
+                in_setup,
+                in_overtime,
+                round_state,
+                match_group_type,
+                server_tick_offset,
+                main_timer,
+                red_koth_timer,
+                blu_koth_timer,
+                escort,
+                escort_red,
+                red_score,
+                blu_score,
+                flags,
+                pr_connected_mask: r.read_u64()?,
+                pr_team: r.read_pod()?,
+                pr_class: r.read_pod()?,
+                pr_alive_mask: r.read_u64()?,
+                pr_health: r.read_pod()?,
+                pr_max_health: r.read_pod()?,
+                pr_respawn_time: r.read_pod()?,
+                pr_score: r.read_pod()?,
+                pr_streaks: r.read_pod()?,
+                map_reset_time: r.read_f32()?,
+                mp_timelimit_mins: r.read_i16()?,
+                mp_winlimit: r.read_u8()?,
+                is_attack_defend_map: r.read_bool()?,
+            })
+        })?;
+
+        let wearables_flat: crate::cache::PodBuf<WearableSnapshot> = r.read_pod_buf()?;
+        let medibeams_flat: crate::cache::PodBuf<MediBeamSnapshot> = r.read_pod_buf()?;
+
+        let explosions = r.read_vec(|r| {
+            let tick = r.read_i32()?;
+            let pos = r.read_f32x3()?;
+            let normal = r.read_f32x3()?;
+            let team = r.read_u8()?;
+            let is_crit = r.read_bool()?;
+            let radius_scale = r.read_f32()?;
+            let kind = match r.read_u8()? {
+                0 => ExplosionKind::MidAir,
+                1 => ExplosionKind::Wall,
+                2 => ExplosionKind::Flare,
+                3 => ExplosionKind::Building,
+                4 => ExplosionKind::Sapper,
+                5 => ExplosionKind::Jumper,
+                _ => return None,
+            };
+            Some(ExplosionEvent {
+                tick,
+                pos,
+                normal,
+                team,
+                is_crit,
+                radius_scale,
+                kind,
+                weapon_id: r.read_u16()?,
+                item_def_index: r.read_i16()?,
+                sound_type: r.read_u8()?,
+            })
+        })?;
+        let blood_events = r.read_vec(|r| {
+            Some(BloodEvent {
+                tick: r.read_i32()?,
+                pos: r.read_f32x3()?,
+                normal: r.read_f32x3()?,
+                entity_id: r.read_u16()?,
+            })
+        })?;
+        let ragdolls = r.read_vec(|r| {
+            Some(RagdollEvent {
+                tick: r.read_i32()?,
+                origin: r.read_f32x3()?,
+                force: r.read_f32x3()?,
+                vel: r.read_f32x3()?,
+                yaw: r.read_f32()?,
+                player_id: r.read_u8()?,
+                class_id: r.read_u8()?,
+                team: r.read_u8()?,
+                force_bone: r.read_i16()?,
+                damage_custom: r.read_u8()?,
+                head_scale: r.read_f32()?,
+                hand_scale: r.read_f32()?,
+                flags: r.read_u8()?,
+            })
+        })?;
+        let damage_numbers = r.read_vec(|r| {
+            let tick = r.read_i32()?;
+            let attacker_entity = r.read_u8()?;
+            let victim_entity = r.read_u16()?;
+            let victim_origin = r.read_f32x3()?;
+            let victim_center = r.read_f32x3()?;
+            let victim_scale = r.read_f32()?;
+            let damage = r.read_i16()?;
+            let is_large = r.read_bool()?;
+            let is_crit = r.read_bool()?;
+            let is_minicrit = r.read_bool()?;
+            let victim_stealthed = r.read_bool()?;
+            let kind = match r.read_u8()? {
+                0 => CombatTextKind::Damage,
+                1 => CombatTextKind::BuildingDamage,
+                2 => CombatTextKind::Healing,
+                3 => CombatTextKind::BuildingHealing,
+                _ => return None,
+            };
+            Some(DamageNumberEvent {
+                tick,
+                attacker_entity,
+                victim_entity,
+                victim_origin,
+                victim_center,
+                victim_scale,
+                damage,
+                is_large,
+                is_crit,
+                is_minicrit,
+                victim_stealthed,
+                kind,
+            })
+        })?;
+        let airblasts = r.read_vec(|r| {
+            Some(AirblastEvent {
+                tick: r.read_i32()?,
+                entity_id: r.read_u8()?,
+                origin: r.read_f32x3()?,
+                angles: r.read_f32x3()?,
+            })
+        })?;
+        let muzzle_flashes = r.read_vec(|r| {
+            let tick = r.read_i32()?;
+            let entity_id = r.read_u8()?;
+            let style = match r.read_u8()? {
+                0 => MuzzleFlashStyle::None,
+                1 => MuzzleFlashStyle::Scattergun,
+                2 => MuzzleFlashStyle::Shotgun,
+                3 => MuzzleFlashStyle::Pistol,
+                4 => MuzzleFlashStyle::Smg,
+                5 => MuzzleFlashStyle::SniperRifle,
+                6 => MuzzleFlashStyle::Revolver,
+                7 => MuzzleFlashStyle::Syringe,
+                8 => MuzzleFlashStyle::GrenadeLauncher,
+                9 => MuzzleFlashStyle::PipeLauncher,
+                10 => MuzzleFlashStyle::FlareGun,
+                11 => MuzzleFlashStyle::Minigun,
+                _ => return None,
+            };
+            Some(MuzzleFlashEvent {
+                tick,
+                entity_id,
+                style,
+            })
+        })?;
+        let tracers = r.read_vec(|r| {
+            let tick = r.read_i32()?;
+            let entity_id = r.read_u8()?;
+            let team = r.read_u8()?;
+            let style = match r.read_u8()? {
+                0 => BulletTracerStyle::None,
+                1 => BulletTracerStyle::Minigun,
+                2 => BulletTracerStyle::Scattergun,
+                3 => BulletTracerStyle::Shotgun,
+                4 => BulletTracerStyle::Pistol,
+                5 => BulletTracerStyle::Shortstop,
+                6 => BulletTracerStyle::SmgRevolver,
+                _ => return None,
+            };
+            Some(BulletShotEvent {
+                tick,
+                entity_id,
+                team,
+                style,
+                origin: r.read_f32x3()?,
+                pitch: r.read_f32()?,
+                yaw: r.read_f32()?,
+                spread: r.read_f32()?,
+                seed: r.read_u8()?,
+                is_crit: r.read_bool()?,
+                from_te: r.read_bool()?,
+                shot_seq: r.read_u32()?,
+            })
+        })?;
+        let sniper_rails = r.read_vec(|r| {
+            Some(SniperRailEvent {
+                tick: r.read_i32()?,
+                start_pos: r.read_f32x3()?,
+                end_pos: r.read_f32x3()?,
+                team: r.read_u8()?,
+                is_classic: r.read_bool()?,
+            })
+        })?;
+        let kills = r.read_vec(|r| {
+            Some(KillMarker {
+                tick: r.read_i32()?,
+                attacker: r.read_string()?,
+                assister: r.read_string()?,
+                victim: r.read_string()?,
+                weapon: r.read_string()?,
+                attacker_entity: r.read_u8()?,
+                assister_entity: r.read_u8()?,
+                victim_entity: r.read_u8()?,
+                attacker_team: r.read_u8()?,
+                assister_team: r.read_u8()?,
+                victim_team: r.read_u8()?,
+                custom_kill: r.read_i32()?,
+                damage_bits: r.read_i32()?,
+                death_flags: r.read_i32()?,
+                crit_type: r.read_i32()?,
+                kill_streak_wep: r.read_u16()?,
+                kill_streak_total: r.read_u16()?,
+                kill_streak_victim: r.read_u16()?,
+                penetrate_count: r.read_u8()?,
+                silent_kill: r.read_bool()?,
+            })
+        })?;
+        let feed_events = r.read_vec(|r| {
+            let tick = r.read_i32()?;
+            let kind = match r.read_u8()? {
+                0 => HudFeedKind::Kill,
+                1 => HudFeedKind::ObjectDestroyed,
+                2 => HudFeedKind::PointCaptured,
+                3 => HudFeedKind::CaptureBlocked,
+                4 => HudFeedKind::FlagEvent,
+                5 => HudFeedKind::Domination,
+                6 => HudFeedKind::Revenge,
+                7 => HudFeedKind::StreakBanner,
+                8 => HudFeedKind::StreakEndedBanner,
+                _ => return None,
+            };
+            Some(HudFeedEvent {
+                tick,
+                kind,
+                killer_name: r.read_string()?,
+                assister_name: r.read_string()?,
+                victim_name: r.read_string()?,
+                weapon_or_info: r.read_string()?,
+                killer_entity: r.read_u8()?,
+                assister_entity: r.read_u8()?,
+                victim_entity: r.read_u8()?,
+                killer_team: r.read_u8()?,
+                assister_team: r.read_u8()?,
+                victim_team: r.read_u8()?,
+                local_involved: r.read_bool()?,
+                custom_kill: r.read_i32()?,
+                damage_bits: r.read_i32()?,
+                death_flags: r.read_i32()?,
+                crit_type: r.read_i32()?,
+                streak_count: r.read_u16()?,
+                penetrate_count: r.read_u8()?,
+                silent_kill: r.read_bool()?,
+                extra_int: r.read_i32()?,
+            })
+        })?;
+        let damage_indicators = r.read_vec(|r| {
+            Some(DamageIndicatorEvent {
+                tick: r.read_i32()?,
+                damage: r.read_i16()?,
+                dir: r.read_f32x3()?,
+            })
+        })?;
+        let read_wcs = |r: &mut crate::cache::BinReader| -> Option<WeaponCosmeticSpec> {
+            Some(WeaponCosmeticSpec {
+                item_def_index: r.read_u16()?,
+                paintkit_id: r.read_u16()?,
+                paintkit_wear: r.read_u8()?,
+                item_style: r.read_u8()?,
+                flags: r.read_u8()?,
+                paintkit_seed: r.read_u64()?,
+            })
+        };
+        let weapon_cosmetics = r.read_vec(read_wcs)?;
+        let pov_cp_touch = r.read_vec(|r| Some((r.read_i32()?, r.read_i8()?)))?;
+        let anim_events = r.read_vec(|r| {
+            let tick = r.read_i32()?;
+            let entity_id = r.read_u8()?;
+            let kind = match r.read_u8()? {
+                0 => PlayerAnimEventKind::AttackPrimary,
+                1 => PlayerAnimEventKind::AttackSecondary,
+                2 => PlayerAnimEventKind::AttackPre,
+                3 => PlayerAnimEventKind::AttackPost,
+                4 => PlayerAnimEventKind::AttackPrimarySuper,
+                5 => PlayerAnimEventKind::Reload,
+                6 => PlayerAnimEventKind::ReloadLoop,
+                7 => PlayerAnimEventKind::ReloadEnd,
+                8 => PlayerAnimEventKind::Jump,
+                9 => PlayerAnimEventKind::DoubleJump,
+                10 => PlayerAnimEventKind::JumpLand,
+                11 => PlayerAnimEventKind::Flinch,
+                _ => return None,
+            };
+            Some(PlayerAnimEvent {
+                tick,
+                entity_id,
+                kind,
+                data: r.read_u16()?,
+            })
+        })?;
+        let highlights = r.read_vec(|r| {
+            let kind = match r.read_u8()? {
+                0 => crate::analyzer::HighlightKind::MultiKill,
+                1 => crate::analyzer::HighlightKind::Airshot,
+                2 => crate::analyzer::HighlightKind::AirHeadshot,
+                3 => crate::analyzer::HighlightKind::UberDrop,
+                4 => crate::analyzer::HighlightKind::FlickHeadshot,
+                5 => crate::analyzer::HighlightKind::LongRangeDirect,
+                6 => crate::analyzer::HighlightKind::MarketGarden,
+                _ => return None,
+            };
+            Some(Highlight {
+                kind,
+                score: r.read_u32()?,
+                start_tick: r.read_i32()?,
+                peak_tick: r.read_i32()?,
+                end_tick: r.read_i32()?,
+                attacker: r.read_string()?,
+                attacker_userid: r.read_u16()?,
+                victim: r.read_string()?,
+                weapon: r.read_string()?,
+                detail: r.read_string()?,
+                attacker_pos: r.read_opt(|r| r.read_f32x3())?,
+                victim_pos: r.read_opt(|r| r.read_f32x3())?,
+                distance_hu: r.read_opt(|r| r.read_f32())?,
+                airtime_ticks: r.read_opt(|r| r.read_u32())?,
+                air_height_hu: r.read_opt(|r| r.read_f32())?,
+                flick_deg: r.read_opt(|r| r.read_f32())?,
+                uber_pct: r.read_opt(|r| r.read_f32())?,
+            })
+        })?;
+        let clips = r.read_vec(|r| {
+            Some(ClipWindow {
+                start_tick: r.read_i32()?,
+                peak_tick: r.read_i32()?,
+                end_tick: r.read_i32()?,
+                max_score: r.read_u32()?,
+                attacker: r.read_string()?,
+                attacker_userid: r.read_u16()?,
+                labels: r.read_vec(|r| r.read_string())?,
+            })
+        })?;
+
+        let used_weapons: Vec<u16> = r.read_pod_vec()?;
+        let used_wearables: Vec<u16> = r.read_pod_vec()?;
+        let used_projs = r.read_vec(|r| Some((r.read_u16()?, r.read_i32()?)))?;
+        let used_props = r.read_vec(|r| Some((r.read_u16()?, r.read_i32()?)))?;
+        let vm_seqs_by_arm_mi = r.read_vec(|r| Some((r.read_u16()?, r.read_pod_vec()?)))?;
+        let used_wc = r.read_vec(|r| {
+            Some((r.read_u16()?, r.read_u16()?, r.read_u8()?, read_wcs(r)?))
+        })?;
+        let mut pov_classes = [false; 10];
+        for b in &mut pov_classes {
+            *b = r.read_bool()?;
+        }
+        let used_models = UsedDemoModels {
+            weapons: used_weapons,
+            wearables: used_wearables,
+            projs: used_projs,
+            props: used_props,
+            vm_seqs_by_arm_mi,
+            weapon_cosmetics: used_wc,
+            pov_classes,
+        };
+
+        Some(Self {
+            header,
+            tick_interval,
+            is_stv,
+            pov_entity_id,
+            player_names,
+            model_precache,
+            dynamic_models,
+            materials,
+            sound_precache,
+            sounds,
+            ticks,
+            pov_hud_states,
+            pov_bob_keys: pov_bob_keys.into(),
+            player_tracks,
+            player_track_by_eid,
+            projectiles_flat,
+            prop_tracks,
+            observed_prop_seeds,
+            objective_ticks,
+            objective_states,
+            match_hud_ticks,
+            match_hud_states,
+            wearables_flat: wearables_flat.into(),
+            medibeams_flat: medibeams_flat.into(),
+            explosions,
+            blood_events,
+            ragdolls,
+            damage_numbers,
+            airblasts,
+            muzzle_flashes,
+            tracers,
+            sniper_rails,
+            kills,
+            feed_events,
+            damage_indicators,
+            weapon_cosmetics,
+            pov_cp_touch,
+            anim_events,
+            highlights,
+            clips,
+            used_models,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6625,6 +8252,7 @@ mod tests {
             vel,
             pitch,
             yaw,
+            _pad: [0; 3],
         }
     }
 
@@ -6656,9 +8284,9 @@ mod tests {
             entity_id: eid,
             min_tick,
             max_tick,
-            ticks,
-            samples,
-            sim_lead: Vec::new(),
+            ticks: ticks.into(),
+            samples: samples.into(),
+            sim_lead: crate::cache::PodBuf::new(),
             burn_runs,
         }
     }
@@ -6886,7 +8514,7 @@ mod tests {
 
         let mut tracks_b: Vec<PlayerTrack> = tracks_a
             .iter()
-            .map(|tr| mk_track(tr.entity_id, tr.ticks.clone(), tr.samples.clone()))
+            .map(|tr| mk_track(tr.entity_id, tr.ticks.to_vec(), tr.samples.to_vec()))
             .collect();
         let mut ev_a = vec![PlayerAnimEvent {
             tick: 120,
@@ -6907,8 +8535,8 @@ mod tests {
                 .map(|ev| ev.tick)
                 .collect();
             let mut lead = vec![0i8; tr.samples.len()];
-            smooth_entity_track(&tr.ticks, &mut tr.samples, sims, &[], &mut lead, dt, &mut sc);
-            finalize_entity_track_jumps(eid, &tr.ticks, &mut tr.samples, &jump_ticks, &[], dt, &mut extra_a);
+            smooth_entity_track(&tr.ticks, tr.samples.make_mut(), sims, &[], &mut lead, dt, &mut sc);
+            finalize_entity_track_jumps(eid, &tr.ticks, tr.samples.make_mut(), &jump_ticks, &[], dt, &mut extra_a);
         }
         ev_a.extend(extra_a);
         ev_a.sort_by_key(|e| (e.tick, e.entity_id));
@@ -6983,10 +8611,10 @@ mod tests {
             dynamic_models: Vec::new(),
             materials: Vec::new(),
             sound_precache: Vec::new(),
-            sounds: Vec::new(),
+            sounds: crate::cache::PodBuf::new(),
             ticks: vec![mk_tick(10), mk_tick(11), mk_tick(12), mk_tick(13)],
-            pov_hud_states: Vec::new(),
-            pov_bob_keys: Vec::new(),
+            pov_hud_states: crate::cache::PodBuf::new(),
+            pov_bob_keys: crate::cache::PodBuf::new(),
             player_tracks: vec![mk_track(
                 2,
                 vec![10, 11, 13],
@@ -6997,27 +8625,28 @@ mod tests {
                 ],
             )],
             player_track_by_eid: [u16::MAX; 128],
-            projectiles_flat: Vec::new(),
+            projectiles_flat: crate::cache::PodBuf::new(),
             prop_tracks: vec![
                 // Static prop present for entire demo
                 DynamicPropTrack {
                     entity_id: 100,
                     min_tick: 10,
                     max_tick: i32::MAX,
-                    ticks: vec![10],
-                    states: vec![Some(mk_prop(100, 50.0, 90.0))],
+                    ticks: vec![10].into(),
+                    states: vec![PackedPropState::from_opt(Some(mk_prop(100, 50.0, 90.0)))].into(),
                 },
                 // Moving prop that disappears at tick 12
                 DynamicPropTrack {
                     entity_id: 101,
                     min_tick: 10,
                     max_tick: 11,
-                    ticks: vec![10, 11, 12],
+                    ticks: vec![10, 11, 12].into(),
                     states: vec![
-                        Some(mk_prop(101, 0.0, 350.0)),
-                        Some(mk_prop(101, 20.0, 10.0)),
-                        None,
-                    ],
+                        PackedPropState::from_opt(Some(mk_prop(101, 0.0, 350.0))),
+                        PackedPropState::from_opt(Some(mk_prop(101, 20.0, 10.0))),
+                        PackedPropState::NONE,
+                    ]
+                    .into(),
                 },
             ],
             observed_prop_seeds: Vec::new(),
@@ -7025,8 +8654,8 @@ mod tests {
             objective_states: Vec::new(),
             match_hud_ticks: Vec::new(),
             match_hud_states: Vec::new(),
-            wearables_flat: Vec::new(),
-            medibeams_flat: Vec::new(),
+            wearables_flat: crate::cache::PodBuf::new(),
+            medibeams_flat: crate::cache::PodBuf::new(),
             explosions: Vec::new(),
             blood_events: Vec::new(),
             ragdolls: Vec::new(),
@@ -7233,21 +8862,21 @@ mod tests {
             dynamic_models: Vec::new(),
             materials: Vec::new(),
             sound_precache: Vec::new(),
-            sounds: Vec::new(),
+            sounds: crate::cache::PodBuf::new(),
             ticks,
-            pov_hud_states: Vec::new(),
-            pov_bob_keys,
+            pov_hud_states: crate::cache::PodBuf::new(),
+            pov_bob_keys: crate::cache::PodBuf::Vec(pov_bob_keys),
             player_tracks,
             player_track_by_eid: [u16::MAX; 128],
-            projectiles_flat: Vec::new(),
+            projectiles_flat: crate::cache::PodBuf::new(),
             prop_tracks: Vec::new(),
             observed_prop_seeds: Vec::new(),
             objective_ticks: Vec::new(),
             objective_states: Vec::new(),
             match_hud_ticks: Vec::new(),
             match_hud_states: Vec::new(),
-            wearables_flat: Vec::new(),
-            medibeams_flat: Vec::new(),
+            wearables_flat: crate::cache::PodBuf::new(),
+            medibeams_flat: crate::cache::PodBuf::new(),
             explosions: Vec::new(),
             blood_events: Vec::new(),
             ragdolls: Vec::new(),
@@ -7472,21 +9101,25 @@ mod tests {
             dynamic_models: Vec::new(),
             materials: Vec::new(),
             sound_precache: Vec::new(),
-            sounds: Vec::new(),
+            sounds: crate::cache::PodBuf::new(),
             ticks,
-            pov_hud_states: Vec::new(),
-            pov_bob_keys: Vec::new(),
+            pov_hud_states: crate::cache::PodBuf::new(),
+            pov_bob_keys: crate::cache::PodBuf::new(),
             player_tracks: Vec::new(),
             player_track_by_eid: [u16::MAX; 128],
-            projectiles_flat: projs,
+            projectiles_flat: projs
+                .into_iter()
+                .map(PackedProjectile::from_snap)
+                .collect::<Vec<_>>()
+                .into(),
             prop_tracks: Vec::new(),
             observed_prop_seeds: Vec::new(),
             objective_ticks: Vec::new(),
             objective_states: Vec::new(),
             match_hud_ticks: Vec::new(),
             match_hud_states: Vec::new(),
-            wearables_flat: Vec::new(),
-            medibeams_flat: Vec::new(),
+            wearables_flat: crate::cache::PodBuf::new(),
+            medibeams_flat: crate::cache::PodBuf::new(),
             explosions: Vec::new(),
             blood_events: Vec::new(),
             ragdolls: Vec::new(),
@@ -7648,21 +9281,21 @@ mod tests {
             dynamic_models: Vec::new(),
             materials: Vec::new(),
             sound_precache: Vec::new(),
-            sounds: Vec::new(),
+            sounds: crate::cache::PodBuf::new(),
             ticks: Vec::new(),
-            pov_hud_states: Vec::new(),
-            pov_bob_keys: Vec::new(),
+            pov_hud_states: crate::cache::PodBuf::new(),
+            pov_bob_keys: crate::cache::PodBuf::new(),
             player_tracks: vec![mk_track(19, vec![100, 105, 110], vec![s_fire, s_fire, s_fire])],
             player_track_by_eid: [u16::MAX; 128],
-            projectiles_flat: Vec::new(),
+            projectiles_flat: crate::cache::PodBuf::new(),
             prop_tracks: Vec::new(),
             observed_prop_seeds: Vec::new(),
             objective_ticks: Vec::new(),
             objective_states: Vec::new(),
             match_hud_ticks: Vec::new(),
             match_hud_states: Vec::new(),
-            wearables_flat: Vec::new(),
-            medibeams_flat: Vec::new(),
+            wearables_flat: crate::cache::PodBuf::new(),
+            medibeams_flat: crate::cache::PodBuf::new(),
             explosions: Vec::new(),
             blood_events: Vec::new(),
             ragdolls: Vec::new(),
@@ -7747,13 +9380,13 @@ mod tests {
             dynamic_models: Vec::new(),
             materials: Vec::new(),
             sound_precache: Vec::new(),
-            sounds: Vec::new(),
+            sounds: crate::cache::PodBuf::new(),
             ticks,
-            pov_hud_states: Vec::new(),
-            pov_bob_keys: Vec::new(),
+            pov_hud_states: crate::cache::PodBuf::new(),
+            pov_bob_keys: crate::cache::PodBuf::new(),
             player_tracks: vec![p_short, p_long, p_tele],
             player_track_by_eid: [u16::MAX; 128],
-            projectiles_flat: Vec::new(),
+            projectiles_flat: crate::cache::PodBuf::new(),
             prop_tracks: Vec::new(),
             observed_prop_seeds: Vec::new(),
             objective_ticks: vec![5, 25],
@@ -7783,8 +9416,8 @@ mod tests {
             ],
             match_hud_ticks: Vec::new(),
             match_hud_states: Vec::new(),
-            wearables_flat: Vec::new(),
-            medibeams_flat: Vec::new(),
+            wearables_flat: crate::cache::PodBuf::new(),
+            medibeams_flat: crate::cache::PodBuf::new(),
             explosions: Vec::new(),
             blood_events: Vec::new(),
             ragdolls: Vec::new(),
@@ -7865,7 +9498,7 @@ mod tests {
                 let mut sentry_active_overlays = 0usize;
                 for tr in &tl.prop_tracks {
                     let mut prev_yaw: Option<f32> = None;
-                    for st in tr.states.iter().flatten() {
+                    for st in tr.states.iter().filter_map(|p| p.to_opt()) {
                         let mpath = tl
                             .model_precache
                             .get(st.model_index as usize)
@@ -7958,13 +9591,13 @@ mod tests {
             dynamic_models: Vec::new(),
             materials: Vec::new(),
             sound_precache: Vec::new(),
-            sounds: Vec::new(),
+            sounds: crate::cache::PodBuf::new(),
             ticks: (10..=14).map(mk_tick).collect(),
-            pov_hud_states: Vec::new(),
-            pov_bob_keys: Vec::new(),
+            pov_hud_states: crate::cache::PodBuf::new(),
+            pov_bob_keys: crate::cache::PodBuf::new(),
             player_tracks: Vec::new(),
             player_track_by_eid: [u16::MAX; 128],
-            projectiles_flat: Vec::new(),
+            projectiles_flat: crate::cache::PodBuf::new(),
             prop_tracks: vec![DynamicPropTrack {
                 entity_id: 200,
                 min_tick: 10,
@@ -7973,19 +9606,20 @@ mod tests {
                 // Pitch sweeps 0.1 -> 0.9 (must stay linear at 0.5, NOT wrap!)
                 // Yaw wraps 0.96 -> 0.04 (must take shortest path across 0.0!)
                 // Overlay fire cycle wraps 0.90 -> 0.10 while weight fades 1.0 -> 0.5
-                ticks: vec![10, 14],
+                ticks: vec![10, 14].into(),
                 states: vec![
-                    Some(mk_sentry(0.90, 0.10, 0.96, 0.90, 1.0)),
-                    Some(mk_sentry(0.10, 0.90, 0.04, 0.10, 0.5)),
-                ],
+                    PackedPropState::from_opt(Some(mk_sentry(0.90, 0.10, 0.96, 0.90, 1.0))),
+                    PackedPropState::from_opt(Some(mk_sentry(0.10, 0.90, 0.04, 0.10, 0.5))),
+                ]
+                .into(),
             }],
             observed_prop_seeds: Vec::new(),
             objective_ticks: Vec::new(),
             objective_states: Vec::new(),
             match_hud_ticks: Vec::new(),
             match_hud_states: Vec::new(),
-            wearables_flat: Vec::new(),
-            medibeams_flat: Vec::new(),
+            wearables_flat: crate::cache::PodBuf::new(),
+            medibeams_flat: crate::cache::PodBuf::new(),
             explosions: Vec::new(),
             blood_events: Vec::new(),
             ragdolls: Vec::new(),
@@ -8080,21 +9714,25 @@ mod tests {
             dynamic_models: Vec::new(),
             materials: Vec::new(),
             sound_precache: Vec::new(),
-            sounds: Vec::new(),
+            sounds: crate::cache::PodBuf::new(),
             ticks: vec![t0, t1, t2],
-            pov_hud_states,
-            pov_bob_keys: Vec::new(),
+            pov_hud_states: pov_hud_states
+                .into_iter()
+                .map(PackedPovHud::from_snap)
+                .collect::<Vec<_>>()
+                .into(),
+            pov_bob_keys: crate::cache::PodBuf::new(),
             player_tracks: Vec::new(),
             player_track_by_eid: [u16::MAX; 128],
-            projectiles_flat: Vec::new(),
+            projectiles_flat: crate::cache::PodBuf::new(),
             prop_tracks: Vec::new(),
             observed_prop_seeds: Vec::new(),
             objective_ticks: Vec::new(),
             objective_states: Vec::new(),
             match_hud_ticks: Vec::new(),
             match_hud_states: Vec::new(),
-            wearables_flat: Vec::new(),
-            medibeams_flat: Vec::new(),
+            wearables_flat: crate::cache::PodBuf::new(),
+            medibeams_flat: crate::cache::PodBuf::new(),
             explosions: Vec::new(),
             blood_events: Vec::new(),
             ragdolls: Vec::new(),
@@ -8491,6 +10129,7 @@ mod cloak_tests {
             vel: [0.0; 3],
             pitch: 0.0,
             yaw: 0.0,
+            _pad: [0; 3],
         };
         let make_proj = |x: f32| ProjectileSnapshot {
             entity_id: 50,
@@ -8543,50 +10182,53 @@ mod cloak_tests {
             dynamic_models: Vec::new(),
             materials: Vec::new(),
             sound_precache: Vec::new(),
-            sounds: Vec::new(),
+            sounds: crate::cache::PodBuf::new(),
             ticks: (100..=110)
                 .enumerate()
                 .map(|(i, t)| make_tick(t, (t - 100) as f32 * 10.0, i as u32))
                 .collect(),
-            pov_hud_states: Vec::new(),
-            pov_bob_keys: Vec::new(),
+            pov_hud_states: crate::cache::PodBuf::new(),
+            pov_bob_keys: crate::cache::PodBuf::new(),
             player_tracks: vec![
                 PlayerTrack {
                     entity_id: 1,
                     min_tick: 100,
                     max_tick: 110,
-                    ticks: (100..=110).collect(),
+                    ticks: (100..=110).collect::<Vec<_>>().into(),
                     samples: (100..=110)
                         .map(|t| make_player(1, (t - 100) as f32 * 10.0, true))
-                        .collect(),
-                    sim_lead: vec![0; 11],
+                        .collect::<Vec<_>>()
+                        .into(),
+                    sim_lead: vec![0; 11].into(),
                     burn_runs: Vec::new(),
                 },
                 PlayerTrack {
                     entity_id: 2,
                     min_tick: 100,
                     max_tick: 110,
-                    ticks: (100..=110).collect(),
+                    ticks: (100..=110).collect::<Vec<_>>().into(),
                     samples: (100..=110)
                         .map(|t| make_player(2, 500.0 + (t - 100) as f32 * 10.0, false))
-                        .collect(),
+                        .collect::<Vec<_>>()
+                        .into(),
                     // Simulates online player whose m_flSimulationTime sits +4 ticks ahead of server_tick
-                    sim_lead: vec![4; 11],
+                    sim_lead: vec![4; 11].into(),
                     burn_runs: Vec::new(),
                 },
             ],
             player_track_by_eid: [u16::MAX; 128],
             projectiles_flat: (100..=110)
-                .map(|t| make_proj(1000.0 + (t - 100) as f32 * 20.0))
-                .collect(),
+                .map(|t| PackedProjectile::from_snap(make_proj(1000.0 + (t - 100) as f32 * 20.0)))
+                .collect::<Vec<_>>()
+                .into(),
             prop_tracks: Vec::new(),
             observed_prop_seeds: Vec::new(),
             objective_ticks: Vec::new(),
             objective_states: Vec::new(),
             match_hud_ticks: Vec::new(),
             match_hud_states: Vec::new(),
-            wearables_flat: Vec::new(),
-            medibeams_flat: Vec::new(),
+            wearables_flat: crate::cache::PodBuf::new(),
+            medibeams_flat: crate::cache::PodBuf::new(),
             explosions: Vec::new(),
             blood_events: Vec::new(),
             ragdolls: Vec::new(),
@@ -8635,7 +10277,7 @@ mod cloak_tests {
             let ti = (t - 100) as usize;
             tl.ticks[ti].pov_obs_mode = if t >= 106 { 4 } else { 5 };
             tl.ticks[ti].pov_obs_target = 2;
-            tl.player_tracks[1].samples[ti].yaw = 100.0 + (t - 100) as f32 * 5.0;
+            tl.player_tracks[1].samples.make_mut()[ti].yaw = 100.0 + (t - 100) as f32 * 5.0;
         }
         tl.sample_into_with_interp(109.0, 0.015152, &mut f);
         assert!(
@@ -8659,15 +10301,15 @@ mod cloak_tests {
         // `OBS_MODE_CHASE` uses exact `GetChaseCamViewOffset`: 72 HU standing / 45 HU ducking.
         // (`PlayerSnapshot::flags`: bit0=alive, bit1=airborne, bit2=pov, bit3=ducking.)
         tl.ticks[9].pov_obs_mode = 5;
-        tl.player_tracks[1].samples[3].flags = 1; // alive, standing
+        tl.player_tracks[1].samples.make_mut()[3].flags = 1; // alive, standing
         tl.sample_into_with_interp(109.0, 0.015152, &mut f);
         assert!((f.pov_origin[2] - 72.0).abs() < 1e-3, "standing chase eye_z=72, got {}", f.pov_origin[2]);
-        tl.player_tracks[1].samples[3].flags = 1 | 8; // alive + ducking
+        tl.player_tracks[1].samples.make_mut()[3].flags = 1 | 8; // alive + ducking
         tl.sample_into_with_interp(109.0, 0.015152, &mut f);
         assert!((f.pov_origin[2] - 45.0).abs() < 1e-3, "ducking chase eye_z=45, got {}", f.pov_origin[2]);
 
         // Projectile per-entity `sim_lead`: +3 ticks on top of base(2) -> 109 - 5 = 104 (`1080.0`).
-        for pr in &mut tl.projectiles_flat {
+        for pr in tl.projectiles_flat.make_mut() {
             pr.sim_lead = 3;
         }
         tl.sample_into_with_interp(109.0, 0.015152, &mut f);
@@ -8679,7 +10321,7 @@ mod cloak_tests {
 
         // Mid-air crouch-jump bone Z smoothing (`C_TFPlayer::BuildTransformations`, `m_bDuckJumpInterp`):
         // ticks 100..=104 alive+airborne standing (flags=1|2), ticks 105..=110 alive+airborne ducking (flags=1|2|8).
-        for (i, s) in tl.player_tracks[1].samples.iter_mut().enumerate() {
+        for (i, s) in tl.player_tracks[1].samples.make_mut().iter_mut().enumerate() {
             s.flags = if i < 5 { 1 | 2 } else { 1 | 2 | 8 };
         }
         // At exact duck edge (t=105.0, dt=0.0s): counter-shift is -20.0 HU.
@@ -8689,7 +10331,7 @@ mod cloak_tests {
         // Grounded player always returns 0.0 HU.
         assert_eq!(tl.duck_jump_z_offset(2, 105.0, false, true), 0.0);
         // Mid-air unduck (ducking -> standing at t=105): counter-shift is +20.0 HU -> +10.0 HU.
-        for (i, s) in tl.player_tracks[1].samples.iter_mut().enumerate() {
+        for (i, s) in tl.player_tracks[1].samples.make_mut().iter_mut().enumerate() {
             s.flags = if i < 5 { 1 | 2 | 8 } else { 1 | 2 };
         }
         assert!((tl.duck_jump_z_offset(2, 105.0, true, false) - 20.0).abs() < 0.01);
@@ -8733,7 +10375,7 @@ mod cloak_tests {
             entity_id: 5,
             min_tick: 95,
             max_tick: 115,
-            ticks: (95..=115).collect(),
+            ticks: (95..=115).collect::<Vec<_>>().into(),
             samples: (95..=115)
                 .map(|t| PlayerSnapshot {
                     entity_id: 5,
@@ -8752,9 +10394,11 @@ mod cloak_tests {
                     vel: [0.0; 3],
                     pitch: 0.0,
                     yaw: 0.0,
+                    _pad: [0; 3],
                 })
-                .collect(),
-            sim_lead: Vec::new(),
+                .collect::<Vec<_>>()
+                .into(),
+            sim_lead: crate::cache::PodBuf::new(),
             burn_runs: Vec::new(),
         }];
 

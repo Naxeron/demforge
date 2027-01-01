@@ -1,23 +1,203 @@
 //! Valve VGUI2 localized string table (`resource/tf_english.txt` + custom HUD overrides)
 //! and `%variable%` dialog-variable interpolation.
 
-use crate::fxhash::FxHashMap;
+use crate::fxhash::{hash_bytes, FxHashMap};
 use crate::vgui2::fs::VguiFs;
 use crate::vgui2::kv::{load_kv_file, KvValue};
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct FlatLocEntryPod {
+    hash: u64,
+    k_ofs: u32,
+    v_ofs: u32,
+    k_len: u16,
+    v_len: u16,
+    _pad: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<FlatLocEntryPod>() == 24);
+unsafe impl crate::cache::Pod for FlatLocEntryPod {}
+
+const LOC_CACHE_MAGIC: &[u8; 8] = b"DFLOC001";
+
+#[derive(Debug, Default)]
+struct FlatLocStore {
+    arena: Vec<u8>,
+    entries: Vec<FlatLocEntryPod>,
+    slots: Vec<u32>,
+    mask: usize,
+}
+
+impl FlatLocStore {
+    fn from_map(tokens: &FxHashMap<String, String>) -> Self {
+        let n = tokens.len();
+        if n == 0 {
+            return Self::default();
+        }
+        let total_bytes: usize = tokens.iter().map(|(k, v)| k.len() + v.len()).sum();
+        let mut arena = Vec::with_capacity(total_bytes);
+        let mut entries = Vec::with_capacity(n);
+        let cap = (n * 2).next_power_of_two().max(16);
+        let mask = cap - 1;
+        let mut slots = vec![0u32; cap];
+
+        for (k, v) in tokens {
+            let kb = k.as_bytes();
+            let vb = v.as_bytes();
+            if kb.len() > u16::MAX as usize || vb.len() > u16::MAX as usize {
+                continue;
+            }
+            let k_ofs = arena.len() as u32;
+            arena.extend_from_slice(kb);
+            let v_ofs = arena.len() as u32;
+            arena.extend_from_slice(vb);
+            let hash = hash_bytes(kb);
+            let idx = entries.len();
+            entries.push(FlatLocEntryPod {
+                hash,
+                k_ofs,
+                v_ofs,
+                k_len: kb.len() as u16,
+                v_len: vb.len() as u16,
+                _pad: 0,
+            });
+            let mut slot = (hash as usize) & mask;
+            while slots[slot] != 0 {
+                slot = (slot + 1) & mask;
+            }
+            slots[slot] = (idx as u32) + 1;
+        }
+        Self {
+            arena,
+            entries,
+            slots,
+            mask,
+        }
+    }
+
+    #[inline]
+    fn get(&self, key: &str) -> Option<&str> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let kb = key.as_bytes();
+        let h = hash_bytes(kb);
+        let mut slot = (h as usize) & self.mask;
+        loop {
+            let cur = self.slots[slot];
+            if cur == 0 {
+                return None;
+            }
+            let e = self.entries[(cur - 1) as usize];
+            if e.hash == h && e.k_len as usize == kb.len() {
+                let ko = e.k_ofs as usize;
+                if &self.arena[ko..ko + kb.len()] == kb {
+                    let vo = e.v_ofs as usize;
+                    let vl = e.v_len as usize;
+                    // SAFETY: `arena` only stores valid UTF-8 slices validated on write/load.
+                    return Some(unsafe {
+                        std::str::from_utf8_unchecked(&self.arena[vo..vo + vl])
+                    });
+                }
+            }
+            slot = (slot + 1) & self.mask;
+        }
+    }
+
+    fn load_cached(path: &Path, fp: u64) -> Option<Self> {
+        let mut r = crate::cache::BinReader::open(
+            path,
+            LOC_CACHE_MAGIC,
+            crate::cache::CACHE_ABI_VERSION,
+            fp,
+        )?;
+        let mask = r.read_usize()?;
+        let arena: Vec<u8> = r.read_pod_vec()?;
+        let entries: Vec<FlatLocEntryPod> = r.read_pod_vec()?;
+        let slots: Vec<u32> = r.read_pod_vec()?;
+        if !r.is_eof() {
+            return None;
+        }
+        if !slots.is_empty() && (slots.len() - 1 != mask || !slots.len().is_power_of_two()) {
+            return None;
+        }
+        // Validate UTF-8 once over the contiguous arena + slice char boundaries so `get()` is 100% sound
+        let arena_str = std::str::from_utf8(&arena).ok()?;
+        let arena_len = arena.len();
+        for e in &entries {
+            let ko = e.k_ofs as usize;
+            let ke = ko.checked_add(e.k_len as usize)?;
+            let vo = e.v_ofs as usize;
+            let ve = vo.checked_add(e.v_len as usize)?;
+            if ke > arena_len
+                || ve > arena_len
+                || !arena_str.is_char_boundary(vo)
+                || !arena_str.is_char_boundary(ve)
+            {
+                return None;
+            }
+        }
+        for &s in &slots {
+            if s != 0 && (s - 1) as usize >= entries.len() {
+                return None;
+            }
+        }
+        Some(Self {
+            arena,
+            entries,
+            slots,
+            mask,
+        })
+    }
+
+    fn save_cached(&self, path: &Path, fp: u64) {
+        let _ = crate::cache::save_atomic(
+            path,
+            LOC_CACHE_MAGIC,
+            crate::cache::CACHE_ABI_VERSION,
+            fp,
+            |w| {
+                w.write_usize(self.mask)?;
+                w.write_pod_slice(&self.arena)?;
+                w.write_pod_slice(&self.entries)?;
+                w.write_pod_slice(&self.slots)?;
+                Ok(())
+            },
+        );
+    }
+}
 
 #[derive(Debug, Default, Clone)]
 pub struct LocalizeTable {
-    /// Lowercased token name (without leading `#`) -> UTF-8 localized text.
+    /// Zero-alloc flat store loaded from binary cache (if warm).
+    flat: Option<Arc<FlatLocStore>>,
+    /// Lowercased token name (without leading `#`) -> UTF-8 localized text (cold path & overrides).
     tokens: FxHashMap<String, String>,
 }
 
 impl LocalizeTable {
     pub fn load(fs: &VguiFs) -> Self {
-        let mut table = Self {
-            tokens: FxHashMap::with_capacity_and_hasher(24_000, Default::default()),
+        let cache_key = if crate::cache::enabled() {
+            fs.localize_cache_fingerprint()
+                .and_then(|fp| crate::cache::cache_path("loc", fp, "dfloc").map(|p| (p, fp)))
+        } else {
+            None
         };
+        if let Some((ref cpath, fp)) = cache_key {
+            if let Some(flat) = FlatLocStore::load_cached(cpath, fp) {
+                return Self {
+                    flat: Some(Arc::new(flat)),
+                    tokens: FxHashMap::default(),
+                };
+            }
+        }
+
+        let mut tokens = FxHashMap::with_capacity_and_hasher(24_000, Default::default());
         // Load base Valve localization first, then custom overrides
         for path in [
             "resource/tf_english.txt",
@@ -25,16 +205,14 @@ impl LocalizeTable {
             "resource/valve_english.txt",
         ] {
             if let Some(loaded) = fs.read_file(path) {
-                if !parse_localize_streaming(&loaded.bytes, &mut table.tokens) {
+                if !parse_localize_streaming(&loaded.bytes, &mut tokens) {
                     // Fallback to full KV parser if `#base`/`#include` or exotic structure is present
                     if let Some(root) = load_kv_file(fs, path) {
                         if let Some(toks) = root.find("Tokens") {
-                            table.tokens.reserve(toks.children().len());
+                            tokens.reserve(toks.children().len());
                             for child in toks.children() {
                                 if let KvValue::String(ref v) = child.value {
-                                    table
-                                        .tokens
-                                        .insert(child.key.to_ascii_lowercase(), v.clone());
+                                    tokens.insert(child.key.to_ascii_lowercase(), v.clone());
                                 }
                             }
                         }
@@ -42,12 +220,36 @@ impl LocalizeTable {
                 }
             }
         }
-        table
+        if let Some((cpath, fp)) = cache_key {
+            if !tokens.is_empty() {
+                // Build flat store in background saver (so cold load pays only a cheap clone or zero?
+                // Even better: build `FlatLocStore` right here in ~0.8ms OR hand `tokens` via Arc!)
+                let flat = Arc::new(FlatLocStore::from_map(&tokens));
+                let save_arc = Arc::clone(&flat);
+                let save_key = cpath.clone();
+                crate::cache::enqueue_bg_save(save_key, move || {
+                    save_arc.save_cached(&cpath, fp);
+                });
+                return Self {
+                    flat: Some(flat),
+                    tokens: FxHashMap::default(),
+                };
+            }
+        }
+        Self { flat: None, tokens }
     }
 
     pub fn insert(&mut self, key: &str, val: impl Into<String>) {
         let k = key.strip_prefix('#').unwrap_or(key).to_ascii_lowercase();
         self.tokens.insert(k, val.into());
+    }
+
+    #[inline]
+    fn get_lower(&self, k: &str) -> Option<&str> {
+        if let Some(val) = self.tokens.get(k) {
+            return Some(val.as_str());
+        }
+        self.flat.as_deref().and_then(|f| f.get(k))
     }
 
     /// Resolve `#TokenName` (returning original string if not found or not `#`-prefixed).
@@ -61,13 +263,13 @@ impl LocalizeTable {
                 }
                 // SAFETY: ASCII lowercasing preserves valid UTF-8
                 let k = unsafe { std::str::from_utf8_unchecked(&stack_buf[..key.len()]) };
-                if let Some(val) = self.tokens.get(k) {
-                    return val.as_str();
+                if let Some(val) = self.get_lower(k) {
+                    return val;
                 }
             } else {
                 let key_l = key.to_ascii_lowercase();
-                if let Some(val) = self.tokens.get(&key_l) {
-                    return val.as_str();
+                if let Some(val) = self.get_lower(&key_l) {
+                    return val;
                 }
             }
         }

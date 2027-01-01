@@ -1053,9 +1053,55 @@ impl ParticleBank {
     }
 
     /// Load authentic vanilla TF2 `.pcf` fire, explosion, trail, & crit systems + all their
+    /// `SpriteCard` `.vmt`s and `.vtf` sprite sheets from the local TF2 `tf/` install, wrapped in `Arc`
+    /// so cold builds can persist `pcf_<fp>.dfpcf` on a background thread with zero cloning.
+    pub fn load_from_tf_dir_arc(tf_dir: &Path) -> Arc<Self> {
+        let t0 = std::time::Instant::now();
+        let cache_key = if crate::cache::enabled() {
+            let fp = crate::cache::tf_dir_fingerprint(tf_dir);
+            crate::cache::cache_path("pcf", fp, "dfpcf").map(|p| (p, fp))
+        } else {
+            None
+        };
+        if let Some((ref cpath, fp)) = cache_key {
+            if let Some(bank) = Self::load_cached(cpath, fp) {
+                crate::prof::mark("pcf.load_bank", t0);
+                return Arc::new(bank);
+            }
+        }
+        let bank = Arc::new(Self::load_from_tf_dir_uncached(tf_dir, t0));
+        if let Some((cpath, fp)) = cache_key {
+            if !bank.systems.is_empty() {
+                let save_arc = Arc::clone(&bank);
+                let save_key = cpath.clone();
+                crate::cache::enqueue_bg_save(save_key, move || {
+                    save_arc.save_cached(&cpath, fp);
+                });
+            }
+        }
+        bank
+    }
+
+    /// Load authentic vanilla TF2 `.pcf` fire, explosion, trail, & crit systems + all their
     /// `SpriteCard` `.vmt`s and `.vtf` sprite sheets from the local TF2 `tf/` install.
     pub fn load_from_tf_dir(tf_dir: &Path) -> Self {
         let t0 = std::time::Instant::now();
+        let cache_key = if crate::cache::enabled() {
+            let fp = crate::cache::tf_dir_fingerprint(tf_dir);
+            crate::cache::cache_path("pcf", fp, "dfpcf").map(|p| (p, fp))
+        } else {
+            None
+        };
+        if let Some((ref cpath, fp)) = cache_key {
+            if let Some(bank) = Self::load_cached(cpath, fp) {
+                crate::prof::mark("pcf.load_bank", t0);
+                return bank;
+            }
+        }
+        Self::load_from_tf_dir_uncached(tf_dir, t0)
+    }
+
+    fn load_from_tf_dir_uncached(tf_dir: &Path, t0: std::time::Instant) -> Self {
         let assets = AssetStore::open_tf2(tf_dir, None);
 
         let mut textures = vec![DecodedVtf::solid_rgba8(1, 1, vec![255, 255, 255, 255], true)];
@@ -1401,6 +1447,1048 @@ impl ParticleBank {
     pub fn find(&self, name_lower: &str) -> Option<usize> {
         self.by_name.get(name_lower).copied()
     }
+
+    fn load_cached(path: &Path, fp: u64) -> Option<Self> {
+        let mut r = crate::cache::BinReader::open(
+            path,
+            b"DFPCF001",
+            crate::cache::CACHE_ABI_VERSION,
+            fp,
+        )?;
+        let legacy_fx_tex_ids: [u32; 6] = r.read_pod()?;
+        let decal_tex_ids: [u32; 5] = r.read_pod()?;
+        let sniperdot_tex_ids: [u32; 2] = r.read_pod()?;
+        let burn_tiled_tex_id = r.read_u32()?;
+        let burn_tiled_meta = r.read_u32()?;
+        let burn_screen_mask_tex_id = r.read_u32()?;
+
+        let textures = r.read_vec(|r| r.read_decoded_vtf())?;
+        let sheets: Vec<Arc<VtfSheet>> = r.read_vec(|r| r.read_vtf_sheet().map(Arc::new))?;
+        let materials = r.read_vec(|r| {
+            let tex_id = r.read_u32()?;
+            let sheet_idx = r.read_u32()? as usize;
+            let sheet = Arc::clone(sheets.get(sheet_idx)?);
+            let is_unlit_generic = r.read_bool()?;
+            let additive = r.read_bool()?;
+            let addself = r.read_f32()?;
+            let overbright = r.read_f32()?;
+            let blend_frames = r.read_bool()?;
+            let start_fade_size = r.read_f32()?;
+            let end_fade_size = r.read_f32()?;
+            let max_size = r.read_f32()?;
+            let min_size = r.read_f32()?;
+            let orientation = r.read_u8()?;
+            Some(ParticleMaterial {
+                tex_id,
+                sheet,
+                is_unlit_generic,
+                additive,
+                addself,
+                overbright,
+                blend_frames,
+                start_fade_size,
+                end_fade_size,
+                max_size,
+                min_size,
+                orientation,
+            })
+        })?;
+        let systems = r.read_vec(read_particle_system_def)?;
+        let by_name_len = r.read_u32()? as usize;
+        let mut by_name = FxHashMap::with_capacity_and_hasher(by_name_len, Default::default());
+        for _ in 0..by_name_len {
+            let k = r.read_string()?;
+            let idx = r.read_usize()?;
+            if idx >= systems.len() {
+                return None;
+            }
+            by_name.insert(k, idx);
+        }
+        if !r.is_eof() {
+            return None;
+        }
+        Some(Self {
+            textures,
+            legacy_fx_tex_ids,
+            decal_tex_ids,
+            sniperdot_tex_ids,
+            burn_tiled_tex_id,
+            burn_tiled_meta,
+            burn_screen_mask_tex_id,
+            materials,
+            systems,
+            by_name,
+        })
+    }
+
+    fn save_cached(&self, path: &Path, fp: u64) {
+        let _ = crate::cache::save_atomic(
+            path,
+            b"DFPCF001",
+            crate::cache::CACHE_ABI_VERSION,
+            fp,
+            |w| {
+                w.write_pod(&self.legacy_fx_tex_ids)?;
+                w.write_pod(&self.decal_tex_ids)?;
+                w.write_pod(&self.sniperdot_tex_ids)?;
+                w.write_u32(self.burn_tiled_tex_id)?;
+                w.write_u32(self.burn_tiled_meta)?;
+                w.write_u32(self.burn_screen_mask_tex_id)?;
+                w.write_vec(&self.textures, |w, t| w.write_decoded_vtf(t))?;
+
+                // Deduplicate shared `Arc<VtfSheet>` by pointer identity
+                let mut sheet_ptrs: FxHashMap<usize, u32> = FxHashMap::default();
+                let mut uniq_sheets: Vec<&VtfSheet> = Vec::new();
+                let mut mat_sheet_idx: Vec<u32> = Vec::with_capacity(self.materials.len());
+                for m in &self.materials {
+                    let ptr = Arc::as_ptr(&m.sheet) as usize;
+                    let idx = *sheet_ptrs.entry(ptr).or_insert_with(|| {
+                        let i = uniq_sheets.len() as u32;
+                        uniq_sheets.push(&m.sheet);
+                        i
+                    });
+                    mat_sheet_idx.push(idx);
+                }
+                w.write_vec(&uniq_sheets, |w, s| w.write_vtf_sheet(s))?;
+                w.write_u32(self.materials.len() as u32)?;
+                for (m, &sidx) in self.materials.iter().zip(mat_sheet_idx.iter()) {
+                    w.write_u32(m.tex_id)?;
+                    w.write_u32(sidx)?;
+                    w.write_bool(m.is_unlit_generic)?;
+                    w.write_bool(m.additive)?;
+                    w.write_f32(m.addself)?;
+                    w.write_f32(m.overbright)?;
+                    w.write_bool(m.blend_frames)?;
+                    w.write_f32(m.start_fade_size)?;
+                    w.write_f32(m.end_fade_size)?;
+                    w.write_f32(m.max_size)?;
+                    w.write_f32(m.min_size)?;
+                    w.write_u8(m.orientation)?;
+                }
+                w.write_vec(&self.systems, write_particle_system_def)?;
+                w.write_u32(self.by_name.len() as u32)?;
+                for (k, &idx) in &self.by_name {
+                    w.write_str(k)?;
+                    w.write_usize(idx)?;
+                }
+                Ok(())
+            },
+        );
+    }
+}
+
+fn write_path_params<W: std::io::Write>(
+    w: &mut crate::cache::BinWriter<W>,
+    p: &PathParams,
+) -> std::io::Result<()> {
+    w.write_u8(p.start_cp)?;
+    w.write_u8(p.end_cp)?;
+    w.write_f32(p.mid_point)?;
+    w.write_f32(p.bulge)?;
+    w.write_u8(p.bulge_control)
+}
+
+fn read_path_params(r: &mut crate::cache::BinReader) -> Option<PathParams> {
+    Some(PathParams {
+        start_cp: r.read_u8()?,
+        end_cp: r.read_u8()?,
+        mid_point: r.read_f32()?,
+        bulge: r.read_f32()?,
+        bulge_control: r.read_u8()?,
+    })
+}
+
+fn write_particle_system_def<W: std::io::Write>(
+    w: &mut crate::cache::BinWriter<W>,
+    s: &ParticleSystemDef,
+) -> std::io::Result<()> {
+    w.write_str(&s.name)?;
+    w.write_usize(s.mat_idx)?;
+    w.write_usize(s.max_particles)?;
+    w.write_f32(s.default_radius)?;
+    w.write_f32x3(s.default_color)?;
+    w.write_f32(s.default_alpha)?;
+    w.write_bool(s.sort_particles)?;
+    w.write_vec(&s.emitters, |w, e| match *e {
+        EmitterDef::Instantaneous {
+            num_to_emit,
+            start_time,
+        } => {
+            w.write_u8(0)?;
+            w.write_u32(num_to_emit)?;
+            w.write_f32(start_time)
+        }
+        EmitterDef::Continuous {
+            rate,
+            start_time,
+            duration,
+        } => {
+            w.write_u8(1)?;
+            w.write_f32(rate)?;
+            w.write_f32(start_time)?;
+            w.write_f32(duration)
+        }
+    })?;
+    w.write_vec(&s.inits, |w, init| match *init {
+        InitDef::LifetimeRandom { min, max, exp } => {
+            w.write_u8(0)?;
+            w.write_f32(min)?;
+            w.write_f32(max)?;
+            w.write_f32(exp)
+        }
+        InitDef::LifetimeFromSequence { fps } => {
+            w.write_u8(1)?;
+            w.write_f32(fps)
+        }
+        InitDef::RadiusRandom { min, max, exp } => {
+            w.write_u8(2)?;
+            w.write_f32(min)?;
+            w.write_f32(max)?;
+            w.write_f32(exp)
+        }
+        InitDef::ColorRandom { c1, c2 } => {
+            w.write_u8(3)?;
+            w.write_f32x3(c1)?;
+            w.write_f32x3(c2)
+        }
+        InitDef::AlphaRandom { min, max, exp } => {
+            w.write_u8(4)?;
+            w.write_f32(min)?;
+            w.write_f32(max)?;
+            w.write_f32(exp)
+        }
+        InitDef::RotationRandom {
+            initial,
+            off_min,
+            off_max,
+            exp,
+        } => {
+            w.write_u8(5)?;
+            w.write_f32(initial)?;
+            w.write_f32(off_min)?;
+            w.write_f32(off_max)?;
+            w.write_f32(exp)
+        }
+        InitDef::RotationSpeedRandom {
+            constant,
+            min,
+            max,
+            exp,
+            randomly_flip,
+        } => {
+            w.write_u8(6)?;
+            w.write_f32(constant)?;
+            w.write_f32(min)?;
+            w.write_f32(max)?;
+            w.write_f32(exp)?;
+            w.write_bool(randomly_flip)
+        }
+        InitDef::RotationYawFlipRandom { flip_pct } => {
+            w.write_u8(7)?;
+            w.write_f32(flip_pct)
+        }
+        InitDef::SequenceRandom { min, max } => {
+            w.write_u8(8)?;
+            w.write_u32(min)?;
+            w.write_u32(max)
+        }
+        InitDef::TrailLengthRandom { min, max, exp } => {
+            w.write_u8(9)?;
+            w.write_f32(min)?;
+            w.write_f32(max)?;
+            w.write_f32(exp)
+        }
+        InitDef::PositionWithinSphere {
+            dist_min,
+            dist_max,
+            dist_bias,
+            speed_min,
+            speed_max,
+            speed_exp,
+            local_speed_min,
+            local_speed_max,
+            local_coords,
+        } => {
+            w.write_u8(10)?;
+            w.write_f32(dist_min)?;
+            w.write_f32(dist_max)?;
+            w.write_f32x3(dist_bias)?;
+            w.write_f32(speed_min)?;
+            w.write_f32(speed_max)?;
+            w.write_f32(speed_exp)?;
+            w.write_f32x3(local_speed_min)?;
+            w.write_f32x3(local_speed_max)?;
+            w.write_bool(local_coords)
+        }
+        InitDef::PositionWithinBox { min, max } => {
+            w.write_u8(11)?;
+            w.write_f32x3(min)?;
+            w.write_f32x3(max)
+        }
+        InitDef::PositionModifyOffset {
+            min,
+            max,
+            local_space,
+        } => {
+            w.write_u8(12)?;
+            w.write_f32x3(min)?;
+            w.write_f32x3(max)?;
+            w.write_bool(local_space)
+        }
+        InitDef::AssignTargetCp { start_cp, max_cp } => {
+            w.write_u8(13)?;
+            w.write_u8(start_cp)?;
+            w.write_u8(max_cp)
+        }
+        InitDef::LifetimeFromCpLifeTime => w.write_u8(14),
+        InitDef::RemapInitialScalar {
+            start_time,
+            end_time,
+            in_field,
+            in_min,
+            in_max,
+            out_field,
+            out_min,
+            out_max,
+            scale_initial,
+            active_range,
+        } => {
+            w.write_u8(15)?;
+            w.write_f32(start_time)?;
+            w.write_f32(end_time)?;
+            w.write_i32(in_field)?;
+            w.write_f32(in_min)?;
+            w.write_f32(in_max)?;
+            w.write_i32(out_field)?;
+            w.write_f32(out_min)?;
+            w.write_f32(out_max)?;
+            w.write_bool(scale_initial)?;
+            w.write_bool(active_range)
+        }
+        InitDef::RemapScalarToVector {
+            start_time,
+            end_time,
+            in_field,
+            in_min,
+            in_max,
+            out_field,
+            out_min,
+            out_max,
+            scale_initial,
+            local_coords,
+        } => {
+            w.write_u8(16)?;
+            w.write_f32(start_time)?;
+            w.write_f32(end_time)?;
+            w.write_i32(in_field)?;
+            w.write_f32(in_min)?;
+            w.write_f32(in_max)?;
+            w.write_i32(out_field)?;
+            w.write_f32x3(out_min)?;
+            w.write_f32x3(out_max)?;
+            w.write_bool(scale_initial)?;
+            w.write_bool(local_coords)
+        }
+        InitDef::PositionWithinSphereCp1 {
+            dist_min,
+            dist_max,
+            dist_bias,
+            speed_min,
+            speed_max,
+            speed_exp,
+            local_coords,
+        } => {
+            w.write_u8(17)?;
+            w.write_f32(dist_min)?;
+            w.write_f32(dist_max)?;
+            w.write_f32x3(dist_bias)?;
+            w.write_f32(speed_min)?;
+            w.write_f32(speed_max)?;
+            w.write_f32(speed_exp)?;
+            w.write_bool(local_coords)
+        }
+        InitDef::PositionAlongPathRandom { path, max_dist } => {
+            w.write_u8(18)?;
+            write_path_params(w, &path)?;
+            w.write_f32(max_dist)
+        }
+        InitDef::MoveBetweenPoints {
+            speed_min,
+            speed_max,
+            end_spread,
+            start_offset,
+        } => {
+            w.write_u8(19)?;
+            w.write_f32(speed_min)?;
+            w.write_f32(speed_max)?;
+            w.write_f32(end_spread)?;
+            w.write_f32(start_offset)
+        }
+        InitDef::PositionOnModel {
+            hitbox_scale,
+            dir_bias,
+            force_inside,
+        } => {
+            w.write_u8(20)?;
+            w.write_f32(hitbox_scale)?;
+            w.write_f32x3(dir_bias)?;
+            w.write_i32(force_inside)
+        }
+        InitDef::PositionFromParentParticles {
+            vel_scale,
+            random_dist,
+        } => {
+            w.write_u8(21)?;
+            w.write_f32(vel_scale)?;
+            w.write_bool(random_dist)
+        }
+        InitDef::RemapInitialDistanceToCpScalar {
+            cp,
+            dist_min,
+            dist_max,
+            out_field,
+            out_min,
+            out_max,
+            scale_initial,
+            active_range,
+        } => {
+            w.write_u8(22)?;
+            w.write_u8(cp)?;
+            w.write_f32(dist_min)?;
+            w.write_f32(dist_max)?;
+            w.write_i32(out_field)?;
+            w.write_f32(out_min)?;
+            w.write_f32(out_max)?;
+            w.write_bool(scale_initial)?;
+            w.write_bool(active_range)
+        }
+    })?;
+    w.write_vec(&s.ops, |w, op| match *op {
+        OpDef::MovementBasic { gravity, drag } => {
+            w.write_u8(0)?;
+            w.write_f32x3(gravity)?;
+            w.write_f32(drag)
+        }
+        OpDef::RadiusScale {
+            start_time,
+            end_time,
+            start_scale,
+            end_scale,
+            bias,
+            ease_in_out,
+        } => {
+            w.write_u8(1)?;
+            w.write_f32(start_time)?;
+            w.write_f32(end_time)?;
+            w.write_f32(start_scale)?;
+            w.write_f32(end_scale)?;
+            w.write_f32(bias)?;
+            w.write_bool(ease_in_out)
+        }
+        OpDef::ColorFade {
+            target,
+            start_time,
+            end_time,
+            ease_in_out,
+        } => {
+            w.write_u8(2)?;
+            w.write_f32x3(target)?;
+            w.write_f32(start_time)?;
+            w.write_f32(end_time)?;
+            w.write_bool(ease_in_out)
+        }
+        OpDef::AlphaFadeAndDecay {
+            start_alpha,
+            end_alpha,
+            start_fade_in,
+            end_fade_in,
+            start_fade_out,
+            end_fade_out,
+        } => {
+            w.write_u8(3)?;
+            w.write_f32(start_alpha)?;
+            w.write_f32(end_alpha)?;
+            w.write_f32(start_fade_in)?;
+            w.write_f32(end_fade_in)?;
+            w.write_f32(start_fade_out)?;
+            w.write_f32(end_fade_out)
+        }
+        OpDef::AlphaFadeInRandom {
+            time_min,
+            time_max,
+            proportional,
+        } => {
+            w.write_u8(4)?;
+            w.write_f32(time_min)?;
+            w.write_f32(time_max)?;
+            w.write_bool(proportional)
+        }
+        OpDef::AlphaFadeOutRandom {
+            time_min,
+            time_max,
+            proportional,
+            ease_in_out,
+        } => {
+            w.write_u8(5)?;
+            w.write_f32(time_min)?;
+            w.write_f32(time_max)?;
+            w.write_bool(proportional)?;
+            w.write_bool(ease_in_out)
+        }
+        OpDef::LifespanDecay => w.write_u8(6),
+        OpDef::RotationSpinRoll {
+            spin_deg_min,
+            spin_deg,
+        } => {
+            w.write_u8(7)?;
+            w.write_f32(spin_deg_min)?;
+            w.write_f32(spin_deg)
+        }
+        OpDef::RotationBasic => w.write_u8(8),
+        OpDef::RemapDotProductToScalar {
+            in_min,
+            in_max,
+            out_field,
+            out_min,
+            out_max,
+        } => {
+            w.write_u8(9)?;
+            w.write_f32(in_min)?;
+            w.write_f32(in_max)?;
+            w.write_i32(out_field)?;
+            w.write_f32(out_min)?;
+            w.write_f32(out_max)
+        }
+        OpDef::OscillateScalar {
+            field,
+            rate_min,
+            rate_max,
+            freq_min,
+            freq_max,
+            proportional,
+            start_end_proportional,
+            start_time_min,
+            start_time_max,
+            end_time_min,
+            end_time_max,
+            osc_mult,
+            osc_add,
+        } => {
+            w.write_u8(10)?;
+            w.write_i32(field)?;
+            w.write_f32(rate_min)?;
+            w.write_f32(rate_max)?;
+            w.write_f32(freq_min)?;
+            w.write_f32(freq_max)?;
+            w.write_bool(proportional)?;
+            w.write_bool(start_end_proportional)?;
+            w.write_f32(start_time_min)?;
+            w.write_f32(start_time_max)?;
+            w.write_f32(end_time_min)?;
+            w.write_f32(end_time_max)?;
+            w.write_f32(osc_mult)?;
+            w.write_f32(osc_add)
+        }
+        OpDef::OscillateVector {
+            rate_min,
+            rate_max,
+            freq_min,
+            freq_max,
+        } => {
+            w.write_u8(11)?;
+            w.write_f32x3(rate_min)?;
+            w.write_f32x3(rate_max)?;
+            w.write_f32x3(freq_min)?;
+            w.write_f32x3(freq_max)
+        }
+        OpDef::MovementLockToCp {
+            start_fadeout_min,
+            start_fadeout_max,
+            end_fadeout_min,
+            end_fadeout_max,
+            lock_rotation,
+        } => {
+            w.write_u8(12)?;
+            w.write_f32(start_fadeout_min)?;
+            w.write_f32(start_fadeout_max)?;
+            w.write_f32(end_fadeout_min)?;
+            w.write_f32(end_fadeout_max)?;
+            w.write_bool(lock_rotation)
+        }
+        OpDef::MovementLockToCp1 {
+            start_fadeout_min,
+            start_fadeout_max,
+            end_fadeout_min,
+            end_fadeout_max,
+            lock_rotation,
+        } => {
+            w.write_u8(13)?;
+            w.write_f32(start_fadeout_min)?;
+            w.write_f32(start_fadeout_max)?;
+            w.write_f32(end_fadeout_min)?;
+            w.write_f32(end_fadeout_max)?;
+            w.write_bool(lock_rotation)
+        }
+        OpDef::TwistAroundAxis {
+            amount,
+            axis,
+            local_space,
+        } => {
+            w.write_u8(14)?;
+            w.write_f32(amount)?;
+            w.write_f32x3(axis)?;
+            w.write_bool(local_space)
+        }
+        OpDef::ConstrainDistanceToPath {
+            path,
+            min_dist,
+            max_dist0,
+            max_dist_mid,
+            max_dist1,
+            travel_time,
+        } => {
+            w.write_u8(15)?;
+            write_path_params(w, &path)?;
+            w.write_f32(min_dist)?;
+            w.write_f32(max_dist0)?;
+            w.write_f32(max_dist_mid)?;
+            w.write_f32(max_dist1)?;
+            w.write_f32(travel_time)
+        }
+        OpDef::RemapScalar {
+            in_field,
+            in_min,
+            in_max,
+            out_field,
+            out_min,
+            out_max,
+        } => {
+            w.write_u8(16)?;
+            w.write_i32(in_field)?;
+            w.write_f32(in_min)?;
+            w.write_f32(in_max)?;
+            w.write_i32(out_field)?;
+            w.write_f32(out_min)?;
+            w.write_f32(out_max)
+        }
+        OpDef::MovementFollowCp {
+            catch_up_speed,
+            lerp_radius_speed,
+        } => {
+            w.write_u8(17)?;
+            w.write_f32(catch_up_speed)?;
+            w.write_f32(lerp_radius_speed)
+        }
+        OpDef::RemapDistanceToCpScalar {
+            cp,
+            dist_min,
+            dist_max,
+            out_field,
+            out_min,
+            out_max,
+            scale_initial,
+            active_range,
+        } => {
+            w.write_u8(18)?;
+            w.write_u8(cp)?;
+            w.write_f32(dist_min)?;
+            w.write_f32(dist_max)?;
+            w.write_i32(out_field)?;
+            w.write_f32(out_min)?;
+            w.write_f32(out_max)?;
+            w.write_bool(scale_initial)?;
+            w.write_bool(active_range)
+        }
+        OpDef::RemapDistanceToCpVector {
+            cp,
+            dist_min,
+            dist_max,
+            out_field,
+            out_min,
+            out_max,
+            active_range,
+        } => {
+            w.write_u8(19)?;
+            w.write_u8(cp)?;
+            w.write_f32(dist_min)?;
+            w.write_f32(dist_max)?;
+            w.write_i32(out_field)?;
+            w.write_f32x3(out_min)?;
+            w.write_f32x3(out_max)?;
+            w.write_bool(active_range)
+        }
+        OpDef::MovementLockToBone {
+            fade_start,
+            fade_end,
+        } => {
+            w.write_u8(20)?;
+            w.write_f32(fade_start)?;
+            w.write_f32(fade_end)
+        }
+        OpDef::FloorTraceClamp { cp_offset_z } => {
+            w.write_u8(21)?;
+            w.write_f32(cp_offset_z)
+        }
+    })?;
+    w.write_vec(&s.renderers, |w, rd| match *rd {
+        RenderDef::AnimatedSprites {
+            anim_rate,
+            use_fps,
+            fit_lifetime,
+            orientation_type,
+        } => {
+            w.write_u8(0)?;
+            w.write_f32(anim_rate)?;
+            w.write_bool(use_fps)?;
+            w.write_bool(fit_lifetime)?;
+            w.write_u8(orientation_type)
+        }
+        RenderDef::SpriteTrail {
+            min_length,
+            max_length,
+            length_fade_in,
+        } => {
+            w.write_u8(1)?;
+            w.write_f32(min_length)?;
+            w.write_f32(max_length)?;
+            w.write_f32(length_fade_in)
+        }
+    })?;
+    w.write_bool(s.has_collision)?;
+    w.write_f32(s.collision_bounce)?;
+    w.write_vec(&s.children, |w, &(idx, delay)| {
+        w.write_usize(idx)?;
+        w.write_f32(delay)
+    })
+}
+
+fn read_particle_system_def(r: &mut crate::cache::BinReader) -> Option<ParticleSystemDef> {
+    let name = r.read_string()?;
+    let mat_idx = r.read_usize()?;
+    let max_particles = r.read_usize()?;
+    let default_radius = r.read_f32()?;
+    let default_color = r.read_f32x3()?;
+    let default_alpha = r.read_f32()?;
+    let sort_particles = r.read_bool()?;
+    let emitters = r.read_vec(|r| match r.read_u8()? {
+        0 => Some(EmitterDef::Instantaneous {
+            num_to_emit: r.read_u32()?,
+            start_time: r.read_f32()?,
+        }),
+        1 => Some(EmitterDef::Continuous {
+            rate: r.read_f32()?,
+            start_time: r.read_f32()?,
+            duration: r.read_f32()?,
+        }),
+        _ => None,
+    })?;
+    let inits = r.read_vec(|r| match r.read_u8()? {
+        0 => Some(InitDef::LifetimeRandom {
+            min: r.read_f32()?,
+            max: r.read_f32()?,
+            exp: r.read_f32()?,
+        }),
+        1 => Some(InitDef::LifetimeFromSequence { fps: r.read_f32()? }),
+        2 => Some(InitDef::RadiusRandom {
+            min: r.read_f32()?,
+            max: r.read_f32()?,
+            exp: r.read_f32()?,
+        }),
+        3 => Some(InitDef::ColorRandom {
+            c1: r.read_f32x3()?,
+            c2: r.read_f32x3()?,
+        }),
+        4 => Some(InitDef::AlphaRandom {
+            min: r.read_f32()?,
+            max: r.read_f32()?,
+            exp: r.read_f32()?,
+        }),
+        5 => Some(InitDef::RotationRandom {
+            initial: r.read_f32()?,
+            off_min: r.read_f32()?,
+            off_max: r.read_f32()?,
+            exp: r.read_f32()?,
+        }),
+        6 => Some(InitDef::RotationSpeedRandom {
+            constant: r.read_f32()?,
+            min: r.read_f32()?,
+            max: r.read_f32()?,
+            exp: r.read_f32()?,
+            randomly_flip: r.read_bool()?,
+        }),
+        7 => Some(InitDef::RotationYawFlipRandom {
+            flip_pct: r.read_f32()?,
+        }),
+        8 => Some(InitDef::SequenceRandom {
+            min: r.read_u32()?,
+            max: r.read_u32()?,
+        }),
+        9 => Some(InitDef::TrailLengthRandom {
+            min: r.read_f32()?,
+            max: r.read_f32()?,
+            exp: r.read_f32()?,
+        }),
+        10 => Some(InitDef::PositionWithinSphere {
+            dist_min: r.read_f32()?,
+            dist_max: r.read_f32()?,
+            dist_bias: r.read_f32x3()?,
+            speed_min: r.read_f32()?,
+            speed_max: r.read_f32()?,
+            speed_exp: r.read_f32()?,
+            local_speed_min: r.read_f32x3()?,
+            local_speed_max: r.read_f32x3()?,
+            local_coords: r.read_bool()?,
+        }),
+        11 => Some(InitDef::PositionWithinBox {
+            min: r.read_f32x3()?,
+            max: r.read_f32x3()?,
+        }),
+        12 => Some(InitDef::PositionModifyOffset {
+            min: r.read_f32x3()?,
+            max: r.read_f32x3()?,
+            local_space: r.read_bool()?,
+        }),
+        13 => Some(InitDef::AssignTargetCp {
+            start_cp: r.read_u8()?,
+            max_cp: r.read_u8()?,
+        }),
+        14 => Some(InitDef::LifetimeFromCpLifeTime),
+        15 => Some(InitDef::RemapInitialScalar {
+            start_time: r.read_f32()?,
+            end_time: r.read_f32()?,
+            in_field: r.read_i32()?,
+            in_min: r.read_f32()?,
+            in_max: r.read_f32()?,
+            out_field: r.read_i32()?,
+            out_min: r.read_f32()?,
+            out_max: r.read_f32()?,
+            scale_initial: r.read_bool()?,
+            active_range: r.read_bool()?,
+        }),
+        16 => Some(InitDef::RemapScalarToVector {
+            start_time: r.read_f32()?,
+            end_time: r.read_f32()?,
+            in_field: r.read_i32()?,
+            in_min: r.read_f32()?,
+            in_max: r.read_f32()?,
+            out_field: r.read_i32()?,
+            out_min: r.read_f32x3()?,
+            out_max: r.read_f32x3()?,
+            scale_initial: r.read_bool()?,
+            local_coords: r.read_bool()?,
+        }),
+        17 => Some(InitDef::PositionWithinSphereCp1 {
+            dist_min: r.read_f32()?,
+            dist_max: r.read_f32()?,
+            dist_bias: r.read_f32x3()?,
+            speed_min: r.read_f32()?,
+            speed_max: r.read_f32()?,
+            speed_exp: r.read_f32()?,
+            local_coords: r.read_bool()?,
+        }),
+        18 => Some(InitDef::PositionAlongPathRandom {
+            path: read_path_params(r)?,
+            max_dist: r.read_f32()?,
+        }),
+        19 => Some(InitDef::MoveBetweenPoints {
+            speed_min: r.read_f32()?,
+            speed_max: r.read_f32()?,
+            end_spread: r.read_f32()?,
+            start_offset: r.read_f32()?,
+        }),
+        20 => Some(InitDef::PositionOnModel {
+            hitbox_scale: r.read_f32()?,
+            dir_bias: r.read_f32x3()?,
+            force_inside: r.read_i32()?,
+        }),
+        21 => Some(InitDef::PositionFromParentParticles {
+            vel_scale: r.read_f32()?,
+            random_dist: r.read_bool()?,
+        }),
+        22 => Some(InitDef::RemapInitialDistanceToCpScalar {
+            cp: r.read_u8()?,
+            dist_min: r.read_f32()?,
+            dist_max: r.read_f32()?,
+            out_field: r.read_i32()?,
+            out_min: r.read_f32()?,
+            out_max: r.read_f32()?,
+            scale_initial: r.read_bool()?,
+            active_range: r.read_bool()?,
+        }),
+        _ => None,
+    })?;
+    let ops = r.read_vec(|r| match r.read_u8()? {
+        0 => Some(OpDef::MovementBasic {
+            gravity: r.read_f32x3()?,
+            drag: r.read_f32()?,
+        }),
+        1 => Some(OpDef::RadiusScale {
+            start_time: r.read_f32()?,
+            end_time: r.read_f32()?,
+            start_scale: r.read_f32()?,
+            end_scale: r.read_f32()?,
+            bias: r.read_f32()?,
+            ease_in_out: r.read_bool()?,
+        }),
+        2 => Some(OpDef::ColorFade {
+            target: r.read_f32x3()?,
+            start_time: r.read_f32()?,
+            end_time: r.read_f32()?,
+            ease_in_out: r.read_bool()?,
+        }),
+        3 => Some(OpDef::AlphaFadeAndDecay {
+            start_alpha: r.read_f32()?,
+            end_alpha: r.read_f32()?,
+            start_fade_in: r.read_f32()?,
+            end_fade_in: r.read_f32()?,
+            start_fade_out: r.read_f32()?,
+            end_fade_out: r.read_f32()?,
+        }),
+        4 => Some(OpDef::AlphaFadeInRandom {
+            time_min: r.read_f32()?,
+            time_max: r.read_f32()?,
+            proportional: r.read_bool()?,
+        }),
+        5 => Some(OpDef::AlphaFadeOutRandom {
+            time_min: r.read_f32()?,
+            time_max: r.read_f32()?,
+            proportional: r.read_bool()?,
+            ease_in_out: r.read_bool()?,
+        }),
+        6 => Some(OpDef::LifespanDecay),
+        7 => Some(OpDef::RotationSpinRoll {
+            spin_deg_min: r.read_f32()?,
+            spin_deg: r.read_f32()?,
+        }),
+        8 => Some(OpDef::RotationBasic),
+        9 => Some(OpDef::RemapDotProductToScalar {
+            in_min: r.read_f32()?,
+            in_max: r.read_f32()?,
+            out_field: r.read_i32()?,
+            out_min: r.read_f32()?,
+            out_max: r.read_f32()?,
+        }),
+        10 => Some(OpDef::OscillateScalar {
+            field: r.read_i32()?,
+            rate_min: r.read_f32()?,
+            rate_max: r.read_f32()?,
+            freq_min: r.read_f32()?,
+            freq_max: r.read_f32()?,
+            proportional: r.read_bool()?,
+            start_end_proportional: r.read_bool()?,
+            start_time_min: r.read_f32()?,
+            start_time_max: r.read_f32()?,
+            end_time_min: r.read_f32()?,
+            end_time_max: r.read_f32()?,
+            osc_mult: r.read_f32()?,
+            osc_add: r.read_f32()?,
+        }),
+        11 => Some(OpDef::OscillateVector {
+            rate_min: r.read_f32x3()?,
+            rate_max: r.read_f32x3()?,
+            freq_min: r.read_f32x3()?,
+            freq_max: r.read_f32x3()?,
+        }),
+        12 => Some(OpDef::MovementLockToCp {
+            start_fadeout_min: r.read_f32()?,
+            start_fadeout_max: r.read_f32()?,
+            end_fadeout_min: r.read_f32()?,
+            end_fadeout_max: r.read_f32()?,
+            lock_rotation: r.read_bool()?,
+        }),
+        13 => Some(OpDef::MovementLockToCp1 {
+            start_fadeout_min: r.read_f32()?,
+            start_fadeout_max: r.read_f32()?,
+            end_fadeout_min: r.read_f32()?,
+            end_fadeout_max: r.read_f32()?,
+            lock_rotation: r.read_bool()?,
+        }),
+        14 => Some(OpDef::TwistAroundAxis {
+            amount: r.read_f32()?,
+            axis: r.read_f32x3()?,
+            local_space: r.read_bool()?,
+        }),
+        15 => Some(OpDef::ConstrainDistanceToPath {
+            path: read_path_params(r)?,
+            min_dist: r.read_f32()?,
+            max_dist0: r.read_f32()?,
+            max_dist_mid: r.read_f32()?,
+            max_dist1: r.read_f32()?,
+            travel_time: r.read_f32()?,
+        }),
+        16 => Some(OpDef::RemapScalar {
+            in_field: r.read_i32()?,
+            in_min: r.read_f32()?,
+            in_max: r.read_f32()?,
+            out_field: r.read_i32()?,
+            out_min: r.read_f32()?,
+            out_max: r.read_f32()?,
+        }),
+        17 => Some(OpDef::MovementFollowCp {
+            catch_up_speed: r.read_f32()?,
+            lerp_radius_speed: r.read_f32()?,
+        }),
+        18 => Some(OpDef::RemapDistanceToCpScalar {
+            cp: r.read_u8()?,
+            dist_min: r.read_f32()?,
+            dist_max: r.read_f32()?,
+            out_field: r.read_i32()?,
+            out_min: r.read_f32()?,
+            out_max: r.read_f32()?,
+            scale_initial: r.read_bool()?,
+            active_range: r.read_bool()?,
+        }),
+        19 => Some(OpDef::RemapDistanceToCpVector {
+            cp: r.read_u8()?,
+            dist_min: r.read_f32()?,
+            dist_max: r.read_f32()?,
+            out_field: r.read_i32()?,
+            out_min: r.read_f32x3()?,
+            out_max: r.read_f32x3()?,
+            active_range: r.read_bool()?,
+        }),
+        20 => Some(OpDef::MovementLockToBone {
+            fade_start: r.read_f32()?,
+            fade_end: r.read_f32()?,
+        }),
+        21 => Some(OpDef::FloorTraceClamp {
+            cp_offset_z: r.read_f32()?,
+        }),
+        _ => None,
+    })?;
+    let renderers = r.read_vec(|r| match r.read_u8()? {
+        0 => Some(RenderDef::AnimatedSprites {
+            anim_rate: r.read_f32()?,
+            use_fps: r.read_bool()?,
+            fit_lifetime: r.read_bool()?,
+            orientation_type: r.read_u8()?,
+        }),
+        1 => Some(RenderDef::SpriteTrail {
+            min_length: r.read_f32()?,
+            max_length: r.read_f32()?,
+            length_fade_in: r.read_f32()?,
+        }),
+        _ => None,
+    })?;
+    let has_collision = r.read_bool()?;
+    let collision_bounce = r.read_f32()?;
+    let children = r.read_vec(|r| Some((r.read_usize()?, r.read_f32()?)))?;
+    Some(ParticleSystemDef {
+        name,
+        mat_idx,
+        max_particles,
+        default_radius,
+        default_color,
+        default_alpha,
+        sort_particles,
+        emitters,
+        inits,
+        ops,
+        renderers,
+        has_collision,
+        collision_bounce,
+        children,
+    })
 }
 
 fn compile_system_recursive<F: FnMut(&str) -> usize>(

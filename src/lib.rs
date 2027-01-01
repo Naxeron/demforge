@@ -1,6 +1,7 @@
 pub mod analyzer;
 pub mod bitreader;
 pub mod browser;
+pub mod cache;
 pub mod datatable;
 pub mod demo;
 pub mod entity;
@@ -787,6 +788,18 @@ pub mod mmap {
                     unsafe { std::slice::from_raw_parts(self.ptr, self.file_len) }
                 }
             }
+
+            /// Hint to the OS kernel that pages in this mapping will be read sequentially soon.
+            #[inline]
+            pub fn advise_willneed(&self) {
+                #[cfg(target_os = "linux")]
+                if self.map_len >= 65536 && !self.ptr.is_null() {
+                    const MADV_WILLNEED: i32 = 3;
+                    unsafe {
+                        let _ = madvise(self.ptr as *mut c_void, self.map_len, MADV_WILLNEED);
+                    }
+                }
+            }
         }
 
         impl Drop for MappedFile {
@@ -874,6 +887,9 @@ pub mod mmap {
             pub fn as_slice(&self) -> &[u8] {
                 &self.data[..self.file_len]
             }
+
+            #[inline]
+            pub fn advise_willneed(&self) {}
         }
 
         #[inline]

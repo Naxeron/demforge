@@ -2929,6 +2929,200 @@ impl BakedGibCluster {
 }
 
 // ============================================================================
+// Binary Cache Codecs (`RagdollRig`, `GibPieceProxy`)
+// ============================================================================
+
+impl LocalCapsule {
+    pub(crate) fn write_binary<W: std::io::Write>(
+        &self,
+        w: &mut crate::cache::BinWriter<W>,
+    ) -> std::io::Result<()> {
+        w.write_f32x3(self.a_com)?;
+        w.write_f32x3(self.b_com)?;
+        w.write_f32(self.radius)
+    }
+
+    pub(crate) fn read_binary(r: &mut crate::cache::BinReader) -> Option<Self> {
+        Some(Self {
+            a_com: r.read_f32x3()?,
+            b_com: r.read_f32x3()?,
+            radius: r.read_f32()?,
+        })
+    }
+}
+
+impl GibPieceProxy {
+    pub(crate) fn write_binary<W: std::io::Write>(
+        &self,
+        w: &mut crate::cache::BinWriter<W>,
+    ) -> std::io::Result<()> {
+        w.write_f32x3(self.com_local)?;
+        self.capsule.write_binary(w)?;
+        w.write_f32(self.inv_mass)?;
+        w.write_f32x3(self.inv_inertia_local)?;
+        w.write_f32(self.damping)?;
+        w.write_f32(self.rotdamping)
+    }
+
+    pub(crate) fn read_binary(r: &mut crate::cache::BinReader) -> Option<Self> {
+        Some(Self {
+            com_local: r.read_f32x3()?,
+            capsule: LocalCapsule::read_binary(r)?,
+            inv_mass: r.read_f32()?,
+            inv_inertia_local: r.read_f32x3()?,
+            damping: r.read_f32()?,
+            rotdamping: r.read_f32()?,
+        })
+    }
+}
+
+impl RagdollRig {
+    pub(crate) fn write_binary<W: std::io::Write>(
+        &self,
+        w: &mut crate::cache::BinWriter<W>,
+    ) -> std::io::Result<()> {
+        w.write_vec(&self.solids, |w, s| {
+            w.write_usize(s.bone_idx)?;
+            w.write_i8(s.parent_solid)?;
+            w.write_f32(s.raw_mass)?;
+            w.write_f32(s.inv_mass)?;
+            w.write_f32x3(s.com_local)?;
+            w.write_f32x3(s.inv_inertia_local)?;
+            w.write_f32(s.damping)?;
+            w.write_f32(s.rotdamping)?;
+            s.capsules[0].write_binary(w)?;
+            s.capsules[1].write_binary(w)?;
+            w.write_u8(s.capsule_count)?;
+            w.write_u32(s.self_collide_mask)?;
+            w.write_u8(s.primary_axis)
+        })?;
+        w.write_vec(&self.constraints, |w, c| {
+            w.write_usize(c.parent_solid)?;
+            w.write_usize(c.child_solid)?;
+            w.write_f32x3(c.anchor_in_parent_bone)?;
+            w.write_f32x3(c.anchor_in_parent_com)?;
+            w.write_f32x3(c.anchor_in_child_com)?;
+            w.write_f32x4(c.bind_q_parent_to_child)?;
+            match c.kind {
+                JointKind::Fixed => w.write_u8(0)?,
+                JointKind::Hinge {
+                    axis,
+                    min_rad,
+                    max_rad,
+                } => {
+                    w.write_u8(1)?;
+                    w.write_u8(axis)?;
+                    w.write_f32(min_rad)?;
+                    w.write_f32(max_rad)?;
+                }
+                JointKind::BallLimit {
+                    primary_axis,
+                    min_rad,
+                    max_rad,
+                } => {
+                    w.write_u8(2)?;
+                    w.write_u8(primary_axis)?;
+                    w.write_f32x3(min_rad)?;
+                    w.write_f32x3(max_rad)?;
+                }
+            }
+            w.write_f32(c.joint_friction)
+        })?;
+        w.write_f32(self.total_mass)?;
+        w.write_pod_slice(&self.bone_to_solid)?;
+        w.write_pod_slice(&self.nearest_solid_for_bone)?;
+        w.write_pod_slice(&self.bind_local)?;
+        w.write_opt(self.head_bone.as_ref(), |w, &v| w.write_usize(v))?;
+        w.write_opt(self.hand_bones[0].as_ref(), |w, &v| w.write_usize(v))?;
+        w.write_opt(self.hand_bones[1].as_ref(), |w, &v| w.write_usize(v))?;
+        w.write_vec(&self.gib_specs, |w, g| {
+            w.write_str(&g.model_path)?;
+            w.write_f32(g.fade_time)?;
+            w.write_bool(g.is_head)
+        })
+    }
+
+    pub(crate) fn read_binary(r: &mut crate::cache::BinReader) -> Option<Self> {
+        let solids = r.read_vec(|r| {
+            Some(RagdollSolidDef {
+                bone_idx: r.read_usize()?,
+                parent_solid: r.read_i8()?,
+                raw_mass: r.read_f32()?,
+                inv_mass: r.read_f32()?,
+                com_local: r.read_f32x3()?,
+                inv_inertia_local: r.read_f32x3()?,
+                damping: r.read_f32()?,
+                rotdamping: r.read_f32()?,
+                capsules: [LocalCapsule::read_binary(r)?, LocalCapsule::read_binary(r)?],
+                capsule_count: r.read_u8()?,
+                self_collide_mask: r.read_u32()?,
+                primary_axis: r.read_u8()?,
+            })
+        })?;
+        let constraints = r.read_vec(|r| {
+            let parent_solid = r.read_usize()?;
+            let child_solid = r.read_usize()?;
+            let anchor_in_parent_bone = r.read_f32x3()?;
+            let anchor_in_parent_com = r.read_f32x3()?;
+            let anchor_in_child_com = r.read_f32x3()?;
+            let bind_q_parent_to_child = r.read_f32x4()?;
+            let kind = match r.read_u8()? {
+                0 => JointKind::Fixed,
+                1 => JointKind::Hinge {
+                    axis: r.read_u8()?,
+                    min_rad: r.read_f32()?,
+                    max_rad: r.read_f32()?,
+                },
+                2 => JointKind::BallLimit {
+                    primary_axis: r.read_u8()?,
+                    min_rad: r.read_f32x3()?,
+                    max_rad: r.read_f32x3()?,
+                },
+                _ => return None,
+            };
+            let joint_friction = r.read_f32()?;
+            Some(RagdollConstraintDef {
+                parent_solid,
+                child_solid,
+                anchor_in_parent_bone,
+                anchor_in_parent_com,
+                anchor_in_child_com,
+                bind_q_parent_to_child,
+                kind,
+                joint_friction,
+            })
+        })?;
+        let total_mass = r.read_f32()?;
+        let bone_to_solid = r.read_pod_vec()?;
+        let nearest_solid_for_bone = r.read_pod_vec()?;
+        let bind_local = r.read_pod_vec()?;
+        let head_bone = r.read_opt(|r| r.read_usize())?;
+        let hand_bones = [
+            r.read_opt(|r| r.read_usize())?,
+            r.read_opt(|r| r.read_usize())?,
+        ];
+        let gib_specs = r.read_vec(|r| {
+            Some(GibBreakSpec {
+                model_path: r.read_string()?,
+                fade_time: r.read_f32()?,
+                is_head: r.read_bool()?,
+            })
+        })?;
+        Some(Self {
+            solids,
+            constraints,
+            total_mass,
+            bone_to_solid,
+            nearest_solid_for_bone,
+            bind_local,
+            head_bone,
+            hand_bones,
+            gib_specs,
+        })
+    }
+}
+
+// ============================================================================
 // Unit Tests
 // ============================================================================
 

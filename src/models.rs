@@ -21,11 +21,11 @@ use crate::vtf::{
     decode_vtf, decode_vtf_animated_atlas, decode_vtf_cubemap, decode_vtf_linear,
     shared_fire_layered_atlas, DecodedCubemap, DecodedVtf,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
 pub const MAX_CHAR_TEXTURES: usize = 2048;
 pub const MAX_CHAR_CUBEMAPS: usize = 8;
@@ -128,6 +128,9 @@ pub struct GpuModelMaterial {
     pub fx_slots: [u32; 4],
 }
 
+const _: () = assert!(std::mem::size_of::<GpuModelMaterial>() == 128);
+unsafe impl crate::cache::Pod for GpuModelMaterial {}
+
 impl Default for GpuModelMaterial {
     fn default() -> Self {
         Self {
@@ -156,11 +159,18 @@ pub struct ModelVertex {
     pub bone_weights: [u8; 4], // UNORM [0..255] skinning weights
 }
 
+const _: () = assert!(std::mem::size_of::<ModelVertex>() == 48);
+unsafe impl crate::cache::Pod for ModelVertex {}
+
+#[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MeshSlice {
     pub first_index: u32,
     pub index_count: u32,
 }
+
+const _: () = assert!(std::mem::size_of::<MeshSlice>() == 8);
+unsafe impl crate::cache::Pod for MeshSlice {}
 
 impl MeshSlice {
     #[inline]
@@ -170,6 +180,7 @@ impl MeshSlice {
 }
 
 /// Per-blend-pass GPU mesh slices for models containing opaque, translucent, additive, or mod2x submeshes.
+#[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ModelSlices {
     pub opaque: MeshSlice,
@@ -178,6 +189,9 @@ pub struct ModelSlices {
     pub additive: MeshSlice,
     pub mod2x: MeshSlice,
 }
+
+const _: () = assert!(std::mem::size_of::<ModelSlices>() == 40);
+unsafe impl crate::cache::Pod for ModelSlices {}
 
 impl ModelSlices {
     #[inline]
@@ -368,15 +382,162 @@ impl DynamicModelEntry {
     }
 }
 
+/// O(1) exact per-triangle oracle determining whether a `ClassModelPack` index slice is
+/// 100% safe for the specialized `MODEL_FAST` shader (zero unlit/two-texture/sine/scroll/
+/// anim-base/anim-bump/selfillum-fresnel/invuln-proxy/detail-add-si/char-cubemap materials).
+/// Built in parallel on cold load and memory-mapped zero-copy (`PodBuf::Mmap`) on warm cache!
+#[derive(Clone, Default)]
+pub struct CharFastIndex {
+    slow_bits: crate::cache::PodBuf<u64>,
+    word_prefix: crate::cache::PodBuf<u32>,
+    n_tris: usize,
+}
+
+impl CharFastIndex {
+    pub fn build(
+        vertices: &[ModelVertex],
+        indices: &[u32],
+        materials: &[GpuModelMaterial],
+    ) -> Self {
+        const SLOW_EXTRA: u32 = MAT_EXTRA_UNLIT
+            | MAT_EXTRA_TWO_TEXTURE
+            | MAT_EXTRA_SINE_COLOR
+            | MAT_EXTRA_SINE_ALPHA
+            | MAT_EXTRA_SELFILLUM_FRESNEL
+            | MAT_EXTRA_INVULN_PROXY
+            | MAT_EXTRA_ANIM_BUMP
+            | MAT_EXTRA_DETAIL_ADDITIVE_SELFILLUM
+            | MAT_EXTRA_ANIM_BASE;
+        let mat_slow: Vec<bool> = materials
+            .iter()
+            .map(|m| {
+                (m.tex_slots[2] & SLOW_EXTRA) != 0
+                    || m.fx_slots[1] != 0
+                    || m.scroll_vel != [0.0; 4]
+            })
+            .collect();
+        let n_tris = indices.len() / 3;
+        let n_words = (n_tris + 63) >> 6;
+        let mut slow_bits = vec![0u64; n_words];
+        let mat_len = mat_slow.len();
+
+        let eval_range = |word_start: usize, out: &mut [u64]| {
+            let mat_slow_s = mat_slow.as_slice();
+            for (local_w, slot) in out.iter_mut().enumerate() {
+                let w = word_start + local_w;
+                let t0 = w << 6;
+                let t1 = (t0 + 64).min(n_tris);
+                let mut mask = 0u64;
+                let idx_slice = &indices[t0 * 3..t1 * 3];
+                for (bit, tri) in idx_slice.chunks_exact(3).enumerate() {
+                    let m0 = (vertices[tri[0] as usize].flags >> 16) as usize;
+                    let m1 = (vertices[tri[1] as usize].flags >> 16) as usize;
+                    let m2 = (vertices[tri[2] as usize].flags >> 16) as usize;
+                    if m0 >= mat_len
+                        || mat_slow_s[m0]
+                        || m1 >= mat_len
+                        || mat_slow_s[m1]
+                        || m2 >= mat_len
+                        || mat_slow_s[m2]
+                    {
+                        mask |= 1u64 << bit;
+                    }
+                }
+                *slot = mask;
+            }
+        };
+
+        if n_words >= 4096 {
+            let workers = crate::sched::worker_threads_live().clamp(2, 8);
+            let chunk_words = (n_words + workers - 1) / workers;
+            std::thread::scope(|s| {
+                for (ci, chunk) in slow_bits.chunks_mut(chunk_words).enumerate() {
+                    let w_start = ci * chunk_words;
+                    s.spawn(move || eval_range(w_start, chunk));
+                }
+            });
+        } else {
+            eval_range(0, &mut slow_bits);
+        }
+
+        let mut word_prefix = Vec::with_capacity(n_words + 1);
+        word_prefix.push(0u32);
+        let mut acc = 0u32;
+        for &w in &slow_bits {
+            acc += (w != 0) as u32;
+            word_prefix.push(acc);
+        }
+        Self {
+            slow_bits: slow_bits.into(),
+            word_prefix: word_prefix.into(),
+            n_tris,
+        }
+    }
+
+    #[inline]
+    pub fn slice_is_fast(&self, slice: MeshSlice) -> bool {
+        if slice.index_count == 0
+            || (slice.first_index % 3) != 0
+            || (slice.index_count % 3) != 0
+        {
+            return false;
+        }
+        let t0 = (slice.first_index / 3) as usize;
+        let t1 = t0 + (slice.index_count / 3) as usize;
+        if t1 > self.n_tris {
+            return false;
+        }
+        let w0 = t0 >> 6;
+        let w1 = (t1 - 1) >> 6;
+        let lo_mask = !0u64 << (t0 & 63);
+        let hi_rem = t1 & 63;
+        let hi_mask = if hi_rem == 0 {
+            !0u64
+        } else {
+            (1u64 << hi_rem) - 1
+        };
+        if w0 == w1 {
+            (self.slow_bits[w0] & lo_mask & hi_mask) == 0
+        } else {
+            (self.slow_bits[w0] & lo_mask) == 0
+                && (self.slow_bits[w1] & hi_mask) == 0
+                && self.word_prefix[w1] == self.word_prefix[w0 + 1]
+        }
+    }
+
+    fn write_binary<W: std::io::Write>(&self, w: &mut crate::cache::BinWriter<W>) -> std::io::Result<()> {
+        w.write_usize(self.n_tris)?;
+        w.write_pod_slice(&self.slow_bits)?;
+        w.write_pod_slice(&self.word_prefix)
+    }
+
+    fn read_binary(r: &mut crate::cache::BinReader) -> Option<Self> {
+        let n_tris = r.read_usize()?;
+        let slow_bits: crate::cache::PodBuf<u64> = r.read_pod_buf()?;
+        let word_prefix: crate::cache::PodBuf<u32> = r.read_pod_buf()?;
+        let n_words = (n_tris + 63) >> 6;
+        if slow_bits.len() != n_words || word_prefix.len() != n_words + 1 {
+            return None;
+        }
+        Some(Self {
+            slow_bits,
+            word_prefix,
+            n_tris,
+        })
+    }
+}
+
 /// Complete packed geometry, textures, skeletal animation sets, cosmetics, viewmodels, weapons, and live demo models.
 pub struct ClassModelPack {
-    pub vertices: Vec<ModelVertex>,
-    pub indices: Vec<u32>,
+    pub vertices: crate::cache::PodBuf<ModelVertex>,
+    pub indices: crate::cache::PodBuf<u32>,
     pub textures: Vec<Arc<DecodedVtf>>,
     /// Dedicated model cubemaps (`0 = neutral fallback, 1 = effects/invun_red, 2 = effects/cubemapper`).
     pub cubemaps: Vec<Arc<DecodedCubemap>>,
     /// Per-material TF2 `VertexLitGeneric` shading parameters (`$lightwarptexture`, `$phongexponenttexture`, etc.).
-    pub materials: Vec<GpuModelMaterial>,
+    pub materials: crate::cache::PodBuf<GpuModelMaterial>,
+    /// Precomputed O(1) fast-shader triangle index (zero-copy mmapped from `dmod_*.dfmod` on warm cache).
+    pub char_fast_idx: CharFastIndex,
     /// Indexed by `[class_id (1..=9)][skin_slot (0 = RED, 1 = BLU, 2 = RED invuln, 3 = BLU invuln)]`.
     pub class_meshes: [[MeshSlice; 4]; 10],
     /// Live `m_nBody` bodypart slices per class (`1..=9`).
@@ -432,6 +593,8 @@ pub struct ClassModelPack {
     pub paintkit_weapons: FxHashMap<(u16, u16, u8), ModelSlices>,
     /// Fallback rocket mesh when `model_index == 0`.
     pub rocket_mesh: MeshSlice,
+    /// Number of leading textures belonging to `BaseModelCache` (immutable across demos for same `tf_dir`).
+    pub base_tex_count: usize,
     pub loaded_dynamic_models: usize,
     pub loaded_wearables: usize,
 }
@@ -646,20 +809,84 @@ fn fallback_char_cubemap() -> DecodedCubemap {
             offset: 0,
             size: data.len(),
         }],
-        data,
+        data: data.into(),
+    }
+}
+
+/// Lazy container for `BaseModelCache::{vtf_cache, mat_cache}`:
+/// on a `dmod` warm-cache hit, these ~10k `String` map entries are NEVER deserialized (0 ms!).
+/// On a brand-new demo miss, they are parsed ONCE on demand from the mmapped tail of `base_*.dfbase`.
+struct LazyBaseCaches {
+    loaded: OnceLock<(FxHashMap<String, u32>, FxHashMap<String, MatCacheEntry>)>,
+    mmap_tail: Option<(Arc<crate::mmap::MappedFile>, usize, usize)>,
+}
+
+impl LazyBaseCaches {
+    fn eager(
+        vtf_cache: FxHashMap<String, u32>,
+        mat_cache: FxHashMap<String, MatCacheEntry>,
+    ) -> Self {
+        let loaded = OnceLock::new();
+        let _ = loaded.set((vtf_cache, mat_cache));
+        Self {
+            loaded,
+            mmap_tail: None,
+        }
+    }
+
+    fn lazy(backing: Arc<crate::mmap::MappedFile>, start: usize, end: usize) -> Self {
+        Self {
+            loaded: OnceLock::new(),
+            mmap_tail: Some((backing, start, end)),
+        }
+    }
+
+    fn get(&self) -> &(FxHashMap<String, u32>, FxHashMap<String, MatCacheEntry>) {
+        self.loaded.get_or_init(|| {
+            let Some((ref backing, start, end)) = self.mmap_tail else {
+                return (FxHashMap::default(), FxHashMap::default());
+            };
+            let Some(mut r) =
+                crate::cache::BinReader::from_mapped_range(Arc::clone(backing), start, end)
+            else {
+                return (FxHashMap::default(), FxHashMap::default());
+            };
+            let parse = (|| -> Option<(FxHashMap<String, u32>, FxHashMap<String, MatCacheEntry>)> {
+                let n_vtf = r.read_u32()? as usize;
+                let mut vtf_cache = FxHashMap::with_capacity_and_hasher(n_vtf, Default::default());
+                for _ in 0..n_vtf {
+                    let k = r.read_string()?;
+                    let v = r.read_u32()?;
+                    vtf_cache.insert(k, v);
+                }
+                let n_mat = r.read_u32()? as usize;
+                let mut mat_cache = FxHashMap::with_capacity_and_hasher(n_mat, Default::default());
+                for _ in 0..n_mat {
+                    let k = r.read_string()?;
+                    let t = r.read_u32()?;
+                    let fl = r.read_u32()?;
+                    let pass = u8_to_blend_pass(r.read_u8()?)?;
+                    mat_cache.insert(k, (t, fl, pass));
+                }
+                if !r.is_eof() {
+                    return None;
+                }
+                Some((vtf_cache, mat_cache))
+            })();
+            parse.unwrap_or_else(|| (FxHashMap::default(), FxHashMap::default()))
+        })
     }
 }
 
 /// Session-cached base pack of all 9 animated TF2 classes + bodyparts + stock primary weapons + fallback rocket.
 /// Built ONCE per `tf_dir` across all CPU cores, then cloned in ~1.5 ms on every subsequent demo load!
 struct BaseModelCache {
-    vertices: Vec<ModelVertex>,
-    indices: Vec<u32>,
+    vertices: crate::cache::PodBuf<ModelVertex>,
+    indices: crate::cache::PodBuf<u32>,
     textures: Vec<Arc<DecodedVtf>>,
     cubemaps: Vec<Arc<DecodedCubemap>>,
-    materials: Vec<GpuModelMaterial>,
-    vtf_cache: FxHashMap<String, u32>,
-    mat_cache: FxHashMap<String, MatCacheEntry>,
+    materials: crate::cache::PodBuf<GpuModelMaterial>,
+    caches: LazyBaseCaches,
     class_meshes: [[MeshSlice; 4]; 10],
     class_bodyparts: [Vec<BodyPartSlices>; 10],
     class_hitboxes: [Vec<MdlHitbox>; 10],
@@ -678,6 +905,7 @@ struct BaseModelCache {
     item_schema: Arc<ItemSchema>,
     paintkit_catalog: Arc<PaintKitCatalog>,
     rocket_mesh: MeshSlice,
+    char_fast_idx: CharFastIndex,
 }
 
 impl BaseModelCache {
@@ -693,14 +921,50 @@ impl BaseModelCache {
                     .or_insert_with(|| Arc::new(OnceLock::new())),
             )
         };
-        Arc::clone(cell.get_or_init(|| Arc::new(Self::build(tf_dir))))
+        Arc::clone(cell.get_or_init(|| {
+            let cache_key = if crate::cache::enabled() {
+                let fp = crate::cache::tf_dir_fingerprint(tf_dir);
+                crate::cache::cache_path("base", fp, "dfbase").map(|p| (p, fp))
+            } else {
+                None
+            };
+            if let Some((ref cpath, fp)) = cache_key {
+                let t_hit = std::time::Instant::now();
+                if let Some(cached) = Self::load_cached(cpath, fp, tf_dir) {
+                    crate::prof::mark("models.base.cache_hit", t_hit);
+                    return Arc::new(cached);
+                }
+            }
+            let built = Arc::new(Self::build(tf_dir));
+            if let Some((cpath, fp)) = cache_key {
+                if !built.vertices.is_empty() {
+                    let save_arc = Arc::clone(&built);
+                    let save_key = cpath.clone();
+                    crate::cache::enqueue_bg_save(save_key, move || {
+                        save_arc.save_cached(&cpath, fp);
+                    });
+                }
+            }
+            built
+        }))
     }
 
     fn build(tf_dir: &Path) -> Self {
         let _mod_worker_guard = crate::sched::restrict_worker_live();
         let t_base = std::time::Instant::now();
+        // Launch `items_game.txt` (8.1 MiB) asynchronously BEFORE `AssetStore::open_tf2` so it
+        // overlaps 100% with VPK open + Stage A/A2/B/C and NEVER stalls the Stage A barrier!
+        let tf_dir_schema = tf_dir.to_path_buf();
+        let item_schema_handle = std::thread::spawn(move || {
+            let _g = crate::sched::restrict_worker_live();
+            let t = std::time::Instant::now();
+            let schema = Arc::new(ItemSchema::load_from_tf_dir(&tf_dir_schema));
+            crate::prof::mark("models.base.item_schema", t);
+            schema
+        });
         let assets = AssetStore::open_tf2(tf_dir, None);
         if assets.is_empty() {
+            let _ = item_schema_handle.join();
             return Self::empty();
         }
         let n_threads = model_worker_threads();
@@ -710,7 +974,6 @@ impl BaseModelCache {
             Class(usize, &'static str),
             StockWeap(usize, &'static str),
             Rocket,
-            ItemSchema,
             PaintKitCatalog,
         }
 
@@ -736,8 +999,7 @@ impl BaseModelCache {
             skin0_mats: Vec<Option<String>>,
         }
 
-        let mut jobs: Vec<BaseJob> = Vec::with_capacity(21);
-        jobs.push(BaseJob::ItemSchema);
+        let mut jobs: Vec<BaseJob> = Vec::with_capacity(20);
         jobs.push(BaseJob::PaintKitCatalog);
         for &(cls_id, slug, _) in &CLASS_INFO {
             jobs.push(BaseJob::Class(cls_id, slug));
@@ -750,7 +1012,6 @@ impl BaseModelCache {
         let class_out: [Mutex<Option<ClassLoaded>>; 10] = std::array::from_fn(|_| Mutex::new(None));
         let weap_out: [Mutex<Option<WeaponLoaded>>; 10] = std::array::from_fn(|_| Mutex::new(None));
         let rocket_out: Mutex<Option<RocketLoaded>> = Mutex::new(None);
-        let schema_out: Mutex<Option<ItemSchema>> = Mutex::new(None);
         let pk_out: Mutex<Option<PaintKitCatalog>> = Mutex::new(None);
         let next_job = AtomicUsize::new(0);
 
@@ -760,7 +1021,6 @@ impl BaseModelCache {
             let class_out_ref = &class_out;
             let weap_out_ref = &weap_out;
             let rocket_out_ref = &rocket_out;
-            let schema_out_ref = &schema_out;
             let pk_out_ref = &pk_out;
             let next_ref = &next_job;
             let workers = n_threads.min(jobs_ref.len()).max(1);
@@ -839,13 +1099,11 @@ impl BaseModelCache {
                                 path,
                             });
                         }
-                        BaseJob::ItemSchema => {
-                            *schema_out_ref.lock().unwrap() =
-                                Some(ItemSchema::load_from_tf_dir(tf_dir));
-                        }
                         BaseJob::PaintKitCatalog => {
+                            let t = std::time::Instant::now();
                             *pk_out_ref.lock().unwrap() =
                                 Some(PaintKitCatalog::load_from_tf_dir(tf_dir));
+                            crate::prof::mark("models.base.paintkit_cat", t);
                         }
                         BaseJob::Rocket => {
                             if let Some(mut rocket) =
@@ -874,7 +1132,6 @@ impl BaseModelCache {
         let mut stock_weaps: [Option<WeaponLoaded>; 10] =
             std::array::from_fn(|i| weap_out[i].lock().unwrap().take());
         let rocket_loaded = rocket_out.into_inner().unwrap();
-        let item_schema = Arc::new(schema_out.into_inner().unwrap().unwrap_or_default());
         let paintkit_catalog = Arc::new(pk_out.into_inner().unwrap().unwrap_or_default());
 
         // Stage A2: Deduplicate & load all player gib models referenced by class `.phy` `break` blocks IN PARALLEL!
@@ -1310,15 +1567,18 @@ impl BaseModelCache {
             }
         }
 
+        let item_schema = item_schema_handle
+            .join()
+            .unwrap_or_else(|_| Arc::new(ItemSchema::default()));
+        let char_fast_idx = CharFastIndex::build(&vertices, &indices, &materials);
         crate::prof::mark("models.base_stageC_pack", t_base_c);
         Self {
-            vertices,
-            indices,
+            vertices: crate::cache::PodBuf::Vec(vertices),
+            indices: crate::cache::PodBuf::Vec(indices),
             textures,
             cubemaps,
-            materials,
-            vtf_cache,
-            mat_cache,
+            materials: crate::cache::PodBuf::Vec(materials),
+            caches: LazyBaseCaches::eager(vtf_cache, mat_cache),
             class_meshes,
             class_bodyparts,
             class_hitboxes,
@@ -1337,18 +1597,18 @@ impl BaseModelCache {
             item_schema,
             paintkit_catalog,
             rocket_mesh,
+            char_fast_idx,
         }
     }
 
     fn empty() -> Self {
         Self {
-            vertices: Vec::new(),
-            indices: Vec::new(),
+            vertices: crate::cache::PodBuf::new(),
+            indices: crate::cache::PodBuf::new(),
             textures: vec![Arc::new(DecodedVtf::solid_rgba8(4, 4, vec![255u8; 4 * 4 * 4], true))],
             cubemaps: vec![Arc::new(fallback_char_cubemap())],
-            materials: vec![GpuModelMaterial::default()],
-            vtf_cache: FxHashMap::default(),
-            mat_cache: FxHashMap::default(),
+            materials: crate::cache::PodBuf::Vec(vec![GpuModelMaterial::default()]),
+            caches: LazyBaseCaches::eager(FxHashMap::default(), FxHashMap::default()),
             class_meshes: [[MeshSlice::default(); 4]; 10],
             class_bodyparts: std::array::from_fn(|_| Vec::new()),
             class_hitboxes: std::array::from_fn(|_| Vec::new()),
@@ -1367,22 +1627,30 @@ impl BaseModelCache {
             item_schema: Arc::new(ItemSchema::default()),
             paintkit_catalog: Arc::new(PaintKitCatalog::default()),
             rocket_mesh: MeshSlice::default(),
+            char_fast_idx: CharFastIndex::default(),
         }
     }
 
-    fn clone_into_pack(
+    /// Zero-copy pack shell for `dmod` warm-cache hits: supplies full mmapped `PodBuf` geometry &
+    /// delta textures directly without cloning `base.vertices`/`indices`/`materials` or parsing `vtf_cache`/`mat_cache`!
+    fn clone_into_pack_shell(
         &self,
-    ) -> (
-        ClassModelPack,
-        FxHashMap<String, u32>,
-        FxHashMap<String, MatCacheEntry>,
-    ) {
-        let pack = ClassModelPack {
-            vertices: self.vertices.clone(),
-            indices: self.indices.clone(),
-            textures: self.textures.clone(),
+        vertices: crate::cache::PodBuf<ModelVertex>,
+        indices: crate::cache::PodBuf<u32>,
+        materials: crate::cache::PodBuf<GpuModelMaterial>,
+        delta_textures: Vec<Arc<DecodedVtf>>,
+        char_fast_idx: CharFastIndex,
+    ) -> ClassModelPack {
+        let mut textures = Vec::with_capacity(self.textures.len() + delta_textures.len());
+        textures.extend(self.textures.iter().cloned());
+        textures.extend(delta_textures);
+        ClassModelPack {
+            vertices,
+            indices,
+            textures,
             cubemaps: self.cubemaps.clone(),
-            materials: self.materials.clone(),
+            materials,
+            char_fast_idx,
             class_meshes: self.class_meshes,
             class_bodyparts: self.class_bodyparts.clone(),
             class_hitboxes: self.class_hitboxes.clone(),
@@ -1410,18 +1678,67 @@ impl BaseModelCache {
             weapon_extra_skins: FxHashMap::default(),
             paintkit_weapons: FxHashMap::default(),
             rocket_mesh: self.rocket_mesh,
+            base_tex_count: self.textures.len(),
+            loaded_dynamic_models: 0,
+            loaded_wearables: 0,
+        }
+    }
+
+    fn clone_into_pack(
+        &self,
+    ) -> (
+        ClassModelPack,
+        FxHashMap<String, u32>,
+        FxHashMap<String, MatCacheEntry>,
+    ) {
+        let pack = ClassModelPack {
+            vertices: self.vertices.clone(),
+            indices: self.indices.clone(),
+            textures: self.textures.clone(),
+            cubemaps: self.cubemaps.clone(),
+            materials: self.materials.clone(),
+            char_fast_idx: self.char_fast_idx.clone(),
+            class_meshes: self.class_meshes,
+            class_bodyparts: self.class_bodyparts.clone(),
+            class_hitboxes: self.class_hitboxes.clone(),
+            class_anims: self.class_anims.clone(),
+            class_ragdolls: self.class_ragdolls.clone(),
+            class_gibs: self.class_gibs.clone(),
+            burn_detail_tex_id: self.burn_detail_tex_id,
+            burn_detail_meta: self.burn_detail_meta,
+            invuln_mat_ids: self.invuln_mat_ids,
+            gold_mat_id: self.gold_mat_id,
+            ice_mat_id: self.ice_mat_id,
+            special_mat_assets: self.special_mat_assets,
+            invuln_overlay_normal: self.invuln_overlay_normal.clone(),
+            invuln_overlay_tint: self.invuln_overlay_tint.clone(),
+            viewmodel_arms_by_class: std::array::from_fn(|_| None),
+            precache_vm_arms: FxHashMap::default(),
+            class_default_weapons: self.class_default_weapons.clone(),
+            precache_weapons: FxHashMap::default(),
+            precache_wearables: FxHashMap::default(),
+            precache_props: FxHashMap::default(),
+            path_props: FxHashMap::default(),
+            item_schema: Arc::clone(&self.item_schema),
+            paintkit_catalog: Arc::clone(&self.paintkit_catalog),
+            weapon_attachments: FxHashMap::default(),
+            weapon_extra_skins: FxHashMap::default(),
+            paintkit_weapons: FxHashMap::default(),
+            rocket_mesh: self.rocket_mesh,
+            base_tex_count: self.textures.len(),
             loaded_dynamic_models: 0,
             loaded_wearables: 0,
         };
-        (pack, self.vtf_cache.clone(), self.mat_cache.clone())
+        let (vtf_cache, mat_cache) = self.caches.get();
+        (pack, vtf_cache.clone(), mat_cache.clone())
     }
 }
 
 impl ClassModelPack {
     pub fn empty() -> Self {
         Self {
-            vertices: Vec::new(),
-            indices: Vec::new(),
+            vertices: crate::cache::PodBuf::new(),
+            indices: crate::cache::PodBuf::new(),
             textures: vec![Arc::new(DecodedVtf::solid_rgba8(
                 4,
                 4,
@@ -1429,7 +1746,8 @@ impl ClassModelPack {
                 true,
             ))],
             cubemaps: vec![Arc::new(fallback_char_cubemap())],
-            materials: vec![GpuModelMaterial::default()],
+            materials: crate::cache::PodBuf::Vec(vec![GpuModelMaterial::default()]),
+            char_fast_idx: CharFastIndex::default(),
             class_meshes: [[MeshSlice::default(); 4]; 10],
             class_bodyparts: std::array::from_fn(|_| Vec::new()),
             class_hitboxes: std::array::from_fn(|_| Vec::new()),
@@ -1457,6 +1775,7 @@ impl ClassModelPack {
             weapon_extra_skins: FxHashMap::default(),
             paintkit_weapons: FxHashMap::default(),
             rocket_mesh: MeshSlice::default(),
+            base_tex_count: 0,
             loaded_dynamic_models: 0,
             loaded_wearables: 0,
         }
@@ -1732,7 +2051,10 @@ impl ClassModelPack {
             &mut mat_cache,
             n_threads,
             None,
+            None,
+            crate::cache::tf_dir_fingerprint(tf_dir),
         );
+        pack.char_fast_idx = CharFastIndex::build(&pack.vertices, &pack.indices, &pack.materials);
         pack
     }
 
@@ -1743,7 +2065,14 @@ impl ClassModelPack {
         pak_rx: Receiver<Option<Arc<ZipPak>>>,
         batch_rx: Receiver<ModelStreamBatch>,
     ) -> Self {
-        Self::load_streaming_inner(tf_dir, pak_rx, batch_rx, None::<fn(Vec<Arc<DecodedVtf>>)>).0
+        Self::load_streaming_inner(
+            tf_dir,
+            pak_rx,
+            batch_rx,
+            0,
+            None::<fn(Vec<Arc<DecodedVtf>>, bool)>,
+        )
+        .0
     }
 
     /// Same as `load_streaming`, but also invokes `on_tex_chunk` with newly appended
@@ -1759,28 +2088,160 @@ impl ClassModelPack {
     where
         F: FnMut(Vec<Arc<DecodedVtf>>) + Send,
     {
-        Self::load_streaming_inner(tf_dir, pak_rx, batch_rx, Some(on_tex_chunk))
+        let mut cb = on_tex_chunk;
+        Self::load_streaming_inner(
+            tf_dir,
+            pak_rx,
+            batch_rx,
+            0,
+            Some(move |chunk, _is_base| cb(chunk)),
+        )
+    }
+
+    /// Cache-aware streaming loader returning `Arc<ClassModelPack>`:
+    /// - Checks per-demo delta cache `dmod_<fp>.dfmod` on top of `BaseModelCache` (~2-4 ms hit!)
+    /// - Skips streaming base textures when `resident_base_tex_count == base.textures.len()`
+    ///   (preserving 161 MiB of resident TF2 class textures in VRAM across Studio switches!)
+    /// - Tags each emitted texture chunk with `is_base: bool` so Vulkan pins base textures cleanly
+    /// - Enqueues a zero-clone background save of `dmod_<fp>.dfmod` on cold miss.
+    pub fn load_streaming_arc_cached<F>(
+        tf_dir: &Path,
+        pak_rx: Receiver<Option<Arc<ZipPak>>>,
+        batch_rx: Receiver<ModelStreamBatch>,
+        demo_cache_fp: Option<u64>,
+        resident_base_tex_count: usize,
+        mut on_tex_chunk: Option<F>,
+    ) -> (Arc<Self>, usize)
+    where
+        F: FnMut(Vec<Arc<DecodedVtf>>, bool) + Send,
+    {
+        let _mod_worker_guard = crate::sched::restrict_worker_live();
+        let base = BaseModelCache::get_or_build(tf_dir);
+        let base_t = base.textures.len();
+        let skip_base = resident_base_tex_count > 0 && resident_base_tex_count == base_t;
+
+        // Stream base textures IMMEDIATELY so GPU DMA overlaps with `dmod` open (or cold miss prep)!
+        let mut base_already_sent = false;
+        if let Some(ref mut cb) = on_tex_chunk {
+            if !skip_base && base_t > 0 {
+                cb(base.textures.clone(), true);
+                base_already_sent = true;
+            }
+        }
+
+        let dmod_key = if crate::cache::enabled() {
+            demo_cache_fp
+                .and_then(|fp| crate::cache::cache_path("dmod", fp, "dfmod").map(|p| (p, fp)))
+        } else {
+            None
+        };
+        if let Some((ref cpath, fp)) = dmod_key {
+            let t_hit = std::time::Instant::now();
+            if let Some(pack) = Self::load_delta_cached(cpath, fp, &base) {
+                drop(pak_rx);
+                drop(batch_rx);
+                let mut sent_tex = if skip_base || base_already_sent { base_t } else { 0 };
+                if let Some(ref mut cb) = on_tex_chunk {
+                    if pack.textures.len() > sent_tex {
+                        let mut cur = sent_tex;
+                        let mut first_chunk = true;
+                        while cur < pack.textures.len() {
+                            let start = cur;
+                            let mut bytes = 0usize;
+                            // First delta chunk smaller (32 MiB) so GPU starts DMA immediately;
+                            // subsequent chunks 96 MiB to saturate the ReBAR StagingRing slots!
+                            let target_bytes = if first_chunk {
+                                32 * 1024 * 1024
+                            } else {
+                                96 * 1024 * 1024
+                            };
+                            while cur < pack.textures.len()
+                                && (cur == start
+                                    || (bytes < target_bytes && cur - start < 192))
+                            {
+                                bytes += pack.textures[cur].data.len();
+                                cur += 1;
+                            }
+                            first_chunk = false;
+                            cb(pack.textures[start..cur].to_vec(), false);
+                        }
+                        sent_tex = pack.textures.len();
+                    }
+                }
+                crate::prof::mark("models.dmod.cache_hit", t_hit);
+                return (Arc::new(pack), sent_tex);
+            }
+        }
+
+        let (pack, sent_tex) = Self::load_streaming_inner_with_base(
+            tf_dir,
+            base,
+            pak_rx,
+            batch_rx,
+            resident_base_tex_count,
+            base_already_sent,
+            on_tex_chunk,
+        );
+        let pack_arc = Arc::new(pack);
+        if let Some((cpath, fp)) = dmod_key {
+            let save_arc = Arc::clone(&pack_arc);
+            let save_key = cpath.clone();
+            crate::cache::enqueue_bg_save(save_key, move || {
+                save_arc.save_delta_cached(&cpath, fp, base_t);
+            });
+        }
+        (pack_arc, sent_tex)
     }
 
     fn load_streaming_inner<F>(
         tf_dir: &Path,
         pak_rx: Receiver<Option<Arc<ZipPak>>>,
         batch_rx: Receiver<ModelStreamBatch>,
+        resident_base_tex_count: usize,
+        on_tex_chunk: Option<F>,
+    ) -> (Self, usize)
+    where
+        F: FnMut(Vec<Arc<DecodedVtf>>, bool) + Send,
+    {
+        let base = BaseModelCache::get_or_build(tf_dir);
+        Self::load_streaming_inner_with_base(
+            tf_dir,
+            base,
+            pak_rx,
+            batch_rx,
+            resident_base_tex_count,
+            false,
+            on_tex_chunk,
+        )
+    }
+
+    fn load_streaming_inner_with_base<F>(
+        tf_dir: &Path,
+        base: Arc<BaseModelCache>,
+        pak_rx: Receiver<Option<Arc<ZipPak>>>,
+        batch_rx: Receiver<ModelStreamBatch>,
+        resident_base_tex_count: usize,
+        base_already_sent: bool,
         mut on_tex_chunk: Option<F>,
     ) -> (Self, usize)
     where
-        F: FnMut(Vec<Arc<DecodedVtf>>) + Send,
+        F: FnMut(Vec<Arc<DecodedVtf>>, bool) + Send,
     {
         let _mod_worker_guard = crate::sched::restrict_worker_live();
         let t_stream = std::time::Instant::now();
-        let base = BaseModelCache::get_or_build(tf_dir);
         let (mut pack, mut vtf_cache, mut mat_cache) = base.clone_into_pack();
         crate::prof::mark("models.stream_base_ready", t_stream);
 
-        let mut sent_tex = 0usize;
+        let skip_base =
+            resident_base_tex_count > 0 && resident_base_tex_count == pack.textures.len();
+        let mut sent_tex = if skip_base || base_already_sent {
+            pack.textures.len()
+        } else {
+            0
+        };
         if let Some(ref mut cb) = on_tex_chunk {
-            if !pack.textures.is_empty() {
-                cb(pack.textures.clone());
+            if !skip_base && !base_already_sent && !pack.textures.is_empty() {
+                cb(pack.textures.clone(), true);
                 sent_tex = pack.textures.len();
             }
         }
@@ -1791,6 +2252,7 @@ impl ClassModelPack {
             return (pack, sent_tex);
         }
         let stock_cache = StockAssetCache::for_tf_dir(tf_dir);
+        let tf_fp = crate::cache::tf_dir_fingerprint(tf_dir);
 
         let mut model_precache: Vec<String> = Vec::new();
         let mut dynamic_models: Vec<String> = Vec::new();
@@ -1807,6 +2269,12 @@ impl ClassModelPack {
         let mut pov_classes = [false; 10];
         let mut collected_weapon_cosmetics: Vec<(u16, u16, u8, WeaponCosmeticSpec)> = Vec::new();
         let mut seen_weap_cos: FxHashSet<(u16, u16, u8)> = FxHashSet::default();
+        let mut pk_async = PaintKitAsyncPool::new(
+            assets.clone(),
+            Arc::clone(&pack.paintkit_catalog),
+            Arc::clone(&pack.item_schema),
+            tf_fp,
+        );
         let mut batch_jobs: Vec<DemoModelJob> = Vec::with_capacity(128);
 
         let mut ingest_batch = |b: ModelStreamBatch,
@@ -1820,9 +2288,11 @@ impl ClassModelPack {
                                 vm_seqs_by_arm_mi: &mut FxHashMap<u16, Vec<u16>>,
                                 vm_arm_order: &mut Vec<u16>,
                                 pov_classes: &mut [bool; 10],
-                                collected_weapon_cosmetics: &mut Vec<(u16, u16, u8, WeaponCosmeticSpec)>| {
+                                collected_weapon_cosmetics: &mut Vec<(u16, u16, u8, WeaponCosmeticSpec)>,
+                                pk_async: &mut PaintKitAsyncPool| {
             for wc in b.weapon_cosmetics {
                 if seen_weap_cos.insert((wc.0, wc.1, wc.2)) {
+                    pk_async.submit_spec(wc.2, wc.3);
                     collected_weapon_cosmetics.push(wc);
                 }
             }
@@ -2085,6 +2555,7 @@ impl ClassModelPack {
                 &mut vm_arm_order,
                 &mut pov_classes,
                 &mut collected_weapon_cosmetics,
+                &mut pk_async,
             );
             loop {
                 match batch_rx.try_recv() {
@@ -2102,6 +2573,7 @@ impl ClassModelPack {
                             &mut vm_arm_order,
                             &mut pov_classes,
                             &mut collected_weapon_cosmetics,
+                            &mut pk_async,
                         );
                     }
                     Err(TryRecvError::Empty) => break,
@@ -2155,6 +2627,7 @@ impl ClassModelPack {
                                     &mut vm_arm_order,
                                     &mut pov_classes,
                                     &mut collected_weapon_cosmetics,
+                                    &mut pk_async,
                                 );
                             }
                             Err(TryRecvError::Empty) => break,
@@ -2189,12 +2662,16 @@ impl ClassModelPack {
 
                 crate::sched::refresh_worker_live();
                 let n_threads_bc = model_worker_threads();
-                let mut stream_ctx = on_tex_chunk
-                    .as_mut()
-                    .map(|cb| TexStreamCtx {
-                        cb: cb as &mut (dyn FnMut(Vec<Arc<DecodedVtf>>) + Send),
-                        sent_tex: &mut sent_tex,
-                    });
+                let has_cb = on_tex_chunk.is_some();
+                let mut dyn_cb = |chunk: Vec<Arc<DecodedVtf>>| {
+                    if let Some(ref mut cb) = on_tex_chunk {
+                        cb(chunk, false);
+                    }
+                };
+                let mut stream_ctx = has_cb.then(|| TexStreamCtx {
+                    cb: &mut dyn_cb as &mut (dyn FnMut(Vec<Arc<DecodedVtf>>) + Send),
+                    sent_tex: &mut sent_tex,
+                });
                 finish_demo_models_stage_bc(
                     &assets,
                     &stock_cache,
@@ -2206,6 +2683,8 @@ impl ClassModelPack {
                     false,
                     stream_ctx.as_mut(),
                 );
+                drop(stream_ctx);
+                drop(dyn_cb);
                 if !deferred_prop_aliases.is_empty() {
                     deferred_prop_aliases.retain(|(mi, lower, skin)| {
                         if let Some(entry) = pack.get_path_prop_exact(lower, *skin).cloned() {
@@ -2224,7 +2703,7 @@ impl ClassModelPack {
                             .map(|t| t.data.len())
                             .sum();
                         if new_cnt >= 20 || new_bytes >= 16 * 1024 * 1024 {
-                            cb(pack.textures[sent_tex..].to_vec());
+                            cb(pack.textures[sent_tex..].to_vec(), false);
                             sent_tex = pack.textures.len();
                         }
                     }
@@ -2240,7 +2719,7 @@ impl ClassModelPack {
         }
         if let Some(ref mut cb) = on_tex_chunk {
             if pack.textures.len() > sent_tex {
-                cb(pack.textures[sent_tex..].to_vec());
+                cb(pack.textures[sent_tex..].to_vec(), false);
                 sent_tex = pack.textures.len();
             }
         }
@@ -2260,12 +2739,16 @@ impl ClassModelPack {
             if !vm_jobs.is_empty() {
                 crate::sched::refresh_worker_live();
                 let n_threads = model_worker_threads();
-                let mut stream_ctx = on_tex_chunk
-                    .as_mut()
-                    .map(|cb| TexStreamCtx {
-                        cb: cb as &mut (dyn FnMut(Vec<Arc<DecodedVtf>>) + Send),
-                        sent_tex: &mut sent_tex,
-                    });
+                let has_cb = on_tex_chunk.is_some();
+                let mut dyn_cb = |chunk: Vec<Arc<DecodedVtf>>| {
+                    if let Some(ref mut cb) = on_tex_chunk {
+                        cb(chunk, false);
+                    }
+                };
+                let mut stream_ctx = has_cb.then(|| TexStreamCtx {
+                    cb: &mut dyn_cb as &mut (dyn FnMut(Vec<Arc<DecodedVtf>>) + Send),
+                    sent_tex: &mut sent_tex,
+                });
                 process_demo_model_jobs(
                     &assets,
                     &stock_cache,
@@ -2282,8 +2765,14 @@ impl ClassModelPack {
         if !collected_weapon_cosmetics.is_empty() {
             crate::sched::refresh_worker_live();
             let n_threads = model_worker_threads();
-            let mut stream_ctx = on_tex_chunk.as_mut().map(|cb| TexStreamCtx {
-                cb: cb as &mut (dyn FnMut(Vec<Arc<DecodedVtf>>) + Send),
+            let has_cb = on_tex_chunk.is_some();
+            let mut dyn_cb = |chunk: Vec<Arc<DecodedVtf>>| {
+                if let Some(ref mut cb) = on_tex_chunk {
+                    cb(chunk, false);
+                }
+            };
+            let mut stream_ctx = has_cb.then(|| TexStreamCtx {
+                cb: &mut dyn_cb as &mut (dyn FnMut(Vec<Arc<DecodedVtf>>) + Send),
                 sent_tex: &mut sent_tex,
             });
             finalize_weapon_cosmetics(
@@ -2297,14 +2786,19 @@ impl ClassModelPack {
                 &mut mat_cache,
                 n_threads,
                 stream_ctx.as_mut(),
+                Some(&mut pk_async),
+                tf_fp,
             );
+        } else {
+            pk_async.shutdown();
         }
         if let Some(ref mut cb) = on_tex_chunk {
             if pack.textures.len() > sent_tex {
-                cb(pack.textures[sent_tex..].to_vec());
+                cb(pack.textures[sent_tex..].to_vec(), false);
                 sent_tex = pack.textures.len();
             }
         }
+        pack.char_fast_idx = CharFastIndex::build(&pack.vertices, &pack.indices, &pack.materials);
         crate::prof::mark("models.stream_final_vm_arms", t_vm);
         (pack, sent_tex)
     }
@@ -2711,7 +3205,7 @@ fn finish_demo_models_stage_bc(
         &new_mats,
         pack.special_mat_assets,
         &mut pack.textures,
-        &mut pack.materials,
+        pack.materials.make_mut(),
         vtf_cache,
         mat_cache,
         n_threads,
@@ -3187,8 +3681,12 @@ fn finish_demo_models_stage_bc(
         .collect();
     let extra_verts: usize = chunks.iter().map(|c| c.vertices.len()).sum();
     let extra_indices: usize = chunks.iter().map(|c| c.indices.len()).sum();
-    pack.vertices.reserve(extra_verts);
-    pack.indices.reserve(extra_indices);
+    {
+        let verts_mut = pack.vertices.make_mut();
+        let inds_mut = pack.indices.make_mut();
+        verts_mut.reserve(extra_verts);
+        inds_mut.reserve(extra_indices);
+    }
 
     let shift_slice = |s: MeshSlice, idx_off: u32| -> MeshSlice {
         if s.is_empty() {
@@ -3204,8 +3702,10 @@ fn finish_demo_models_stage_bc(
     for ch in chunks {
         let v_off = pack.vertices.len() as u32;
         let idx_off = pack.indices.len() as u32;
-        pack.vertices.extend_from_slice(&ch.vertices);
-        pack.indices.extend(ch.indices.iter().map(|&idx| idx + v_off));
+        pack.vertices.make_mut().extend_from_slice(&ch.vertices);
+        pack.indices
+            .make_mut()
+            .extend(ch.indices.iter().map(|&idx| idx + v_off));
 
         match ch.meta {
             PackedModelMeta::VmArm {
@@ -3291,6 +3791,278 @@ fn finish_demo_models_stage_bc(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct PaintKitSynthKey {
+    pk_id: u16,
+    remapped_def: u16,
+    wear: u8,
+    seed: u64,
+    eff_team: u8,
+}
+
+const PK_CACHE_MAGIC: &[u8; 8] = b"DFPKV001";
+
+fn paintkit_cache_key(k: PaintKitSynthKey, tf_fp: u64) -> Option<(PathBuf, u64)> {
+    if !crate::cache::enabled() {
+        return None;
+    }
+    let mut h = crate::cache::Hasher64::new();
+    h.write_u64(tf_fp);
+    h.write_u32(k.pk_id as u32);
+    h.write_u32(k.remapped_def as u32);
+    h.write_u32(k.wear as u32);
+    h.write_u64(k.seed);
+    h.write_u32(k.eff_team as u32);
+    let fp = h.finish();
+    let path = crate::cache::cache_path("pk", fp, "dfvtf")?;
+    Some((path, fp))
+}
+
+fn synth_or_load_paintkit(
+    cat: &PaintKitCatalog,
+    assets: &AssetStore,
+    k: PaintKitSynthKey,
+    orig_def: u16,
+    tf_fp: u64,
+    scratch: &mut PaintKitScratch,
+) -> Option<Arc<DecodedVtf>> {
+    let ckey = paintkit_cache_key(k, tf_fp);
+    if let Some((ref cpath, fp)) = ckey {
+        if let Some(mut r) = crate::cache::BinReader::open(
+            cpath,
+            PK_CACHE_MAGIC,
+            crate::cache::CACHE_ABI_VERSION,
+            fp,
+        ) {
+            if let Some(vtf) = r.read_decoded_vtf() {
+                if r.is_eof() {
+                    return Some(Arc::new(vtf));
+                }
+            }
+        }
+    }
+    let vtf = cat
+        .synthesize_weapon_albedo_with_scratch(
+            assets, k.pk_id, orig_def, k.wear, k.seed, k.eff_team, scratch,
+        )
+        .map(Arc::new);
+    if let (Some(v), Some((cpath, fp))) = (&vtf, ckey) {
+        let save_arc = Arc::clone(v);
+        let save_key = cpath.clone();
+        crate::cache::enqueue_bg_save(save_key, move || {
+            let _ = crate::cache::save_atomic(
+                &cpath,
+                PK_CACHE_MAGIC,
+                crate::cache::CACHE_ABI_VERSION,
+                fp,
+                |w| w.write_decoded_vtf(&save_arc),
+            );
+        });
+    }
+    vtf
+}
+
+struct PkAsyncShared {
+    queue: Mutex<VecDeque<(PaintKitSynthKey, u16)>>,
+    cv: Condvar,
+    results: Mutex<FxHashMap<PaintKitSynthKey, Option<Arc<DecodedVtf>>>>,
+    closed: AtomicBool,
+}
+
+/// Incremental background War Paint pre-synthesizer that overlaps CPU paintkit baking
+/// with `tl.frame_loop` and dynamic model streaming on idle non-critical cores, then unlocks
+/// full SMT parallelism to drain any remaining tail keys during `finalize_weapon_cosmetics`.
+struct PaintKitAsyncPool {
+    assets: AssetStore,
+    catalog: Arc<PaintKitCatalog>,
+    item_schema: Arc<ItemSchema>,
+    tf_fp: u64,
+    shared: Arc<PkAsyncShared>,
+    dispatched: FxHashSet<PaintKitSynthKey>,
+    workers: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl PaintKitAsyncPool {
+    fn new(
+        assets: AssetStore,
+        catalog: Arc<PaintKitCatalog>,
+        item_schema: Arc<ItemSchema>,
+        tf_fp: u64,
+    ) -> Self {
+        Self {
+            assets,
+            catalog,
+            item_schema,
+            tf_fp,
+            shared: Arc::new(PkAsyncShared {
+                queue: Mutex::new(VecDeque::new()),
+                cv: Condvar::new(),
+                results: Mutex::new(FxHashMap::default()),
+                closed: AtomicBool::new(false),
+            }),
+            dispatched: FxHashSet::default(),
+            workers: Vec::new(),
+        }
+    }
+
+    fn ensure_workers_started(&mut self) {
+        if !self.workers.is_empty() {
+            return;
+        }
+        let hw = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let bg_workers = if hw >= 12 {
+            4
+        } else if hw >= 8 {
+            2
+        } else {
+            1
+        };
+        for _ in 0..bg_workers {
+            let shared = Arc::clone(&self.shared);
+            let assets = self.assets.clone();
+            let cat = Arc::clone(&self.catalog);
+            let tf_fp = self.tf_fp;
+            self.workers.push(std::thread::spawn(move || {
+                let _g = crate::sched::restrict_worker_live();
+                let mut scratch = PaintKitScratch::default();
+                loop {
+                    let job = {
+                        let mut q = shared.queue.lock().unwrap();
+                        loop {
+                            if let Some(j) = q.pop_front() {
+                                break Some(j);
+                            }
+                            if shared.closed.load(Ordering::Acquire) {
+                                break None;
+                            }
+                            q = shared.cv.wait(q).unwrap();
+                        }
+                    };
+                    let Some((k, orig_def)) = job else {
+                        break;
+                    };
+                    crate::sched::refresh_worker_live();
+                    let vtf =
+                        synth_or_load_paintkit(&cat, &assets, k, orig_def, tf_fp, &mut scratch);
+                    shared.results.lock().unwrap().insert(k, vtf);
+                }
+            }));
+        }
+    }
+
+    fn submit_spec(&mut self, team: u8, spec: WeaponCosmeticSpec) {
+        if self.catalog.is_empty() {
+            return;
+        }
+        let pk_id = if spec.paintkit_id > 0 {
+            spec.paintkit_id
+        } else {
+            self.item_schema
+                .static_paintkit_id(spec.item_def_index)
+                .unwrap_or(0)
+        };
+        if pk_id == 0 {
+            return;
+        }
+        let eff_team = if self.catalog.has_team_textures(pk_id) {
+            team
+        } else {
+            2
+        };
+        let skey = PaintKitSynthKey {
+            pk_id,
+            remapped_def: remap_paintkit_item_def(spec.item_def_index),
+            wear: spec.paintkit_wear,
+            seed: spec.paintkit_seed,
+            eff_team,
+        };
+        if !self.dispatched.insert(skey) {
+            return;
+        }
+        self.ensure_workers_started();
+        self.shared
+            .queue
+            .lock()
+            .unwrap()
+            .push_back((skey, spec.item_def_index));
+        self.shared.cv.notify_one();
+    }
+
+    fn finish_and_drain(
+        &mut self,
+        extra_keys: &[(PaintKitSynthKey, u16)],
+        full_threads: usize,
+    ) -> FxHashMap<PaintKitSynthKey, Option<Arc<DecodedVtf>>> {
+        let mut remaining = {
+            let mut q = self.shared.queue.lock().unwrap();
+            for &(k, orig_def) in extra_keys {
+                if self.dispatched.insert(k) {
+                    q.push_back((k, orig_def));
+                }
+            }
+            self.shared.closed.store(true, Ordering::Release);
+            q.len()
+        };
+        self.shared.cv.notify_all();
+
+        // Help drain any still-queued War Paints across full SMT parallelism!
+        if remaining > 0 {
+            let help_threads = full_threads
+                .saturating_sub(self.workers.len())
+                .min(remaining)
+                .max(1);
+            let tf_fp = self.tf_fp;
+            std::thread::scope(|s| {
+                let shared_ref = &self.shared;
+                let assets_ref = &self.assets;
+                let cat_ref = &self.catalog;
+                for _ in 0..help_threads {
+                    s.spawn(move || {
+                        let mut scratch = PaintKitScratch::default();
+                        loop {
+                            let job = shared_ref.queue.lock().unwrap().pop_front();
+                            let Some((k, orig_def)) = job else {
+                                break;
+                            };
+                            let vtf = synth_or_load_paintkit(
+                                cat_ref,
+                                assets_ref,
+                                k,
+                                orig_def,
+                                tf_fp,
+                                &mut scratch,
+                            );
+                            shared_ref.results.lock().unwrap().insert(k, vtf);
+                        }
+                    });
+                }
+            });
+            remaining = 0;
+        }
+        let _ = remaining;
+        for h in self.workers.drain(..) {
+            let _ = h.join();
+        }
+        std::mem::take(&mut *self.shared.results.lock().unwrap())
+    }
+
+    fn shutdown(&mut self) {
+        self.shared.closed.store(true, Ordering::Release);
+        self.shared.cv.notify_all();
+        for h in self.workers.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for PaintKitAsyncPool {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
 /// Load & synthesize weapon cosmetic attachments (Festivizers, Flamethrower pilot lights),
 /// Australium / styled weapon skins (`skin >= 2`), and TF2 War Paint (`proto_defs.vpd`) weapon
 /// albedos for all `(cosmetic_id, weapon_mi, team, spec)` entries referenced in a demo.
@@ -3306,6 +4078,8 @@ fn finalize_weapon_cosmetics(
     mat_cache: &mut FxHashMap<String, MatCacheEntry>,
     n_threads: usize,
     mut tex_stream: Option<&mut TexStreamCtx<'_>>,
+    pk_async: Option<&mut PaintKitAsyncPool>,
+    tf_fp: u64,
 ) {
     if weapon_cosmetics.is_empty() {
         return;
@@ -3391,7 +4165,7 @@ fn finalize_weapon_cosmetics(
             &new_extra_mats,
             pack.special_mat_assets,
             &mut pack.textures,
-            &mut pack.materials,
+            pack.materials.make_mut(),
             vtf_cache,
             mat_cache,
             n_threads,
@@ -3407,8 +4181,8 @@ fn finalize_weapon_cosmetics(
                 &parsed.submeshes,
                 &mats,
                 mat_cache,
-                &mut pack.vertices,
-                &mut pack.indices,
+                pack.vertices.make_mut(),
+                pack.indices.make_mut(),
                 &mut remap,
             );
             if !sl.is_empty() {
@@ -3419,14 +4193,6 @@ fn finalize_weapon_cosmetics(
 
     // 3. Synthesize TF2 War Paint (`proto_defs.vpd`) weapon albedos in parallel!
     if !pack.paintkit_catalog.is_empty() {
-        #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-        struct SynthKey {
-            pk_id: u16,
-            remapped_def: u16,
-            wear: u8,
-            seed: u64,
-            eff_team: u8,
-        }
         struct PkTarget {
             cos_id: u16,
             wmi: u16,
@@ -3435,8 +4201,8 @@ fn finalize_weapon_cosmetics(
             path: String,
         }
 
-        let mut unique_keys: Vec<(SynthKey, u16)> = Vec::new();
-        let mut key_to_idx: FxHashMap<SynthKey, usize> = FxHashMap::default();
+        let mut unique_keys: Vec<(PaintKitSynthKey, u16)> = Vec::new();
+        let mut key_to_idx: FxHashMap<PaintKitSynthKey, usize> = FxHashMap::default();
         let mut targets: Vec<PkTarget> = Vec::new();
         for &(cos_id, wmi, team, spec) in weapon_cosmetics {
             if pack.paintkit_weapons.contains_key(&(cos_id, wmi, team)) {
@@ -3460,7 +4226,7 @@ fn finalize_weapon_cosmetics(
             } else {
                 2
             };
-            let skey = SynthKey {
+            let skey = PaintKitSynthKey {
                 pk_id,
                 remapped_def: remap_paintkit_item_def(spec.item_def_index),
                 wear: spec.paintkit_wear,
@@ -3486,55 +4252,66 @@ fn finalize_weapon_cosmetics(
 
         if !unique_keys.is_empty() {
             let t_pk = std::time::Instant::now();
-            let synth_out: Vec<Mutex<Option<DecodedVtf>>> =
-                (0..unique_keys.len()).map(|_| Mutex::new(None)).collect();
-            let next_pk = AtomicUsize::new(0);
-            let cat_ref = &pack.paintkit_catalog;
-            // By the time War Paint synthesis runs, BSP & timeline loading are done: unlock full CPU
+            // By the time War Paint synthesis finishes, BSP & timeline loading are done: unlock full CPU
             // parallelism (up to 16 threads) so independent War Paints saturate all SMT hardware threads!
             let full_threads = std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(n_threads)
                 .clamp(n_threads, 16);
-            std::thread::scope(|s| {
-                let workers = full_threads.min(unique_keys.len()).max(1);
-                let keys_ref = &unique_keys;
-                let out_ref = &synth_out;
-                let next_ref = &next_pk;
-                for _ in 0..workers {
-                    s.spawn(move || {
-                        let mut scratch = PaintKitScratch::default();
-                        loop {
-                            let i = next_ref.fetch_add(1, Ordering::Relaxed);
-                            if i >= keys_ref.len() {
-                                break;
+            let synth_out: Vec<Option<Arc<DecodedVtf>>> = if let Some(pool) = pk_async {
+                let mut res_map = pool.finish_and_drain(&unique_keys, full_threads);
+                unique_keys
+                    .iter()
+                    .map(|(k, _)| res_map.remove(k).flatten())
+                    .collect()
+            } else {
+                let cells: Vec<Mutex<Option<Arc<DecodedVtf>>>> =
+                    (0..unique_keys.len()).map(|_| Mutex::new(None)).collect();
+                let next_pk = AtomicUsize::new(0);
+                let cat_ref = &pack.paintkit_catalog;
+                std::thread::scope(|s| {
+                    let workers = full_threads.min(unique_keys.len()).max(1);
+                    let keys_ref = &unique_keys;
+                    let out_ref = &cells;
+                    let next_ref = &next_pk;
+                    for _ in 0..workers {
+                        s.spawn(move || {
+                            let mut scratch = PaintKitScratch::default();
+                            loop {
+                                let i = next_ref.fetch_add(1, Ordering::Relaxed);
+                                if i >= keys_ref.len() {
+                                    break;
+                                }
+                                let (k, orig_def) = keys_ref[i];
+                                if let Some(vtf) = synth_or_load_paintkit(
+                                    cat_ref,
+                                    assets,
+                                    k,
+                                    orig_def,
+                                    tf_fp,
+                                    &mut scratch,
+                                ) {
+                                    *out_ref[i].lock().unwrap() = Some(vtf);
+                                }
                             }
-                            let (k, orig_def) = keys_ref[i];
-                            if let Some(vtf) = cat_ref.synthesize_weapon_albedo_with_scratch(
-                                assets,
-                                k.pk_id,
-                                orig_def,
-                                k.wear,
-                                k.seed,
-                                k.eff_team,
-                                &mut scratch,
-                            ) {
-                                *out_ref[i].lock().unwrap() = Some(vtf);
-                            }
-                        }
-                    });
-                }
-            });
+                        });
+                    }
+                });
+                cells
+                    .into_iter()
+                    .map(|c| c.into_inner().unwrap())
+                    .collect()
+            };
             crate::prof::mark("models.wc.paintkit_synth", t_pk);
             let t_pk_pack = std::time::Instant::now();
 
             // Upload synthesized War Paint textures into `pack.textures`
             let mut synth_slots: Vec<Option<u32>> = vec![None; unique_keys.len()];
-            for (i, cell) in synth_out.into_iter().enumerate() {
-                if let Some(vtf) = cell.into_inner().unwrap() {
+            for (i, vtf_opt) in synth_out.into_iter().enumerate() {
+                if let Some(vtf) = vtf_opt {
                     if pack.textures.len() < MAX_CHAR_TEXTURES {
                         let slot = pack.textures.len() as u32;
-                        pack.textures.push(Arc::new(vtf));
+                        pack.textures.push(vtf);
                         synth_slots[i] = Some(slot);
                     }
                 }
@@ -3575,8 +4352,8 @@ fn finalize_weapon_cosmetics(
                     &proxy_mask,
                     synth_slot,
                     mat_cache,
-                    &mut pack.vertices,
-                    &mut pack.indices,
+                    pack.vertices.make_mut(),
+                    pack.indices.make_mut(),
                     &mut remap,
                 );
                 if !sl.is_empty() {
@@ -4404,6 +5181,644 @@ fn rotate_y_forward_to_x(p: &mut ParsedMdl) {
     for v in &mut p.vertices {
         v.pos = [v.pos[1], -v.pos[0], v.pos[2]];
         v.normal = [v.normal[1], -v.normal[0], v.normal[2]];
+    }
+}
+
+// =============================================================================
+// ZERO-COPY BINARY DISK CACHES: `BaseModelCache` (`base_*.dfbase`) &
+// Per-Demo `ClassModelPack` Delta (`dmod_*.dfmod`)
+// =============================================================================
+
+const BASE_MODEL_CACHE_MAGIC: &[u8; 8] = b"DFBAS001";
+const DEMO_MODEL_CACHE_MAGIC: &[u8; 8] = b"DFMOD001";
+
+#[inline]
+fn blend_pass_to_u8(p: ModelBlendPass) -> u8 {
+    match p {
+        ModelBlendPass::Opaque => 0,
+        ModelBlendPass::OpaqueNoCull => 1,
+        ModelBlendPass::Translucent => 2,
+        ModelBlendPass::Additive => 3,
+        ModelBlendPass::Mod2x => 4,
+    }
+}
+
+#[inline]
+fn u8_to_blend_pass(v: u8) -> Option<ModelBlendPass> {
+    Some(match v {
+        0 => ModelBlendPass::Opaque,
+        1 => ModelBlendPass::OpaqueNoCull,
+        2 => ModelBlendPass::Translucent,
+        3 => ModelBlendPass::Additive,
+        4 => ModelBlendPass::Mod2x,
+        _ => return None,
+    })
+}
+
+#[inline]
+fn weapon_stance_to_u8(s: WeaponStance) -> u8 {
+    s as u8
+}
+
+#[inline]
+fn u8_to_weapon_stance(v: u8) -> Option<WeaponStance> {
+    Some(match v {
+        0 => WeaponStance::Primary,
+        1 => WeaponStance::Secondary,
+        2 => WeaponStance::Melee,
+        3 => WeaponStance::Building,
+        4 => WeaponStance::BuildingDeployed,
+        5 => WeaponStance::Pda,
+        _ => return None,
+    })
+}
+
+fn write_weapon_mesh<W: std::io::Write>(
+    w: &mut crate::cache::BinWriter<W>,
+    wm: &WeaponMesh,
+) -> std::io::Result<()> {
+    w.write_pod(&wm.skins)?;
+    w.write_vec(&wm.bones, |w, b| b.write_binary(w))?;
+    w.write_pod_slice(&wm.local_binds)?;
+    w.write_opt(wm.barrel_bone_idx.as_ref(), |w, &v| w.write_usize(v))?;
+    w.write_mat3x4(&wm.root_pose_to_bone)?;
+    w.write_bool(wm.use_left_hand)?;
+    w.write_str(&wm.path_lower)?;
+    for &st in &wm.stance_by_class {
+        w.write_u8(weapon_stance_to_u8(st))?;
+    }
+    w.write_bool(wm.is_tfc_sniper)?;
+    w.write_opt(wm.muzzle_attachment.as_ref(), |w, a| a.write_binary(w))
+}
+
+fn read_weapon_mesh(r: &mut crate::cache::BinReader) -> Option<WeaponMesh> {
+    let skins = r.read_pod()?;
+    let bones = r.read_vec(MdlBone::read_binary)?;
+    let local_binds = r.read_pod_vec()?;
+    let barrel_bone_idx = r.read_opt(|r| r.read_usize())?;
+    let root_pose_to_bone = r.read_mat3x4()?;
+    let use_left_hand = r.read_bool()?;
+    let path_lower = r.read_string()?;
+    let mut stance_by_class = [WeaponStance::Primary; 10];
+    for st in &mut stance_by_class {
+        *st = u8_to_weapon_stance(r.read_u8()?)?;
+    }
+    let is_tfc_sniper = r.read_bool()?;
+    let muzzle_attachment = r.read_opt(MdlAttachment::read_binary)?;
+    Some(WeaponMesh {
+        skins,
+        bones,
+        local_binds,
+        barrel_bone_idx,
+        class_bone_maps: Arc::new(std::array::from_fn(|_| OnceLock::new())),
+        root_pose_to_bone,
+        use_left_hand,
+        path_lower,
+        stance_by_class,
+        is_tfc_sniper,
+        muzzle_attachment,
+    })
+}
+
+fn write_wearable_mesh<W: std::io::Write>(
+    w: &mut crate::cache::BinWriter<W>,
+    wm: &WearableMesh,
+) -> std::io::Result<()> {
+    w.write_pod_slice(&wm.skins)?;
+    w.write_vec(&wm.bodyparts, |w, bp| {
+        w.write_str(&bp.name)?;
+        w.write_u32(bp.base)?;
+        w.write_vec(&bp.variants, |w, skins| w.write_pod_slice(skins))
+    })?;
+    w.write_vec(&wm.bones, |w, b| b.write_binary(w))?;
+    w.write_pod_slice(&wm.local_binds)?;
+    w.write_f32x3(wm.local_com)?;
+    w.write_f32(wm.local_radius)
+}
+
+fn read_wearable_mesh(r: &mut crate::cache::BinReader) -> Option<WearableMesh> {
+    let skins = r.read_pod_vec()?;
+    let bodyparts = r.read_vec(|r| {
+        Some(WearableBodyPart {
+            name: r.read_string()?,
+            base: r.read_u32()?,
+            variants: r.read_vec(|r| r.read_pod_vec())?,
+        })
+    })?;
+    let bones = r.read_vec(MdlBone::read_binary)?;
+    let local_binds = r.read_pod_vec()?;
+    let local_com = r.read_f32x3()?;
+    let local_radius = r.read_f32()?;
+    Some(WearableMesh {
+        skins,
+        bodyparts,
+        bones,
+        local_binds,
+        class_bone_maps: Arc::new(std::array::from_fn(|_| OnceLock::new())),
+        local_com,
+        local_radius,
+    })
+}
+
+fn write_vm_arm_pack<W: std::io::Write>(
+    w: &mut crate::cache::BinWriter<W>,
+    vp: &ViewModelArmPack,
+) -> std::io::Result<()> {
+    w.write_pod(&vp.skins)?;
+    vp.anim.write_binary(w)
+}
+
+fn read_vm_arm_pack(r: &mut crate::cache::BinReader) -> Option<ViewModelArmPack> {
+    Some(ViewModelArmPack {
+        skins: r.read_pod()?,
+        anim: ViewModelAnimSet::read_binary(r)?,
+    })
+}
+
+fn write_dyn_entry<W: std::io::Write>(
+    w: &mut crate::cache::BinWriter<W>,
+    e: &DynamicModelEntry,
+    prop_anim_ptrs: &mut FxHashMap<usize, u32>,
+    uniq_prop_anims: &mut Vec<Arc<PropAnimSet>>,
+) -> std::io::Result<()> {
+    w.write_pod(&e.slices)?;
+    w.write_vec(&e.bodyparts, |w, bp| {
+        w.write_u32(bp.base)?;
+        w.write_pod_slice(&bp.variants)
+    })?;
+    match e.prop_anim {
+        None => w.write_u32(u32::MAX)?,
+        Some(ref pa) => {
+            let ptr = Arc::as_ptr(pa) as usize;
+            let idx = *prop_anim_ptrs.entry(ptr).or_insert_with(|| {
+                let i = uniq_prop_anims.len() as u32;
+                uniq_prop_anims.push(Arc::clone(pa));
+                i
+            });
+            w.write_u32(idx)?;
+        }
+    }
+    w.write_bool(e.is_y_aligned_proj)?;
+    w.write_bool(e.has_geometry)?;
+    w.write_u8(e.prop_flags)?;
+    w.write_f32(e.bound_radius)
+}
+
+fn read_dyn_entry(
+    r: &mut crate::cache::BinReader,
+    prop_anims: &[Arc<PropAnimSet>],
+) -> Option<DynamicModelEntry> {
+    let slices = r.read_pod()?;
+    let bodyparts = r.read_vec(|r| {
+        Some(DynamicBodyPart {
+            base: r.read_u32()?,
+            variants: r.read_pod_vec()?,
+        })
+    })?;
+    let pa_idx = r.read_u32()?;
+    let prop_anim = if pa_idx == u32::MAX {
+        None
+    } else {
+        Some(Arc::clone(prop_anims.get(pa_idx as usize)?))
+    };
+    let is_y_aligned_proj = r.read_bool()?;
+    let has_geometry = r.read_bool()?;
+    let prop_flags = r.read_u8()?;
+    let bound_radius = r.read_f32()?;
+    Some(DynamicModelEntry {
+        slices,
+        bodyparts,
+        prop_anim,
+        is_y_aligned_proj,
+        has_geometry,
+        prop_flags,
+        bound_radius,
+    })
+}
+
+const BASE_TAIL_SENTINEL: u32 = 0xBA5E_7A11;
+const BASE_EOF_SENTINEL: u32 = 0xBA5E_E0F0;
+
+impl BaseModelCache {
+    fn save_cached(&self, path: &Path, fp: u64) {
+        let (vtf_cache, mat_cache) = self.caches.get();
+        let _ = crate::cache::save_atomic(
+            path,
+            BASE_MODEL_CACHE_MAGIC,
+            crate::cache::CACHE_ABI_VERSION,
+            fp,
+            |w| {
+                w.write_pod_slice(&self.vertices)?;
+                w.write_pod_slice(&self.indices)?;
+                w.write_pod_slice(&self.materials)?;
+                w.write_vec(&self.textures, |w, t| w.write_decoded_vtf(t))?;
+                w.write_vec(&self.cubemaps, |w, c| w.write_decoded_cubemap(c))?;
+                w.write_pod(&self.class_meshes)?;
+                for bps in &self.class_bodyparts {
+                    w.write_vec(bps, |w, bp| {
+                        w.write_u32(bp.base)?;
+                        w.write_u32(bp.hide_bit)?;
+                        w.write_pod_slice(&bp.variants)
+                    })?;
+                }
+                for hbs in &self.class_hitboxes {
+                    w.write_vec(hbs, |w, hb| hb.write_binary(w))?;
+                }
+                for anim_opt in &self.class_anims {
+                    w.write_opt(anim_opt.as_deref(), |w, a| a.write_binary(w))?;
+                }
+                for rag_opt in &self.class_ragdolls {
+                    w.write_opt(rag_opt.as_deref(), |w, r| r.write_binary(w))?;
+                }
+                for gibs in &self.class_gibs {
+                    w.write_vec(gibs, |w, g| {
+                        w.write_pod(&g.skins)?;
+                        g.proxy.write_binary(w)?;
+                        w.write_f32(g.fade_time)?;
+                        w.write_bool(g.is_head)
+                    })?;
+                }
+                w.write_u32(self.burn_detail_tex_id)?;
+                w.write_u32(self.burn_detail_meta)?;
+                w.write_pod(&self.invuln_mat_ids)?;
+                w.write_u16(self.gold_mat_id)?;
+                w.write_u16(self.ice_mat_id)?;
+                w.write_u32(self.special_mat_assets.water_bump_tex_id)?;
+                w.write_u32(self.special_mat_assets.water_bump_meta)?;
+                w.write_u32(self.special_mat_assets.invun_red_cm_slot)?;
+                w.write_u32(self.special_mat_assets.cubemapper_cm_slot)?;
+                w.write_opt(self.invuln_overlay_normal.as_deref(), |w, v| {
+                    w.write_decoded_vtf(v)
+                })?;
+                w.write_opt(self.invuln_overlay_tint.as_deref(), |w, v| {
+                    w.write_decoded_vtf(v)
+                })?;
+                for weap_opt in &self.class_default_weapons {
+                    w.write_opt(weap_opt.as_ref(), write_weapon_mesh)?;
+                }
+                self.item_schema.write_binary(w)?;
+                w.write_pod(&self.rocket_mesh)?;
+                self.char_fast_idx.write_binary(w)?;
+
+                // Write vtf_cache + mat_cache at the very end so `dmod` cache hits skip parsing them!
+                w.write_u32(BASE_TAIL_SENTINEL)?;
+                w.write_u32(vtf_cache.len() as u32)?;
+                for (k, &v) in vtf_cache {
+                    w.write_str(k)?;
+                    w.write_u32(v)?;
+                }
+                w.write_u32(mat_cache.len() as u32)?;
+                for (k, &(t, fl, pass)) in mat_cache {
+                    w.write_str(k)?;
+                    w.write_u32(t)?;
+                    w.write_u32(fl)?;
+                    w.write_u8(blend_pass_to_u8(pass))?;
+                }
+                w.write_u32(BASE_EOF_SENTINEL)
+            },
+        );
+    }
+
+    fn load_cached(path: &Path, fp: u64, tf_dir: &Path) -> Option<Self> {
+        let mut r = crate::cache::BinReader::open(
+            path,
+            BASE_MODEL_CACHE_MAGIC,
+            crate::cache::CACHE_ABI_VERSION,
+            fp,
+        )?;
+        r.backing().advise_willneed();
+        let vertices = r.read_pod_buf()?;
+        let indices = r.read_pod_buf()?;
+        let materials = r.read_pod_buf()?;
+        let textures = r.read_vec(|r| r.read_decoded_vtf().map(Arc::new))?;
+        let cubemaps = r.read_vec(|r| r.read_decoded_cubemap().map(Arc::new))?;
+
+        let class_meshes = r.read_pod()?;
+        let mut class_bodyparts: [Vec<BodyPartSlices>; 10] = std::array::from_fn(|_| Vec::new());
+        for slot in &mut class_bodyparts {
+            *slot = r.read_vec(|r| {
+                Some(BodyPartSlices {
+                    base: r.read_u32()?,
+                    hide_bit: r.read_u32()?,
+                    variants: r.read_pod_vec()?,
+                })
+            })?;
+        }
+        let mut class_hitboxes: [Vec<MdlHitbox>; 10] = std::array::from_fn(|_| Vec::new());
+        for slot in &mut class_hitboxes {
+            *slot = r.read_vec(MdlHitbox::read_binary)?;
+        }
+        let mut class_anims: [Option<Arc<ClassAnimSet>>; 10] = std::array::from_fn(|_| None);
+        for slot in &mut class_anims {
+            *slot = r.read_opt(ClassAnimSet::read_binary)?.map(Arc::new);
+        }
+        let mut class_ragdolls: [Option<Arc<RagdollRig>>; 10] = std::array::from_fn(|_| None);
+        for slot in &mut class_ragdolls {
+            *slot = r.read_opt(RagdollRig::read_binary)?.map(Arc::new);
+        }
+        let mut class_gibs: [Vec<GibPieceMesh>; 10] = std::array::from_fn(|_| Vec::new());
+        for slot in &mut class_gibs {
+            *slot = r.read_vec(|r| {
+                Some(GibPieceMesh {
+                    skins: r.read_pod()?,
+                    proxy: GibPieceProxy::read_binary(r)?,
+                    fade_time: r.read_f32()?,
+                    is_head: r.read_bool()?,
+                })
+            })?;
+        }
+
+        let burn_detail_tex_id = r.read_u32()?;
+        let burn_detail_meta = r.read_u32()?;
+        let invuln_mat_ids = r.read_pod()?;
+        let gold_mat_id = r.read_u16()?;
+        let ice_mat_id = r.read_u16()?;
+        let special_mat_assets = SpecialMatAssets {
+            water_bump_tex_id: r.read_u32()?,
+            water_bump_meta: r.read_u32()?,
+            invun_red_cm_slot: r.read_u32()?,
+            cubemapper_cm_slot: r.read_u32()?,
+        };
+        let invuln_overlay_normal = r.read_opt(|r| r.read_decoded_vtf())?.map(Arc::new);
+        let invuln_overlay_tint = r.read_opt(|r| r.read_decoded_vtf())?.map(Arc::new);
+
+        let mut class_default_weapons: [Option<WeaponMesh>; 10] = std::array::from_fn(|_| None);
+        for slot in &mut class_default_weapons {
+            *slot = r.read_opt(read_weapon_mesh)?;
+        }
+        let item_schema = Arc::new(ItemSchema::read_binary(&mut r)?);
+        let rocket_mesh = r.read_pod()?;
+        let char_fast_idx = CharFastIndex::read_binary(&mut r)?;
+
+        if r.read_u32()? != BASE_TAIL_SENTINEL {
+            return None;
+        }
+        let tail_start = r.pos();
+        let file_len = r.backing().len();
+        if file_len < tail_start + 4 {
+            return None;
+        }
+        let eof_bytes: [u8; 4] = r.backing().as_slice()[file_len - 4..file_len].try_into().ok()?;
+        if u32::from_le_bytes(eof_bytes) != BASE_EOF_SENTINEL {
+            return None;
+        }
+        let caches = LazyBaseCaches::lazy(Arc::clone(r.backing()), tail_start, file_len - 4);
+        // PaintKitCatalog is lazy mmap (~0.4 ms) — load directly from proto_defs.vpd!
+        let paintkit_catalog = Arc::new(PaintKitCatalog::load_from_tf_dir(tf_dir));
+        Some(Self {
+            vertices,
+            indices,
+            textures,
+            cubemaps,
+            materials,
+            caches,
+            class_meshes,
+            class_bodyparts,
+            class_hitboxes,
+            class_anims,
+            class_ragdolls,
+            class_gibs,
+            burn_detail_tex_id,
+            burn_detail_meta,
+            invuln_mat_ids,
+            gold_mat_id,
+            ice_mat_id,
+            special_mat_assets,
+            invuln_overlay_normal,
+            invuln_overlay_tint,
+            class_default_weapons,
+            item_schema,
+            paintkit_catalog,
+            rocket_mesh,
+            char_fast_idx,
+        })
+    }
+}
+
+impl ClassModelPack {
+    fn save_delta_cached(&self, path: &Path, fp: u64, base_t: usize) {
+        if self.textures.len() < base_t {
+            return;
+        }
+        let _ = crate::cache::save_atomic(
+            path,
+            DEMO_MODEL_CACHE_MAGIC,
+            crate::cache::CACHE_ABI_VERSION,
+            fp,
+            |w| {
+                w.write_usize(base_t)?;
+
+                // Store FULL packed geometry & materials so `load_delta_cached` maps them
+                // zero-copy via `PodBuf::Mmap` (eliminating ~170 MiB of clone + extend_from_slice!).
+                w.write_pod_slice(&self.vertices)?;
+                w.write_pod_slice(&self.indices)?;
+                w.write_pod_slice(&self.materials)?;
+                self.char_fast_idx.write_binary(w)?;
+                w.write_vec(&self.textures[base_t..], |w, t| w.write_decoded_vtf(t))?;
+
+                for slot in &self.viewmodel_arms_by_class {
+                    w.write_opt(slot.as_ref(), write_vm_arm_pack)?;
+                }
+                w.write_u32(self.precache_vm_arms.len() as u32)?;
+                for (&mi, vp) in &self.precache_vm_arms {
+                    w.write_u16(mi)?;
+                    write_vm_arm_pack(w, vp)?;
+                }
+
+                w.write_u32(self.precache_weapons.len() as u32)?;
+                for (&mi, wm) in &self.precache_weapons {
+                    w.write_u16(mi)?;
+                    write_weapon_mesh(w, wm)?;
+                }
+                w.write_u32(self.precache_wearables.len() as u32)?;
+                for (&mi, wm) in &self.precache_wearables {
+                    w.write_u16(mi)?;
+                    write_wearable_mesh(w, wm)?;
+                }
+
+                let mut prop_anim_ptrs: FxHashMap<usize, u32> = FxHashMap::default();
+                let mut uniq_prop_anims: Vec<Arc<PropAnimSet>> = Vec::new();
+                for e in self.precache_props.values() {
+                    if let Some(ref pa) = e.prop_anim {
+                        let ptr = Arc::as_ptr(pa) as usize;
+                        prop_anim_ptrs.entry(ptr).or_insert_with(|| {
+                            let i = uniq_prop_anims.len() as u32;
+                            uniq_prop_anims.push(Arc::clone(pa));
+                            i
+                        });
+                    }
+                }
+                for list in self.path_props.values() {
+                    for (_, e) in list {
+                        if let Some(ref pa) = e.prop_anim {
+                            let ptr = Arc::as_ptr(pa) as usize;
+                            prop_anim_ptrs.entry(ptr).or_insert_with(|| {
+                                let i = uniq_prop_anims.len() as u32;
+                                uniq_prop_anims.push(Arc::clone(pa));
+                                i
+                            });
+                        }
+                    }
+                }
+                w.write_vec(&uniq_prop_anims, |w, pa| pa.write_binary(w))?;
+
+                w.write_u32(self.precache_props.len() as u32)?;
+                for (&(mi, sk), e) in &self.precache_props {
+                    w.write_u16(mi)?;
+                    w.write_i32(sk)?;
+                    write_dyn_entry(w, e, &mut prop_anim_ptrs, &mut uniq_prop_anims)?;
+                }
+                w.write_u32(self.path_props.len() as u32)?;
+                for (p, list) in &self.path_props {
+                    w.write_str(p)?;
+                    w.write_u32(list.len() as u32)?;
+                    for (sk, e) in list {
+                        w.write_i32(*sk)?;
+                        write_dyn_entry(w, e, &mut prop_anim_ptrs, &mut uniq_prop_anims)?;
+                    }
+                }
+
+                w.write_u32(self.weapon_attachments.len() as u32)?;
+                for (p, wm) in &self.weapon_attachments {
+                    w.write_str(p)?;
+                    write_wearable_mesh(w, wm)?;
+                }
+                w.write_u32(self.weapon_extra_skins.len() as u32)?;
+                for (&(mi, sk), sl) in &self.weapon_extra_skins {
+                    w.write_u16(mi)?;
+                    w.write_usize(sk)?;
+                    w.write_pod(sl)?;
+                }
+                w.write_u32(self.paintkit_weapons.len() as u32)?;
+                for (&(cid, mi, team), sl) in &self.paintkit_weapons {
+                    w.write_u16(cid)?;
+                    w.write_u16(mi)?;
+                    w.write_u8(team)?;
+                    w.write_pod(sl)?;
+                }
+                w.write_usize(self.loaded_dynamic_models)?;
+                w.write_usize(self.loaded_wearables)
+            },
+        );
+    }
+
+    fn load_delta_cached(path: &Path, fp: u64, base: &BaseModelCache) -> Option<Self> {
+        let mut r = crate::cache::BinReader::open(
+            path,
+            DEMO_MODEL_CACHE_MAGIC,
+            crate::cache::CACHE_ABI_VERSION,
+            fp,
+        )?;
+        r.backing().advise_willneed();
+        let base_t = r.read_usize()?;
+        if base_t != base.textures.len() {
+            return None;
+        }
+
+        let vertices: crate::cache::PodBuf<ModelVertex> = r.read_pod_buf()?;
+        let indices: crate::cache::PodBuf<u32> = r.read_pod_buf()?;
+        let materials: crate::cache::PodBuf<GpuModelMaterial> = r.read_pod_buf()?;
+        let char_fast_idx = CharFastIndex::read_binary(&mut r)?;
+        let delta_t: Vec<Arc<DecodedVtf>> = r.read_vec(|r| r.read_decoded_vtf().map(Arc::new))?;
+
+        let mut viewmodel_arms_by_class: [Option<ViewModelArmPack>; 10] =
+            std::array::from_fn(|_| None);
+        for slot in &mut viewmodel_arms_by_class {
+            *slot = r.read_opt(read_vm_arm_pack)?;
+        }
+        let n_pvm = r.read_u32()? as usize;
+        let mut precache_vm_arms = FxHashMap::with_capacity_and_hasher(n_pvm, Default::default());
+        for _ in 0..n_pvm {
+            let mi = r.read_u16()?;
+            let vp = read_vm_arm_pack(&mut r)?;
+            precache_vm_arms.insert(mi, vp);
+        }
+
+        let n_pw = r.read_u32()? as usize;
+        let mut precache_weapons = FxHashMap::with_capacity_and_hasher(n_pw, Default::default());
+        for _ in 0..n_pw {
+            let mi = r.read_u16()?;
+            let wm = read_weapon_mesh(&mut r)?;
+            precache_weapons.insert(mi, wm);
+        }
+        let n_pwr = r.read_u32()? as usize;
+        let mut precache_wearables =
+            FxHashMap::with_capacity_and_hasher(n_pwr, Default::default());
+        for _ in 0..n_pwr {
+            let mi = r.read_u16()?;
+            let wm = read_wearable_mesh(&mut r)?;
+            precache_wearables.insert(mi, wm);
+        }
+
+        let uniq_prop_anims: Vec<Arc<PropAnimSet>> =
+            r.read_vec(|r| PropAnimSet::read_binary(r).map(Arc::new))?;
+
+        let n_pp = r.read_u32()? as usize;
+        let mut precache_props = FxHashMap::with_capacity_and_hasher(n_pp, Default::default());
+        for _ in 0..n_pp {
+            let mi = r.read_u16()?;
+            let sk = r.read_i32()?;
+            let e = read_dyn_entry(&mut r, &uniq_prop_anims)?;
+            precache_props.insert((mi, sk), e);
+        }
+        let n_pathp = r.read_u32()? as usize;
+        let mut path_props = FxHashMap::with_capacity_and_hasher(n_pathp, Default::default());
+        for _ in 0..n_pathp {
+            let p = r.read_string()?;
+            let cnt = r.read_u32()? as usize;
+            let mut list = Vec::with_capacity(cnt);
+            for _ in 0..cnt {
+                let sk = r.read_i32()?;
+                let e = read_dyn_entry(&mut r, &uniq_prop_anims)?;
+                list.push((sk, e));
+            }
+            path_props.insert(p, list);
+        }
+
+        let n_att = r.read_u32()? as usize;
+        let mut weapon_attachments =
+            FxHashMap::with_capacity_and_hasher(n_att, Default::default());
+        for _ in 0..n_att {
+            let p = r.read_string()?;
+            let wm = read_wearable_mesh(&mut r)?;
+            weapon_attachments.insert(p, wm);
+        }
+        let n_es = r.read_u32()? as usize;
+        let mut weapon_extra_skins = FxHashMap::with_capacity_and_hasher(n_es, Default::default());
+        for _ in 0..n_es {
+            let mi = r.read_u16()?;
+            let sk = r.read_usize()?;
+            let sl: ModelSlices = r.read_pod()?;
+            weapon_extra_skins.insert((mi, sk), sl);
+        }
+        let n_pk = r.read_u32()? as usize;
+        let mut paintkit_weapons = FxHashMap::with_capacity_and_hasher(n_pk, Default::default());
+        for _ in 0..n_pk {
+            let cid = r.read_u16()?;
+            let mi = r.read_u16()?;
+            let team = r.read_u8()?;
+            let sl: ModelSlices = r.read_pod()?;
+            paintkit_weapons.insert((cid, mi, team), sl);
+        }
+        let loaded_dynamic_models = r.read_usize()?;
+        let loaded_wearables = r.read_usize()?;
+        if !r.is_eof() {
+            return None;
+        }
+
+        let mut pack = base.clone_into_pack_shell(vertices, indices, materials, delta_t, char_fast_idx);
+        pack.viewmodel_arms_by_class = viewmodel_arms_by_class;
+        pack.precache_vm_arms = precache_vm_arms;
+        pack.precache_weapons = precache_weapons;
+        pack.precache_wearables = precache_wearables;
+        pack.precache_props = precache_props;
+        pack.path_props = path_props;
+        pack.weapon_attachments = weapon_attachments;
+        pack.weapon_extra_skins = weapon_extra_skins;
+        pack.paintkit_weapons = paintkit_weapons;
+        pack.loaded_dynamic_models = loaded_dynamic_models;
+        pack.loaded_wearables = loaded_wearables;
+        Some(pack)
     }
 }
 

@@ -274,12 +274,24 @@ fn normalize_path_cow(path: &str) -> Cow<'_, str> {
     }
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct FlatPathKey {
+    hash: u64,
+    ofs: u32,
+    len: u16,
+    _pad: u16,
+}
+
+const _: () = assert!(std::mem::size_of::<FlatPathKey>() == 16);
+unsafe impl crate::cache::Pod for FlatPathKey {}
+
 /// Compact flat-arena FxHash path index with ZERO per-entry `String` heap allocations
 /// and zero HashMap rehashes during build!
 struct FlatPathIndex {
     arena: Vec<u8>,
-    /// Per-entry `(arena_ofs, arena_len, hash64)`
-    keys: Vec<(u32, u16, u64)>,
+    /// Per-entry `(hash64, arena_ofs, arena_len)`
+    keys: Vec<FlatPathKey>,
     /// Open-addressed linear-probing table storing `entry_idx + 1` (`0` = empty)
     slots: Vec<u32>,
     mask: usize,
@@ -299,9 +311,14 @@ impl FlatPathIndex {
     fn push_entry_range(&mut self, start: usize) -> usize {
         let end = self.arena.len();
         let len = (end - start).min(u16::MAX as usize) as u16;
-        let h = hash_bytes(&self.arena[start..start + len as usize]);
+        let hash = hash_bytes(&self.arena[start..start + len as usize]);
         let idx = self.keys.len();
-        self.keys.push((start as u32, len, h));
+        self.keys.push(FlatPathKey {
+            hash,
+            ofs: start as u32,
+            len,
+            _pad: 0,
+        });
         idx
     }
 
@@ -315,9 +332,9 @@ impl FlatPathIndex {
         let cap = (n * 2).next_power_of_two().max(16);
         let mask = cap - 1;
         let mut slots = vec![0u32; cap];
-        for (idx, &(ofs, len, h)) in self.keys.iter().enumerate() {
-            let mut slot = (h as usize) & mask;
-            let key = &self.arena[ofs as usize..ofs as usize + len as usize];
+        for (idx, k) in self.keys.iter().enumerate() {
+            let mut slot = (k.hash as usize) & mask;
+            let key = &self.arena[k.ofs as usize..k.ofs as usize + k.len as usize];
             loop {
                 let cur = slots[slot];
                 if cur == 0 {
@@ -325,10 +342,10 @@ impl FlatPathIndex {
                     break;
                 }
                 let prev_idx = (cur - 1) as usize;
-                let (pofs, plen, ph) = self.keys[prev_idx];
-                if ph == h
-                    && plen == len
-                    && &self.arena[pofs as usize..pofs as usize + plen as usize] == key
+                let pk = self.keys[prev_idx];
+                if pk.hash == k.hash
+                    && pk.len == k.len
+                    && &self.arena[pk.ofs as usize..pk.ofs as usize + pk.len as usize] == key
                 {
                     // Last write wins, matching `HashMap::insert` semantics
                     slots[slot] = (idx as u32) + 1;
@@ -355,9 +372,9 @@ impl FlatPathIndex {
                 return None;
             }
             let idx = (cur - 1) as usize;
-            let (ofs, len, eh) = self.keys[idx];
-            if eh == h && len as usize == kb.len() {
-                let o = ofs as usize;
+            let ek = self.keys[idx];
+            if ek.hash == h && ek.len as usize == kb.len() {
+                let o = ek.ofs as usize;
                 if &self.arena[o..o + kb.len()] == kb {
                     return Some(idx);
                 }
@@ -372,29 +389,104 @@ impl FlatPathIndex {
     }
 
     fn iter_names(&self) -> impl Iterator<Item = &str> {
-        self.keys.iter().filter_map(|&(ofs, len, _)| {
-            let o = ofs as usize;
-            std::str::from_utf8(&self.arena[o..o + len as usize]).ok()
+        self.keys.iter().filter_map(|k| {
+            let o = k.ofs as usize;
+            std::str::from_utf8(&self.arena[o..o + k.len as usize]).ok()
         })
     }
 }
 
+#[repr(C)]
 #[derive(Debug, Clone, Copy)]
 struct VpkEntry {
-    archive_index: u16,
-    preload_len: u16,
     preload_ofs: u32,
     entry_offset: u32,
     entry_length: u32,
+    archive_index: u16,
+    preload_len: u16,
+}
+
+const _: () = assert!(std::mem::size_of::<VpkEntry>() == 16);
+unsafe impl crate::cache::Pod for VpkEntry {}
+
+struct VpkIndexData {
+    data_section_offset: u64,
+    max_archive_idx: usize,
+    index: FlatPathIndex,
+    entries: Vec<VpkEntry>,
+}
+
+const VPK_CACHE_MAGIC: &[u8; 8] = b"DFVPK001";
+
+impl VpkIndexData {
+    fn cache_key(dir_path: &Path, is_audio: bool) -> Option<(PathBuf, u64)> {
+        let file_fp = crate::cache::file_fingerprint(dir_path)?;
+        let mut h = crate::cache::Hasher64::new();
+        h.write_u64(file_fp);
+        h.write_bool(is_audio);
+        let fp = h.finish();
+        let path = crate::cache::cache_path("vpk", fp, "dfvpk")?;
+        Some((path, fp))
+    }
+
+    fn load_cached(cache_path: &Path, fp: u64) -> Option<Self> {
+        let mut r = crate::cache::BinReader::open(
+            cache_path,
+            VPK_CACHE_MAGIC,
+            crate::cache::CACHE_ABI_VERSION,
+            fp,
+        )?;
+        let data_section_offset = r.read_u64()?;
+        let max_archive_idx = r.read_usize()?;
+        let mask = r.read_usize()?;
+        let arena: Vec<u8> = r.read_pod_vec()?;
+        let keys: Vec<FlatPathKey> = r.read_pod_vec()?;
+        let slots: Vec<u32> = r.read_pod_vec()?;
+        let entries: Vec<VpkEntry> = r.read_pod_vec()?;
+        if !r.is_eof() || keys.len() != entries.len() {
+            return None;
+        }
+        if !slots.is_empty() && (slots.len() - 1 != mask || !slots.len().is_power_of_two()) {
+            return None;
+        }
+        Some(Self {
+            data_section_offset,
+            max_archive_idx,
+            index: FlatPathIndex {
+                arena,
+                keys,
+                slots,
+                mask,
+            },
+            entries,
+        })
+    }
+
+    fn save_cached(&self, cache_path: &Path, fp: u64) {
+        let _ = crate::cache::save_atomic(
+            cache_path,
+            VPK_CACHE_MAGIC,
+            crate::cache::CACHE_ABI_VERSION,
+            fp,
+            |w| {
+                w.write_u64(self.data_section_offset)?;
+                w.write_usize(self.max_archive_idx)?;
+                w.write_usize(self.index.mask)?;
+                w.write_pod_slice(&self.index.arena)?;
+                w.write_pod_slice(&self.index.keys)?;
+                w.write_pod_slice(&self.index.slots)?;
+                w.write_pod_slice(&self.entries)?;
+                Ok(())
+            },
+        );
+    }
 }
 
 pub struct VpkArchive {
     dir_path: PathBuf,
     prefix: PathBuf,
-    data_section_offset: u64,
     dir_data: SharedBytes,
-    index: FlatPathIndex,
-    entries: Vec<VpkEntry>,
+    idx_data: Arc<VpkIndexData>,
     dir_file: OnceLock<Option<File>>,
     archive_files: Vec<OnceLock<Option<File>>>,
 }
@@ -439,16 +531,42 @@ fn push_ascii_lower_arena(dst: &mut Vec<u8>, src: &[u8]) {
 impl VpkArchive {
     /// Open and index a `*_dir.vpk` archive with zero-copy `mmap` and zero per-entry heap allocations.
     pub fn open(dir_path: &Path) -> std::io::Result<Self> {
-        Self::open_filtered(dir_path, is_kept_vpk_ext)
+        Self::open_filtered(dir_path, is_kept_vpk_ext, false)
     }
 
     /// Open and index only audio entries (`.wav`, `.mp3`) from a sound `*_dir.vpk` archive.
     pub fn open_audio(dir_path: &Path) -> std::io::Result<Self> {
-        Self::open_filtered(dir_path, is_audio_vpk_ext)
+        Self::open_filtered(dir_path, is_audio_vpk_ext, true)
     }
 
-    fn open_filtered(dir_path: &Path, ext_filter: fn(&[u8]) -> bool) -> std::io::Result<Self> {
+    fn open_filtered(
+        dir_path: &Path,
+        ext_filter: fn(&[u8]) -> bool,
+        is_audio: bool,
+    ) -> std::io::Result<Self> {
         let data = SharedBytes::open_file(dir_path)?;
+        let cache_key = VpkIndexData::cache_key(dir_path, is_audio);
+        if let Some((ref cpath, fp)) = cache_key {
+            if let Some(idx_data) = VpkIndexData::load_cached(cpath, fp) {
+                let dir_str = dir_path.to_string_lossy();
+                let prefix_str = dir_str
+                    .strip_suffix("_dir.vpk")
+                    .unwrap_or(&dir_str)
+                    .to_string();
+                let mut archive_files = Vec::with_capacity(idx_data.max_archive_idx.min(512));
+                for _ in 0..idx_data.max_archive_idx.min(512) {
+                    archive_files.push(OnceLock::new());
+                }
+                return Ok(Self {
+                    dir_path: dir_path.to_path_buf(),
+                    prefix: PathBuf::from(prefix_str),
+                    dir_data: data,
+                    idx_data: Arc::new(idx_data),
+                    dir_file: OnceLock::new(),
+                    archive_files,
+                });
+            }
+        }
         if data.len() < 12 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -573,6 +691,20 @@ impl VpkArchive {
             .unwrap_or(&dir_str)
             .to_string();
 
+        let idx_data = Arc::new(VpkIndexData {
+            data_section_offset: (header_size + tree_size) as u64,
+            max_archive_idx,
+            index,
+            entries,
+        });
+        if let Some((cpath, fp)) = cache_key {
+            let save_arc = Arc::clone(&idx_data);
+            let save_key = cpath.clone();
+            crate::cache::enqueue_bg_save(save_key, move || {
+                save_arc.save_cached(&cpath, fp);
+            });
+        }
+
         let mut archive_files = Vec::with_capacity(max_archive_idx.min(512));
         for _ in 0..max_archive_idx.min(512) {
             archive_files.push(OnceLock::new());
@@ -581,10 +713,8 @@ impl VpkArchive {
         Ok(Self {
             dir_path: dir_path.to_path_buf(),
             prefix: PathBuf::from(prefix_str),
-            data_section_offset: (header_size + tree_size) as u64,
             dir_data: data,
-            index,
-            entries,
+            idx_data,
             dir_file: OnceLock::new(),
             archive_files,
         })
@@ -606,7 +736,7 @@ impl VpkArchive {
 
     #[inline]
     pub fn contains_key(&self, normalized_path: &str) -> bool {
-        self.index.contains(normalized_path)
+        self.idx_data.index.contains(normalized_path)
     }
 
     pub fn read_file(&self, normalized_path: &str) -> Option<Vec<u8>> {
@@ -621,10 +751,10 @@ impl VpkArchive {
     /// Read a VPK entry into a caller-owned reusable buffer `out`, eliminating repeated multi-MiB
     /// `mmap`/`munmap` + page-fault storms when decoding large 1024²/2048² VTFs on worker threads.
     pub fn read_file_into(&self, normalized_path: &str, out: &mut Vec<u8>) -> bool {
-        let Some(idx) = self.index.get(normalized_path) else {
+        let Some(idx) = self.idx_data.index.get(normalized_path) else {
             return false;
         };
-        let e = self.entries[idx];
+        let e = self.idx_data.entries[idx];
         let plen = e.preload_len as usize;
         let elen = e.entry_length as usize;
         let total = plen + elen;
@@ -650,7 +780,7 @@ impl VpkArchive {
                     .and_then(|f| {
                         Self::read_at_file(
                             f,
-                            self.data_section_offset + e.entry_offset as u64,
+                            self.idx_data.data_section_offset + e.entry_offset as u64,
                             &mut out[start..],
                         )
                     })

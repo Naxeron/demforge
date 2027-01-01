@@ -956,6 +956,75 @@ fn f32_le(b: &[u8], o: usize) -> f32 {
     f32::from_le_bytes(b[o..o + 4].try_into().unwrap())
 }
 
+impl MdlBone {
+    pub(crate) fn write_binary<W: std::io::Write>(
+        &self,
+        w: &mut crate::cache::BinWriter<W>,
+    ) -> std::io::Result<()> {
+        w.write_str(&self.name)?;
+        w.write_i32(self.parent)?;
+        w.write_f32x3(self.pos)?;
+        w.write_f32x4(self.quat)?;
+        w.write_f32x3(self.rot)?;
+        w.write_f32x3(self.pos_scale)?;
+        w.write_f32x3(self.rot_scale)?;
+        w.write_mat3x4(&self.pose_to_bone)
+    }
+
+    pub(crate) fn read_binary(r: &mut crate::cache::BinReader) -> Option<Self> {
+        Some(Self {
+            name: r.read_string()?,
+            parent: r.read_i32()?,
+            pos: r.read_f32x3()?,
+            quat: r.read_f32x4()?,
+            rot: r.read_f32x3()?,
+            pos_scale: r.read_f32x3()?,
+            rot_scale: r.read_f32x3()?,
+            pose_to_bone: r.read_mat3x4()?,
+        })
+    }
+}
+
+impl MdlAttachment {
+    pub(crate) fn write_binary<W: std::io::Write>(
+        &self,
+        w: &mut crate::cache::BinWriter<W>,
+    ) -> std::io::Result<()> {
+        w.write_str(&self.name)?;
+        w.write_usize(self.bone_idx)?;
+        w.write_mat3x4(&self.local)
+    }
+
+    pub(crate) fn read_binary(r: &mut crate::cache::BinReader) -> Option<Self> {
+        Some(Self {
+            name: r.read_string()?,
+            bone_idx: r.read_usize()?,
+            local: r.read_mat3x4()?,
+        })
+    }
+}
+
+impl MdlHitbox {
+    pub(crate) fn write_binary<W: std::io::Write>(
+        &self,
+        w: &mut crate::cache::BinWriter<W>,
+    ) -> std::io::Result<()> {
+        w.write_usize(self.bone_idx)?;
+        w.write_i32(self.group)?;
+        w.write_f32x3(self.bbmin)?;
+        w.write_f32x3(self.bbmax)
+    }
+
+    pub(crate) fn read_binary(r: &mut crate::cache::BinReader) -> Option<Self> {
+        Some(Self {
+            bone_idx: r.read_usize()?,
+            group: r.read_i32()?,
+            bbmin: r.read_f32x3()?,
+            bbmax: r.read_f32x3()?,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{parse_mdl_attachments, parse_mdl_hitboxes};

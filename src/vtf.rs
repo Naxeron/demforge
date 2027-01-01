@@ -26,13 +26,74 @@ pub struct DecodedMip {
     pub size: usize,
 }
 
+/// Zero-copy GPU texture byte buffer: either an owned `Vec<u8>` (cold VTF decode)
+/// or an `offset..offset+len` view into a memory-mapped binary cache file (`MappedFile`, warm hit).
+#[derive(Debug, Clone)]
+pub enum TexBytes {
+    Vec(Vec<u8>),
+    Mmap {
+        backing: std::sync::Arc<crate::mmap::MappedFile>,
+        offset: usize,
+        len: usize,
+    },
+}
+
+impl TexBytes {
+    #[inline(always)]
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Vec(v) => v.as_slice(),
+            Self::Mmap {
+                backing,
+                offset,
+                len,
+            } => &backing.as_slice()[*offset..*offset + *len],
+        }
+    }
+
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Vec(v) => v.len(),
+            Self::Mmap { len, .. } => *len,
+        }
+    }
+
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl std::ops::Deref for TexBytes {
+    type Target = [u8];
+    #[inline(always)]
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl AsRef<[u8]> for TexBytes {
+    #[inline(always)]
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl From<Vec<u8>> for TexBytes {
+    #[inline(always)]
+    fn from(v: Vec<u8>) -> Self {
+        Self::Vec(v)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DecodedVtf {
     pub width: u32,
     pub height: u32,
     pub format: GpuTexFormat,
     /// Packed mipmap chain (mip 0 largest .. mip N-1 smallest).
-    pub data: Vec<u8>,
+    pub data: TexBytes,
     pub mips: Vec<DecodedMip>,
 }
 
@@ -47,7 +108,7 @@ impl DecodedVtf {
             } else {
                 GpuTexFormat::Rgba8Unorm
             },
-            data,
+            data: TexBytes::Vec(data),
             mips: vec![DecodedMip {
                 width,
                 height,
@@ -169,7 +230,7 @@ impl DecodedVtf {
             } else {
                 GpuTexFormat::Rgba8Unorm
             },
-            data,
+            data: TexBytes::Vec(data),
             mips,
         }
     }
@@ -422,7 +483,7 @@ pub fn parse_vtf_sheet(bytes: &[u8]) -> Option<VtfSheet> {
 pub struct DecodedCubemap {
     pub size: u32,
     pub format: GpuTexFormat,
-    pub data: Vec<u8>,
+    pub data: TexBytes,
     pub mips: Vec<DecodedMip>,
 }
 
@@ -652,7 +713,7 @@ fn decode_vtf_with_srgb(bytes: &[u8], srgb: bool) -> Option<DecodedVtf> {
             width: base_w,
             height: base_h,
             format,
-            data,
+            data: TexBytes::Vec(data),
             mips,
         });
     }
@@ -675,7 +736,7 @@ fn decode_vtf_with_srgb(bytes: &[u8], srgb: bool) -> Option<DecodedVtf> {
             width: base_w,
             height: base_h,
             format: GpuTexFormat::Rgba16Sfloat,
-            data,
+            data: TexBytes::Vec(data),
             mips,
         });
     }
@@ -730,7 +791,7 @@ fn decode_vtf_with_srgb(bytes: &[u8], srgb: bool) -> Option<DecodedVtf> {
             width: base_w,
             height: base_h,
             format,
-            data,
+            data: TexBytes::Vec(data),
             mips,
         });
     }
@@ -763,7 +824,7 @@ fn decode_vtf_with_srgb(bytes: &[u8], srgb: bool) -> Option<DecodedVtf> {
         } else {
             GpuTexFormat::Rgba8Unorm
         },
-        data,
+        data: TexBytes::Vec(data),
         mips,
     })
 }
@@ -853,7 +914,7 @@ pub fn decode_vtf_cubemap(bytes: &[u8]) -> Option<DecodedCubemap> {
     Some(DecodedCubemap {
         size: base_s,
         format,
-        data,
+        data: TexBytes::Vec(data),
         mips,
     })
 }
@@ -1660,7 +1721,7 @@ pub fn decode_vtf_rgbs_hdr(bytes: &[u8], tint: [f32; 3]) -> Option<DecodedVtf> {
             offset: 0,
             size,
         }],
-        data: packed,
+        data: TexBytes::Vec(packed),
     })
 }
 

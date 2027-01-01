@@ -152,11 +152,18 @@ pub struct WorldVertex {
     pub blend_flags: u32, // low 16 bits = unorm disp blend or material alpha [0..65535], high 16 bits = WORLD_FLAG_*
 }
 
+const _: () = assert!(std::mem::size_of::<WorldVertex>() == 64);
+unsafe impl crate::cache::Pod for WorldVertex {}
+
+#[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct IndexRange {
     pub first_index: u32,
     pub index_count: u32,
 }
+
+const _: () = assert!(std::mem::size_of::<IndexRange>() == 8);
+unsafe impl crate::cache::Pod for IndexRange {}
 
 impl IndexRange {
     #[inline]
@@ -166,6 +173,7 @@ impl IndexRange {
 }
 
 /// Per-PVS-stage (or 3D skybox) draw slices inside the unified `BspWorld` index buffers.
+#[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StageRanges {
     pub opaque: IndexRange,
@@ -173,6 +181,9 @@ pub struct StageRanges {
     pub overlays: IndexRange,
     pub translucent: IndexRange,
 }
+
+const _: () = assert!(std::mem::size_of::<StageRanges>() == 32);
+unsafe impl crate::cache::Pod for StageRanges {}
 
 /// Spatial chunk of contiguous indices inside `BspWorld::indices` with exact tight AABB
 /// and conservative BSP PVS cluster list for runtime frustum + PVS + front-to-back culling.
@@ -336,13 +347,18 @@ impl BspNode {
 }
 
 /// Baked `env_cubemap` probe position and GPU bindless cubemap index.
+#[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct CubemapProbe {
     pub pos: [f32; 3],
     pub slot: u32,
 }
 
+const _: () = assert!(std::mem::size_of::<CubemapProbe>() == 16);
+unsafe impl crate::cache::Pod for CubemapProbe {}
+
 /// Static baked BSP world light (`dworldlight_t` from `LUMP_WORLDLIGHTS_HDR` / `LUMP_WORLDLIGHTS`).
+#[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct WorldLight {
     pub origin: [f32; 3],
@@ -358,15 +374,22 @@ pub struct WorldLight {
     pub quad_attn: f32,
 }
 
+const _: () = assert!(std::mem::size_of::<WorldLight>() == 68);
+unsafe impl crate::cache::Pod for WorldLight {}
+
 /// One VRAD leaf ambient sample (`mleafambientlighting_t`: raw 6-sided RGBExp32 cube + packed 0..255
 /// position inside leaf AABB). Stored compactly as 28 bytes (matching the BSP lump 1:1) and decoded
 /// on demand via exact IEEE-754 exponent shifts so load time is O(1) memcpy and cache footprint is 2.7x smaller.
+#[repr(C)]
 #[derive(Debug, Clone, Copy)]
 struct LeafAmbientSample {
     raw_faces: [[u8; 4]; 6],
     pos_u8: [u8; 3],
     _pad: u8,
 }
+
+const _: () = assert!(std::mem::size_of::<LeafAmbientSample>() == 28);
+unsafe impl crate::cache::Pod for LeafAmbientSample {}
 
 impl LeafAmbientSample {
     #[inline]
@@ -686,14 +709,14 @@ struct CollTriGrid {
     cells: Vec<(u32, u32)>,
     /// Per-cell `[min_z, max_z]` for O(1) Z-disjoint cell rejection.
     cell_z: Vec<[f32; 2]>,
-    tri_indices: Vec<u32>,
+    tri_indices: crate::cache::PodBuf<u32>,
     /// Cell-order SoA AABBs aligned 1-to-1 with `tri_indices` for L1 sequential 8-wide SIMD filtering.
-    tri_min_z: Vec<f32>,
-    tri_max_z: Vec<f32>,
-    tri_min_x: Vec<f32>,
-    tri_max_x: Vec<f32>,
-    tri_min_y: Vec<f32>,
-    tri_max_y: Vec<f32>,
+    tri_min_z: crate::cache::PodBuf<f32>,
+    tri_max_z: crate::cache::PodBuf<f32>,
+    tri_min_x: crate::cache::PodBuf<f32>,
+    tri_max_x: crate::cache::PodBuf<f32>,
+    tri_min_y: crate::cache::PodBuf<f32>,
+    tri_max_y: crate::cache::PodBuf<f32>,
     tris: Vec<CollTri>,
 }
 
@@ -824,13 +847,13 @@ impl CollTriGrid {
             ny,
             cells,
             cell_z,
-            tri_indices,
-            tri_min_z,
-            tri_max_z,
-            tri_min_x,
-            tri_max_x,
-            tri_min_y,
-            tri_max_y,
+            tri_indices: tri_indices.into(),
+            tri_min_z: tri_min_z.into(),
+            tri_max_z: tri_max_z.into(),
+            tri_min_x: tri_min_x.into(),
+            tri_max_x: tri_max_x.into(),
+            tri_min_y: tri_min_y.into(),
+            tri_max_y: tri_max_y.into(),
             tris,
         }
     }
@@ -946,26 +969,26 @@ pub struct BspTree {
     leaf_stage: Vec<i16>, // >=0 = playable stage idx, -2 = 3D skybox, -3 = off-map utility room, -1 = solid/void
     leaf_cluster: Vec<i16>,
     num_clusters: usize,
-    vis_raw: Vec<u8>,
+    vis_raw: crate::cache::PodBuf<u8>,
     leaf_flags: Vec<u8>,  // dleaf_t::flags (`LEAF_FLAGS_SKY`, `LEAF_FLAGS_SKY2D`, ...)
     leaf_bounds: Vec<([f32; 3], [f32; 3])>, // (mins, maxs) per leaf for exact Mod_LeafAmbientColorAtPos
     stage_bounds: Vec<([f32; 3], [f32; 3])>, // (mins, maxs) per playable stage for nearest-stage fallback & chunk grid
     sky3d_bounds: Option<([f32; 3], [f32; 3])>, // (mins, maxs) of 3D skybox leaves
     leaf_ambient_idx: Vec<(u16, u16)>,
-    leaf_ambient_samples: Vec<LeafAmbientSample>,
+    leaf_ambient_samples: crate::cache::PodBuf<LeafAmbientSample>,
     // Compact MASK_OPAQUE brush collision for exact Source Engine `TraceRay(..., MASK_OPAQUE)` sky checks
-    brush_planes: Vec<[f32; 4]>,
-    brush_sides: Vec<u32>, // low 31 bits = plane_idx, bit 31 = SURF_SKY | SURF_SKY2D
+    brush_planes: crate::cache::PodBuf<[f32; 4]>,
+    brush_sides: crate::cache::PodBuf<u32>, // low 31 bits = plane_idx, bit 31 = SURF_SKY | SURF_SKY2D
     brushes: Vec<(u32, u16)>, // (first_side, num_sides); num_sides == 0 => non-opaque (skip)
     /// Conservative `[min_x, min_y, min_z, max_x, max_y, max_z]` per brush for O(1) AABB reject.
-    brush_aabbs: Vec<[f32; 6]>,
-    leaf_brushes: Vec<u16>,
+    brush_aabbs: crate::cache::PodBuf<[f32; 6]>,
+    leaf_brushes: crate::cache::PodBuf<u16>,
     /// Per-leaf `(first_lb, num_opaque, num_total)` slices into compacted `leaf_brushes`
     /// (opaque `MASK_OPAQUE` brushes packed first, followed by ragdoll-only window/grate brushes).
     leaf_brush_ranges: Vec<(u32, u16, u16)>,
     pub lm_scale: f32,
     pub cubemap_probes: Vec<CubemapProbe>,
-    pub world_lights: Vec<WorldLight>,
+    pub world_lights: crate::cache::PodBuf<WorldLight>,
     /// `(prop_origin, light_origin)` pairs resolved from BSP `LightingOrigin` keyvalues
     /// (`info_lighting` / `info_target`), so doorway & embedded `prop_dynamic`s sample lighting
     /// from the map author's intended room instead of solid walls or outdoor thresholds.
@@ -2630,10 +2653,10 @@ impl BspTree {
         Self {
             nodes: vec![BspNode::new([0.0, 0.0, 1.0], floor_z, [-1, -2])],
             leaf_stage: vec![0, STAGE_INVALID],
-            brush_planes: planes,
-            brush_sides: vec![0, 1, 2, 3, 4, 5],
+            brush_planes: planes.into(),
+            brush_sides: vec![0, 1, 2, 3, 4, 5].into(),
             brushes: vec![(0, 6)],
-            leaf_brushes: vec![0, 0],
+            leaf_brushes: vec![0, 0].into(),
             leaf_brush_ranges: vec![(0, 1, 1), (1, 1, 1)],
             ..Self::default()
         }
@@ -3343,8 +3366,8 @@ fn collide_capsule_tri(
 
 /// Complete GPU-ready map mesh + 3D skybox + per-PVS-stage ranges + submodels + textures + HDR lightmap + cubemaps + LUT.
 pub struct BspWorld {
-    pub vertices: Vec<WorldVertex>,
-    pub indices: Vec<u32>,
+    pub vertices: crate::cache::PodBuf<WorldVertex>,
+    pub indices: crate::cache::PodBuf<u32>,
     pub stages: Vec<StageRanges>,
     pub stage_chunks: Vec<StageChunks>,
     pub sky3d: StageRanges,
@@ -3352,7 +3375,7 @@ pub struct BspWorld {
     pub sky_camera: Option<SkyCameraInfo>,
     pub submodels: Vec<SubmodelRanges>,
     pub bsp_tree: Arc<BspTree>,
-    pub textures: Vec<DecodedVtf>,
+    pub textures: Vec<Arc<DecodedVtf>>,
     /// Number of world textures already streamed incrementally to Vulkan during BSP Stage 3.
     /// When `> 0`, `textures` is empty and Vulkan reuses the already-uploaded prefix slots!
     pub streamed_texture_count: usize,
@@ -3360,7 +3383,7 @@ pub struct BspWorld {
     pub lightmap_width: u32,
     pub lightmap_height: u32,
     /// Linear HDR lightmap atlas (`B10G11R11_UFLOAT_PACK32`, 1 × `u32` per texel).
-    pub lightmap_b10g11r11: Vec<u32>,
+    pub lightmap_b10g11r11: crate::cache::PodBuf<u32>,
     /// Optional 32×32×32 RGBA8 3D color-correction LUT loaded from map `color_correction` `.raw` file.
     pub color_lut_rgba: Option<Vec<u8>>,
     pub env: BspEnvironment,
@@ -3378,8 +3401,8 @@ impl BspWorld {
     /// or for entity-only preview when a demo's `.bsp` is not installed locally.
     pub fn empty() -> Self {
         Self {
-            vertices: Vec::new(),
-            indices: Vec::new(),
+            vertices: crate::cache::PodBuf::new(),
+            indices: crate::cache::PodBuf::new(),
             stages: vec![StageRanges::default()],
             stage_chunks: vec![StageChunks::default()],
             sky3d: StageRanges::default(),
@@ -3387,12 +3410,17 @@ impl BspWorld {
             sky_camera: None,
             submodels: Vec::new(),
             bsp_tree: Arc::new(BspTree::default()),
-            textures: vec![DecodedVtf::solid_rgba8(1, 1, vec![255, 255, 255, 255], true)],
+            textures: vec![Arc::new(DecodedVtf::solid_rgba8(
+                1,
+                1,
+                vec![255, 255, 255, 255],
+                true,
+            ))],
             streamed_texture_count: 0,
             cubemaps: vec![fallback_cubemap()],
             lightmap_width: 1,
             lightmap_height: 1,
-            lightmap_b10g11r11: vec![pack_r11g11b10f(1.0, 1.0, 1.0); 4],
+            lightmap_b10g11r11: vec![pack_r11g11b10f(1.0, 1.0, 1.0); 4].into(),
             color_lut_rgba: None,
             env: BspEnvironment::default(),
             bounds_min: [-512.0; 3],
@@ -4164,7 +4192,7 @@ fn parse_sprp_header(raw: &[u8], sprp_version: u16) -> Option<ParsedSprp> {
 pub struct ReadyLightmap {
     pub width: u32,
     pub height: u32,
-    pub pixels: Vec<u32>,
+    pub pixels: Arc<Vec<u32>>,
 }
 
 /// Load a TF2 `.bsp` map with PVS stage separation, 16x 3D skybox, overlays, translucent/water pass,
@@ -4193,15 +4221,32 @@ pub fn load_bsp_with_pak_hook<F>(
 where
     F: FnOnce(Option<Arc<ZipPak>>) + Send,
 {
-    let mut world_slot: Option<BspWorld> = None;
-    let (lm_opt, pak) = load_bsp_streaming(bsp_path, tf_dir, on_pak_ready, |w| {
-        world_slot = Some(w);
-    })?;
-    let mut world = world_slot.ok_or_else(|| "BSP world missing".to_string())?;
+    let mut world_slot: Option<Arc<BspWorld>> = None;
+    let mut lm_opt: Option<ReadyLightmap> = None;
+    let pak = load_bsp_streaming_ex_inner(
+        bsp_path,
+        tf_dir,
+        None,
+        on_pak_ready,
+        None::<fn(Vec<(String, i32)>)>,
+        None::<fn(Vec<Arc<DecodedVtf>>)>,
+        |w| {
+            world_slot = Some(w);
+        },
+        |lm| {
+            lm_opt = Some(lm);
+        },
+        false,
+    )?;
+    let world_arc = world_slot.ok_or_else(|| "BSP world missing".to_string())?;
+    let mut world = Arc::try_unwrap(world_arc)
+        .map_err(|_| "BSP world arc had extra references".to_string())?;
     if let Some(lm) = lm_opt {
         world.lightmap_width = lm.width;
         world.lightmap_height = lm.height;
-        world.lightmap_b10g11r11 = lm.pixels;
+        world.lightmap_b10g11r11 = Arc::try_unwrap(lm.pixels)
+            .unwrap_or_else(|a| (*a).clone())
+            .into();
     }
     Ok((world, pak))
 }
@@ -4221,7 +4266,7 @@ pub fn load_bsp_streaming<Fp, Fw>(
 ) -> Result<(Option<ReadyLightmap>, Option<Arc<ZipPak>>), String>
 where
     Fp: FnOnce(Option<Arc<ZipPak>>) + Send,
-    Fw: FnOnce(BspWorld),
+    Fw: FnOnce(Arc<BspWorld>),
 {
     load_bsp_streaming_with_lease(bsp_path, tf_dir, None, on_pak_ready, on_world_ready)
 }
@@ -4237,7 +4282,7 @@ pub fn load_bsp_streaming_with_lease<Fp, Fw>(
 ) -> Result<(Option<ReadyLightmap>, Option<Arc<ZipPak>>), String>
 where
     Fp: FnOnce(Option<Arc<ZipPak>>) + Send,
-    Fw: FnOnce(BspWorld),
+    Fw: FnOnce(Arc<BspWorld>),
 {
     let mut lm_out: Option<ReadyLightmap> = None;
     let pak = load_bsp_streaming_full(
@@ -4245,7 +4290,7 @@ where
         tf_dir,
         lit_lease,
         on_pak_ready,
-        None::<fn(Vec<DecodedVtf>)>,
+        None::<fn(Vec<Arc<DecodedVtf>>)>,
         on_world_ready,
         |lm| {
             lm_out = Some(lm);
@@ -4272,8 +4317,8 @@ pub fn load_bsp_streaming_full<Fp, Ft, Fw, Fl>(
 ) -> Result<Option<Arc<ZipPak>>, String>
 where
     Fp: FnOnce(Option<Arc<ZipPak>>) + Send,
-    Ft: FnMut(Vec<DecodedVtf>) + Send,
-    Fw: FnOnce(BspWorld),
+    Ft: FnMut(Vec<Arc<DecodedVtf>>) + Send,
+    Fw: FnOnce(Arc<BspWorld>),
     Fl: FnOnce(ReadyLightmap),
 {
     load_bsp_streaming_ex(
@@ -4305,8 +4350,40 @@ pub fn load_bsp_streaming_ex<Fp, Fs, Ft, Fw, Fl>(
 where
     Fp: FnOnce(Option<Arc<ZipPak>>) + Send,
     Fs: FnOnce(Vec<(String, i32)>) + Send,
-    Ft: FnMut(Vec<DecodedVtf>) + Send,
-    Fw: FnOnce(BspWorld),
+    Ft: FnMut(Vec<Arc<DecodedVtf>>) + Send,
+    Fw: FnOnce(Arc<BspWorld>),
+    Fl: FnOnce(ReadyLightmap),
+{
+    load_bsp_streaming_ex_inner(
+        bsp_path,
+        tf_dir,
+        lit_lease,
+        on_pak_ready,
+        on_seed_models,
+        on_world_tex_chunk,
+        on_world_ready,
+        on_lightmap_ready,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_bsp_streaming_ex_inner<Fp, Fs, Ft, Fw, Fl>(
+    bsp_path: &Path,
+    tf_dir: &Path,
+    lit_lease: Option<CriticalSlotLease>,
+    on_pak_ready: Fp,
+    on_seed_models: Option<Fs>,
+    mut on_world_tex_chunk: Option<Ft>,
+    on_world_ready: Fw,
+    on_lightmap_ready: Fl,
+    save_cache: bool,
+) -> Result<Option<Arc<ZipPak>>, String>
+where
+    Fp: FnOnce(Option<Arc<ZipPak>>) + Send,
+    Fs: FnOnce(Vec<(String, i32)>) + Send,
+    Ft: FnMut(Vec<Arc<DecodedVtf>>) + Send,
+    Fw: FnOnce(Arc<BspWorld>),
     Fl: FnOnce(ReadyLightmap),
 {
     // Zero-copy read-only `mmap` of the entire `.bsp` (~0.05 ms instead of 40-55 ms `fs::read`!).
@@ -4331,6 +4408,50 @@ where
             ofs: u32::from_le_bytes(file[base..base + 4].try_into().unwrap()) as usize,
             len: u32::from_le_bytes(file[base + 4..base + 8].try_into().unwrap()) as usize,
         };
+    }
+
+    // Fast path: check zero-copy binary BSP cache (`bsp_<fp>.dfbsp`) BEFORE spawning LZMA or Stage 1!
+    let cache_key = if crate::cache::enabled() {
+        bsp_cache_key(bsp_path, tf_dir)
+    } else {
+        None
+    };
+    if let Some((ref cpath, fp)) = cache_key {
+        let t_hit = std::time::Instant::now();
+        if let Some(mut r) = crate::cache::BinReader::open(
+            cpath,
+            BSP_CACHE_MAGIC,
+            crate::cache::CACHE_ABI_VERSION,
+            fp,
+        ) {
+            r.backing().advise_willneed();
+            if let Some((seed_reqs, world)) =
+                BspWorld::read_cached_streaming(&mut r, on_world_tex_chunk.as_mut())
+            {
+                // Release critical slot 0 immediately (no LZMA needed!)
+                drop(lit_lease);
+                // Open embedded ZipPak (~0.3 ms from mmap) so custom map HUD icons/audio work!
+                let pak_dir = lumps[LUMP_PAKFILE];
+                let pak = if pak_dir.len > 0 && pak_dir.ofs + pak_dir.len <= file_len {
+                    Some(Arc::new(ZipPak::from_shared_slice(
+                        SharedBytes::Mmap(Arc::clone(&file)),
+                        pak_dir.ofs,
+                        pak_dir.len,
+                    )))
+                } else {
+                    None
+                };
+                on_pak_ready(pak.clone());
+                if let Some(cb) = on_seed_models {
+                    if !seed_reqs.is_empty() {
+                        cb(seed_reqs);
+                    }
+                }
+                crate::prof::mark("bsp.cache_hit", t_hit);
+                on_world_ready(Arc::new(world));
+                return Ok(pak);
+            }
+        }
     }
 
     // Determine HDR vs SDR lump choices upfront so `LUMP_LIGHTING(_HDR)` and
@@ -5202,7 +5323,7 @@ where
     }
 
     let parsed_wl = wl_out.into_inner().unwrap();
-    bsp_tree.world_lights = parsed_wl.local;
+    bsp_tree.world_lights = parsed_wl.local.into();
     bsp_tree.rebuild_world_light_grid();
     if let Some((sun_int, shine_n)) = parsed_wl.skylight {
         // Exact VRAD-baked `emit_skylight` direction & linear HDR radiance from `LUMP_WORLDLIGHTS(_HDR)`!
@@ -5251,12 +5372,12 @@ where
     // =========================================================================
 
     // Deduplicated bindless texture pool (slot 0 = 4x4 white fallback)
-    let mut textures: Vec<DecodedVtf> = vec![DecodedVtf::solid_rgba8(
+    let mut textures: Vec<Arc<DecodedVtf>> = vec![Arc::new(DecodedVtf::solid_rgba8(
         4,
         4,
         vec![255u8; 4 * 4 * 4],
         true,
-    )];
+    ))];
     let mut vtf_cache: FxHashMap<String, u32> = FxHashMap::default();
     vtf_cache.reserve(1024);
 
@@ -5575,23 +5696,36 @@ where
     let mut tex_meta: Vec<(GpuTexFormat, u32, u32)> = Vec::with_capacity(vtf_jobs.len() + 1);
     tex_meta.push((textures[0].format, textures[0].width, textures[0].height));
     let mut streamed_texture_count = 0usize;
+    let capture_for_cache = save_cache && cache_key.is_some();
+    let mut saved_stream_textures: Vec<Arc<DecodedVtf>> = Vec::new();
 
     if let Some(mut tex_cb) = on_world_tex_chunk {
         struct StreamWorldTexState<F> {
             next_slot: usize,
             vtf_cache: FxHashMap<String, u32>,
             tex_meta: Vec<(GpuTexFormat, u32, u32)>,
-            pending_chunk: Vec<DecodedVtf>,
+            pending_chunk: Vec<Arc<DecodedVtf>>,
+            all_saved: Vec<Arc<DecodedVtf>>,
+            capture_all: bool,
             pending_bytes: usize,
             cb: F,
         }
         let seed_chunk = std::mem::take(&mut textures);
+        let all_saved = if capture_for_cache {
+            let mut v = Vec::with_capacity(vtf_jobs.len() + seed_chunk.len());
+            v.extend(seed_chunk.iter().cloned());
+            v
+        } else {
+            Vec::new()
+        };
         let state_mtx = Mutex::new(StreamWorldTexState {
             next_slot: seed_chunk.len(),
             vtf_cache: std::mem::take(&mut vtf_cache),
             tex_meta: std::mem::take(&mut tex_meta),
             pending_bytes: seed_chunk.iter().map(|t| t.data.len()).sum(),
             pending_chunk: seed_chunk,
+            all_saved,
+            capture_all: capture_for_cache,
             cb: tex_cb,
         });
         if !vtf_jobs.is_empty() {
@@ -5628,6 +5762,7 @@ where
                                     VtfJobKind::RgbsHdr(tint) => decode_vtf_rgbs_hdr(&bytes, tint),
                                 };
                                 if let Some(d) = dec {
+                                    let d = Arc::new(d);
                                     let mut st = state_ref.lock().unwrap();
                                     if st.next_slot < MAX_WORLD_TEXTURES {
                                         let slot = st.next_slot as u32;
@@ -5635,6 +5770,9 @@ where
                                         st.vtf_cache.insert(key.clone(), slot);
                                         st.tex_meta.push((d.format, d.width, d.height));
                                         st.pending_bytes += d.data.len();
+                                        if st.capture_all {
+                                            st.all_saved.push(Arc::clone(&d));
+                                        }
                                         st.pending_chunk.push(d);
                                         if st.pending_bytes >= 32 * 1024 * 1024
                                             || st.pending_chunk.len() >= 64
@@ -5660,6 +5798,7 @@ where
         streamed_texture_count = st.next_slot;
         vtf_cache = st.vtf_cache;
         tex_meta = st.tex_meta;
+        saved_stream_textures = st.all_saved;
         tex_cb = st.cb;
         drop(tex_cb);
     } else {
@@ -5715,7 +5854,7 @@ where
             if let Some(dec) = slot_opt.into_inner().unwrap() {
                 let slot = textures.len() as u32;
                 tex_meta.push((dec.format, dec.width, dec.height));
-                textures.push(dec);
+                textures.push(Arc::new(dec));
                 vtf_cache.insert(key, slot);
             }
         }
@@ -6125,7 +6264,7 @@ where
     // and attach directly onto `bsp_tree` for both static props/overlays and runtime entity lighting.
     if let Some(la) = leaf_ambient_handle.and_then(|h| h.join().ok()) {
         bsp_tree.leaf_ambient_idx = la.leaf_idx;
-        bsp_tree.leaf_ambient_samples = la.samples;
+        bsp_tree.leaf_ambient_samples = la.samples.into();
     }
 
     // Bake static props IN PARALLEL right now — BEFORE joining `lighting_handle`!
@@ -7303,9 +7442,9 @@ where
         let t_lm_dec = std::time::Instant::now();
         let lightmap_b10g11r11 = lm_layout.decode_parallel(&lighting_raw, lm_scale, n_threads);
         crate::prof::mark("bsp.lightmap_decode_parallel", t_lm_dec);
-        on_world_ready(BspWorld {
-            vertices,
-            indices,
+        let world_arc = Arc::new(BspWorld {
+            vertices: vertices.into(),
+            indices: indices.into(),
             stages,
             stage_chunks,
             sky3d,
@@ -7318,7 +7457,7 @@ where
             cubemaps,
             lightmap_width: lm_layout.width,
             lightmap_height: final_lm_h,
-            lightmap_b10g11r11,
+            lightmap_b10g11r11: lightmap_b10g11r11.into(),
             color_lut_rgba,
             env: parsed_ents.env,
             bounds_min,
@@ -7329,14 +7468,28 @@ where
             overlay_count,
             missing_textures,
         });
+        on_world_ready(Arc::clone(&world_arc));
+        if save_cache {
+            if let Some((cpath, fp)) = cache_key {
+                let save_key = cpath.clone();
+                crate::cache::enqueue_bg_save(save_key, move || {
+                    let tex_override = if !saved_stream_textures.is_empty() {
+                        Some(saved_stream_textures.as_slice())
+                    } else {
+                        None
+                    };
+                    world_arc.save_cached(&cpath, fp, tex_override, None);
+                });
+            }
+        }
         return Ok(pak);
     }
 
     // LZMA is still running! Ship the full world (with 1x1 placeholder lightmap) NOW so the GPU
     // can upload all meshes, cubemaps, and any unstreamed textures while LZMA finishes!
-    on_world_ready(BspWorld {
-        vertices,
-        indices,
+    let world_arc = Arc::new(BspWorld {
+        vertices: vertices.into(),
+        indices: indices.into(),
         stages,
         stage_chunks,
         sky3d,
@@ -7349,7 +7502,7 @@ where
         cubemaps,
         lightmap_width: 1,
         lightmap_height: 1,
-        lightmap_b10g11r11: vec![pack_r11g11b10f(0.75, 0.75, 0.75); 4],
+        lightmap_b10g11r11: vec![pack_r11g11b10f(0.75, 0.75, 0.75); 4].into(),
         color_lut_rgba,
         env: parsed_ents.env,
         bounds_min,
@@ -7360,6 +7513,7 @@ where
         overlay_count,
         missing_textures,
     });
+    on_world_ready(Arc::clone(&world_arc));
 
     // Drop heavy BSP intermediates DURING `join_lighting_wait` (free CPU idle time while LZMA
     // finishes) instead of stalling for 3-12 ms AFTER `lightmap_decode_parallel`!
@@ -7389,7 +7543,7 @@ where
     };
     crate::prof::mark("bsp.join_lighting_wait", t_lit_join);
     let t_lm_dec = std::time::Instant::now();
-    let pixels = lm_layout.decode_parallel(&lighting_raw, lm_scale, n_threads);
+    let pixels = Arc::new(lm_layout.decode_parallel(&lighting_raw, lm_scale, n_threads));
     crate::prof::mark("bsp.lightmap_decode_parallel", t_lm_dec);
 
     // Emit the decoded HDR lightmap IMMEDIATELY before dropping `lighting_raw` (51 MiB) and
@@ -7397,8 +7551,23 @@ where
     on_lightmap_ready(ReadyLightmap {
         width: lm_layout.width,
         height: final_lm_h,
-        pixels,
+        pixels: Arc::clone(&pixels),
     });
+
+    if save_cache {
+        if let Some((cpath, fp)) = cache_key {
+            let lm_w = lm_layout.width;
+            let save_key = cpath.clone();
+            crate::cache::enqueue_bg_save(save_key, move || {
+                let tex_override = if !saved_stream_textures.is_empty() {
+                    Some(saved_stream_textures.as_slice())
+                } else {
+                    None
+                };
+                world_arc.save_cached(&cpath, fp, tex_override, Some((lm_w, final_lm_h, &pixels)));
+            });
+        }
+    }
 
     Ok(pak)
 }
@@ -7596,22 +7765,22 @@ fn build_pvs_stages(
             leaf_stage: vec![0; num_leaves],
             leaf_cluster,
             num_clusters: 0,
-            vis_raw: Vec::new(),
+            vis_raw: crate::cache::PodBuf::new(),
             leaf_flags,
             leaf_bounds,
             stage_bounds,
             sky3d_bounds: None,
             leaf_ambient_idx: Vec::new(),
-            leaf_ambient_samples: Vec::new(),
-            brush_planes,
-            brush_sides,
+            leaf_ambient_samples: crate::cache::PodBuf::new(),
+            brush_planes: brush_planes.into(),
+            brush_sides: brush_sides.into(),
             brushes,
-            brush_aabbs,
-            leaf_brushes,
+            brush_aabbs: brush_aabbs.into(),
+            leaf_brushes: leaf_brushes.into(),
             leaf_brush_ranges,
             lm_scale: 1.0,
             cubemap_probes: Vec::new(),
-            world_lights: Vec::new(),
+            world_lights: crate::cache::PodBuf::new(),
             prop_lighting_origins: Vec::new(),
             seed_submodels: Vec::new(),
             seed_props: Vec::new(),
@@ -7820,7 +7989,7 @@ fn build_pvs_stages(
         leaf_stage,
         leaf_cluster,
         num_clusters,
-        vis_raw: vis_raw.to_vec(),
+        vis_raw: vis_raw.to_vec().into(),
         leaf_flags,
         leaf_bounds,
         stage_bounds,
@@ -7830,16 +7999,16 @@ fn build_pvs_stages(
             None
         },
         leaf_ambient_idx: Vec::new(),
-        leaf_ambient_samples: Vec::new(),
-        brush_planes,
-        brush_sides,
+        leaf_ambient_samples: crate::cache::PodBuf::new(),
+        brush_planes: brush_planes.into(),
+        brush_sides: brush_sides.into(),
         brushes,
-        brush_aabbs,
-        leaf_brushes,
+        brush_aabbs: brush_aabbs.into(),
+        leaf_brushes: leaf_brushes.into(),
         leaf_brush_ranges,
         lm_scale: 1.0,
         cubemap_probes: Vec::new(),
-        world_lights: Vec::new(),
+        world_lights: crate::cache::PodBuf::new(),
         prop_lighting_origins: Vec::new(),
         seed_submodels: Vec::new(),
         seed_props: Vec::new(),
@@ -10499,7 +10668,7 @@ fn fallback_cubemap() -> DecodedCubemap {
             offset: 0,
             size: data.len(),
         }],
-        data,
+        data: data.into(),
     }
 }
 
@@ -10808,6 +10977,609 @@ fn aabb_dist_sq(a_min: [f32; 3], a_max: [f32; 3], b_min: [f32; 3], b_max: [f32; 
     d2
 }
 
+// =============================================================================
+// ZERO-COPY BINARY DISK CACHE (`bsp_<fp>.dfbsp`) FOR INSTANT MAP LOAD (0ms LZMA!)
+// =============================================================================
+
+const BSP_CACHE_MAGIC: &[u8; 8] = b"DFBSP001";
+
+fn bsp_cache_key(bsp_path: &Path, tf_dir: &Path) -> Option<(std::path::PathBuf, u64)> {
+    let bsp_fp = crate::cache::file_fingerprint(bsp_path)?;
+    let tf_fp = crate::cache::tf_dir_fingerprint(tf_dir);
+    let mut h = crate::cache::Hasher64::new();
+    h.write_u64(bsp_fp);
+    h.write_u64(tf_fp);
+    let fp = h.finish();
+    let path = crate::cache::cache_path("bsp", fp, "dfbsp")?;
+    Some((path, fp))
+}
+
+fn write_stage_chunks<W: std::io::Write>(
+    w: &mut crate::cache::BinWriter<W>,
+    sc: &StageChunks,
+) -> std::io::Result<()> {
+    let write_chunks =
+        |w: &mut crate::cache::BinWriter<W>, chunks: &[WorldChunk]| -> std::io::Result<()> {
+            w.write_vec(chunks, |w, c| {
+                w.write_pod(&c.range)?;
+                w.write_u32(c.fast_count)?;
+                w.write_f32x3(c.mins)?;
+                w.write_f32x3(c.maxs)?;
+                w.write_pod_slice(&c.clusters)?;
+                w.write_u16(c.pvs_word_base)?;
+                w.write_pod_slice(&c.pvs_words)
+            })
+        };
+    write_chunks(w, &sc.opaque)?;
+    write_chunks(w, &sc.nocull)
+}
+
+fn read_stage_chunks(r: &mut crate::cache::BinReader) -> Option<StageChunks> {
+    let read_chunks = |r: &mut crate::cache::BinReader| -> Option<Vec<WorldChunk>> {
+        r.read_vec(|r| {
+            Some(WorldChunk {
+                range: r.read_pod()?,
+                fast_count: r.read_u32()?,
+                mins: r.read_f32x3()?,
+                maxs: r.read_f32x3()?,
+                clusters: r.read_pod_vec()?,
+                pvs_word_base: r.read_u16()?,
+                pvs_words: r.read_pod_vec()?,
+            })
+        })
+    };
+    Some(StageChunks {
+        opaque: read_chunks(r)?,
+        nocull: read_chunks(r)?,
+    })
+}
+
+impl BspTree {
+    fn write_binary<W: std::io::Write>(
+        &self,
+        w: &mut crate::cache::BinWriter<W>,
+    ) -> std::io::Result<()> {
+        w.write_vec(&self.nodes, |w, n| {
+            w.write_f32x3(n.plane_normal)?;
+            w.write_f32(n.plane_dist)?;
+            w.write_pod(&n.children)?;
+            w.write_u8(n.plane_type)
+        })?;
+        w.write_pod_slice(&self.leaf_stage)?;
+        w.write_pod_slice(&self.leaf_cluster)?;
+        w.write_usize(self.num_clusters)?;
+        w.write_pod_slice(&self.vis_raw)?;
+        w.write_pod_slice(&self.leaf_flags)?;
+        w.write_vec(&self.leaf_bounds, |w, &(mn, mx)| {
+            w.write_f32x3(mn)?;
+            w.write_f32x3(mx)
+        })?;
+        w.write_vec(&self.stage_bounds, |w, &(mn, mx)| {
+            w.write_f32x3(mn)?;
+            w.write_f32x3(mx)
+        })?;
+        w.write_opt(self.sky3d_bounds.as_ref(), |w, &(mn, mx)| {
+            w.write_f32x3(mn)?;
+            w.write_f32x3(mx)
+        })?;
+        w.write_vec(&self.leaf_ambient_idx, |w, &(a, b)| {
+            w.write_u16(a)?;
+            w.write_u16(b)
+        })?;
+        w.write_pod_slice(&self.leaf_ambient_samples)?;
+        w.write_pod_slice(&self.brush_planes)?;
+        w.write_pod_slice(&self.brush_sides)?;
+        w.write_vec(&self.brushes, |w, &(a, b)| {
+            w.write_u32(a)?;
+            w.write_u16(b)
+        })?;
+        w.write_pod_slice(&self.brush_aabbs)?;
+        w.write_pod_slice(&self.leaf_brushes)?;
+        w.write_vec(&self.leaf_brush_ranges, |w, &(a, b, c)| {
+            w.write_u32(a)?;
+            w.write_u16(b)?;
+            w.write_u16(c)
+        })?;
+        w.write_f32(self.lm_scale)?;
+        w.write_pod_slice(&self.cubemap_probes)?;
+        w.write_pod_slice(&self.world_lights)?;
+        w.write_vec(&self.prop_lighting_origins, |w, &(a, b)| {
+            w.write_f32x3(a)?;
+            w.write_f32x3(b)
+        })?;
+        w.write_vec(&self.seed_submodels, |w, s| {
+            w.write_usize(s.model_idx)?;
+            w.write_f32x3(s.origin)?;
+            w.write_f32x3(s.angles)?;
+            w.write_i16(s.stage)?;
+            w.write_i16(s.cluster)
+        })?;
+        w.write_vec(&self.seed_props, |w, sp| {
+            w.write_str(&sp.model)?;
+            w.write_f32x3(sp.origin)?;
+            w.write_f32x3(sp.angles)?;
+            w.write_i8(sp.skin)?;
+            w.write_u16(sp.body)?;
+            w.write_f32(sp.scale)?;
+            w.write_i16(sp.stage)?;
+            w.write_i16(sp.cluster)?;
+            match sp.kind {
+                BspSeedKind::PropDynamic => w.write_u8(0)?,
+                BspSeedKind::DoorParentedProp => w.write_u8(1)?,
+                BspSeedKind::Pickup => w.write_u8(2)?,
+                BspSeedKind::ControlPoint {
+                    cp_index,
+                    default_owner,
+                } => {
+                    w.write_u8(3)?;
+                    w.write_u8(cp_index)?;
+                    w.write_u8(default_owner)?;
+                }
+            }
+            w.write_opt(sp.cp_models.as_ref(), |w, arr| {
+                w.write_str(&arr[0])?;
+                w.write_str(&arr[1])?;
+                w.write_str(&arr[2])
+            })
+        })?;
+        w.write_vec(&self.map_spotlights, |w, s| {
+            w.write_f32x3(s.origin)?;
+            w.write_f32x3(s.end)?;
+            w.write_f32x3(s.dir)?;
+            w.write_f32(s.width)?;
+            w.write_f32x3(s.color)?;
+            w.write_f32(s.alpha)
+        })?;
+        w.write_vec(&self.map_light_glows, |w, g| {
+            w.write_f32x3(g.origin)?;
+            w.write_f32(g.radius)?;
+            w.write_f32x3(g.color)?;
+            w.write_f32(g.max_dist)?;
+            w.write_f32(g.outer_max_dist)
+        })?;
+        // WorldLightGrid
+        w.write_f32(self.wl_grid.min_x)?;
+        w.write_f32(self.wl_grid.min_y)?;
+        w.write_f32(self.wl_grid.inv_cell)?;
+        w.write_usize(self.wl_grid.nx)?;
+        w.write_usize(self.wl_grid.ny)?;
+        w.write_vec(&self.wl_grid.cells, |w, &(s, c)| {
+            w.write_u32(s)?;
+            w.write_u16(c)
+        })?;
+        w.write_pod_slice(&self.wl_grid.indices)?;
+        // CollTriGrid
+        w.write_f32(self.coll_tris.min_x)?;
+        w.write_f32(self.coll_tris.min_y)?;
+        w.write_f32(self.coll_tris.inv_cell)?;
+        w.write_usize(self.coll_tris.nx)?;
+        w.write_usize(self.coll_tris.ny)?;
+        w.write_vec(&self.coll_tris.cells, |w, &(s, c)| {
+            w.write_u32(s)?;
+            w.write_u32(c)
+        })?;
+        w.write_pod_slice(&self.coll_tris.cell_z)?;
+        w.write_pod_slice(&self.coll_tris.tri_indices)?;
+        w.write_pod_slice(&self.coll_tris.tri_min_z)?;
+        w.write_pod_slice(&self.coll_tris.tri_max_z)?;
+        w.write_pod_slice(&self.coll_tris.tri_min_x)?;
+        w.write_pod_slice(&self.coll_tris.tri_max_x)?;
+        w.write_pod_slice(&self.coll_tris.tri_min_y)?;
+        w.write_pod_slice(&self.coll_tris.tri_max_y)?;
+        w.write_vec(&self.coll_tris.tris, |w, t| {
+            w.write_f32x3(t.v0)?;
+            w.write_f32x3(t.v1)?;
+            w.write_f32x3(t.v2)?;
+            w.write_f32x3(t.normal)?;
+            w.write_bool(t.one_sided)
+        })
+    }
+
+    fn read_binary(r: &mut crate::cache::BinReader) -> Option<Self> {
+        let nodes = r.read_vec(|r| {
+            Some(BspNode {
+                plane_normal: r.read_f32x3()?,
+                plane_dist: r.read_f32()?,
+                children: r.read_pod()?,
+                plane_type: r.read_u8()?,
+            })
+        })?;
+        let leaf_stage = r.read_pod_vec()?;
+        let leaf_cluster = r.read_pod_vec()?;
+        let num_clusters = r.read_usize()?;
+        let vis_raw = r.read_pod_buf()?;
+        let leaf_flags = r.read_pod_vec()?;
+        let leaf_bounds = r.read_vec(|r| Some((r.read_f32x3()?, r.read_f32x3()?)))?;
+        let stage_bounds = r.read_vec(|r| Some((r.read_f32x3()?, r.read_f32x3()?)))?;
+        let sky3d_bounds = r.read_opt(|r| Some((r.read_f32x3()?, r.read_f32x3()?)))?;
+        let leaf_ambient_idx = r.read_vec(|r| Some((r.read_u16()?, r.read_u16()?)))?;
+        let leaf_ambient_samples = r.read_pod_buf()?;
+        let brush_planes = r.read_pod_buf()?;
+        let brush_sides = r.read_pod_buf()?;
+        let brushes = r.read_vec(|r| Some((r.read_u32()?, r.read_u16()?)))?;
+        let brush_aabbs = r.read_pod_buf()?;
+        let leaf_brushes = r.read_pod_buf()?;
+        let leaf_brush_ranges =
+            r.read_vec(|r| Some((r.read_u32()?, r.read_u16()?, r.read_u16()?)))?;
+        let lm_scale = r.read_f32()?;
+        let cubemap_probes = r.read_pod_vec()?;
+        let world_lights = r.read_pod_buf()?;
+        let prop_lighting_origins = r.read_vec(|r| Some((r.read_f32x3()?, r.read_f32x3()?)))?;
+        let seed_submodels = r.read_vec(|r| {
+            Some(BspSeedSubmodel {
+                model_idx: r.read_usize()?,
+                origin: r.read_f32x3()?,
+                angles: r.read_f32x3()?,
+                stage: r.read_i16()?,
+                cluster: r.read_i16()?,
+            })
+        })?;
+        let seed_props = r.read_vec(|r| {
+            let model = r.read_string()?;
+            let origin = r.read_f32x3()?;
+            let angles = r.read_f32x3()?;
+            let skin = r.read_i8()?;
+            let body = r.read_u16()?;
+            let scale = r.read_f32()?;
+            let stage = r.read_i16()?;
+            let cluster = r.read_i16()?;
+            let kind = match r.read_u8()? {
+                0 => BspSeedKind::PropDynamic,
+                1 => BspSeedKind::DoorParentedProp,
+                2 => BspSeedKind::Pickup,
+                3 => BspSeedKind::ControlPoint {
+                    cp_index: r.read_u8()?,
+                    default_owner: r.read_u8()?,
+                },
+                _ => return None,
+            };
+            let cp_models = r.read_opt(|r| {
+                Some([r.read_string()?, r.read_string()?, r.read_string()?])
+            })?;
+            Some(BspSeedProp {
+                model,
+                origin,
+                angles,
+                skin,
+                body,
+                scale,
+                stage,
+                cluster,
+                kind,
+                cp_models,
+            })
+        })?;
+        let map_spotlights = r.read_vec(|r| {
+            Some(MapSpotlight {
+                origin: r.read_f32x3()?,
+                end: r.read_f32x3()?,
+                dir: r.read_f32x3()?,
+                width: r.read_f32()?,
+                color: r.read_f32x3()?,
+                alpha: r.read_f32()?,
+            })
+        })?;
+        let map_light_glows = r.read_vec(|r| {
+            Some(MapLightGlow {
+                origin: r.read_f32x3()?,
+                radius: r.read_f32()?,
+                color: r.read_f32x3()?,
+                max_dist: r.read_f32()?,
+                outer_max_dist: r.read_f32()?,
+            })
+        })?;
+        let wl_grid = WorldLightGrid {
+            min_x: r.read_f32()?,
+            min_y: r.read_f32()?,
+            inv_cell: r.read_f32()?,
+            nx: r.read_usize()?,
+            ny: r.read_usize()?,
+            cells: r.read_vec(|r| Some((r.read_u32()?, r.read_u16()?)))?,
+            indices: r.read_pod_vec()?,
+        };
+        let coll_tris = CollTriGrid {
+            min_x: r.read_f32()?,
+            min_y: r.read_f32()?,
+            inv_cell: r.read_f32()?,
+            nx: r.read_usize()?,
+            ny: r.read_usize()?,
+            cells: r.read_vec(|r| Some((r.read_u32()?, r.read_u32()?)))?,
+            cell_z: r.read_pod_vec()?,
+            tri_indices: r.read_pod_buf()?,
+            tri_min_z: r.read_pod_buf()?,
+            tri_max_z: r.read_pod_buf()?,
+            tri_min_x: r.read_pod_buf()?,
+            tri_max_x: r.read_pod_buf()?,
+            tri_min_y: r.read_pod_buf()?,
+            tri_max_y: r.read_pod_buf()?,
+            tris: r.read_vec(|r| {
+                Some(CollTri {
+                    v0: r.read_f32x3()?,
+                    v1: r.read_f32x3()?,
+                    v2: r.read_f32x3()?,
+                    normal: r.read_f32x3()?,
+                    one_sided: r.read_bool()?,
+                })
+            })?,
+        };
+        Some(Self {
+            nodes,
+            leaf_stage,
+            leaf_cluster,
+            num_clusters,
+            vis_raw,
+            leaf_flags,
+            leaf_bounds,
+            stage_bounds,
+            sky3d_bounds,
+            leaf_ambient_idx,
+            leaf_ambient_samples,
+            brush_planes,
+            brush_sides,
+            brushes,
+            brush_aabbs,
+            leaf_brushes,
+            leaf_brush_ranges,
+            lm_scale,
+            cubemap_probes,
+            world_lights,
+            prop_lighting_origins,
+            seed_submodels,
+            seed_props,
+            map_spotlights,
+            map_light_glows,
+            wl_grid,
+            coll_tris,
+        })
+    }
+}
+
+impl BspWorld {
+    fn save_cached(
+        &self,
+        path: &Path,
+        fp: u64,
+        textures_override: Option<&[Arc<DecodedVtf>]>,
+        lm_override: Option<(u32, u32, &[u32])>,
+    ) {
+        let texs: &[Arc<DecodedVtf>] = textures_override.unwrap_or(&self.textures);
+        let (lm_w, lm_h, lm_pix): (u32, u32, &[u32]) = match lm_override {
+            Some(v) => v,
+            None => (
+                self.lightmap_width,
+                self.lightmap_height,
+                &self.lightmap_b10g11r11,
+            ),
+        };
+        let seed_reqs = self.bsp_tree.collect_seed_model_requests();
+        let _ = crate::cache::save_atomic(
+            path,
+            BSP_CACHE_MAGIC,
+            crate::cache::CACHE_ABI_VERSION,
+            fp,
+            |w| {
+                // Section 1: seed model requests + zero-copy world textures
+                w.write_vec(&seed_reqs, |w, (m, sk)| {
+                    w.write_str(m)?;
+                    w.write_i32(*sk)
+                })?;
+                w.write_vec(texs, |w, t| w.write_decoded_vtf(t))?;
+
+                // Section 2: geometry, chunks, tree, cubemaps, pre-decoded HDR lightmap, env
+                w.write_pod_slice(&self.vertices)?;
+                w.write_pod_slice(&self.indices)?;
+                w.write_pod_slice(&self.stages)?;
+                w.write_vec(&self.stage_chunks, write_stage_chunks)?;
+                w.write_pod(&self.sky3d)?;
+                write_stage_chunks(w, &self.sky3d_chunks)?;
+                w.write_opt(self.sky_camera.as_ref(), |w, sc| {
+                    w.write_f32x3(sc.origin)?;
+                    w.write_f32(sc.scale)?;
+                    w.write_f32x3(sc.fog_color)?;
+                    w.write_f32x3(sc.fog_color2)?;
+                    w.write_f32x3(sc.fog_dir)?;
+                    w.write_bool(sc.fog_blend)?;
+                    w.write_f32(sc.fog_start)?;
+                    w.write_f32(sc.fog_end)?;
+                    w.write_f32(sc.fog_max_density)?;
+                    w.write_bool(sc.fog_enable)
+                })?;
+                w.write_vec(&self.submodels, |w, sm| {
+                    w.write_pod(&sm.opaque)?;
+                    w.write_pod(&sm.nocull)?;
+                    w.write_pod(&sm.translucent)?;
+                    w.write_f32x3(sm.bound_center)?;
+                    w.write_f32(sm.bound_radius)
+                })?;
+                self.bsp_tree.write_binary(w)?;
+                w.write_vec(&self.cubemaps, |w, cm| w.write_decoded_cubemap(cm))?;
+                w.write_u32(lm_w)?;
+                w.write_u32(lm_h)?;
+                w.write_pod_slice(lm_pix)?;
+                w.write_opt(self.color_lut_rgba.as_ref(), |w, lut| w.write_pod_slice(lut))?;
+                // BspEnvironment
+                let e = &self.env;
+                w.write_f32x3(e.sun_dir)?;
+                w.write_f32x3(e.sun_color)?;
+                w.write_f32x3(e.ambient_color)?;
+                w.write_f32x3(e.fog_color)?;
+                w.write_f32x3(e.fog_color2)?;
+                w.write_f32x3(e.fog_dir)?;
+                w.write_bool(e.fog_blend)?;
+                w.write_f32(e.fog_start)?;
+                w.write_f32(e.fog_end)?;
+                w.write_f32(e.fog_max_density)?;
+                w.write_pod(&e.sky_tex_ids)?;
+                w.write_pod(&e.sky_v_scale)?;
+                w.write_bool(e.has_skybox)?;
+                w.write_bool(e.has_hdr_skybox)?;
+                w.write_bool(e.has_cubemaps)?;
+                w.write_f32(e.tonemap_min)?;
+                w.write_f32(e.tonemap_max)?;
+                w.write_f32(e.tonemap_exposure)?;
+                w.write_f32(e.tonemap_bloom_scale)?;
+                w.write_f32(e.lm_scale)?;
+                w.write_f32(e.color_lut_weight)?;
+                w.write_f32x3(e.shadow_color)?;
+                w.write_f32x3(e.shadow_dir)?;
+                w.write_f32(e.shadow_max_dist)?;
+                w.write_bool(e.shadows_disabled)?;
+                w.write_bool(e.has_shadow_control)?;
+                w.write_pod(&e.fx_tex_ids)?;
+                w.write_pod(&e.decal_tex_ids)?;
+
+                w.write_f32x3(self.bounds_min)?;
+                w.write_f32x3(self.bounds_max)?;
+                w.write_usize(self.brush_faces)?;
+                w.write_usize(self.disp_faces)?;
+                w.write_usize(self.static_props)?;
+                w.write_usize(self.overlay_count)?;
+                w.write_vec(&self.missing_textures, |w, s| w.write_str(s))
+            },
+        );
+    }
+
+    fn read_cached_streaming<Ft>(
+        r: &mut crate::cache::BinReader,
+        mut on_world_tex_chunk: Option<&mut Ft>,
+    ) -> Option<(Vec<(String, i32)>, Self)>
+    where
+        Ft: FnMut(Vec<Arc<DecodedVtf>>),
+    {
+        let seed_reqs = r.read_vec(|r| Some((r.read_string()?, r.read_i32()?)))?;
+        let tex_count = r.read_u32()? as usize;
+        let mut all_tex = Vec::with_capacity(tex_count);
+        for _ in 0..tex_count {
+            all_tex.push(Arc::new(r.read_decoded_vtf()?));
+        }
+
+        let vertices = r.read_pod_buf()?;
+        let indices = r.read_pod_buf()?;
+        let stages = r.read_pod_vec()?;
+        let stage_chunks = r.read_vec(read_stage_chunks)?;
+        let sky3d = r.read_pod()?;
+        let sky3d_chunks = read_stage_chunks(r)?;
+        let sky_camera = r.read_opt(|r| {
+            Some(SkyCameraInfo {
+                origin: r.read_f32x3()?,
+                scale: r.read_f32()?,
+                fog_color: r.read_f32x3()?,
+                fog_color2: r.read_f32x3()?,
+                fog_dir: r.read_f32x3()?,
+                fog_blend: r.read_bool()?,
+                fog_start: r.read_f32()?,
+                fog_end: r.read_f32()?,
+                fog_max_density: r.read_f32()?,
+                fog_enable: r.read_bool()?,
+            })
+        })?;
+        let submodels = r.read_vec(|r| {
+            Some(SubmodelRanges {
+                opaque: r.read_pod()?,
+                nocull: r.read_pod()?,
+                translucent: r.read_pod()?,
+                bound_center: r.read_f32x3()?,
+                bound_radius: r.read_f32()?,
+            })
+        })?;
+        let bsp_tree = Arc::new(BspTree::read_binary(r)?);
+        let cubemaps = r.read_vec(|r| r.read_decoded_cubemap())?;
+        let lightmap_width = r.read_u32()?;
+        let lightmap_height = r.read_u32()?;
+        let lightmap_b10g11r11 = r.read_pod_buf()?;
+        let color_lut_rgba = r.read_opt(|r| r.read_pod_vec())?;
+        let env = BspEnvironment {
+            sun_dir: r.read_f32x3()?,
+            sun_color: r.read_f32x3()?,
+            ambient_color: r.read_f32x3()?,
+            fog_color: r.read_f32x3()?,
+            fog_color2: r.read_f32x3()?,
+            fog_dir: r.read_f32x3()?,
+            fog_blend: r.read_bool()?,
+            fog_start: r.read_f32()?,
+            fog_end: r.read_f32()?,
+            fog_max_density: r.read_f32()?,
+            sky_tex_ids: r.read_pod()?,
+            sky_v_scale: r.read_pod()?,
+            has_skybox: r.read_bool()?,
+            has_hdr_skybox: r.read_bool()?,
+            has_cubemaps: r.read_bool()?,
+            tonemap_min: r.read_f32()?,
+            tonemap_max: r.read_f32()?,
+            tonemap_exposure: r.read_f32()?,
+            tonemap_bloom_scale: r.read_f32()?,
+            lm_scale: r.read_f32()?,
+            color_lut_weight: r.read_f32()?,
+            shadow_color: r.read_f32x3()?,
+            shadow_dir: r.read_f32x3()?,
+            shadow_max_dist: r.read_f32()?,
+            shadows_disabled: r.read_bool()?,
+            has_shadow_control: r.read_bool()?,
+            fx_tex_ids: r.read_pod()?,
+            decal_tex_ids: r.read_pod()?,
+        };
+        let bounds_min = r.read_f32x3()?;
+        let bounds_max = r.read_f32x3()?;
+        let brush_faces = r.read_usize()?;
+        let disp_faces = r.read_usize()?;
+        let static_props = r.read_usize()?;
+        let overlay_count = r.read_usize()?;
+        let missing_textures = r.read_vec(|r| r.read_string())?;
+        if !r.is_eof() {
+            return None;
+        }
+        // Only emit streamed texture chunks AFTER full EOF validation so a corrupt cache
+        // can never leak partial textures before falling back to cold load!
+        let (textures, streamed_texture_count) = if let Some(cb) = on_world_tex_chunk.as_mut() {
+            let mut chunk: Vec<Arc<DecodedVtf>> = Vec::with_capacity(64);
+            let mut chunk_bytes = 0usize;
+            for d in all_tex {
+                chunk_bytes += d.data.len();
+                chunk.push(d);
+                if chunk_bytes >= 32 * 1024 * 1024 || chunk.len() >= 64 {
+                    cb(std::mem::take(&mut chunk));
+                    chunk_bytes = 0;
+                }
+            }
+            if !chunk.is_empty() {
+                cb(chunk);
+            }
+            (Vec::new(), tex_count)
+        } else {
+            (all_tex, 0)
+        };
+        Some((
+            seed_reqs,
+            Self {
+                vertices,
+                indices,
+                stages,
+                stage_chunks,
+                sky3d,
+                sky3d_chunks,
+                sky_camera,
+                submodels,
+                bsp_tree,
+                textures,
+                streamed_texture_count,
+                cubemaps,
+                lightmap_width,
+                lightmap_height,
+                lightmap_b10g11r11,
+                color_lut_rgba,
+                env,
+                bounds_min,
+                bounds_max,
+                brush_faces,
+                disp_faces,
+                static_props,
+                overlay_count,
+                missing_textures,
+            },
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -10887,7 +11659,7 @@ mod tests {
                 ([0.0, 0.0, 0.0], [100.0, 100.0, 100.0]),
             ],
             leaf_ambient_idx: vec![(0, 1), (6, 0)],
-            leaf_ambient_samples: samples,
+            leaf_ambient_samples: samples.into(),
             ..BspTree::default()
         };
         // Query right next to the 6th (bright) sample at x=100 — must be dominated by bright_cube, not truncated at 4!
@@ -10928,10 +11700,10 @@ mod tests {
             nodes: vec![BspNode::new([1.0, 0.0, 0.0], 0.0, [-1, -2])],
             leaf_stage: vec![0, 0],
             leaf_flags: vec![LEAF_FLAGS_SKY, LEAF_FLAGS_SKY],
-            brush_planes: planes,
-            brush_sides,
+            brush_planes: planes.into(),
+            brush_sides: brush_sides.into(),
             brushes: vec![(0, 2), (2, 3)],
-            leaf_brushes: vec![0, 0, 1],
+            leaf_brushes: vec![0, 0, 1].into(),
             leaf_brush_ranges: vec![(0, 1, 1), (1, 2, 2)],
             lm_scale: 2.0,
             ..BspTree::default()
@@ -10977,13 +11749,13 @@ mod tests {
             },
         ];
         let mut tree_grid = BspTree {
-            world_lights: lights.clone(),
+            world_lights: lights.clone().into(),
             lm_scale: 2.0,
             ..BspTree::default()
         };
         tree_grid.rebuild_world_light_grid();
         let tree_linear = BspTree {
-            world_lights: lights,
+            world_lights: lights.into(),
             lm_scale: 2.0,
             ..BspTree::default()
         };
@@ -11027,7 +11799,7 @@ mod tests {
             leaf_stage: vec![0, 0],
             leaf_cluster: vec![0, 2],
             num_clusters: 4,
-            vis_raw: vis,
+            vis_raw: vis.into(),
             ..BspTree::default()
         };
         assert_eq!(tree.cluster_for_pos([10.0, 0.0, 0.0]), 0);
@@ -11544,10 +12316,10 @@ mod tests {
         let tree = BspTree {
             nodes: vec![BspNode::new([1.0, 0.0, 0.0], 150.0, [-1, -2])],
             leaf_stage: vec![0, 0],
-            brush_planes: planes,
-            brush_sides: vec![0, 1, 2, 3, 4, 5],
+            brush_planes: planes.into(),
+            brush_sides: vec![0, 1, 2, 3, 4, 5].into(),
             brushes: vec![(0, 6)],
-            leaf_brushes: vec![0],
+            leaf_brushes: vec![0].into(),
             leaf_brush_ranges: vec![(0, 0, 0), (0, 1, 1)],
             coll_tris: CollTriGrid::build(vec![disp_tri]),
             ..BspTree::default()

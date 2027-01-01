@@ -44,9 +44,9 @@ pub struct AnimClip {
     pub num_bones: usize,
     pub looping: bool,
     /// Flat `[frame * num_bones + bone]` local translation.
-    pub pos: Vec<[f32; 3]>,
+    pub pos: crate::cache::PodBuf<[f32; 3]>,
     /// Flat `[frame * num_bones + bone]` local unit quaternion `(x, y, z, w)`.
-    pub quat: Vec<[f32; 4]>,
+    pub quat: crate::cache::PodBuf<[f32; 4]>,
 }
 
 #[inline(always)]
@@ -583,8 +583,8 @@ pub struct AimMatrix {
     /// Row-major `[row * cols + col]` cells (retained for fallback/tests).
     pub cells: Vec<AimPose>,
     /// Contiguous active-bone SoA layout `[cell * active_bones.len() + k]` for linear L1 streaming.
-    pub packed_pos: Vec<[f32; 3]>,
-    pub packed_quat: Vec<[f32; 4]>,
+    pub packed_pos: crate::cache::PodBuf<[f32; 3]>,
+    pub packed_quat: crate::cache::PodBuf<[f32; 4]>,
 }
 
 impl AimMatrix {
@@ -3953,8 +3953,8 @@ fn make_fallback_prop_clip(mesh_bones: &[MdlBone], is_delta: bool) -> AnimClip {
             num_frames: 1,
             num_bones: nb,
             looping: false,
-            pos: vec![[0.0; 3]; nb],
-            quat: vec![[0.0, 0.0, 0.0, 1.0]; nb],
+            pos: vec![[0.0; 3]; nb].into(),
+            quat: vec![[0.0, 0.0, 0.0, 1.0]; nb].into(),
         }
     } else {
         AnimClip {
@@ -3962,8 +3962,8 @@ fn make_fallback_prop_clip(mesh_bones: &[MdlBone], is_delta: bool) -> AnimClip {
             num_frames: 1,
             num_bones: nb,
             looping: false,
-            pos: mesh_bones.iter().map(|b| b.pos).collect(),
-            quat: mesh_bones.iter().map(|b| b.quat).collect(),
+            pos: mesh_bones.iter().map(|b| b.pos).collect::<Vec<_>>().into(),
+            quat: mesh_bones.iter().map(|b| b.quat).collect::<Vec<_>>().into(),
         }
     }
 }
@@ -5695,8 +5695,8 @@ fn decode_aim_matrix(
         bone_weights,
         active_bones,
         cells,
-        packed_pos,
-        packed_quat,
+        packed_pos: packed_pos.into(),
+        packed_quat: packed_quat.into(),
     })
 }
 
@@ -5870,8 +5870,8 @@ fn decode_anim_clip_ex(
             num_frames,
             num_bones: nb,
             looping,
-            pos: out_pos,
-            quat: out_quat,
+            pos: out_pos.into(),
+            quat: out_quat.into(),
         });
     }
 
@@ -5900,8 +5900,8 @@ fn decode_anim_clip_ex(
                 num_frames,
                 num_bones: nb,
                 looping,
-                pos: vec![[0.0; 3]; num_frames * nb],
-                quat: vec![[0.0, 0.0, 0.0, 1.0]; num_frames * nb],
+                pos: vec![[0.0; 3]; num_frames * nb].into(),
+                quat: vec![[0.0, 0.0, 0.0, 1.0]; num_frames * nb].into(),
             });
         }
         return None;
@@ -6053,8 +6053,8 @@ fn decode_anim_clip_ex(
         num_frames,
         num_bones: nb,
         looping,
-        pos: out_pos,
-        quat: out_quat,
+        pos: out_pos.into(),
+        quat: out_quat.into(),
     })
 }
 
@@ -6606,6 +6606,518 @@ fn f32_le(b: &[u8], o: usize) -> f32 {
     f32::from_le_bytes(b[o..o + 4].try_into().unwrap())
 }
 
+// =============================================================================
+// BINARY CACHE CODECS FOR `ClassAnimSet`, `ViewModelAnimSet`, & `PropAnimSet`
+// =============================================================================
+
+impl AnimClip {
+    pub(crate) fn write_binary<W: std::io::Write>(
+        &self,
+        w: &mut crate::cache::BinWriter<W>,
+    ) -> std::io::Result<()> {
+        w.write_f32(self.fps)?;
+        w.write_usize(self.num_frames)?;
+        w.write_usize(self.num_bones)?;
+        w.write_bool(self.looping)?;
+        w.write_pod_slice(&self.pos)?;
+        w.write_pod_slice(&self.quat)
+    }
+
+    pub(crate) fn read_binary(r: &mut crate::cache::BinReader) -> Option<Self> {
+        Some(Self {
+            fps: r.read_f32()?,
+            num_frames: r.read_usize()?,
+            num_bones: r.read_usize()?,
+            looping: r.read_bool()?,
+            pos: r.read_pod_buf()?,
+            quat: r.read_pod_buf()?,
+        })
+    }
+}
+
+fn write_locomotion_clip<W: std::io::Write>(
+    w: &mut crate::cache::BinWriter<W>,
+    lc: &LocomotionClip,
+) -> std::io::Result<()> {
+    match lc {
+        LocomotionClip::Single(c) => {
+            w.write_u8(0)?;
+            c.write_binary(w)
+        }
+        LocomotionClip::Grid3x3(g) => {
+            w.write_u8(1)?;
+            for c in g.iter() {
+                c.write_binary(w)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn read_locomotion_clip(r: &mut crate::cache::BinReader) -> Option<LocomotionClip> {
+    match r.read_u8()? {
+        0 => Some(LocomotionClip::Single(AnimClip::read_binary(r)?)),
+        1 => {
+            let mut v = Vec::with_capacity(9);
+            for _ in 0..9 {
+                v.push(AnimClip::read_binary(r)?);
+            }
+            let arr: [AnimClip; 9] = v.try_into().ok()?;
+            Some(LocomotionClip::Grid3x3(Box::new(arr)))
+        }
+        _ => None,
+    }
+}
+
+#[inline]
+fn pose_param_to_u8(p: AutoLayerPoseParam) -> u8 {
+    match p {
+        AutoLayerPoseParam::None => 0,
+        AutoLayerPoseParam::MoveX => 1,
+        AutoLayerPoseParam::MoveY => 2,
+        AutoLayerPoseParam::BodyYaw => 3,
+        AutoLayerPoseParam::BodyPitch => 4,
+    }
+}
+
+#[inline]
+fn u8_to_pose_param(v: u8) -> Option<AutoLayerPoseParam> {
+    Some(match v {
+        0 => AutoLayerPoseParam::None,
+        1 => AutoLayerPoseParam::MoveX,
+        2 => AutoLayerPoseParam::MoveY,
+        3 => AutoLayerPoseParam::BodyYaw,
+        4 => AutoLayerPoseParam::BodyPitch,
+        _ => return None,
+    })
+}
+
+fn write_compiled_aim_layer<W: std::io::Write>(
+    w: &mut crate::cache::BinWriter<W>,
+    l: &CompiledAimLayer,
+) -> std::io::Result<()> {
+    w.write_usize(l.aim_idx)?;
+    w.write_i32(l.flags)?;
+    w.write_u8(pose_param_to_u8(l.pose_param))?;
+    w.write_f32(l.start)?;
+    w.write_f32(l.peak)?;
+    w.write_f32(l.tail)?;
+    w.write_f32(l.end)
+}
+
+fn read_compiled_aim_layer(r: &mut crate::cache::BinReader) -> Option<CompiledAimLayer> {
+    Some(CompiledAimLayer {
+        aim_idx: r.read_usize()?,
+        flags: r.read_i32()?,
+        pose_param: u8_to_pose_param(r.read_u8()?)?,
+        start: r.read_f32()?,
+        peak: r.read_f32()?,
+        tail: r.read_f32()?,
+        end: r.read_f32()?,
+    })
+}
+
+fn write_overlay_seq<W: std::io::Write>(
+    w: &mut crate::cache::BinWriter<W>,
+    o: &OverlaySeq,
+) -> std::io::Result<()> {
+    w.write_opt(o.clip.as_ref(), write_locomotion_clip)?;
+    w.write_f32(o.cps)?;
+    w.write_f32(o.duration_secs)?;
+    w.write_bool(o.is_delta)?;
+    w.write_bool(o.is_post)?;
+    w.write_bool(o.is_looping)?;
+    w.write_bool(o.is_realtime)?;
+    w.write_pod_slice(&o.bone_weights)?;
+    w.write_vec(&o.autolayers, write_compiled_auto_layer)?;
+    w.write_vec(&o.aim_autolayers, write_compiled_aim_layer)
+}
+
+fn read_overlay_seq(r: &mut crate::cache::BinReader) -> Option<OverlaySeq> {
+    Some(OverlaySeq {
+        clip: r.read_opt(read_locomotion_clip)?,
+        cps: r.read_f32()?,
+        duration_secs: r.read_f32()?,
+        is_delta: r.read_bool()?,
+        is_post: r.read_bool()?,
+        is_looping: r.read_bool()?,
+        is_realtime: r.read_bool()?,
+        bone_weights: r.read_pod_vec()?,
+        autolayers: r.read_vec(read_compiled_auto_layer)?,
+        aim_autolayers: r.read_vec(read_compiled_aim_layer)?,
+    })
+}
+
+fn write_compiled_auto_layer<W: std::io::Write>(
+    w: &mut crate::cache::BinWriter<W>,
+    l: &CompiledAutoLayer,
+) -> std::io::Result<()> {
+    write_overlay_seq(w, &l.target)?;
+    w.write_i32(l.flags)?;
+    w.write_u8(pose_param_to_u8(l.pose_param))?;
+    w.write_f32(l.start)?;
+    w.write_f32(l.peak)?;
+    w.write_f32(l.tail)?;
+    w.write_f32(l.end)
+}
+
+fn read_compiled_auto_layer(r: &mut crate::cache::BinReader) -> Option<CompiledAutoLayer> {
+    Some(CompiledAutoLayer {
+        target: read_overlay_seq(r)?,
+        flags: r.read_i32()?,
+        pose_param: u8_to_pose_param(r.read_u8()?)?,
+        start: r.read_f32()?,
+        peak: r.read_f32()?,
+        tail: r.read_f32()?,
+        end: r.read_f32()?,
+    })
+}
+
+fn write_stance_clips<W: std::io::Write>(
+    w: &mut crate::cache::BinWriter<W>,
+    s: &StanceClips,
+) -> std::io::Result<()> {
+    s.stand.write_binary(w)?;
+    s.crouch.write_binary(w)?;
+    write_locomotion_clip(w, &s.run)?;
+    write_locomotion_clip(w, &s.crouch_walk)?;
+    w.write_opt(s.deployed_stand.as_ref(), |w, c| c.write_binary(w))?;
+    w.write_opt(s.deployed_run.as_ref(), write_locomotion_clip)?;
+    w.write_opt(s.deployed_crouch.as_ref(), |w, c| c.write_binary(w))?;
+    w.write_opt(s.deployed_crouch_walk.as_ref(), write_locomotion_clip)?;
+    w.write_f32(s.deployed_move_speed)?;
+    write_locomotion_clip(w, &s.airwalk)?;
+    w.write_vec(&s.airwalk_layers, write_compiled_auto_layer)?;
+    write_locomotion_clip(w, &s.jump_start)?;
+    write_locomotion_clip(w, &s.jump_float)?;
+    w.write_vec(&s.jump_start_layers, write_compiled_auto_layer)?;
+    w.write_vec(&s.jump_float_layers, write_compiled_auto_layer)?;
+    w.write_opt(s.jump_land.as_ref(), write_overlay_seq)?;
+    w.write_opt(s.double_jump_crouch.as_ref(), write_locomotion_clip)?;
+    w.write_opt(s.attack_stand.as_ref(), write_overlay_seq)?;
+    w.write_opt(s.attack_stand_alt.as_ref(), write_overlay_seq)?;
+    w.write_opt(s.attack_crouch.as_ref(), write_overlay_seq)?;
+    w.write_opt(s.attack_crouch_alt.as_ref(), write_overlay_seq)?;
+    w.write_opt(s.attack_secondary.as_ref(), write_overlay_seq)?;
+    w.write_opt(s.attack_pre.as_ref(), write_overlay_seq)?;
+    w.write_opt(s.attack_post.as_ref(), write_overlay_seq)?;
+    w.write_opt(s.attack_pre_crouch.as_ref(), write_overlay_seq)?;
+    w.write_opt(s.attack_post_crouch.as_ref(), write_overlay_seq)?;
+    w.write_opt(s.reload_start.as_ref(), write_overlay_seq)?;
+    w.write_opt(s.reload_loop.as_ref(), write_overlay_seq)?;
+    w.write_opt(s.reload_end.as_ref(), write_overlay_seq)?;
+    w.write_vec(&s.aim_stand, write_compiled_aim_layer)?;
+    w.write_vec(&s.aim_run, write_compiled_aim_layer)?;
+    w.write_vec(&s.aim_crouch, write_compiled_aim_layer)?;
+    w.write_vec(&s.aim_crouch_walk, write_compiled_aim_layer)?;
+    w.write_vec(&s.aim_deployed_stand, write_compiled_aim_layer)?;
+    w.write_vec(&s.aim_deployed_run, write_compiled_aim_layer)?;
+    w.write_vec(&s.aim_deployed_crouch, write_compiled_aim_layer)?;
+    w.write_vec(&s.aim_deployed_crouch_walk, write_compiled_aim_layer)?;
+    w.write_vec(&s.aim_air, write_compiled_aim_layer)?;
+    w.write_vec(&s.aim_jump_start, write_compiled_aim_layer)?;
+    w.write_vec(&s.aim_jump_float, write_compiled_aim_layer)
+}
+
+fn read_stance_clips(r: &mut crate::cache::BinReader) -> Option<StanceClips> {
+    Some(StanceClips {
+        stand: AnimClip::read_binary(r)?,
+        crouch: AnimClip::read_binary(r)?,
+        run: read_locomotion_clip(r)?,
+        crouch_walk: read_locomotion_clip(r)?,
+        deployed_stand: r.read_opt(AnimClip::read_binary)?,
+        deployed_run: r.read_opt(read_locomotion_clip)?,
+        deployed_crouch: r.read_opt(AnimClip::read_binary)?,
+        deployed_crouch_walk: r.read_opt(read_locomotion_clip)?,
+        deployed_move_speed: r.read_f32()?,
+        airwalk: read_locomotion_clip(r)?,
+        airwalk_layers: r.read_vec(read_compiled_auto_layer)?,
+        jump_start: read_locomotion_clip(r)?,
+        jump_float: read_locomotion_clip(r)?,
+        jump_start_layers: r.read_vec(read_compiled_auto_layer)?,
+        jump_float_layers: r.read_vec(read_compiled_auto_layer)?,
+        jump_land: r.read_opt(read_overlay_seq)?,
+        double_jump_crouch: r.read_opt(read_locomotion_clip)?,
+        attack_stand: r.read_opt(read_overlay_seq)?,
+        attack_stand_alt: r.read_opt(read_overlay_seq)?,
+        attack_crouch: r.read_opt(read_overlay_seq)?,
+        attack_crouch_alt: r.read_opt(read_overlay_seq)?,
+        attack_secondary: r.read_opt(read_overlay_seq)?,
+        attack_pre: r.read_opt(read_overlay_seq)?,
+        attack_post: r.read_opt(read_overlay_seq)?,
+        attack_pre_crouch: r.read_opt(read_overlay_seq)?,
+        attack_post_crouch: r.read_opt(read_overlay_seq)?,
+        reload_start: r.read_opt(read_overlay_seq)?,
+        reload_loop: r.read_opt(read_overlay_seq)?,
+        reload_end: r.read_opt(read_overlay_seq)?,
+        aim_stand: r.read_vec(read_compiled_aim_layer)?,
+        aim_run: r.read_vec(read_compiled_aim_layer)?,
+        aim_crouch: r.read_vec(read_compiled_aim_layer)?,
+        aim_crouch_walk: r.read_vec(read_compiled_aim_layer)?,
+        aim_deployed_stand: r.read_vec(read_compiled_aim_layer)?,
+        aim_deployed_run: r.read_vec(read_compiled_aim_layer)?,
+        aim_deployed_crouch: r.read_vec(read_compiled_aim_layer)?,
+        aim_deployed_crouch_walk: r.read_vec(read_compiled_aim_layer)?,
+        aim_air: r.read_vec(read_compiled_aim_layer)?,
+        aim_jump_start: r.read_vec(read_compiled_aim_layer)?,
+        aim_jump_float: r.read_vec(read_compiled_aim_layer)?,
+    })
+}
+
+impl ClassAnimSet {
+    pub(crate) fn write_binary<W: std::io::Write>(
+        &self,
+        w: &mut crate::cache::BinWriter<W>,
+    ) -> std::io::Result<()> {
+        w.write_vec(&self.mesh_bones, |w, b| b.write_binary(w))?;
+        w.write_pod_slice(&self.bone_parents)?;
+        w.write_pod_slice(&self.pose_to_bone)?;
+        w.write_opt(self.head_bone_idx.as_ref(), |w, &v| w.write_usize(v))?;
+        w.write_opt(self.weapon_bone_idx.as_ref(), |w, &v| w.write_usize(v))?;
+        w.write_opt(self.weapon_bone_l_idx.as_ref(), |w, &v| w.write_usize(v))?;
+        w.write_opt(self.spine_pivot_idx.as_ref(), |w, &v| w.write_usize(v))?;
+        w.write_vec(&self.upper_body_mask, |w, &b| w.write_bool(b))?;
+        w.write_vec(&self.aim_matrices, |w, am| {
+            w.write_usize(am.cols)?;
+            w.write_usize(am.rows)?;
+            w.write_bool(am.is_post)?;
+            w.write_bool(am.is_delta)?;
+            w.write_bool(am.has_pos_delta)?;
+            w.write_pod_slice(&am.yaw_keys)?;
+            w.write_pod_slice(&am.pitch_keys)?;
+            w.write_pod_slice(&am.bone_weights)?;
+            w.write_vec(&am.active_bones, |w, &(bi, wt)| {
+                w.write_u16(bi)?;
+                w.write_f32(wt)
+            })?;
+            w.write_vec(&am.cells, |w, c| {
+                w.write_pod_slice(&c.pos)?;
+                w.write_pod_slice(&c.quat)
+            })?;
+            w.write_pod_slice(&am.packed_pos)?;
+            w.write_pod_slice(&am.packed_quat)
+        })?;
+        w.write_opt(self.double_jump.as_ref(), write_overlay_seq)?;
+        for st in &self.stances {
+            write_stance_clips(w, st)?;
+        }
+        w.write_opt(self.building_stance.as_deref(), write_stance_clips)?;
+        w.write_opt(self.building_deployed_stance.as_deref(), write_stance_clips)?;
+        w.write_opt(self.pda_stance.as_deref(), write_stance_clips)
+    }
+
+    pub(crate) fn read_binary(r: &mut crate::cache::BinReader) -> Option<Self> {
+        let mesh_bones = r.read_vec(MdlBone::read_binary)?;
+        let bone_parents = r.read_pod_vec()?;
+        let pose_to_bone = r.read_pod_vec()?;
+        let mut bone_name_to_idx =
+            FxHashMap::with_capacity_and_hasher(mesh_bones.len(), Default::default());
+        for (i, b) in mesh_bones.iter().enumerate() {
+            bone_name_to_idx.insert(b.name.to_ascii_lowercase(), i);
+        }
+        let head_bone_idx = r.read_opt(|r| r.read_usize())?;
+        let weapon_bone_idx = r.read_opt(|r| r.read_usize())?;
+        let weapon_bone_l_idx = r.read_opt(|r| r.read_usize())?;
+        let spine_pivot_idx = r.read_opt(|r| r.read_usize())?;
+        let upper_body_mask = r.read_vec(|r| r.read_bool())?;
+        let aim_matrices = r.read_vec(|r| {
+            Some(AimMatrix {
+                cols: r.read_usize()?,
+                rows: r.read_usize()?,
+                is_post: r.read_bool()?,
+                is_delta: r.read_bool()?,
+                has_pos_delta: r.read_bool()?,
+                yaw_keys: r.read_pod_vec()?,
+                pitch_keys: r.read_pod_vec()?,
+                bone_weights: r.read_pod_vec()?,
+                active_bones: r.read_vec(|r| Some((r.read_u16()?, r.read_f32()?)))?,
+                cells: r.read_vec(|r| {
+                    Some(AimPose {
+                        pos: r.read_pod_vec()?,
+                        quat: r.read_pod_vec()?,
+                    })
+                })?,
+                packed_pos: r.read_pod_buf()?,
+                packed_quat: r.read_pod_buf()?,
+            })
+        })?;
+        let double_jump = r.read_opt(read_overlay_seq)?;
+        let s0 = read_stance_clips(r)?;
+        let s1 = read_stance_clips(r)?;
+        let s2 = read_stance_clips(r)?;
+        let building_stance = r.read_opt(read_stance_clips)?.map(Box::new);
+        let building_deployed_stance = r.read_opt(read_stance_clips)?.map(Box::new);
+        let pda_stance = r.read_opt(read_stance_clips)?.map(Box::new);
+        Some(Self {
+            mesh_bones,
+            bone_parents,
+            pose_to_bone,
+            bone_name_to_idx,
+            head_bone_idx,
+            weapon_bone_idx,
+            weapon_bone_l_idx,
+            spine_pivot_idx,
+            upper_body_mask,
+            aim_matrices,
+            double_jump,
+            stances: [s0, s1, s2],
+            building_stance,
+            building_deployed_stance,
+            pda_stance,
+        })
+    }
+}
+
+impl ViewModelAnimSet {
+    pub(crate) fn write_binary<W: std::io::Write>(
+        &self,
+        w: &mut crate::cache::BinWriter<W>,
+    ) -> std::io::Result<()> {
+        w.write_vec(&self.mesh_bones, |w, b| b.write_binary(w))?;
+        w.write_opt(self.weapon_bone_idx.as_ref(), |w, &v| w.write_usize(v))?;
+        w.write_opt(self.weapon_bone_l_idx.as_ref(), |w, &v| w.write_usize(v))?;
+        w.write_u32(self.seq_clips.len() as u32)?;
+        for (&seq, clip) in &self.seq_clips {
+            w.write_u16(seq)?;
+            clip.write_binary(w)?;
+        }
+        w.write_u32(self.fire_seqs.len() as u32)?;
+        for &seq in &self.fire_seqs {
+            w.write_u16(seq)?;
+        }
+        self.fallback_idle.write_binary(w)
+    }
+
+    pub(crate) fn read_binary(r: &mut crate::cache::BinReader) -> Option<Self> {
+        let mesh_bones = r.read_vec(MdlBone::read_binary)?;
+        let mut bone_name_to_idx =
+            FxHashMap::with_capacity_and_hasher(mesh_bones.len(), Default::default());
+        for (i, b) in mesh_bones.iter().enumerate() {
+            bone_name_to_idx.insert(b.name.to_ascii_lowercase(), i);
+        }
+        let weapon_bone_idx = r.read_opt(|r| r.read_usize())?;
+        let weapon_bone_l_idx = r.read_opt(|r| r.read_usize())?;
+        let n_clips = r.read_u32()? as usize;
+        let mut seq_clips = HashMap::with_capacity(n_clips);
+        for _ in 0..n_clips {
+            let seq = r.read_u16()?;
+            let clip = AnimClip::read_binary(r)?;
+            seq_clips.insert(seq, clip);
+        }
+        let n_fire = r.read_u32()? as usize;
+        let mut fire_seqs = HashSet::with_capacity(n_fire);
+        for _ in 0..n_fire {
+            fire_seqs.insert(r.read_u16()?);
+        }
+        let fallback_idle = AnimClip::read_binary(r)?;
+        Some(Self {
+            mesh_bones,
+            bone_name_to_idx,
+            weapon_bone_idx,
+            weapon_bone_l_idx,
+            seq_clips,
+            fire_seqs,
+            fallback_idle,
+        })
+    }
+}
+
+impl PropAnimSet {
+    pub(crate) fn write_binary<W: std::io::Write>(
+        &self,
+        w: &mut crate::cache::BinWriter<W>,
+    ) -> std::io::Result<()> {
+        w.write_vec(&self.mesh_bones, |w, b| b.write_binary(w))?;
+        w.write_vec(&self.pose_params, |w, p| {
+            w.write_f32(p.start)?;
+            w.write_f32(p.end)?;
+            w.write_f32(p.loop_span)
+        })?;
+        w.write_vec(&self.sequences, |w, opt| {
+            w.write_opt(opt.as_ref(), |w, s| {
+                w.write_i32(s.flags)?;
+                w.write_usize(s.groupsize[0])?;
+                w.write_usize(s.groupsize[1])?;
+                w.write_pod(&s.param_idx)?;
+                w.write_pod(&s.param_start)?;
+                w.write_pod(&s.param_end)?;
+                w.write_pod_slice(&s.pose_keys_0)?;
+                w.write_pod_slice(&s.pose_keys_1)?;
+                w.write_i32(s.cycle_pose_idx)?;
+                w.write_vec(&s.clips, |w, c| c.write_binary(w))?;
+                w.write_opt(s.bone_weights.as_ref(), |w, v| w.write_pod_slice(v))?;
+                w.write_vec(&s.active_bones, |w, &(bi, wt)| {
+                    w.write_u16(bi)?;
+                    w.write_f32(wt)
+                })?;
+                w.write_vec(&s.autolayers, |w, al| {
+                    w.write_u16(al.target_seq)?;
+                    w.write_i16(al.pose_idx)?;
+                    w.write_i32(al.flags)?;
+                    w.write_f32(al.start)?;
+                    w.write_f32(al.peak)?;
+                    w.write_f32(al.tail)?;
+                    w.write_f32(al.end)
+                })?;
+                w.write_opt(s.static_gpu_mats.as_ref(), |w, v| w.write_pod_slice(v))?;
+                w.write_opt(s.static_gpu_mats_end.as_ref(), |w, v| w.write_pod_slice(v))
+            })
+        })?;
+        w.write_pod_slice(&self.autoplay_seqs)?;
+        w.write_usize(self.default_seq)
+    }
+
+    pub(crate) fn read_binary(r: &mut crate::cache::BinReader) -> Option<Self> {
+        let mesh_bones = r.read_vec(MdlBone::read_binary)?;
+        let pose_params = r.read_vec(|r| {
+            Some(PropPoseParam {
+                start: r.read_f32()?,
+                end: r.read_f32()?,
+                loop_span: r.read_f32()?,
+            })
+        })?;
+        let sequences = r.read_vec(|r| {
+            r.read_opt(|r| {
+                Some(PropSeq {
+                    flags: r.read_i32()?,
+                    groupsize: [r.read_usize()?, r.read_usize()?],
+                    param_idx: r.read_pod()?,
+                    param_start: r.read_pod()?,
+                    param_end: r.read_pod()?,
+                    pose_keys_0: r.read_pod_vec()?,
+                    pose_keys_1: r.read_pod_vec()?,
+                    cycle_pose_idx: r.read_i32()?,
+                    clips: r.read_vec(AnimClip::read_binary)?,
+                    bone_weights: r.read_opt(|r| r.read_pod_vec())?,
+                    active_bones: r.read_vec(|r| Some((r.read_u16()?, r.read_f32()?)))?,
+                    autolayers: r.read_vec(|r| {
+                        Some(PropAutoLayer {
+                            target_seq: r.read_u16()?,
+                            pose_idx: r.read_i16()?,
+                            flags: r.read_i32()?,
+                            start: r.read_f32()?,
+                            peak: r.read_f32()?,
+                            tail: r.read_f32()?,
+                            end: r.read_f32()?,
+                        })
+                    })?,
+                    static_gpu_mats: r.read_opt(|r| r.read_pod_vec())?,
+                    static_gpu_mats_end: r.read_opt(|r| r.read_pod_vec())?,
+                })
+            })
+        })?;
+        let autoplay_seqs = r.read_pod_vec()?;
+        let default_seq = r.read_usize()?;
+        Some(Self {
+            mesh_bones,
+            pose_params,
+            sequences,
+            autoplay_seqs,
+            default_seq,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6814,12 +7326,13 @@ mod tests {
             num_frames: 3,
             num_bones: 1,
             looping: false,
-            pos: vec![[0.0, 0.0, 0.0], [5.0, 0.0, 0.0], [10.0, 0.0, 0.0]],
+            pos: vec![[0.0, 0.0, 0.0], [5.0, 0.0, 0.0], [10.0, 0.0, 0.0]].into(),
             quat: vec![
                 [0.0, 0.0, 0.0, 1.0],
                 [0.0, 0.0, 0.0, 1.0],
                 [0.0, 0.0, 0.0, 1.0],
-            ],
+            ]
+            .into(),
         };
         let mut p = [[0.0; 3]; 1];
         let mut q = [[0.0, 0.0, 0.0, 1.0]; 1];
@@ -6852,8 +7365,8 @@ mod tests {
                 num_frames: 2,
                 num_bones: 2,
                 looping: false,
-                pos: vec![[1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [1.0, 0.0, 0.0], [0.0, 4.0, 0.0]],
-                quat: vec![q45y, q45y, q45y, q45y],
+                pos: vec![[1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [1.0, 0.0, 0.0], [0.0, 4.0, 0.0]].into(),
+                quat: vec![q45y, q45y, q45y, q45y].into(),
             })),
             cps: 30.0,
             duration_secs: 0.1,
@@ -6884,8 +7397,8 @@ mod tests {
                 num_frames: 2,
                 num_bones: 2,
                 looping: false,
-                pos: vec![[0.0; 3], [0.0, 0.0, 20.0], [0.0; 3], [0.0, 0.0, 20.0]],
-                quat: vec![ident, ident, ident, ident],
+                pos: vec![[0.0; 3], [0.0, 0.0, 20.0], [0.0; 3], [0.0, 0.0, 20.0]].into(),
+                quat: vec![ident, ident, ident, ident].into(),
             })),
             cps: 30.0,
             duration_secs: 0.2,
@@ -6903,8 +7416,8 @@ mod tests {
                 num_frames: 2,
                 num_bones: 2,
                 looping: false,
-                pos: vec![[0.0; 3], [0.0, 0.0, -20.0], [0.0; 3], [0.0, 0.0, -20.0]],
-                quat: vec![ident, ident, ident, ident],
+                pos: vec![[0.0; 3], [0.0, 0.0, -20.0], [0.0; 3], [0.0, 0.0, -20.0]].into(),
+                quat: vec![ident, ident, ident, ident].into(),
             })),
             cps: 30.0,
             duration_secs: 0.2,
@@ -6974,8 +7487,8 @@ mod tests {
             num_frames: 2,
             num_bones: 1,
             looping: false,
-            pos: vec![[0.0, 0.0, 0.0], [dir_x, dir_y, 10.0]],
-            quat: vec![ident, ident],
+            pos: vec![[0.0, 0.0, 0.0], [dir_x, dir_y, 10.0]].into(),
+            quat: vec![ident, ident].into(),
         };
         // Row-major [SW, S, SE, W, C, E, NW, N, NE] (col = move_y, row = move_x)
         let grid = LocomotionClip::Grid3x3(Box::new([
@@ -7067,8 +7580,8 @@ mod tests {
                     num_frames: 5,
                     num_bones: 2,
                     looping: true,
-                    pos,
-                    quat,
+                    pos: pos.into(),
+                    quat: quat.into(),
                 }],
                 bone_weights: None,
                 active_bones: Vec::new(),
@@ -7137,8 +7650,8 @@ mod tests {
             num_frames: 1,
             num_bones: 2,
             looping: false,
-            pos: vec![[0.0; 3], [0.0; 3]],
-            quat: vec![q_root, [0.0, 0.0, 0.0, 1.0]],
+            pos: vec![[0.0; 3], [0.0; 3]].into(),
+            quat: vec![q_root, [0.0, 0.0, 0.0, 1.0]].into(),
         };
         let idle_mats: Vec<[[f32; 4]; 3]> =
             compute_frame0_skins(&[root_bone.clone(), slat_bone.clone()], &idle_clip);
@@ -7147,8 +7660,8 @@ mod tests {
             num_frames: 2,
             num_bones: 2,
             looping: false,
-            pos: vec![[0.0; 3], [0.0, 0.0, 0.0], [0.0; 3], [0.0, 60.0, 0.0]],
-            quat: vec![q_root, [0.0, 0.0, 0.0, 1.0], q_root, [0.0, 0.0, 0.0, 1.0]],
+            pos: vec![[0.0; 3], [0.0, 0.0, 0.0], [0.0; 3], [0.0, 60.0, 0.0]].into(),
+            quat: vec![q_root, [0.0, 0.0, 0.0, 1.0], q_root, [0.0, 0.0, 0.0, 1.0]].into(),
         };
         let anim = PropAnimSet {
             mesh_bones: vec![root_bone, slat_bone],
@@ -7329,8 +7842,8 @@ mod tests {
                 pos: vec![[0.0, 0.0, dz], [0.0, 0.0, dz]],
                 quat: vec![ident, ident],
             }],
-            packed_pos: Vec::new(),
-            packed_quat: Vec::new(),
+            packed_pos: crate::cache::PodBuf::new(),
+            packed_quat: crate::cache::PodBuf::new(),
         };
         let aims = [mk_aim(10.0), mk_aim(20.0)];
 
@@ -7341,8 +7854,8 @@ mod tests {
                 num_frames: 2,
                 num_bones: 2,
                 looping: false,
-                pos: vec![[0.0; 3], [0.0; 3], [0.0; 3], [0.0; 3]],
-                quat: vec![ident, ident, ident, ident],
+                pos: vec![[0.0; 3], [0.0; 3], [0.0; 3], [0.0; 3]].into(),
+                quat: vec![ident, ident, ident, ident].into(),
             })),
             cps: 2.0,
             duration_secs: 0.5,
@@ -7492,8 +8005,8 @@ mod tests {
             num_frames: 5,
             num_bones: 1,
             looping,
-            pos: (0..5).map(|f| [f as f32, 0.0, 0.0]).collect(),
-            quat: vec![ident; 5],
+            pos: (0..5).map(|f| [f as f32, 0.0, 0.0]).collect::<Vec<_>>().into(),
+            quat: vec![ident; 5].into(),
         };
         let mut seq_clips = HashMap::new();
         seq_clips.insert(25u16, mk_clip(true)); // looping `m_spool_idle`

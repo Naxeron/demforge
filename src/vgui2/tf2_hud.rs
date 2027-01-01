@@ -355,12 +355,38 @@ impl Tf2VguiHud {
     pub fn load(tf_dir: &Path, profile: HudProfile, minmode: bool) -> Self {
         let t0 = std::time::Instant::now();
         let fs = VguiFs::open(tf_dir, profile);
-        let scheme = VguiScheme::load(&fs);
-        let localize = LocalizeTable::load(&fs);
-        let anim = VguiAnimController::load(&fs);
+        crate::prof::mark("vgui2.fs_open", t0);
+        let t1 = std::time::Instant::now();
+        let (scheme, localize, anim, mod_textures) = std::thread::scope(|s| {
+            let fs_ref = &fs;
+            let h_loc = s.spawn(move || {
+                let _g = crate::sched::restrict_worker_live();
+                let tl = std::time::Instant::now();
+                let loc = LocalizeTable::load(fs_ref);
+                crate::prof::mark("vgui2.localize", tl);
+                loc
+            });
+            let h_anim = s.spawn(move || {
+                let _g = crate::sched::restrict_worker_live();
+                VguiAnimController::load(fs_ref)
+            });
+            let h_mod = s.spawn(move || {
+                let _g = crate::sched::restrict_worker_live();
+                load_mod_textures(fs_ref)
+            });
+            let scheme = VguiScheme::load(fs_ref);
+            (
+                scheme,
+                h_loc.join().unwrap(),
+                h_anim.join().unwrap(),
+                h_mod.join().unwrap(),
+            )
+        });
+        crate::prof::mark("vgui2.scheme_loc_anim_modtex", t1);
+        let t3 = std::time::Instant::now();
         let fonts = VguiFontManager::load(&fs, &scheme);
         let surface = VguiSurface::new(fonts);
-        let mod_textures = load_mod_textures(&fs);
+        crate::prof::mark("vgui2.fonts", t3);
 
         let mut hudlayout = load_kv_file(&fs, "scripts/hudlayout.res")
             .unwrap_or_else(|| KvNode::new_section("Resource/HudLayout.res"));

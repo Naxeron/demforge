@@ -173,6 +173,48 @@ pub struct VguiFs {
 }
 
 impl VguiFs {
+    /// Compute a collision-resistant fingerprint covering all localization inputs for `LocalizeTable`
+    /// (`tf_dir`, custom HUD layers, loose `resource/*_english.txt`, and `tf2_misc_dir.vpk`).
+    pub fn localize_cache_fingerprint(&self) -> Option<u64> {
+        let mut h = crate::cache::Hasher64::new();
+        h.write_path(&self.tf_dir);
+        h.write_str(&self.profile.label());
+        for root in &self.custom_roots {
+            h.write_path(root);
+        }
+        for path in [
+            "resource/tf_english.txt",
+            "resource/chat_english.txt",
+            "resource/valve_english.txt",
+        ] {
+            for layer in &self.custom_layers {
+                match layer {
+                    CustomLayer::Dir { index } => {
+                        if let Some(p) = index.get(path) {
+                            h.write_file_meta_opt(p);
+                        } else {
+                            h.write_u64(0);
+                        }
+                    }
+                    CustomLayer::Vpk(_) => {
+                        // Custom HUD VPK overlays are rare; skip cache so they always read live
+                        return None;
+                    }
+                }
+            }
+            if let Some(p) = self.loose_resource_index.get(path) {
+                h.write_file_meta_opt(p);
+            } else {
+                h.write_u64(0);
+            }
+        }
+        h.write_file_meta_opt(&self.tf_dir.join("tf2_misc_dir.vpk"));
+        if let Some(parent) = self.tf_dir.parent() {
+            h.write_file_meta_opt(&parent.join("hl2/hl2_misc_dir.vpk"));
+        }
+        Some(h.finish())
+    }
+
     /// Open a VGUI2 filesystem for `tf_dir` with the requested `HudProfile`.
     pub fn open(tf_dir: &Path, profile: HudProfile) -> Self {
         let tf_dir_buf = tf_dir.to_path_buf();
